@@ -459,7 +459,7 @@ object Main extends IOApp with LazyLogging:
       mgrCfg0, {
         val dm = mgrCfg0.defaultMetastore
         val ds = new org.postgresql.ds.PGSimpleDataSource()
-        ds.setURL(s"jdbc:postgresql://${dm.pgHost}:${dm.pgPort}/${dm.dbName}")
+        ds.setURL(ai.starlake.quack.ondemand.PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName))
         ds.setUser(dm.pgUser)
         ds.setPassword(dm.pgPassword)
         ds
@@ -512,7 +512,7 @@ object Main extends IOApp with LazyLogging:
     // control-plane db (where the columns actually live) for failed_attempts/locked_at/email.
     if mgrCfg.auth.lockout.enabled then
       val dm              = mgrCfg.defaultMetastore
-      val controlPlaneUrl = s"jdbc:postgresql://${dm.pgHost}:${dm.pgPort}/${dm.dbName}"
+      val controlPlaneUrl = ai.starlake.quack.ondemand.PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName)
       if authCfg.database.enabled then
         BootPreflight
           .checkLockoutDbCoherence(
@@ -653,7 +653,7 @@ object Main extends IOApp with LazyLogging:
       BootFactories.ephemeralBackend(mgrCfg, backend, qodNodeBin, nodeKeys)
     // HA leader election and cross-replica NOTIFY run against this database.
     val meta      = mgrCfg.defaultMetastore.asMap
-    val cpJdbcUrl = s"jdbc:postgresql://${meta("pgHost")}:${meta("pgPort")}/${meta("dbName")}"
+    val cpJdbcUrl = ai.starlake.quack.ondemand.PgJdbcUrl.build(meta("pgHost"), meta("pgPort"), meta("dbName"))
     // Built early so handlers constructed before runWithMetrics can record audit
     // events; its metrics drop-counter is wired later, drops until then are silent.
     val baseTelemetryStore: TelemetryStore = mgrCfg.telemetry.store match
@@ -692,7 +692,7 @@ object Main extends IOApp with LazyLogging:
     // Shared by federationBlobOf, TenantDbHandlers, FederatedSourceHandlers, ManifestHandlers.
     val manifestFedStore: Option[FederatedSourceStore] =
       val dm      = mgrCfg.defaultMetastore
-      val jdbcUrl = s"jdbc:postgresql://${dm.pgHost}:${dm.pgPort}/${dm.dbName}"
+      val jdbcUrl = ai.starlake.quack.ondemand.PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName)
       Some(new FederatedSourceStore(jdbcUrl, dm.pgUser, dm.pgPassword))
 
     // Best-effort: reports (never fails boot on) a federated alias the naming rule now rejects,
@@ -1865,7 +1865,7 @@ object Main extends IOApp with LazyLogging:
 
       val federatedSourceHandlers: Option[ai.starlake.quack.ondemand.api.FederatedSourceHandlers] =
         val dm               = mgrCfg.defaultMetastore
-        val jdbcUrlForFed    = s"jdbc:postgresql://${dm.pgHost}:${dm.pgPort}/${dm.dbName}"
+        val jdbcUrlForFed    = ai.starlake.quack.ondemand.PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName)
         val fedHandlersStore = new FederatedSourceStore(jdbcUrlForFed, dm.pgUser, dm.pgPassword)
         val resolver: (String, String) => Option[String] = (tenantName, tenantDbName) =>
           sup.listTenantDbsByTenant(tenantName).find(_.name == tenantDbName).map(_.id)

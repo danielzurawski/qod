@@ -55,5 +55,5 @@ object LiquibaseRunner:
     val user = required("pgUser")
     val pass = required("pgPassword")
     val db   = required("dbName")
-    val url  = s"jdbc:postgresql://$host:$port/$db"
+    val url  = ai.starlake.quack.ondemand.PgJdbcUrl.build(host, port, db)
     new LiquibaseRunner(url, user, pass, changelogPath)

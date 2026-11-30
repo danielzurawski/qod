@@ -47,7 +47,7 @@ object ControlPlaneBootstrap extends LazyLogging:
       // Per-connection timeouts: DriverManager.setLoginTimeout is JVM-global and racy.
       props.setProperty("connectTimeout", timeoutSec.toString)
       props.setProperty("loginTimeout", timeoutSec.toString)
-      DriverManager.getConnection(s"jdbc:postgresql://$host:$port/$db", props).close()
+      DriverManager.getConnection(ai.starlake.quack.ondemand.PgJdbcUrl.build(host, port, db), props).close()
 
     def firstLine(t: Throwable): String =
       Option(t.getMessage).getOrElse(t.getClass.getSimpleName).linesIterator.next()

@@ -160,7 +160,7 @@ object DuckLakeInitializer extends LazyLogging:
         // __ducklake_metadata that DuckLake's ATTACH performs on a fresh
         // catalog. See issue #3.
         val pgUrl =
-          s"jdbc:postgresql://$pgHost:$pgPort/${java.net.URLEncoder.encode(dbName, "UTF-8")}"
+          PgJdbcUrl.build(pgHost, pgPort, dbName, encodeDbName = true)
         val pgConn = DriverManager.getConnection(pgUrl, pgUser, pgPassword)
         try
           // Two installations (e.g. a dev checkout and the `qod` launcher) can end up
@@ -323,7 +323,7 @@ object DuckLakeInitializer extends LazyLogging:
       pgPassword: String,
       dbName: String
   ): Unit =
-    val url = s"jdbc:postgresql://$pgHost:$pgPort/${java.net.URLEncoder.encode(dbName, "UTF-8")}"
+    val url = PgJdbcUrl.build(pgHost, pgPort, dbName, encodeDbName = true)
     try DriverManager.getConnection(url, pgUser, pgPassword).close()
     catch
       case t: java.sql.SQLException if t.getSQLState == "3D000" =>

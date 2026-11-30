@@ -1492,7 +1492,7 @@ object DuckLakeCatalogReader:
   def apply(meta: Map[String, String]): DuckLakeCatalogReader =
     val cfg = new HikariConfig()
     cfg.setJdbcUrl(
-      s"jdbc:postgresql://${meta("pgHost")}:${meta("pgPort")}/${meta("dbName")}"
+      ai.starlake.quack.ondemand.PgJdbcUrl.build(meta("pgHost"), meta("pgPort"), meta("dbName"))
     )
     // No login is a row of another server that holds none of its own: it fails to connect, and
     // browsing degrades as for a catalog that is down.

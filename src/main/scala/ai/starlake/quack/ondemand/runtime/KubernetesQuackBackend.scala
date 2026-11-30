@@ -156,7 +156,8 @@ final class KubernetesQuackBackend(
     // build CREATE SECRET for s3:// / az:// / gs:// data paths (the credentials themselves ride
     // the node-env Secret, see nodeEnvSecretValues). The manager's own: no metastore key replaces
     // or suppresses one.
-    KubernetesQuackBackend.cloudCredEnvVars.filterNot(NodeSecretFiles.isKey).foreach { name =>
+    (KubernetesQuackBackend.cloudCredEnvVars.filterNot(NodeSecretFiles.isKey) ++
+      KubernetesQuackBackend.pgTlsEnvVars).foreach { name =>
       readEnv(name).foreach { v =>
         val e = new EnvVar()
         e.setName(name)
@@ -1198,6 +1199,12 @@ object KubernetesQuackBackend:
     */
   val cloudCredEnvVars: Seq[String] =
     NodeSecretFiles.CloudSettingKeys ++ NodeSecretFiles.CloudCredKeys
+
+  /** Non-secret libpq TLS settings forwarded from the manager environment to every spawned Quack
+    * node pod so DuckDB's postgres extension verifies managed Postgres (e.g. RDS) certificates
+    * consistently with LocalQuackBackend.
+    */
+  val pgTlsEnvVars: Seq[String] = Seq("PGSSLMODE", "PGSSLROOTCERT")
 
   /** (volume name, mount path) pairs for the emptyDir scratch volumes every node pod carries.
     * `readOnlyRootFilesystem` on the quack container's default security posture means DuckDB's own
