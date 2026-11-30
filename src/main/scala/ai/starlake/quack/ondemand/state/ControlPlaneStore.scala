@@ -18,6 +18,8 @@ import ai.starlake.quack.model.{
   UserS3Credential
 }
 
+import scala.concurrent.duration.FiniteDuration
+
 /** Per-entity persistence for the normalized control plane (`qodstate_tenant`,
   * `qodstate_tenant_db`, `qodstate_pool`, `qodstate_node`) plus the RBAC graph (`qodstate_user`,
   * `qodstate_role`, `qodstate_role_permission`, `qodstate_group`, the
@@ -504,6 +506,14 @@ trait ControlPlaneStore:
     * must say so in its own implementation rather than inherit a silent no-op.
     */
   def atomically[A](f: => A): A
+
+  /** Runs `f` as one [[atomically]] transaction only while the store holds no tenant, and answers
+    * None without running it otherwise. No other transaction can create a tenant until `f` commits,
+    * so the emptiness `f` relies on still holds when its writes land. A store that already holds a
+    * tenant answers None without taking that lock; waits for the lock and inside `f` are bounded by
+    * `lockTimeout`, past which it throws.
+    */
+  def whenNoTenants[A](lockTimeout: FiniteDuration)(f: => A): Option[A]
 
   /** Takes the snapshot-pin lock of (tenant, tenantDb), blocking while another holder has it, until
     * the returned handle is closed. Maintenance's expiry holds it from reading the pinned snapshots

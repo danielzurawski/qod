@@ -1,0 +1,101 @@
+package ai.starlake.quack.boot
+
+import cats.effect.IO
+import com.typesafe.scalalogging.LazyLogging
+
+import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
+import scala.concurrent.duration.FiniteDuration
+
+/** Runs the [[LeaderDuties]] once per leadership term. `term` is the replica's current term, None
+  * while it follows. A replica that is demoted and wins the lock again is in a new term, so it runs
+  * the duties again.
+  */
+final class LeaderDutiesRunner private (term: () => Option[Long], highlyAvailable: Boolean)
+    extends LazyLogging:
+
+  private val prerequisitesDoneFor = new AtomicLong(0L)
+  private val dutiesDoneFor        = new AtomicLong(0L)
+  private val failedTicks          = new AtomicReference(FailedTicks(term = 0L, count = 0))
+
+  /** The reconcile gate: this replica leads and the [[LeaderDuties.prerequisites]] completed for
+    * its current term. It does not wait for the rest of the duties, so a failing later step does
+    * not stop the periodic healing of every pool.
+    */
+  def reconcileMayRun: Boolean = term().contains(prerequisitesDoneFor.get())
+
+  /** A single manager runs the duties before its listeners are up, so dead nodes are respawned
+    * before the edge serves. An HA replica only runs `replicaSync`: a fleet claim waits for the
+    * server's heartbeat, which reaches a manager only through the REST listener, so its duties run
+    * in [[refreshLoop]] once that listener is up.
+    */
+  def beforeServe(duties: LeaderDuties, replicaSync: IO[Unit]): IO[Unit] =
+    if highlyAvailable then replicaSync else forCurrentTerm(duties)
+
+  /** The leadership is read on every tick, the first one as soon as the loop starts, so a replica
+    * that leads runs the duties at once and one promoted between two ticks runs them on the next. A
+    * failure is logged and the next tick retries the steps the term has not completed. While the
+    * prerequisites fail, reconcile waits: each failed tick logs a WARN, and every
+    * [[LeaderDutiesRunner.StalledAfterTicks]] consecutive ones in the same term an ERROR.
+    */
+  def refreshLoop(duties: LeaderDuties, refresh: IO[Unit], period: FiniteDuration): IO[Unit] =
+    (forCurrentTerm(duties).handleError(_ => ()) *> refresh *> IO.sleep(period)).foreverM.void
+
+  private def forCurrentTerm(duties: LeaderDuties): IO[Unit] =
+    IO.defer(term() match
+      case Some(t) if dutiesDoneFor.get() != t =>
+        val prerequisites =
+          if prerequisitesDoneFor.get() == t then IO.unit
+          else
+            duties.prerequisites.onError(e => IO.delay(prerequisitesFailed(t, e))) *>
+              IO.delay(prerequisitesCompleted(t))
+        prerequisites *>
+          duties.afterPrerequisites.onError(e =>
+            IO.delay(
+              logger.warn(s"ha: the leader duty ${stepOf(e)} failed in term $t; retried next tick")
+            )
+          ) *> IO.delay(dutiesDoneFor.set(t))
+      case _ => IO.unit)
+
+  private def prerequisitesFailed(t: Long, e: Throwable): Unit =
+    val count =
+      failedTicks.updateAndGet(f => FailedTicks(t, if f.term == t then f.count + 1 else 1)).count
+    if count % LeaderDutiesRunner.StalledAfterTicks == 0 then
+      logger.error(
+        s"ha: reconcile stalled in term $t: the leader duty ${stepOf(e)} failed on $count " +
+          "consecutive ticks; retried next tick",
+        e
+      )
+    else
+      logger.warn(
+        s"ha: reconcile waits in term $t: the leader duty ${stepOf(e)} failed (tick $count); " +
+          "retried next tick"
+      )
+
+  private def prerequisitesCompleted(t: Long): Unit =
+    prerequisitesDoneFor.set(t)
+    val before = failedTicks.getAndSet(FailedTicks(t, 0))
+    if before.term == t && before.count > 0 then
+      logger.info(
+        s"ha: reconcile open in term $t after ${before.count} failed ticks of the leader duties"
+      )
+
+  private def stepOf(e: Throwable): String = e match
+    case LeaderDutyFailed(step, cause) =>
+      s"'$step' (${Option(cause.getMessage).getOrElse(cause.getClass.getName)})"
+    case other => s"(${Option(other.getMessage).getOrElse(other.getClass.getName)})"
+
+/** The consecutive failed ticks of the prerequisites in one term. */
+private final case class FailedTicks(term: Long, count: Int)
+
+object LeaderDutiesRunner:
+
+  /** Ten ticks of the HA refresh loop: about five minutes at its default 30 s
+    * (`QOD_TOPOLOGY_REFRESH_SEC`).
+    */
+  val StalledAfterTicks: Int = 10
+
+  /** A single manager leads in one term for its whole life. */
+  def singleManager: LeaderDutiesRunner = new LeaderDutiesRunner(() => Some(1L), false)
+
+  def highlyAvailable(term: () => Option[Long]): LeaderDutiesRunner =
+    new LeaderDutiesRunner(term, true)

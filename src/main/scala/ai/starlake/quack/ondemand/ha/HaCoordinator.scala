@@ -5,7 +5,7 @@ import com.typesafe.scalalogging.LazyLogging
 import org.postgresql.PGConnection
 
 import java.sql.{Connection, DriverManager}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import scala.concurrent.duration.FiniteDuration
 
 /** One dedicated Postgres connection per replica carrying both the manager leader-election session
@@ -30,11 +30,18 @@ final class HaCoordinator(
 
   private val LockKey = "qod-manager-leader"
 
-  private val leader                             = new AtomicBoolean(false)
+  private val heldTerm                           = new AtomicLong(0L)
+  private val acquisitions                       = new AtomicLong(0L)
   private val closed                             = new AtomicBoolean(false)
   @volatile private var conn: Option[Connection] = None
 
-  def isLeader: Boolean = leader.get()
+  def isLeader: Boolean = heldTerm.get() != 0L
+
+  /** The leadership term this replica holds, None while it follows. Each acquisition of the lock
+    * starts a new term (1, 2, ...), so a replica that is demoted and wins the lock again between
+    * two reads is seen in a new term.
+    */
+  def leaderTerm: Option[Long] = Some(heldTerm.get()).filter(_ != 0L)
 
   /** One synchronous pass: ensure connection + LISTENs, try the lock, drain and dispatch
     * notifications. Demotes and disconnects on any error.
@@ -43,11 +50,11 @@ final class HaCoordinator(
     if !closed.get() then
       try
         val c = conn.getOrElse(connect())
-        if !leader.get() then tryAcquire(c)
+        if !isLeader then tryAcquire(c)
         drainNotifications(c)
       catch
         case t: Throwable =>
-          if leader.getAndSet(false) then logger.warn(s"ha: demoted (${t.getMessage})")
+          if heldTerm.getAndSet(0L) != 0L then logger.warn(s"ha: demoted (${t.getMessage})")
           else logger.debug(s"ha: tick failed (${t.getMessage})")
           closeQuietly()
 
@@ -56,7 +63,7 @@ final class HaCoordinator(
 
   def close(): Unit =
     closed.set(true)
-    leader.set(false)
+    heldTerm.set(0L)
     closeQuietly()
 
   private def connect(): Connection =
@@ -80,7 +87,7 @@ final class HaCoordinator(
       st.setString(1, LockKey)
       val rs = st.executeQuery()
       if rs.next() && rs.getBoolean(1) then
-        leader.set(true)
+        heldTerm.set(acquisitions.incrementAndGet())
         logger.info("ha: acquired leadership")
     finally st.close()
 

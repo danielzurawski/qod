@@ -67,6 +67,25 @@
   of an earlier release, and one that a manager of an earlier release recorded during a rolling
   upgrade (the digest of an earlier report is not read once a later heartbeat replaced its state).
   Upgrade the fleet servers with the manager.
+- **An HA manager that becomes leader after its boot now reconciles and runs the leader duties.** A
+  manager that booted as a follower never ran a reconcile pass or the leader duties after it won the
+  advisory lock (`ha: acquired leadership`), so after a rolling manager restart a node whose fleet
+  server then stopped stayed on that server, with `pending` 0, until `POST /api/node/restart`. A
+  manager that won the lock during its own boot logged `ha: booting as follower` and ran the leader
+  duties on every HA refresh tick. Every HA replica now boots as a follower and serves first; the
+  leader runs the duties once each time it wins the lock (also when it wins it back after a
+  demotion), on the first HA refresh tick, and reconciles once bootstrap, a complete restore,
+  provisioning and DuckLake init completed; discovery does not hold reconcile back. While those
+  steps fail, each refresh tick logs a WARN naming the step and the term (`ha: reconcile waits in
+  term N: ...`), every 10 consecutive failures (about 5 minutes) an ERROR (`ha: reconcile stalled in
+  term N: ...`), and the tick that completes them an INFO (`ha: reconcile open in term N after K
+  failed ticks of the leader duties`). A manager that loses the lock stops reconciling. A manager
+  that leads at boot now logs `ha: leading at boot; leader duties run once REST is up`. The demo
+  bootstrap (`QOD_BOOTSTRAP_YAML`), one of the leader duties, skips a store that holds a tenant
+  without waiting for any lock, and imports into an empty one in a transaction that keeps other
+  tenants from being created, so a leader that runs it on promotion never imports over tenants
+  another replica creates meanwhile. It waits at most 5 seconds for tenant writes in progress; past
+  that the duty fails and is retried on the next tick, with the warnings above.
 
 ## 0.16.1
 

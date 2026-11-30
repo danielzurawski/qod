@@ -21,6 +21,7 @@ import ai.starlake.quack.model.{
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicLong
 import scala.collection.concurrent.TrieMap
+import scala.concurrent.duration.FiniteDuration
 
 /** Process-local fixture for unit tests that exercise the supervisor or handlers without standing
   * up a Postgres. Tracks the same per-entity shape as [[PostgresControlPlaneStore]] and enforces FK
@@ -1073,6 +1074,9 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
     * outcome run on Postgres (ManifestImportAtomicitySpec).
     */
   def atomically[A](f: => A): A = f
+
+  def whenNoTenants[A](lockTimeout: FiniteDuration)(f: => A): Option[A] =
+    synchronized(Option.when(tenants.isEmpty)(f))
 
   // A semaphore, not a lock: the holder may release it from another thread (an IO Resource).
   private val pinLocks = TrieMap.empty[(String, String), java.util.concurrent.Semaphore]

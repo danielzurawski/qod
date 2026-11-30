@@ -120,6 +120,25 @@ class PoolSupervisorRestoreLockSpec extends AnyFlatSpec with Matchers:
       sup.getTenant("acme").flatMap(_.acl.mode) shouldBe Some("opa")
     }
 
+  it should "answer false from tryRestore while it is owed, and true once it ran" in {
+    val store = new SlowSnapshotStore
+    val sup   = supervisor(store)
+    val held  = new CountDownLatch(1)
+    val go    = new CountDownLatch(1)
+    store.onAclWrite.set { () =>
+      held.countDown()
+      go.await(30, TimeUnit.SECONDS)
+      ()
+    }
+    val mutating = Future(sup.setTenantAcl("acme", Opa, "", "qod").unsafeRunSync())
+    held.await(10, TimeUnit.SECONDS) shouldBe true
+    val skipped = sup.tryRestore()
+    go.countDown()
+    Await.result(mutating, 10.seconds).isRight shouldBe true
+    skipped shouldBe false
+    sup.tryRestore() shouldBe true
+  }
+
   it should "publish nothing before the timeout either" in {
     val store = new SlowSnapshotStore
     val sup   = supervisor(store)

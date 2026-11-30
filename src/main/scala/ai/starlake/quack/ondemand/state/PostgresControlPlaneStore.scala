@@ -35,6 +35,7 @@ import io.circe.Json
 import java.sql.{Connection, PreparedStatement, ResultSet, Timestamp, Types}
 import java.time.Instant
 import scala.collection.mutable.ListBuffer
+import scala.concurrent.duration.FiniteDuration
 
 /** Postgres-backed [[ControlPlaneStore]] for the normalized schema produced by changelog
   * `0001-normalized-schema.yaml`. Assumes the schema is already in place -- the caller (typically
@@ -82,6 +83,23 @@ final class PostgresControlPlaneStore(
 
   def atomically[A](f: => A): A =
     ControlPlaneTx.run(jdbcUrl, () => dataSource.getConnection)(f)
+
+  // SHARE ROW EXCLUSIVE conflicts with the ROW EXCLUSIVE lock every tenant write takes, and is held
+  // until the transaction ends; reads go on. Taken only while the store looks empty, so a populated
+  // store never waits behind a tenant write, and with lock_timeout, so the wait ends in an error.
+  def whenNoTenants[A](lockTimeout: FiniteDuration)(f: => A): Option[A] =
+    if listTenants().nonEmpty then None
+    else
+      atomically {
+        withConn { c =>
+          val st = c.createStatement()
+          try
+            st.execute(s"SET LOCAL lock_timeout = ${lockTimeout.toMillis.max(1L)}")
+            st.execute("LOCK TABLE qodstate_tenant IN SHARE ROW EXCLUSIVE MODE")
+          finally st.close()
+        }
+        Option.when(listTenants().isEmpty)(f)
+      }
 
   // A session advisory lock on a connection of its own, opened outside the pool: a holder reads
   // through the pool while it holds the lock (the pins, the catalog), so waiters blocked in

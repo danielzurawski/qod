@@ -248,6 +248,7 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
   import ai.starlake.quack.ondemand.state.{
     ClaimMiss,
     FleetAssignment,
+    FleetClaim,
     FleetServerRow,
     FleetServerStore,
     Heartbeat,
@@ -272,8 +273,13 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
     * between a reconcile pass's `liveNodeIds` read and the backend's claim.
     */
   private final class HookedStore(u: InMemoryFleetServerStore) extends FleetServerStore:
-    export u.{claimReplacing as _, *}
+    export u.{claimReplacing as _, get as _, *}
     @volatile var beforeClaimReplacing: String => Unit = _ => ()
+    // Run before each read of a server row: lets a test answer a start's poll synchronously.
+    @volatile var beforeGet: String => Unit                = _ => ()
+    override def get(name: String): Option[FleetServerRow] =
+      beforeGet(name)
+      u.get(name)
     override def claimReplacing(
         a: FleetAssignment,
         reachableWithinSec: Int,
@@ -297,23 +303,57 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
     // When set, the agent reports its assignment `failed` instead of `running`.
     @volatile var failing: Boolean = false
     // When set, the agent reports its assignment `starting` forever (a slow node start).
-    @volatile var starting: Boolean                        = false
-    @volatile private var lastRun: Option[FleetAssignment] = None
-    def beat(): Unit                                       =
+    @volatile var starting: Boolean                          = false
+    @volatile private var lastRun: Option[FleetAssignment]   = None
+    private def digestOf(a: FleetAssignment): Option[String] = Some(FleetClaim.tokenSha256(a.token))
+    def beat(): Unit                                         =
       val node = store.get(name).flatMap(_.assignment) match
         case Some(a) if failing =>
           lastRun = Some(a)
-          NodeReport(a.epoch, Some(a.nodeId), "failed", None, Some("boom"), None)
+          NodeReport(
+            a.epoch,
+            Some(a.nodeId),
+            "failed",
+            None,
+            Some("boom"),
+            None,
+            tokenSha256 = digestOf(a)
+          )
         case Some(a) if starting =>
           lastRun = Some(a)
-          NodeReport(a.epoch, Some(a.nodeId), "starting", None, None, None)
+          NodeReport(
+            a.epoch,
+            Some(a.nodeId),
+            "starting",
+            None,
+            None,
+            None,
+            tokenSha256 = digestOf(a)
+          )
         case Some(a) =>
           lastRun = Some(a)
-          NodeReport(a.epoch, Some(a.nodeId), "running", Some(1L), None, Some(Instant.EPOCH))
+          NodeReport(
+            a.epoch,
+            Some(a.nodeId),
+            "running",
+            Some(1L),
+            None,
+            Some(Instant.EPOCH),
+            tokenSha256 = digestOf(a)
+          )
         case None =>
           lastRun match
-            case Some(a) => NodeReport(a.epoch, Some(a.nodeId), "stopped", None, None, None)
-            case None    => NodeReport(0, None, "none", None, None, None)
+            case Some(a) =>
+              NodeReport(
+                a.epoch,
+                Some(a.nodeId),
+                "stopped",
+                None,
+                None,
+                None,
+                tokenSha256 = digestOf(a)
+              )
+            case None => NodeReport(0, None, "none", None, None, None)
       store.recordHeartbeat(
         Heartbeat(
           name,
@@ -406,6 +446,69 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       cond shouldBe true
 
   private def id(n: Int) = s"quack--acme--acme-db--bi--$n"
+
+  "an HA manager that booted as a follower" should
+    "reconcile after its promotion and move a lost server's node without a node restart" in {
+      val fx = new Fx
+      // No ticker: a server beats when the backend reads its row, one simulated second later, so
+      // a start is confirmed by the next poll and nothing depends on wall-clock timing.
+      val beating = new ThreadLocal[Boolean]:
+        override def initialValue(): Boolean = false
+      fx.store.beforeGet = name =>
+        if !beating.get then
+          fx.agents.get(name).filterNot(_.paused).foreach { a =>
+            beating.set(true)
+            try
+              clockNow = clockNow.plusSeconds(1)
+              a.beat()
+            finally beating.set(false)
+          }
+      fx.join("a"); fx.join("b")
+      fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1)).unsafeRunSync()
+      fx.holder(id(1)) shouldBe List("a")
+
+      val term   = new java.util.concurrent.atomic.AtomicReference[Option[Long]](None)
+      val runner = ai.starlake.quack.boot.LeaderDutiesRunner.highlyAvailable(() => term.get)
+      val duties = ai.starlake.quack.boot.LeaderDuties.inOrder(
+        bootstrap = IO.unit,
+        restore = IO.pure(true),
+        provision = IO.unit,
+        initDuckLake = IO.unit,
+        discover = IO.unit,
+        reconcile = fx.sup.reconcile(),
+        seedRevoked = IO.unit
+      )
+      // Each reconcile pass reads the gate once, at its start: a read means the pass before it
+      // has finished. The test waits on those reads, never on time.
+      val openReads           = new java.util.concurrent.Semaphore(0)
+      val closedReads         = new java.util.concurrent.Semaphore(0)
+      val gate: () => Boolean = () =>
+        val mayRun = runner.reconcileMayRun
+        if mayRun then openReads.release() else closedReads.release()
+        mayRun
+      def awaitReads(reads: java.util.concurrent.Semaphore, n: Int): Unit =
+        reads.tryAcquire(n, 30, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+
+      runner.beforeServe(duties, replicaSync = IO.unit).unsafeRunSync()
+      runner
+        .refreshLoop(duties, refresh = IO.unit, period = 5.millis)
+        .background
+        .flatMap(_ => fx.sup.reconcileLoop(5.millis, gate).background)
+        .use(_ =>
+          IO.blocking {
+            awaitReads(closedReads, 3)
+            term.set(Some(1L))
+            awaitReads(openReads, 1)
+            fx.kill("a")
+            // The first open read after the kill starts a pass that sees it; the second one comes
+            // after that pass.
+            openReads.drainPermits()
+            awaitReads(openReads, 2)
+            (fx.holder(id(1)), fx.rowServer(id(1))) shouldBe (List("b"), Some("b"))
+          }
+        )
+        .unsafeRunSync()
+    }
 
   "reconcile (real fleet backend)" should "move a drained server's node to another server" in {
     val fx = new Fx
