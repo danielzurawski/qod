@@ -645,6 +645,10 @@ CASES = [
         "GET", "/api/profile/pools", {}, None,
     ),
     (
+        ["profile", "databases"],
+        "GET", "/api/profile/databases", {}, None,
+    ),
+    (
         ["tenant", "set-acl", "acme", "--mode", "opa", "--opa-url", "http://opa:8181", "--opa-token", "tok"],
         "POST",
         "/api/tenant/setAcl",

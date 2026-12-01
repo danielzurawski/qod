@@ -3417,6 +3417,42 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/profile/databases:
+    get:
+      description: 'Self-service: the databases you may connect to (a pool of each
+        you may connect to, as profile/pools decides), each with its table count.'
+      operationId: getApiProfileDatabases
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileDatabasesResponse'
+        '400':
+          description: 'Invalid value for: header X-API-Key, Invalid value for: cookie
+            qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/profile/pools:
     get:
       operationId: getApiProfilePools
@@ -11111,6 +11147,30 @@ components:
           format: int64
         truncated:
           type: boolean
+    ProfileDatabase:
+      title: ProfileDatabase
+      type: object
+      required:
+      - tenant
+      - tenantDb
+      properties:
+        tenant:
+          type: string
+        tenantDb:
+          type: string
+        tableCount:
+          type: integer
+          format: int32
+        branchOf:
+          type: string
+    ProfileDatabasesResponse:
+      title: ProfileDatabasesResponse
+      type: object
+      properties:
+        databases:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProfileDatabase'
     ProfilePool:
       title: ProfilePool
       type: object
@@ -12111,6 +12171,8 @@ components:
         tableCount:
           type: integer
           format: int32
+        branchOf:
+          type: string
         encrypted:
           type: boolean
         initSqlTrusted:

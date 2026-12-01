@@ -259,6 +259,19 @@ final case class PoolListResponse(pools: List[PoolResponse])
   */
 final case class ProfilePool(tenant: String, tenantDb: String, pool: String, status: String)
 final case class ProfilePoolsResponse(pools: List[ProfilePool])
+
+/** One database of `GET /api/profile/databases`: a database of the caller's tenant holding a pool
+  * the caller may connect to (the pools `/api/profile/pools` lists), with the `tableCount` the
+  * database list shows (-1 for a node-held catalog, None when the catalog could not be read), and
+  * `branchOf`, the parent database's id, on a branch.
+  */
+final case class ProfileDatabase(
+    tenant: String,
+    tenantDb: String,
+    tableCount: Option[Int],
+    branchOf: Option[String]
+)
+final case class ProfileDatabasesResponse(databases: List[ProfileDatabase])
 final case class HealthResponse(status: String, poolsCount: Int, nodesCount: Int)
 
 final case class ClientConfigResponse(
@@ -723,6 +736,8 @@ final case class TenantDbResponse(
     // browsable) for duckdb-file / memory, whose catalog lives inside the node; None when the
     // catalog is unreachable.
     tableCount: Option[Int] = None,
+    // The parent database's id, on a branch (its catalog is the parent's, cloned).
+    branchOf: Option[String] = None,
     encrypted: Boolean = false,
     // Read-only: whether initSql was written by a superuser or the manager (nodes run it as
     // written) rather than a tenant admin (nodes run it under the tenant initSql allowlist).
@@ -2026,6 +2041,8 @@ object Dtos:
   given Codec[PoolListResponse]             = deriveCodec
   given Codec[ProfilePool]                  = deriveCodec
   given Codec[ProfilePoolsResponse]         = deriveCodec
+  given Codec[ProfileDatabase]              = deriveCodec
+  given Codec[ProfileDatabasesResponse]     = deriveCodec
   given Codec[HealthResponse]               = deriveCodec
   given Codec[SetMaxConcurrentRequest]      = deriveCodec
   given Codec[NodeOpRequest]                = deriveCodec

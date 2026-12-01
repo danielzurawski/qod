@@ -98,3 +98,21 @@ object ProfileEndpoints:
       .in("profile" / "pools")
       .in(authToken)
       .out(jsonBody[ProfilePoolsResponse])
+
+  /** The databases of the calling user's tenant holding a pool it may connect to, with their table
+    * counts: what a tenant user, who cannot read the database list, picks from to connect.
+    */
+  val databases: PublicEndpoint[
+    Option[String],
+    (sttp.model.StatusCode, ErrorResponse),
+    ProfileDatabasesResponse,
+    Any
+  ] =
+    base.get
+      .in("profile" / "databases")
+      .in(authToken)
+      .out(jsonBody[ProfileDatabasesResponse])
+      .description(
+        "Self-service: the databases you may connect to (a pool of each you may connect to, as " +
+          "profile/pools decides), each with its table count."
+      )

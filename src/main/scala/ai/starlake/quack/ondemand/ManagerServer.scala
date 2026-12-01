@@ -947,6 +947,7 @@ final class ManagerServer(
       ProfileEndpoints.usage.serverLogic(profile.usage(_, _)),
       ProfileEndpoints.statements.serverLogic(profile.statements(_, _)),
       ProfileEndpoints.pools.serverLogic(profile.pools),
+      ProfileEndpoints.databases.serverLogic(profile.databases),
       NodeEndpoints.statementHistory.scoped(statementHistory.recent(_, _)),
       TelemetryEndpoints.auditList.serverLogic {
         case (family, tenant, actor, action, q, from, to, limit, before, noTenant, after, token) =>
@@ -1382,6 +1383,8 @@ object ManagerServer extends com.typesafe.scalalogging.LazyLogging:
     "/api/profile/usage",
     "/api/profile/statements",
     "/api/profile/pools",
+    // The databases holding those pools, with their table counts (Quick Connect).
+    "/api/profile/databases",
     // Self-service undrop: the caller's own tenant only (no tenant input), run as them, so the
     // node judges the read of the dropped table and the create.
     "/api/profile/recoverable",

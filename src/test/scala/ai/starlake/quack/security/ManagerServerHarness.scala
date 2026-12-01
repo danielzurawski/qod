@@ -657,7 +657,8 @@ object ManagerServerHarness:
       statementStore,
       id => sup.getTenantById(id),
       sup,
-      restCaller
+      restCaller,
+      tableCountOf = tenantDbs.tableCountFor
     )
     // Mirror Main: users' own S3 credentials; no data folder in this harness.
     val s3CredentialHandlers = new ai.starlake.quack.ondemand.api.UserS3CredentialHandlers(

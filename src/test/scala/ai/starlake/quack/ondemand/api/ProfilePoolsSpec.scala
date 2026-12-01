@@ -45,7 +45,7 @@ class ProfilePoolsSpec extends AnyFlatSpec with Matchers:
     private def tenant(id: String, acl: TenantAcl = TenantAcl(), disabled: Boolean = false) =
       store.upsertTenant(Tenant(id = id, displayName = id, disabled = disabled, acl = acl))
 
-    private def db(tenantId: String, name: String) =
+    def db(tenantId: String, name: String, branchOf: Option[String] = None) =
       store.upsertTenantDb(
         TenantDb(
           id = s"td-$name",
@@ -53,7 +53,8 @@ class ProfilePoolsSpec extends AnyFlatSpec with Matchers:
           name = name,
           kind = TenantDbKind.InMemory,
           metastore = Map.empty,
-          dataPath = ""
+          dataPath = "",
+          branchOf = branchOf
         )
       )
 
@@ -70,7 +71,7 @@ class ProfilePoolsSpec extends AnyFlatSpec with Matchers:
         )
       )
 
-    private def grant(tenantId: String, userId: String, pools: String*): Unit =
+    def grant(tenantId: String, userId: String, pools: String*): Unit =
       pools.foreach(p =>
         store.insertPoolPermission(
           PoolPermission(
@@ -161,14 +162,27 @@ class ProfilePoolsSpec extends AnyFlatSpec with Matchers:
       )
     )
 
-    val handlers = new ProfileHandlers(
+    /** The table counts the database list would show: acme_sales holds 4 tables, acme_hr's catalog
+      * is unreachable; every call is recorded, so a test can see which rows were counted.
+      */
+    var counted: List[String] = Nil
+    val handlers              = new ProfileHandlers(
       tokens.get,
       NoopTelemetryStore,
       new StatementHistoryStore(),
       sup.getTenantById,
       sup,
-      RestCaller(sessionOf = tokens.get, patOf = pats.get)
+      RestCaller(sessionOf = tokens.get, patOf = pats.get),
+      tableCountOf = (tenant, td) =>
+        counted = counted :+ s"$tenant/${td.name}"
+        Option.when(td.name == "acme_sales")(4)
     )
+
+    def databases(token: Option[String]): Either[(StatusCode, ErrorResponse), List[String]] =
+      handlers
+        .databases(token)
+        .unsafeRunSync()
+        .map(_.databases.map(d => s"${d.tenant}/${d.tenantDb}"))
 
     def list(token: Option[String]): Either[(StatusCode, ErrorResponse), List[String]] =
       handlers
@@ -286,4 +300,78 @@ class ProfilePoolsSpec extends AnyFlatSpec with Matchers:
       f.handlers.pools(token).unsafeRunSync().left.toOption.map((s, e) => (s.code, e.error))
     refusal(None) shouldBe Some((400, "no_session_identity"))
     refusal(Some("qod_pat_unknown")) shouldBe Some((400, "no_session_identity"))
+  }
+
+  "GET /api/profile/databases" should "list the databases holding a pool the user may connect to, in their own tenant only" in {
+    val f = new Fixture
+    // acme_hr (hr) and acme_sales (bi); not globex_main, granted to another carol in another tenant.
+    f.databases(f.session("carol", Some("acme"))) shouldBe
+      Right(List("acme/acme_hr", "acme/acme_sales"))
+  }
+
+  it should "leave out a database whose every pool the user holds no grant on" in {
+    val f = new Fixture
+    f.db("acme", "acme_ops")
+    f.pool("acme", "acme_ops", "ops")
+    f.sup.restore()
+    f.databases(f.session("carol", Some("acme"))) shouldBe
+      Right(List("acme/acme_hr", "acme/acme_sales"))
+    f.counted should not contain "acme/acme_ops"
+  }
+
+  it should "narrow a PAT by its databases and pools axes" in {
+    val f = new Fixture
+    f.databases(Some("qod_pat_carol_sales")) shouldBe Right(List("acme/acme_sales"))
+    f.databases(Some("qod_pat_carol_hr")) shouldBe Right(List("acme/acme_hr"))
+    f.databases(Some("qod_pat_carol_none")) shouldBe Right(Nil)
+  }
+
+  it should "carry each database's table count, absent when it could not be read" in {
+    val f    = new Fixture
+    val resp = f.handlers
+      .databases(f.session("carol", Some("acme")))
+      .unsafeRunSync()
+      .getOrElse(fail("expected a database listing"))
+    resp.asJson.noSpaces shouldBe
+      """{"databases":[{"tenant":"acme","tenantDb":"acme_hr","tableCount":null,"branchOf":null},""" +
+      """{"tenant":"acme","tenantDb":"acme_sales","tableCount":4,"branchOf":null}]}"""
+    // Each database counted once, however many of its pools the user may use.
+    f.counted shouldBe List("acme/acme_hr", "acme/acme_sales")
+  }
+
+  it should "mark a branch with its parent" in {
+    val f = new Fixture
+    f.db("acme", "acme_sales__br_0123abcd", branchOf = Some("td-acme_sales"))
+    f.pool("acme", "acme_sales__br_0123abcd", "__br_0123abcd")
+    f.grant("acme", f.store.findUser(Some("acme"), "carol").get.id, "__br_0123abcd")
+    f.sup.restore()
+    f.handlers
+      .databases(f.session("carol", Some("acme")))
+      .unsafeRunSync()
+      .map(_.databases.map(d => d.tenantDb -> d.branchOf)) shouldBe Right(
+      List(
+        "acme_hr"                 -> None,
+        "acme_sales"              -> None,
+        "acme_sales__br_0123abcd" -> Some("td-acme_sales")
+      )
+    )
+  }
+
+  it should "list nothing for a disabled user, and refuse a caller it cannot identify" in {
+    val f = new Fixture
+    f.databases(f.session("erin", Some("acme"))) shouldBe Right(Nil)
+    f.handlers
+      .databases(None)
+      .unsafeRunSync()
+      .left
+      .toOption
+      .map((s, e) => (s.code, e.error)) shouldBe
+      Some((400, "no_session_identity"))
+  }
+
+  it should "answer 503 when the tenant's OPA is unreachable, like the pool listing" in {
+    val f = new Fixture
+    f.sup.wireOpa(StubOpa(Left(HandshakeDenial.Unavailable("opa at http://opa: refused"))))
+    f.databases(f.session("dave", Some("initech"))).left.map(_._1) shouldBe
+      Left(StatusCode.ServiceUnavailable)
   }

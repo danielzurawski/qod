@@ -1195,14 +1195,14 @@ its admins). `AuthHandlers.mintSessionFor` accepts a DB-mode `Tenant(t)` login f
 principal holding a grant on `t`, not just an admin, and mints a non-admin, profile-only
 session (`LoginResponse.admin = false`). `ManagerServer.apiKeyGuard` demotes such sessions (and
 a non-admin's PATs) to a fixed allowlist (`isProfileApi`: `/api/auth/whoami`,
-`/api/auth/logout`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`, the
-caller's own `/api/auth/pat/{create,list,revoke,delete}`, their own S3 credentials
+`/api/auth/logout`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`,
+`/api/profile/databases`, the caller's own `/api/auth/pat/{create,list,revoke,delete}`, their own S3 credentials
 `/api/profile/s3/{list,add,remove}`, and `/api/auth/sso/ticket` when the
 Starlake integration is on; `isBranchApi`: `POST /api/branch/{create,propose,discard}` and the `GET`s
 `/api/branch/tenant/<t>/database/<d>/branches[/<b>[/changes|/diff|/schema-diff]]`, matched on method and
 whole segments, never a prefix, which also skip the guard's URL-tenant check since `BranchHandlers.gate`
 decides) and answers `403 admin_required` on everything else; the UI mounts
-only the `/profile` route (own password change; own usage/statements; own S3 credentials) for them.
+only Quick Connect (`/connect`, their landing) and the Profile sections for them.
 `GET /api/profile/pools` (`qod profile pools`) answers
 `{"pools":[{"tenant":...,"tenantDb":...,"pool":...,"status":...}]}` (the field names and
 `status` values of `/api/pool/list`, `ready`, `disabled` or `blocked`, nothing else) for the pools of the
@@ -1212,6 +1212,29 @@ FlightSQL handshake's own `PoolSupervisor.authorizeHandshakeDetailed` for the re
 pool is omitted, and an unavailable decision (the tenant's OPA unreachable) answers
 `503 authz_unavailable`. Starflow lists pools through it with the user's own session (a
 starlake-api change), so it holds no QoD credential of its own.
+`GET /api/profile/databases` (`qod profile databases`) answers
+`{"databases":[{"tenant":...,"tenantDb":...,"tableCount":...,"branchOf":...}]}`: the databases of
+exactly the pools `/api/profile/pools` lists (`ProfileHandlers.connectable`, one decision for both),
+each once, so a database the caller holds no pool grant on is never named; `tableCount` is the
+database list's (`TenantDbHandlers.tableCountFor`, read only for the listed rows), `branchOf` the
+parent's id on a branch (`TenantDbResponse` carries it too). It exists for Quick Connect, since a tenant
+user cannot read `/api/database/list`.
+
+**Quick Connect** (`/ui/connect`, `ui/src/pages/QuickConnect.tsx`, `ui/src/components/ConnectCard.tsx`,
+pure helpers in `ui/src/connect/quickConnect.ts` and `ui/src/nav/quickConnectNav.ts`): the first
+sidebar entry, above the module links, of a tenant admin and a tenant user (`QUICK_CONNECT_NAV`,
+rules `notStaff` and `notSuperuser`), and their landing: the profile layout's catch-all and the
+admin layout's bare `/` (with or without `?tenant=`) and unknown paths go there (`adminCatchAll`;
+old bookmarks still map through `legacyRedirect`); a superuser keeps the dashboard and staff their
+first page. One card: a database select (always shown; `name (N tables)`, `(1 table)`, `(no tables
+yet)`, the bare name when the count is unknown or -1; branches hidden), read from
+`/api/database/list` for a tenant admin and `/api/profile/databases` for anyone else; a pool select
+of that database's pools from `/api/profile/pools` (a database change selects its first pool);
+Read only (default, `verbCeiling: 'RO'`) or Read and write; Create token mints one PAT scoped to
+the database, named `<db> · <YYYY-MM-DD>`, expiring in 90 days, `dropAdmin: false` as the Access
+tokens form defaults. Changing the database or the access hides the token; changing the pool only
+updates the setups (`ConnectTabs` with a fixed `pool`, and the dbt read-only note). A "Manage
+access tokens" link opens Profile > Access tokens.
 
 ### Account lockout, SMTP, and self-service password reset
 

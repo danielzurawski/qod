@@ -106,7 +106,7 @@ final class TenantDbHandlers(
     * lives inside the node, so it is `-1` (unknown, still browsable): counting would cost a node
     * query per database on every list, and wake its pool when suspended.
     */
-  private def tableCountFor(tenantName: String, td: TenantDb): Option[Int] =
+  def tableCountFor(tenantName: String, td: TenantDb): Option[Int] =
     if td.kind != TenantDbKind.DuckLake then catalog.map(_ => TenantDbHandlers.UnknownTableCount)
     else
       catalog.flatMap { c =>
@@ -132,6 +132,7 @@ final class TenantDbHandlers(
       initSql = td.initSql,
       effectiveDataPath = sup.effectiveMetastoreFor(tenantName, td.name).getOrElse("dataPath", ""),
       tableCount = tableCountFor(tenantName, td),
+      branchOf = td.branchOf,
       encrypted = td.encrypted,
       initSqlTrusted = td.initSqlTrusted
     )

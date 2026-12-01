@@ -959,3 +959,11 @@ tbody tr.cred-inactive td { opacity: .6; }
 .connect-tabs { margin-top: 12px; }
 .connect-snip { margin-bottom: 12px; }
 .connect-snip pre { margin: 4px 0 0; padding: 8px; overflow-x: auto; user-select: all; }
+/* Quick Connect (/connect): the Access tokens panel's grid and tabs, the access choice on one row. */
+.quick-connect { max-width: 960px; }
+.quick-connect-row { margin-top: .75rem; }
+.quick-connect-access { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; margin-top: .75rem; max-width: 720px; }
+.quick-connect-access legend { padding: 0 .4rem; }
+.quick-connect-access .checkbox-label { margin: 0; }
+.connect-tabs .tab-bar { flex-wrap: wrap; }
+.connect-note { margin-bottom: .75rem; color: var(--warn); }

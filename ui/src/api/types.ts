@@ -527,6 +527,8 @@ export interface TenantDbResponse {
     * (catalog lives inside the node: not counted, but browsable); null when
     * the catalog is unreachable. */
   tableCount: number | null;
+  /** The parent database's id, on a branch; absent or null otherwise. */
+  branchOf?: string | null;
   encrypted: boolean;
   /** Whether initSql was written by a superuser or the manager (nodes run it as written) rather
     * than a tenant admin (nodes run only its allowlisted statements). Read-only. */
@@ -1170,6 +1172,21 @@ export interface ProfilePool {
 
 export interface ProfilePoolsResponse {
   pools: ProfilePool[];
+}
+
+/** One database of the caller's tenant it may connect to (`GET /api/profile/databases`): a database
+  * with a pool the caller may connect to, as `/api/profile/pools` decides. `tableCount` reads as on
+  * `TenantDbResponse`. */
+export interface ProfileDatabase {
+  tenant: string;
+  tenantDb: string;
+  tableCount?: number | null;
+  /** The parent database's id, on a branch. */
+  branchOf?: string | null;
+}
+
+export interface ProfileDatabasesResponse {
+  databases: ProfileDatabase[];
 }
 
 /** Self-service undrop (`POST /api/profile/undrop`): the caller's own tenant, never named. */

@@ -1,8 +1,8 @@
 package ai.starlake.quack.ondemand.api
 
 import ai.starlake.quack.edge.StatementHistoryStore
-import ai.starlake.quack.model.Tenant
-import ai.starlake.quack.ondemand.PoolSupervisor
+import ai.starlake.quack.model.{Tenant, TenantDb}
+import ai.starlake.quack.ondemand.{PoolState, PoolSupervisor}
 import ai.starlake.quack.ondemand.rbac.HandshakeDenial
 import ai.starlake.quack.ondemand.telemetry.{TelemetryStore, UsageQuery}
 import cats.effect.IO
@@ -11,9 +11,9 @@ import sttp.model.StatusCode
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 
-/** Handlers behind `/api/profile/usage`, `/api/profile/statements` and `/api/profile/pools`: the
-  * read-only self-service view a regular (non-admin) user gets of their own activity and of the
-  * pools they may use.
+/** Handlers behind `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools` and
+  * `/api/profile/databases`: the read-only self-service view a regular (non-admin) user gets of
+  * their own activity and of the pools they may use.
   *
   * **Self-scoping is the whole security story.** The `(tenant, username)` pair comes from the
   * verified session and from nowhere else -- no route accepts a tenant or user input -- so these
@@ -46,7 +46,10 @@ final class ProfileHandlers(
     // turns the bearer into the caller the routed executor would run (session or PAT).
     sup: PoolSupervisor,
     callers: RestCaller,
-    now: () => Instant = () => Instant.now()
+    now: () => Instant = () => Instant.now(),
+    // The table count the database list shows for a row (`TenantDbHandlers.tableCountFor` in
+    // production), keyed by tenant id; None when it cannot be read.
+    tableCountOf: (String, TenantDb) => Option[Int] = (_, _) => None
 ):
   type Out[A] = IO[Either[(StatusCode, ErrorResponse), A]]
 
@@ -129,6 +132,51 @@ final class ProfileHandlers(
     * handshake's message: an outage never reads as a shorter list.
     */
   def pools(token: Option[String]): Out[ProfilePoolsResponse] = IO.blocking {
+    connectable(token).map(ps =>
+      ProfilePoolsResponse(ps.map { p =>
+        ProfilePool(
+          p.key.tenant,
+          p.key.tenantDb,
+          p.key.pool,
+          PoolHandlers.statusOf(p, blocked = sup.poolBlockReason(p.key).isDefined)
+        )
+      })
+    )
+  }
+
+  /** `GET /api/profile/databases`: the databases the caller may connect to, for a caller who cannot
+    * read the database list (Quick Connect).
+    *
+    * Exactly the databases of the pools [[pools]] lists, in the same order, each once: a database
+    * the caller holds no pool grant on (or whose every pool a PAT's axes exclude) is left out, so
+    * the listing names nothing the caller could not already connect to. Each carries the table
+    * count the database list shows (`tableCountOf`, read only for the databases listed) and its
+    * `branchOf`. An unavailable decision answers 503, as for the pools.
+    */
+  def databases(token: Option[String]): Out[ProfileDatabasesResponse] = IO.blocking {
+    connectable(token).map { ps =>
+      val keys = ps.map(p => (p.key.tenant, p.key.tenantDb)).distinct
+      ProfileDatabasesResponse(keys.map { (tenant, name) =>
+        val row = sup.findTenantDb(tenant, name)
+        ProfileDatabase(
+          tenant = tenant,
+          tenantDb = name,
+          tableCount = row.flatMap(tableCountOf(tenant, _)),
+          branchOf = row.flatMap(_.branchOf)
+        )
+      })
+    }
+  }
+
+  // ---------- internals ----------
+
+  private def clamp(requested: Option[Int], default: Int, max: Int): Int =
+    math.max(1, math.min(max, requested.getOrElse(default)))
+
+  /** The pools the caller `token` names may connect to, as [[pools]] documents. */
+  private def connectable(
+      token: Option[String]
+  ): Either[(StatusCode, ErrorResponse), List[PoolState]] =
     callers.resolve(token) match
       case Right(principal @ RestCaller.Principal.Session(s)) =>
         listFor(
@@ -140,12 +188,6 @@ final class ProfileHandlers(
         listFor(principal, p.user.tenant.map(Set(_)))
       // Anything that is not a session or a PAT has no identity to list for.
       case _ => Left(NoSessionIdentity)
-  }
-
-  // ---------- internals ----------
-
-  private def clamp(requested: Option[Int], default: Int, max: Int): Int =
-    math.max(1, math.min(max, requested.getOrElse(default)))
 
   /** The pools of `tenants` (None: every tenant) that `principal` may connect to. Decided lazily
     * and in order: the first unavailable decision answers for the whole listing, so no later pool
@@ -154,7 +196,7 @@ final class ProfileHandlers(
   private def listFor(
       principal: RestCaller.Principal,
       tenants: Option[Set[String]]
-  ): Either[(StatusCode, ErrorResponse), ProfilePoolsResponse] =
+  ): Either[(StatusCode, ErrorResponse), List[PoolState]] =
     val caller  = RestCaller.callerOf("profile-pools", principal)
     val decided = sup
       .list()
@@ -169,18 +211,7 @@ final class ProfileHandlers(
     decided.collectFirst { case (_, Left(HandshakeDenial.Unavailable(msg))) => msg } match
       case Some(msg) =>
         Left((StatusCode.ServiceUnavailable, ErrorResponse("authz_unavailable", msg)))
-      case None =>
-        Right(ProfilePoolsResponse(decided.toList.collect { case (p, Right(_)) =>
-          ProfilePool(
-            p.key.tenant,
-            p.key.tenantDb,
-            p.key.pool,
-            PoolHandlers.statusOf(
-              p,
-              blocked = sup.poolBlockReason(p.key).isDefined
-            )
-          )
-        }))
+      case None => Right(decided.toList.collect { case (p, Right(_)) => p })
 
   /** The one refusal every profile route answers when the caller has no identity to scope by. */
   private val NoSessionIdentity: (StatusCode, ErrorResponse) =

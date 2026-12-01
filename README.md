@@ -383,7 +383,7 @@ answered.
 
 | Feature | Description | Added value |
 |---|---|---|
-| React admin console | `http://localhost:20900/ui/`: left sidebar with a tenant switcher, tenant-scoped pages with bookmarkable URLs (`/ui/t/acme/pools`), tenant / pool / user CRUD, per-user "Effective permissions" drilldown, live node dashboard (in-flight, total served, EWMA latency), incident-response actions | Ops visibility DuckDB never had |
+| React admin console | `http://localhost:20900/ui/`: left sidebar with a tenant switcher, tenant-scoped pages with bookmarkable URLs (`/ui/t/acme/pools`), Quick Connect for tenant members (`/ui/connect`: a database, a pool, one token, the setup of each tool), tenant / pool / user CRUD, per-user "Effective permissions" drilldown, live node dashboard (in-flight, total served, EWMA latency), incident-response actions | Ops visibility DuckDB never had |
 | Python CLI `qod` | Full REST parity with a pytest gate, profiles, install via `uvx` and PyPI | Scriptable operations, same contract as the API |
 | Admin REST API | Every operation guarded by a session from `/api/auth/login` (`qod login`) or a personal access token, sent as `X-API-Key` (the browser rides an HttpOnly cookie), tenant scope checked on every RBAC endpoint | Automation hook for IaC and portals |
 | SQL admin dialect | Administer users, grants and pools over FlightSQL itself | DBA tools become admin tools |

@@ -2071,7 +2071,9 @@ object Main extends IOApp with LazyLogging:
         stmtHistory,
         id => sup.getTenantById(id),
         sup,
-        restCaller
+        restCaller,
+        // The table counts the database list shows, for the databases a member may connect to.
+        tableCountOf = tenantDbs.tableCountFor
       )
       // Users' own S3 credentials (decision 23): self-service on the profile routes, an admin's
       // list and remove on the user routes. The data-folder check reads the live deny set.

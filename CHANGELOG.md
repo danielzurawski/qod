@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- **Quick Connect in the admin console.** A tenant admin or a tenant user finds Quick Connect
+  (`/ui/connect`) at the top of the sidebar and lands there after signing in: pick a database (each
+  shown with its table count) and one of its pools, choose Read only or Read and write, create one
+  personal access token scoped to that database (90 days, never with the creator's admin
+  standing), and copy the finished setup of any tool
+  (the MCP clients, Python, DBeaver/JDBC, dbt, the qod CLI) for the chosen pool. A "Manage access
+  tokens" link opens Profile > Access tokens. Superusers and staff do not see it and keep their
+  landing. Branch databases are not offered.
+- **`GET /api/profile/databases`** (`qod profile databases`): the databases a caller may connect
+  to, those of the pools `/api/profile/pools` lists, each with its table count, on the profile
+  allowlist so a tenant user can read it. `/api/database/list` entries carry `branchOf` (the
+  parent's id) on a branch.
 - **Module console links can sit under the Audit group.** `ConsoleLink` takes a `group`
   (`ConsoleLinkGroup.Top`, the default: the top of the sidebar as before; or
   `ConsoleLinkGroup.Audit`: inside the Audit group, after its own entries, for the audiences that

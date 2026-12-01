@@ -74,7 +74,7 @@ import {
 } from './pages/TenantPages';
 import { ScopedLayout, usePrincipal } from './nav/TenantScope';
 import { TenantsProvider } from './nav/TenantsContext';
-import { defaultScope, parseScope, scopePrefix, scopeRedirect, type Scope } from './nav/scope';
+import { defaultScope, parseScope, scopeRedirect, type Scope } from './nav/scope';
 import SidebarLayout from './nav/SidebarLayout';
 import TenantSwitcher from './nav/TenantSwitcher';
 import { NAV, visibleNav } from './nav/navModel';
@@ -83,12 +83,13 @@ import { consoleLinkItems, groupedLinkItems, linksFor, linkViewer, withGroupLink
 import LinkPanel from './modules/LinkPanel';
 import { useConsolePages } from './modules/useConsolePages';
 import ModulePage from './modules/ModulePage';
-import { legacyRedirect } from './nav/legacy';
 import Config from './pages/Config';
 import Profile from './pages/Profile';
 import { DEFAULT_PROFILE_SECTION, profileSectionPath } from './pages/profileSections';
 import SecurityAudit from './pages/SecurityAudit';
 import Staff from './pages/Staff';
+import QuickConnect from './pages/QuickConnect';
+import { CONNECT_PATH, QUICK_CONNECT_NAV, adminCatchAll, profileLanding } from './nav/quickConnectNav';
 
 /** The Profile page, one section per route (`/settings/profile/<section>`); the bare path opens the
  *  first section. Shared by every layout. */
@@ -111,13 +112,17 @@ function ProfileShell() {
     superuser: false, admin: false, telemetry: telemetryEnabled, fleet: fleetEnabled,
     starlake: !!starlakeUrl, scope: { kind: 'all' } as const,
   };
-  const items = [...visibleNav(consoleLinkItems(consoleLinks, 'tenant'), ctx), ...visibleNav(withGroupLinks(NAV, groupedLinkItems(consoleLinks, 'tenant')), ctx)];
+  const items = [
+    ...visibleNav(QUICK_CONNECT_NAV, ctx), ...visibleNav(consoleLinkItems(consoleLinks, 'tenant'), ctx),
+    ...visibleNav(withGroupLinks(NAV, groupedLinkItems(consoleLinks, 'tenant')), ctx),
+  ];
   return (
     <SidebarLayout items={items} switcher={() => null}>
       <Routes>
         {profileRoutes()}
-        <Route path="/link/:module/:id" element={<LinkPanel links={linksFor(consoleLinks, 'tenant')} landing="/settings/profile" />} />
-        <Route path="*" element={<Navigate to="/settings/profile" replace />} />
+        <Route path={CONNECT_PATH} element={<QuickConnect />} />
+        <Route path="/link/:module/:id" element={<LinkPanel links={linksFor(consoleLinks, 'tenant')} landing={profileLanding()} />} />
+        <Route path="*" element={<Navigate to={profileLanding()} replace />} />
       </Routes>
     </SidebarLayout>
   );
@@ -175,11 +180,12 @@ function scopedRoutes() {
   );
 }
 
-/** Catch-all: an old bookmark goes to its new home, anything else to the default dashboard. */
+/** Catch-all: an old bookmark goes to its new home, anything else to the landing (Quick Connect for a
+ *  tenant admin, the default dashboard for a superuser). */
 function LegacyRedirect() {
   const location = useLocation();
-  const def = defaultScope(usePrincipal());
-  const to = legacyRedirect(location.pathname, location.search, def) ?? `${scopePrefix(def)}/dashboard`;
+  const principal = usePrincipal();
+  const to = adminCatchAll(location.pathname, location.search, defaultScope(principal), principal.superuser);
   return <Navigate to={to} replace />;
 }
 
@@ -211,6 +217,7 @@ function Shell() {
     scope,
   };
   const items = [
+    ...visibleNav(QUICK_CONNECT_NAV, navCtx),
     ...visibleNav(consoleLinkItems(consoleLinks, linkViewer({ superuser: isSuperuser, staff: false })), navCtx),
     ...(isSuperuser ? visibleNav(platformNavItems(pages), navCtx) : []),
     ...visibleNav(
@@ -227,6 +234,7 @@ function Shell() {
         <Route path="/t/:tenant" element={<ScopedLayout />}>{scopedRoutes()}</Route>
         <Route path="/all" element={<ScopedLayout all />}>{scopedRoutes()}</Route>
         <Route path="/tenants" element={<TenantList />} />
+        {!isSuperuser && <Route path={CONNECT_PATH} element={<QuickConnect />} />}
         {isSuperuser && <Route path="/servers" element={<Servers />} />}
         {isSuperuser && <Route path="/settings/config" element={<Config />} />}
         {isSuperuser && <Route path="/settings/security-audit" element={<SecurityAudit />} />}

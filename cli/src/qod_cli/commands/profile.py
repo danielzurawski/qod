@@ -6,7 +6,7 @@ from ..registry import covers
 from ..rest import UNTIL_ANSWERED
 from ._run import call
 
-app = typer.Typer(help="Your own profile: usage, recent statements and the pools you may use (any session).")
+app = typer.Typer(help="Your own profile: usage, recent statements and the pools and databases you may use (any session).")
 
 
 @app.command()
@@ -28,6 +28,13 @@ def statements(ctx: typer.Context, limit: int = typer.Option(None, "--limit", he
 def pools(ctx: typer.Context):
     """The pools you may connect to."""
     call(ctx, "GET", "/api/profile/pools")
+
+
+@app.command()
+@covers("GET", "/api/profile/databases")
+def databases(ctx: typer.Context):
+    """The databases you may connect to (a pool of each you may use), with their table counts."""
+    call(ctx, "GET", "/api/profile/databases")
 
 
 @app.command()
