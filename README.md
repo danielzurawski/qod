@@ -9,9 +9,9 @@
 
 **The open-source, agent-safe data plane for DuckDB and DuckLake.** One governed endpoint for people, BI tools and AI agents: table, row and column level security decided inside the engine, branch-based writes a human merges, and Arrow Flight SQL, ADBC, MCP and native DuckDB on the wire, on any cloud or on-prem.
 
-[![Build](https://github.com/starlake-ai/quack-on-demand/actions/workflows/snapshot.yml/badge.svg)](https://github.com/starlake-ai/quack-on-demand/actions/workflows/snapshot.yml)
-[![GitHub Release](https://img.shields.io/github/v/release/starlake-ai/quack-on-demand?label=release)](https://github.com/starlake-ai/quack-on-demand/releases/latest)
-[![PyPI Downloads](https://static.pepy.tech/badge/YOUR_PACKAGE)](https://pepy.tech/projects/qod)
+[![Build](https://github.com/starlake-ai/qod/actions/workflows/snapshot.yml/badge.svg)](https://github.com/starlake-ai/qod/actions/workflows/snapshot.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/starlake-ai/qod?label=release)](https://github.com/starlake-ai/qod/releases/latest)
+[![PyPI Downloads](https://static.pepy.tech/badge/qod)](https://pepy.tech/projects/qod)
 [![Docker Pulls](https://img.shields.io/docker/pulls/starlakeai/quack-on-demand.svg)](https://hub.docker.com/r/starlakeai/quack-on-demand)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Discord](https://img.shields.io/badge/discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/xHj9D6Rebp)
