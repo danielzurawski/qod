@@ -55,6 +55,11 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
   }
 
   /** Test hook: clear a server's source binding (the 0042 upgrade leaves approved rows unbound). */
+  private val trackedNodes = scala.collection.mutable.Set.empty[String]
+
+  /** Test hook: a node row now exists for `nodeId`. */
+  def trackNode(nodeId: String): Unit = synchronized(trackedNodes += nodeId)
+
   def unbind(name: String): Unit = synchronized {
     rows.get(name).foreach(r => rows.put(name, r.copy(approvedSource = None)))
   }
@@ -242,6 +247,28 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
       r.name
     }
   }
+
+  def releaseClaim(claim: FleetClaim): Boolean = synchronized {
+    rows.get(claim.server).filter(FleetClaim.of(_).contains(claim)).exists(_ => releaseHeld(claim))
+  }
+
+  def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long): Boolean = synchronized {
+    rows
+      .get(claim.server)
+      .map(withSilent)
+      .filter(r =>
+        FleetClaim.of(r).contains(claim) && r.nodeState != "running" &&
+          !trackedNodes.contains(claim.nodeId) && r.claimAgeSeconds.exists(_ > olderThanSec)
+      )
+      .exists(_ => releaseHeld(claim))
+  }
+
+  def drainServer(server: String): Option[String] = synchronized {
+    setUnschedulable(server, true)
+    rows.get(server).flatMap(_.assignedNodeId).filter(release(_).isDefined)
+  }
+
+  private def releaseHeld(claim: FleetClaim): Boolean = release(claim.nodeId).contains(claim.server)
 
   def get(name: String): Option[FleetServerRow] = synchronized(rows.get(name).map(withSilent))
   def list(): List[FleetServerRow]              = synchronized(rows.values.toList.map(withSilent))

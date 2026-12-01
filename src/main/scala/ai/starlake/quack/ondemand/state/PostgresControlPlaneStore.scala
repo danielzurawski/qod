@@ -795,6 +795,23 @@ final class PostgresControlPlaneStore(
 
   // ---------------- Node ----------------
 
+  // FOR SHARE conflicts with the FOR UPDATE an orphan release holds on the server row, so the
+  // release and the write of the node row it reads are ordered: a release first leaves no claim to
+  // write, and a write first is a node row the release then sees.
+  override def publishNode(n: RunningNode, poolId: String): Boolean = n.serverName match
+    case None         => upsertNode(n, poolId); true
+    case Some(server) =>
+      atomically {
+        val held = withConn { c =>
+          queryOne(
+            c,
+            s"SELECT 1 FROM qodstate_fleet_server WHERE $ClaimMatch FOR SHARE"
+          )(ps => setClaim(ps, 1, FleetClaim(server, n.nodeId, n.token)))(_ => ()).isDefined
+        }
+        if held then upsertNode(n, poolId)
+        held
+      }
+
   def upsertNode(n: RunningNode, poolId: String): Unit = withConn { c =>
     val ps = c.prepareStatement(
       """INSERT INTO qodstate_node
@@ -855,6 +872,12 @@ final class PostgresControlPlaneStore(
       val rs = ps.executeQuery()
       try drain(rs)(readNode)
       finally rs.close()
+    finally ps.close()
+  }
+
+  def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean = withConn { c =>
+    val ps = c.prepareStatement("UPDATE qodstate_node SET max_concurrent = ? WHERE node_id = ?")
+    try { ps.setInt(1, max); ps.setString(2, nodeId); ps.executeUpdate() == 1 }
     finally ps.close()
   }
 
@@ -2337,9 +2360,10 @@ final class PostgresControlPlaneStore(
       // The isDefined half is defense in depth; Heartbeat already refuses autoApprove without a
       // source.
       val trustedBind = hb.sourceAddr.isDefined && hb.autoApprove
-      // A re-address needs a drained server that holds no assignment. Drain flips unschedulable
-      // THEN releases; a heartbeat landing in between must not move (and un-approve) a server
-      // that still holds a node. The legitimate re-home retries on the next heartbeat.
+      // A re-address needs a drained server that holds no assignment. A drain by an older manager
+      // flips unschedulable THEN releases; a heartbeat landing in between must not move (and
+      // un-approve) a server that still holds a node. The legitimate re-home retries on the next
+      // heartbeat.
       if readdress && !idleDrained then HeartbeatOutcome.AddressChangeRefused
       else if sourceMoved && !hb.autoApprove && !idleDrained then
         HeartbeatOutcome.SourceChangeRefused
@@ -2616,6 +2640,86 @@ final class PostgresControlPlaneStore(
   }
 
   override def release(nodeId: String): Option[String] = withConn(c => releaseIn(c, nodeId))
+
+  override def releaseClaim(claim: FleetClaim): Boolean = withConn(c => releaseClaimIn(c, claim))
+
+  override def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long): Boolean = inFleetTx { c =>
+    // The server row, then its heartbeat row: the order a heartbeat writes them, so the two never
+    // wait on each other. Holding both, no report of `running` can land between this check and
+    // the release. The node row is written under a FOR SHARE lock of the server row (publishNode),
+    // so it is either committed before this lock is granted, and read below, or written after this
+    // release, which then leaves it nothing to write.
+    val expired = queryOne(
+      c,
+      s"SELECT claimed_at < now() - make_interval(secs => ?) FROM qodstate_fleet_server " +
+        s"WHERE $ClaimMatch FOR UPDATE"
+    ) { ps =>
+      ps.setLong(1, olderThanSec); setClaim(ps, 2, claim)
+    }(_.getBoolean(1)).contains(true)
+    val running =
+      queryOne(
+        c,
+        "SELECT node_state FROM qodstate_fleet_heartbeat WHERE name = ? FOR UPDATE"
+      )(_.setString(1, claim.server))(_.getString(1)).contains("running")
+    val tracked =
+      queryOne(c, "SELECT 1 FROM qodstate_node WHERE node_id = ?")(_.setString(1, claim.nodeId))(
+        _ => ()
+      ).isDefined
+    val released = expired && !running && !tracked && releaseClaimIn(c, claim)
+    c.commit()
+    released
+  }
+
+  override def drainServer(server: String): Option[String] = inFleetTx { c =>
+    // Under the server row's lock, so an undrain waits for the release and no claim can land in
+    // between.
+    val held = queryOne(
+      c,
+      "SELECT assigned_node_id FROM qodstate_fleet_server WHERE name = ? FOR UPDATE"
+    )(_.setString(1, server))(rs => Option(rs.getString(1)))
+    held.foreach { _ =>
+      val ps =
+        c.prepareStatement("UPDATE qodstate_fleet_server SET unschedulable = true WHERE name = ?")
+      try { ps.setString(1, server); ps.executeUpdate() }
+      finally ps.close()
+    }
+    held.flatten.foreach(releaseIn(c, _))
+    c.commit()
+    held.flatten
+  }
+
+  // A claim is its server, its node id and its assignment's token: the token is random per claim,
+  // while the epoch restarts when a server row is deleted and the server joins again.
+  private val ClaimMatch = "name = ? AND assigned_node_id = ? AND assignment->>'token' = ?"
+
+  private def setClaim(ps: java.sql.PreparedStatement, from: Int, claim: FleetClaim): Unit =
+    ps.setString(from, claim.server)
+    ps.setString(from + 1, claim.nodeId)
+    ps.setString(from + 2, claim.token)
+
+  private def releaseClaimIn(c: Connection, claim: FleetClaim): Boolean =
+    val ps = c.prepareStatement(
+      s"""UPDATE qodstate_fleet_server
+         |SET assigned_node_id = NULL, assignment = NULL, claimed_at = NULL,
+         |  assignment_epoch = assignment_epoch + 1
+         |WHERE $ClaimMatch""".stripMargin
+    )
+    try
+      setClaim(ps, 1, claim)
+      ps.executeUpdate() == 1
+    finally ps.close()
+
+  /** The first row's value of a one-row query, None when it returns no row. */
+  private def queryOne[A](c: Connection, sql: String)(
+      bind: java.sql.PreparedStatement => Unit
+  )(read: java.sql.ResultSet => A): Option[A] =
+    val ps = c.prepareStatement(sql)
+    try
+      bind(ps)
+      val rs = ps.executeQuery()
+      try Option.when(rs.next())(read(rs))
+      finally rs.close()
+    finally ps.close()
 
   private def releaseIn(c: Connection, nodeId: String): Option[String] =
     val ps = c.prepareStatement(

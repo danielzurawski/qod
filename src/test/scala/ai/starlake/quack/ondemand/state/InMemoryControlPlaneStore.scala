@@ -288,6 +288,8 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
   def upsertNode(n: RunningNode, poolId: String): Unit =
     nodes.put(n.nodeId, n)
     nodeIndex.put(n.nodeId, poolId)
+  def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean =
+    nodes.get(nodeId).map(n => nodes.put(nodeId, n.copy(maxConcurrent = max))).isDefined
   def listNodes(poolId: String): List[RunningNode] =
     nodeIndex.collect { case (nid, pid) if pid == poolId => nodes(nid) }.toList.sortBy(_.nodeId)
   def deleteNode(nodeId: String): Unit =

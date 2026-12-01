@@ -287,13 +287,8 @@ final class FleetHandlers(
       scopeOf: SessionScope.Resolver
   ): Out[Unit] =
     serverOp(req, apiKey, AuditActions.FleetDrain)(scopeOf) { (_, row) =>
-      IO.blocking {
-        store.setUnschedulable(row.name, true)
-        // Release from a read taken AFTER the flip, not the pre-flip snapshot: a claim landing in
-        // between would otherwise leave a drained server holding a node. Once unschedulable, no
-        // further claim can land.
-        store.get(row.name).flatMap(_.assignedNodeId).foreach(store.release)
-      } *> IO.delay(publish.topologyChanged()).as(Right(()))
+      IO.blocking(store.drainServer(row.name)) *>
+        IO.delay(publish.topologyChanged()).as(Right(()))
     }
 
   def undrain(req: FleetServerOpRequest, apiKey: Option[String])(

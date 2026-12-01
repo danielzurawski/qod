@@ -13,6 +13,7 @@ import ai.starlake.quack.ondemand.state.{
   ApproveResult,
   ClaimMiss,
   FleetAssignment,
+  FleetClaim,
   FleetServerRow,
   FleetServerStore,
   Heartbeat,
@@ -349,14 +350,17 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
           requiredMemoryBytes: Option[Long],
           selector: Map[String, String]
       ): Either[ClaimMiss, FleetServerRow] = Left(ClaimMiss.NoneFree)
-      def setAssignment(name: String, a: FleetAssignment): Unit   = ()
-      def release(nodeId: String): Option[String]                 = None
-      def get(name: String): Option[FleetServerRow]               = None
-      def list(): List[FleetServerRow]                            = Nil
-      def byNodeId(nodeId: String): Option[FleetServerRow]        = None
-      def setUnschedulable(name: String, value: Boolean): Boolean = false
-      def delete(name: String): Boolean                           = false
-      def approve(name: String, by: String): ApproveResult        = ApproveResult.NotFound
+      def setAssignment(name: String, a: FleetAssignment): Unit              = ()
+      def release(nodeId: String): Option[String]                            = None
+      def releaseClaim(claim: FleetClaim): Boolean                           = false
+      def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long): Boolean = false
+      def drainServer(server: String): Option[String]                        = None
+      def get(name: String): Option[FleetServerRow]                          = None
+      def list(): List[FleetServerRow]                                       = Nil
+      def byNodeId(nodeId: String): Option[FleetServerRow]                   = None
+      def setUnschedulable(name: String, value: Boolean): Boolean            = false
+      def delete(name: String): Boolean                                      = false
+      def approve(name: String, by: String): ApproveResult = ApproveResult.NotFound
     val h = new FleetHandlers(
       failing,
       hbCfg,
@@ -916,9 +920,10 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
       .approvedSource shouldBe Some("192.168.1.5")
   }
 
-  /** Delegating store that records releases and can run a hook just before setUnschedulable. */
+  /** Delegating store that records releases and runs hooks around a drain's write. */
   private final class ProbeStore(inner: InMemoryFleetServerStore) extends FleetServerStore:
-    var beforeSetUnschedulable: () => Unit = () => ()
+    var beforeDrainWrite: () => Unit = () => ()
+    var afterDrainWrite: () => Unit  = () => ()
     // When set, recordHeartbeat answers this without touching the store (a race stand-in).
     var heartbeatOutcome: Option[HeartbeatOutcome] = None
     val released = scala.collection.mutable.ListBuffer.empty[String]
@@ -942,11 +947,19 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
     def release(nodeId: String): Option[String]               =
       released += nodeId
       inner.release(nodeId)
+    def releaseClaim(claim: FleetClaim): Boolean = inner.releaseClaim(claim)
+    def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long): Boolean =
+      inner.releaseOrphanClaim(claim, olderThanSec)
+    def drainServer(server: String): Option[String] =
+      beforeDrainWrite()
+      val id = inner.drainServer(server)
+      released ++= id
+      afterDrainWrite()
+      id
     def get(name: String): Option[FleetServerRow]               = inner.get(name)
     def list(): List[FleetServerRow]                            = inner.list()
     def byNodeId(nodeId: String): Option[FleetServerRow]        = inner.byNodeId(nodeId)
     def setUnschedulable(name: String, value: Boolean): Boolean =
-      beforeSetUnschedulable()
       inner.setUnschedulable(name, value)
     def delete(name: String): Boolean                    = inner.delete(name)
     def approve(name: String, by: String): ApproveResult = inner.approve(name, by)
@@ -993,17 +1006,31 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
       .map(_.assignment.map(_.nodeId)) shouldBe Right(Some("n1"))
   }
 
-  "drain" should "release an assignment claimed between its read and the unschedulable flip" in {
+  "drain" should "release an assignment claimed between its read and its write" in {
     val (inner, probe, _, h) = probeFixture()
     beat(inner, "a", "10.0.0.1")
-    // The row handed to drain is idle; the claim lands just before the flip.
-    probe.beforeSetUnschedulable = () =>
-      probe.beforeSetUnschedulable = () => ()
+    // The row handed to drain is idle; the claim lands just before the drain's write.
+    probe.beforeDrainWrite = () =>
+      probe.beforeDrainWrite = () => ()
       inner.claim(assignment("n-late"), 30, None)
       ()
     h.drain(FleetServerOpRequest("a"), Some("k"))(superuser).unsafeRunSync() shouldBe Right(())
     inner.get("a").map(r => (r.unschedulable, r.assignedNodeId)) shouldBe Some((true, None))
     probe.released.toList shouldBe List("n-late")
+  }
+
+  it should "keep a claim made on its server after an undrain that follows it" in {
+    val (inner, probe, _, h) = probeFixture()
+    beat(inner, "a", "10.0.0.1")
+    // The drain has made the server unschedulable; an undrain and a claim then land on it before
+    // anything else the drain does.
+    probe.afterDrainWrite = () =>
+      probe.afterDrainWrite = () => ()
+      inner.setUnschedulable("a", false)
+      inner.claim(assignment("n-after"), 30, None)
+      ()
+    h.drain(FleetServerOpRequest("a"), Some("k"))(superuser).unsafeRunSync() shouldBe Right(())
+    inner.get("a").flatMap(_.assignedNodeId) shouldBe Some("n-after")
   }
 
   it should "succeed on an idle server and release nothing" in {

@@ -38,6 +38,24 @@
   `update_row_policy` (MCP) and `qod role row-policy update` take `name` and `role_id` beside the
   predicate.
 
+### Fixed
+
+- **A fleet release no longer clears a claim made after it was read.** A node start, the orphan
+  release of a leader's discovery and a drain identified a claim by its node id (with the epoch,
+  which restarts when a server is removed and joins again), so a release could clear a newer claim
+  of the same node, made by another manager or after a re-join, and a start could take a newer
+  claim's node for its own. A claim is now its server, its node id and its assignment's random
+  token: a start whose claim was replaced fails as a lost claim, and its cleanup releases only its
+  own claim. The orphan release judges again at the write whether the claim is still unconfirmed,
+  not `running` and not tracked by a node row, so a maintenance or merge node that reports `running`
+  meanwhile is kept, and so is a node whose start returned meanwhile: a start writes its node row
+  only while its claim holds, under the same server row lock the release takes, and a change of a
+  node's max concurrency never writes a row that the start has not published (the published row
+  takes the value). A drain marks its server unschedulable and releases what it holds in one
+  transaction, so it never releases a claim made after an undrain or a node moved to another server.
+  These guarantees hold once every manager runs this release and no write of an older one is still
+  in flight: an older manager releases by node id. No schema change.
+
 ## 0.16.1
 
 ### Upgrading

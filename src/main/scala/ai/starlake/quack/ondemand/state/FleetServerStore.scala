@@ -35,6 +35,16 @@ object FleetAssignment:
   private given Configuration  = Configuration.default.withDefaults
   given Codec[FleetAssignment] = ConfiguredCodec.derived
 
+/** One claim of a node on a server. The token is random per claim, so the identity never repeats:
+  * not after a release and a new claim of the same node, and not after the server row is deleted
+  * and the server joins again, when its assignment epoch restarts.
+  */
+final case class FleetClaim(server: String, nodeId: String, token: String)
+
+object FleetClaim:
+  def of(row: FleetServerRow): Option[FleetClaim] =
+    row.assignment.map(a => FleetClaim(row.name, a.nodeId, a.token))
+
 /** The node block of a heartbeat. */
 final case class NodeReport(
     assignmentEpoch: Long,
@@ -216,6 +226,24 @@ trait FleetServerStore:
     * the server name when a row was released.
     */
   def release(nodeId: String): Option[String]
+
+  /** [[release]] of one claim only: nothing when its server no longer holds it (released, or
+    * replaced by a newer claim of the same node there or elsewhere). True when it was released.
+    */
+  def releaseClaim(claim: FleetClaim): Boolean
+
+  /** [[releaseClaim]] of a claim left behind by a start that never finished: only while its node
+    * has not reported `running`, no node row tracks its node and the claim is older than
+    * `olderThanSec` on the store clock, all judged at the write. True when it was released.
+    */
+  def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long): Boolean
+
+  /** Mark `server` unschedulable and clear whatever assignment it holds, as [[release]] does, in
+    * one step: a claim that lands on the server after an undrain is never released by this drain,
+    * and a node that has moved to another server keeps that claim. The released node id, None when
+    * the server held none or is unknown.
+    */
+  def drainServer(server: String): Option[String]
 
   def get(name: String): Option[FleetServerRow]
   def list(): List[FleetServerRow]

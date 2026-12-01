@@ -4031,24 +4031,24 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     *   - `failAfterUpsertRole`: the role row IS persisted, then the call throws. Simulates a store
     *     write that lands followed by a failure BEFORE the supervisor's cache update runs (the
     *     cache would silently miss the persisted row without recovery).
-    *   - `failUpsertNode`: the node write is refused outright. `setMaxConcurrent` updates the pools
+    *   - `failNodeWrite`: the node write is refused outright. `setMaxConcurrent` updates the pools
     *     cache BEFORE its store write, so this leaves the cache AHEAD of the store without
     *     recovery.
     */
   private final class FaultInjectingStore extends ControlPlaneStore:
     val inner = new InMemoryControlPlaneStore()
-    export inner.{upsertRole as _, upsertNode as _, *}
+    export inner.{upsertRole as _, setNodeMaxConcurrent as _, *}
 
     @volatile var failAfterUpsertRole = false
-    @volatile var failUpsertNode      = false
+    @volatile var failNodeWrite       = false
 
     def upsertRole(r: RbacRole): Unit =
       inner.upsertRole(r)
       if failAfterUpsertRole then throw new RuntimeException("boom: post-write failure")
 
-    def upsertNode(n: RunningNode, poolId: String): Unit =
-      if failUpsertNode then throw new RuntimeException("boom: node write refused")
-      inner.upsertNode(n, poolId)
+    def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean =
+      if failNodeWrite then throw new RuntimeException("boom: node write refused")
+      inner.setNodeMaxConcurrent(nodeId, max)
 
   "PoolSupervisor cache recovery" should
     "rebuild the RBAC caches from the store when a mutator fails after its store write" in {
@@ -4080,7 +4080,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     sup.createPool(key, RoleDistribution(0, 0, 1), maxConcurrentPerNode = 2).unsafeRunSync()
     val nodeId = sup.get(key).get.nodes.head.nodeId
 
-    store.failUpsertNode = true
+    store.failNodeWrite = true
     val boom = intercept[RuntimeException] {
       sup.setMaxConcurrent(key, nodeId, 99).unsafeRunSync()
     }

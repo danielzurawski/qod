@@ -1292,6 +1292,28 @@ the nodes it started (`spawnAll`, `guaranteeCase`). The server holding an assign
 truth for a live node's address and token: reconcile adopts through `QuackBackend.located` and
 rewrites a node row that still names the previous server (a manager that died between the claim
 and the node row write).
+A claim is identified by `FleetClaim` (server, node id, the assignment's random token): the epoch
+alone repeats once a server row is deleted and the server joins again. A start waits for its own
+claim (`FleetClaimLost` once the server holds another claim, a newer one of the same node included)
+and its failure releases only that claim (`releaseClaim`). The orphan release of discovery is
+`releaseOrphanClaim`, which judges again at the write, holding the server row and then its heartbeat
+row, whether the claim is the one read, older than the startup timeout, not `running` and not
+tracked by a node row; so a maintenance or merge node (no node row by design) that reports `running`
+meanwhile is kept, and so is a node whose start returned meanwhile. A started fleet node's row is
+written through `ControlPlaneStore.publishNode`, which locks the server row FOR SHARE and checks
+that the claim still holds in the same transaction: the orphan release (FOR UPDATE) and that write
+are ordered, so the release either reads the row or comes first and leaves no claim to write (the
+start's node then has no row, and reconcile starts the slot again). No other path inserts a node
+row: `setMaxConcurrent` changes only a row that exists (`setNodeMaxConcurrent`). The publication
+writes the max concurrency the pool cache holds for the node, and applies it again after the row
+commits if the cache changed meanwhile, so a value set before the row exists is kept. Known limit: a
+started node enters the supervisor's pool cache before its row is published, so for that moment a
+read of the cache can show a node whose publication may still be refused. A drain is one transaction
+under the server row's lock (`drainServer`): unschedulable, then the release of what the server
+holds, so neither a claim made after an undrain nor a node another manager moved elsewhere is
+released. `release(nodeId)` stays for a stop, which holds the pool lock, and inside
+`claimReplacing`. These guarantees hold once no manager of an earlier release, and none of its
+writes in flight, remains: such a manager still releases by node id.
 Join approval (Liquibase `0041`): a new server row starts unapproved and the claim query skips
 it (`AND s.approved`), so a pending server never receives an assignment or its credentials. The
 heartbeat handler resolves the client address from the TCP peer (`X-Forwarded-For` only when the

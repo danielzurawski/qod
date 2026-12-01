@@ -12,6 +12,7 @@ import ai.starlake.quack.ondemand.fleet.{
 import ai.starlake.quack.ondemand.state.{
   ClaimMiss,
   FleetAssignment,
+  FleetClaim,
   FleetServerRow,
   FleetServerStore
 }
@@ -183,7 +184,8 @@ final class FleetQuackBackend(
             }
           }
         case Right(row) =>
-          val waited = awaitRunning(row.name, spec.nodeId).map { _ =>
+          val claim  = FleetClaim(row.name, spec.nodeId, token)
+          val waited = awaitRunning(claim).map { _ =>
             RunningNode(
               nodeId = spec.nodeId,
               poolKey = spec.poolKey,
@@ -200,34 +202,38 @@ final class FleetQuackBackend(
           }
           poll(waited).guaranteeCase {
             case Outcome.Succeeded(_) => IO.unit
-            case _                    => IO.blocking(store.release(spec.nodeId)).attempt.void
+            case _                    => IO.blocking(store.releaseClaim(claim)).attempt.void
           }
       }
     }
     claimAndWait
 
-  /** True when `row`'s node state answers the current claim of `nodeId`. Claim and release never
-    * reset node_state, so a `running` or `failed` left by the previous assignment would otherwise
-    * read as the current one. Only a heartbeat recorded after the claim counts; both timestamps are
-    * the store's clock (Postgres now()), so HA replicas agree.
+  /** True when `row`'s node state answers `claim`: the row still holds that very claim, and a
+    * heartbeat was recorded after it. Claim and release never reset node_state, so a `running` or
+    * `failed` left by the previous assignment would otherwise read as the current one; both
+    * timestamps are the store's clock (Postgres now()), so HA replicas agree.
     */
-  private def reportsFor(row: FleetServerRow, nodeId: String): Boolean =
-    row.assignedNodeId.contains(nodeId) && row.claimedAt.exists(c => row.lastHeartbeatAt.isAfter(c))
+  private def reportsFor(row: FleetServerRow, claim: FleetClaim): Boolean =
+    FleetClaim.of(row).contains(claim) &&
+      row.claimedAt.exists(c => row.lastHeartbeatAt.isAfter(c))
 
-  private def awaitRunning(server: String, nodeId: String): IO[Unit] =
+  private def awaitRunning(claim: FleetClaim): IO[Unit] =
     val deadline       = clock().plusSeconds(cfg.startupTimeoutSec.toLong)
     def loop: IO[Unit] =
-      IO.blocking(store.get(server)).flatMap {
-        case Some(row) if reportsFor(row, nodeId) && row.nodeState == "running" => IO.unit
-        case Some(row) if reportsFor(row, nodeId) && row.nodeState == "failed"  =>
-          IO.raiseError(FleetNodeFailed(server, nodeId, row.nodeError.getOrElse("unknown")))
-        // The claim was taken away (drain, remove, a concurrent release): nothing can answer it
-        // any more, so fail now instead of holding the per-pool lock to the startup deadline.
-        // The caller's release on failure is then a no-op.
-        case r if !r.exists(_.assignedNodeId.contains(nodeId)) =>
-          IO.raiseError(FleetClaimLost(server, nodeId))
+      IO.blocking(store.get(claim.server)).flatMap {
+        case Some(row) if reportsFor(row, claim) && row.nodeState == "running" => IO.unit
+        case Some(row) if reportsFor(row, claim) && row.nodeState == "failed"  =>
+          IO.raiseError(
+            FleetNodeFailed(claim.server, claim.nodeId, row.nodeError.getOrElse("unknown"))
+          )
+        // The claim was taken away or replaced (drain, remove, a release, a newer claim of the same
+        // node): nothing can answer it any more, so fail now instead of holding the per-pool lock
+        // to the startup deadline, and never take a newer claim's node for this one. The caller's
+        // release on failure is then a no-op.
+        case r if !r.flatMap(FleetClaim.of).contains(claim) =>
+          IO.raiseError(FleetClaimLost(claim.server, claim.nodeId))
         case _ if !clock().isBefore(deadline) =>
-          IO.raiseError(FleetStartTimeout(server, nodeId, cfg.startupTimeoutSec))
+          IO.raiseError(FleetStartTimeout(claim.server, claim.nodeId, cfg.startupTimeoutSec))
         case _ => IO.sleep(pollInterval) *> loop
       }
     loop
@@ -308,15 +314,20 @@ final class FleetQuackBackend(
     */
   def discoverExisting(): IO[List[RunningNode]] = IO.blocking {
     store.list().foreach { r =>
-      r.assignedNodeId.foreach { id =>
+      FleetClaim.of(r).foreach { claim =>
         // Claim age comes from the store's clock, never this JVM's: a newly promoted manager
         // whose clock runs ahead would otherwise release a fresh claim another replica is still
-        // starting.
+        // starting. The store judges it again at the release, with the node state, so a claim
+        // replaced or reported running since this read is kept.
         val orphan =
           r.nodeState != "running" && r.claimAgeSeconds.exists(_ > cfg.startupTimeoutSec.toLong)
-        if orphan && !nodeRowExists(id) then
-          logger.warn(s"fleet: releasing orphan assignment $id on ${r.name} (state=${r.nodeState})")
-          store.release(id)
+        if orphan && !nodeRowExists(claim.nodeId) &&
+          store.releaseOrphanClaim(claim, cfg.startupTimeoutSec.toLong)
+        then
+          logger.warn(
+            s"fleet: releasing orphan assignment ${claim.nodeId} on ${r.name} " +
+              s"(state=${r.nodeState})"
+          )
       }
     }
     Nil

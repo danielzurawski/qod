@@ -168,15 +168,15 @@ class NodeHandlersSpec extends AnyFlatSpec with Matchers:
   "setMaxConcurrent" should "map a raised store error to 502, not a bodyless 500" in:
     val backend = new StubQuackBackend()
     val tracker = new NodeLoadTracker
-    // Supervisor-side store raises on the node upsert once armed (post pool creation).
+    // Supervisor-side store raises on the node write once armed (post pool creation).
     // Named class: an anonymous instance widens to ControlPlaneStore, hiding the flag.
     final class FailingUpsertStore extends ControlPlaneStore:
       val inner = new InMemoryControlPlaneStore()
-      export inner.{upsertNode as _, *}
-      @volatile var failUpsertNode                         = false
-      def upsertNode(n: RunningNode, poolId: String): Unit =
-        if failUpsertNode then throw new RuntimeException("pg down")
-        else inner.upsertNode(n, poolId)
+      export inner.{setNodeMaxConcurrent as _, *}
+      @volatile var failNodeWrite                                 = false
+      def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean =
+        if failNodeWrite then throw new RuntimeException("pg down")
+        else inner.setNodeMaxConcurrent(nodeId, max)
     val failingStore = new FailingUpsertStore
     val sup          = new PoolSupervisor(backend, tracker, failingStore)
     sup.createTenant(Tenant("acme")).unsafeRunSync()
@@ -186,7 +186,7 @@ class NodeHandlersSpec extends AnyFlatSpec with Matchers:
     sup
       .createPool(PoolKey("acme", "acme_default", "sales"), RoleDistribution(0, 0, 1))
       .unsafeRunSync()
-    failingStore.failUpsertNode = true
+    failingStore.failNodeWrite = true
     val h =
       new NodeHandlers(sup, tracker, new InMemoryControlPlaneStore(), StateChangePublisher.noop)
     val nodeId = sup.list().head.nodes.head.nodeId

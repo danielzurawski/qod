@@ -1694,6 +1694,36 @@ final class PoolSupervisor(
     backend.stop(key, nodeId) <*
       IO(events.emit(ManagerEvent.NodeStopped(key.tenant, key.tenantDb, key.pool, nodeId, reason)))
 
+  /** Writes the node row of a node a start returned, with the max concurrency the pool cache holds
+    * for it (`setMaxConcurrent` may have changed it since the start). A fleet claim released
+    * meanwhile (an orphan release, a drain) gets no row: its server has stopped the node, and
+    * reconcile starts the slot again.
+    */
+  private def publishNode(n: RunningNode, poolId: String): IO[Unit] =
+    val row = cachedMaxConcurrent(n).fold(n)(max => n.copy(maxConcurrent = max))
+    IO.blocking(store.publishNode(row, poolId)).flatMap { written =>
+      if written then
+        // A setMaxConcurrent between the cache read above and the row's commit found no row to
+        // update; its value is in the cache, so it is applied now.
+        cachedMaxConcurrent(n)
+          .filter(_ != row.maxConcurrent)
+          .fold(IO.unit)(max => IO.blocking(store.setNodeMaxConcurrent(n.nodeId, max)).void)
+      else
+        IO.delay(
+          logger.warn(
+            s"fleet: ${n.nodeId} lost its claim on ${n.serverName.getOrElse("?")} before its node " +
+              "row was written; reconcile starts it again"
+          )
+        )
+    }
+
+  /** The max concurrency the pool cache holds for this very node (same id and token). */
+  private def cachedMaxConcurrent(n: RunningNode): Option[Int] =
+    pools
+      .get(n.poolKey)
+      .flatMap(_.nodes.find(c => c.nodeId == n.nodeId && c.token == n.token))
+      .map(_.maxConcurrent)
+
   /** [[stopNodeEmitting]] that degrades a backend failure to a loud warn instead of raising:
     * teardown paths must never let a dead pod (or an apiserver blip) block registry cleanup. The
     * row deletion that follows at every call site stays strict - Postgres failures surface.
@@ -1998,7 +2028,7 @@ final class PoolSupervisor(
                           )
                         ) *> poolIdByKey
                           .get(key)
-                          .fold(IO.unit)(pid => IO.blocking(store.upsertNode(at, pid)))
+                          .fold(IO.unit)(pid => publishNode(at, pid))
                     rewrite *> backend.adopt(at).as((kept :+ at, noFree, stranded, best))
                   }
                 else
@@ -2088,7 +2118,7 @@ final class PoolSupervisor(
                              else IO.unit)
                         poolIdByKey.get(key) match
                           case Some(pid) =>
-                            IO.blocking(store.upsertNode(fresh, pid)) *>
+                            publishNode(fresh, pid) *>
                               restore.as((kept :+ fresh, noFree, stranded, best))
                           case None =>
                             restore.as((kept :+ fresh, noFree, stranded, best))
@@ -2126,9 +2156,7 @@ final class PoolSupervisor(
                     }
                     spawnAll(key, specs, seed = best).flatTap { added =>
                       poolIdByKey.get(key).fold(IO.unit) { pid =>
-                        added.foldLeft(IO.unit)((acc, n) =>
-                          acc *> IO.blocking(store.upsertNode(n, pid))
-                        )
+                        added.foldLeft(IO.unit)((acc, n) => acc *> publishNode(n, pid))
                       }
                     }
                   }
@@ -2186,7 +2214,7 @@ final class PoolSupervisor(
           poolIdByKey.get(key) match
             case Some(pid) =>
               running
-                .foldLeft(IO.unit)((acc, n) => acc *> IO.blocking(store.upsertNode(n, pid)))
+                .foldLeft(IO.unit)((acc, n) => acc *> publishNode(n, pid))
                 .map { _ => publish.topologyChanged(); updated }
             case None =>
               IO.delay { publish.topologyChanged(); updated }
@@ -3773,9 +3801,7 @@ final class PoolSupervisor(
                     .flatMap { running =>
                       pools.put(key, preState.copy(nodes = running))
                       running
-                        .foldLeft(IO.unit)((acc, n) =>
-                          acc *> IO.blocking(store.upsertNode(n, poolEntity.id))
-                        )
+                        .foldLeft(IO.unit)((acc, n) => acc *> publishNode(n, poolEntity.id))
                         .map { _ =>
                           publish.topologyChanged()
                           events.emit(ManagerEvent.PoolCreated(key.tenant, key.tenantDb, key.pool))
@@ -3999,10 +4025,11 @@ final class PoolSupervisor(
           val state    = pools(key)
           val newNodes = state.nodes.map(x => if x.nodeId == nodeId then u else x)
           pools.put(key, state.copy(nodes = newNodes))
-          poolIdByKey.get(key) match
-            case Some(pid) =>
-              IO.blocking(store.upsertNode(u, pid)).map { _ => publish.topologyChanged(); Some(u) }
-            case None => IO.delay { publish.topologyChanged(); Some(u) }
+          // Only a row that exists changes: a node that its start has not published yet gets its row
+          // from that publication, under the claim check.
+          IO.blocking(store.setNodeMaxConcurrent(nodeId, max)).map { _ =>
+            publish.topologyChanged(); Some(u)
+          }
         }
 
   def scale(
@@ -4146,7 +4173,7 @@ final class PoolSupervisor(
                 val added = combined.drop(survivors.size)
                 (if poolId.nonEmpty then
                    added
-                     .foldLeft(IO.unit)((acc, n) => acc *> IO.blocking(store.upsertNode(n, poolId)))
+                     .foldLeft(IO.unit)((acc, n) => acc *> publishNode(n, poolId))
                  else IO.unit).map { _ => publish.topologyChanged(); combined }
               }
           }
@@ -4419,7 +4446,7 @@ final class PoolSupervisor(
                   spawnState <- stateWithFreshBlob(key, state)
                   fresh      <- startNodeEmitting(key, respawnSpec(key, spawnState, n))
                   _          <- poolIdByKey.get(key) match
-                    case Some(pid) => IO.blocking(store.upsertNode(fresh, pid))
+                    case Some(pid) => publishNode(fresh, pid)
                     case None      => IO.unit
                   _ <- IO.blocking(store.setNodeQuarantined(nodeId, false))
                   _ <- IO.delay {

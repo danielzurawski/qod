@@ -1,6 +1,15 @@
 package ai.starlake.quack.ondemand.state
 
-import ai.starlake.quack.model.PoolKey
+import ai.starlake.quack.model.{
+  Pool,
+  PoolKey,
+  Role,
+  RoleDistribution,
+  RunningNode,
+  Tenant,
+  TenantDb,
+  TenantDbKind
+}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -8,6 +17,8 @@ import org.scalatest.matchers.should.Matchers
 import java.nio.file.{Files, Paths}
 import java.time.Instant
 import java.util.concurrent.{CountDownLatch, Executors}
+import scala.concurrent.duration.DurationInt
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.util.Try
 
 /** Test harness over one store: `backdate` moves a server's last heartbeat into the past. */
@@ -20,6 +31,9 @@ trait FleetStoreHarness:
 
   /** Clears an approved server's source binding, as the 0042 upgrade leaves pre-existing rows. */
   def unbind(name: String): Unit
+
+  /** Writes a node row for `nodeId`, as a supervisor does once a start returns. */
+  def trackNode(nodeId: String): Unit
 
 trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
 
@@ -267,6 +281,90 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
       )
       s.release("n1") shouldBe None
     }
+
+    it should "releaseClaim release only the claim it names" in withStore { h =>
+      val s = h.store
+      s.recordHeartbeat(hb("a"))
+      val first = FleetClaim.of(s.claim(assignment("n1"), 30, None).toOption.get).get
+      // Replaced in place: the same server and node id, a new claim.
+      val second = FleetClaim
+        .of(
+          s.claimReplacing(assignment("n1").copy(token = "tok-2"), 30, None).toOption.get
+        )
+        .get
+      second.server shouldBe first.server
+      s.releaseClaim(first) shouldBe false
+      s.get("a").get.assignedNodeId shouldBe Some("n1")
+      s.releaseClaim(second) shouldBe true
+      s.get("a").get.assignedNodeId shouldBe None
+    }
+
+    it should "releaseClaim leave a claim made after the server was removed and joined again" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val before = s.claim(assignment("n1"), 30, None).toOption.get
+        s.release("n1")
+        s.delete("a") shouldBe true
+        s.recordHeartbeat(hb("a"))
+        val after = s.claim(assignment("n1").copy(token = "tok-2"), 30, None).toOption.get
+        // The epoch restarts with the new row, so (server, node id, epoch) repeats.
+        after.assignmentEpoch shouldBe before.assignmentEpoch
+        s.releaseClaim(FleetClaim.of(before).get) shouldBe false
+        s.get("a").get.assignedNodeId shouldBe Some("n1")
+      }
+
+    it should "releaseOrphanClaim release an expired claim only while its node is not running" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val row   = s.claim(assignment("n1"), 30, None).toOption.get
+        val claim = FleetClaim.of(row).get
+        s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe false
+        h.backdateClaim("a", 120)
+        s.recordHeartbeat(
+          hb(
+            "a",
+            node = NodeReport(row.assignmentEpoch, Some("n1"), "running", Some(1L), None, None)
+          )
+        )
+        s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe false
+        s.get("a").get.assignedNodeId shouldBe Some("n1")
+        s.recordHeartbeat(
+          hb("a", node = NodeReport(row.assignmentEpoch, Some("n1"), "starting", None, None, None))
+        )
+        s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe true
+        s.get("a").get.assignedNodeId shouldBe None
+      }
+
+    it should "releaseOrphanClaim keep an expired claim whose node a node row tracks" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val row   = s.claim(assignment("n1"), 30, None).toOption.get
+        val claim = FleetClaim.of(row).get
+        h.backdateClaim("a", 120)
+        s.recordHeartbeat(
+          hb("a", node = NodeReport(row.assignmentEpoch, Some("n1"), "failed", None, None, None))
+        )
+        h.trackNode("n1")
+        s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe false
+        s.get("a").get.assignedNodeId shouldBe Some("n1")
+      }
+
+    it should "drainServer mark the server unschedulable and release what it holds" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        s.recordHeartbeat(hb("b", host = "10.0.0.2", source = Some("10.0.0.2")))
+        s.claim(assignment("n1"), 30, None).map(_.name) shouldBe Right("a")
+        s.drainServer("a") shouldBe Some("n1")
+        s.get("a").map(r => (r.unschedulable, r.assignedNodeId)) shouldBe Some((true, None))
+        s.claim(assignment("n1").copy(token = "tok-2"), 30, None).map(_.name) shouldBe Right("b")
+        s.drainServer("a") shouldBe None
+        s.get("b").get.assignedNodeId shouldBe Some("n1")
+        s.drainServer("ghost") shouldBe None
+      }
 
     it should "claimReplacing release the old holder only when a replacement exists" in withStore {
       h =>
@@ -778,7 +876,8 @@ class InMemoryFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
       def store: FleetServerStore                          = mem
       def backdate(name: String, seconds: Long): Unit      = mem.backdate(name, seconds)
       def backdateClaim(name: String, seconds: Long): Unit = mem.backdateClaim(name, seconds)
-      def unbind(name: String): Unit                       = mem.unbind(name))
+      def unbind(name: String): Unit                       = mem.unbind(name)
+      def trackNode(nodeId: String): Unit                  = mem.trackNode(nodeId))
   "InMemoryFleetServerStore" should behave like storeBehaviour(withMem)
 
 class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetServerStoreBehaviour:
@@ -815,10 +914,146 @@ class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
         TestPostgres.psql(
           dbName,
           s"UPDATE qodstate_fleet_server SET approved_source = NULL WHERE name = '$name'"
+        )
+      def trackNode(nodeId: String): Unit =
+        pg.upsertTenant(Tenant(id = "acme"))
+        pg.upsertTenantDb(
+          TenantDb(
+            id = "acme-db",
+            tenantId = "acme",
+            name = "db",
+            kind = TenantDbKind.DuckLake,
+            metastore = Map("pgHost" -> "h", "schemaName" -> "main"),
+            dataPath = "/data/acme"
+          )
+        )
+        pg.upsertPool(
+          Pool(
+            id = "acme-db-bi",
+            tenantId = "acme",
+            tenantDbId = "acme-db",
+            name = "bi",
+            size = 1,
+            distribution = RoleDistribution(0, 0, 1)
+          )
+        )
+        pg.upsertNode(
+          RunningNode(
+            nodeId = nodeId,
+            poolKey = PoolKey("acme", "db", "bi"),
+            role = Role.Dual,
+            host = "10.0.0.1",
+            port = 21900,
+            token = "tok",
+            pid = None,
+            podName = None,
+            startedAt = Instant.parse("2026-01-01T00:00:00Z")
+          ),
+          "acme-db-bi"
         ))
   }
 
   "PostgresControlPlaneStore as FleetServerStore" should behave like storeBehaviour(withFresh)
+
+  it should "not write the node row of a claim an orphan release clears while it waits" in withDb {
+    (pg, url, _) =>
+      pg.upsertTenant(Tenant(id = "acme"))
+      pg.upsertTenantDb(
+        TenantDb(
+          id = "acme-db",
+          tenantId = "acme",
+          name = "db",
+          kind = TenantDbKind.DuckLake,
+          metastore = Map("pgHost" -> "h", "schemaName" -> "main"),
+          dataPath = "/data/acme"
+        )
+      )
+      pg.upsertPool(
+        Pool(
+          id = "acme-db-bi",
+          tenantId = "acme",
+          tenantDbId = "acme-db",
+          name = "bi",
+          size = 1,
+          distribution = RoleDistribution(0, 0, 1)
+        )
+      )
+      pg.recordHeartbeat(hb("a"))
+      val row  = pg.claim(assignment("n1"), 30, None).toOption.get
+      val node = RunningNode(
+        nodeId = "n1",
+        poolKey = PoolKey("acme", "db", "bi"),
+        role = Role.Dual,
+        host = "10.0.0.1",
+        port = 21900,
+        token = row.assignment.get.token,
+        pid = None,
+        podName = None,
+        startedAt = Instant.parse("2026-01-01T00:00:00Z"),
+        serverName = Some("a")
+      )
+      // A second connection does what the orphan release does: it locks the server row, reads no
+      // node row, and only then clears the claim and commits. The publication runs in between.
+      val release =
+        java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      try
+        release.setAutoCommit(false)
+        val st = release.createStatement()
+        st.executeQuery("SELECT 1 FROM qodstate_fleet_server WHERE name = 'a' FOR UPDATE").close()
+        val seen = st.executeQuery("SELECT count(*) FROM qodstate_node WHERE node_id = 'n1'")
+        seen.next(); seen.getInt(1) shouldBe 0; seen.close()
+        val publishing = Future(pg.publishNode(node, "acme-db-bi"))(ExecutionContext.global)
+        st.executeUpdate(
+          "UPDATE qodstate_fleet_server SET assigned_node_id = NULL, assignment = NULL, " +
+            "claimed_at = NULL, assignment_epoch = assignment_epoch + 1 WHERE name = 'a'"
+        )
+        release.commit()
+        Await.result(publishing, 30.seconds) shouldBe false
+      finally release.close()
+      pg.nodeExists("n1") shouldBe false
+  }
+
+  it should "write the node row of a claim its server still holds" in withDb { (pg, _, _) =>
+    pg.upsertTenant(Tenant(id = "acme"))
+    pg.upsertTenantDb(
+      TenantDb(
+        id = "acme-db",
+        tenantId = "acme",
+        name = "db",
+        kind = TenantDbKind.DuckLake,
+        metastore = Map("pgHost" -> "h", "schemaName" -> "main"),
+        dataPath = "/data/acme"
+      )
+    )
+    pg.upsertPool(
+      Pool(
+        id = "acme-db-bi",
+        tenantId = "acme",
+        tenantDbId = "acme-db",
+        name = "bi",
+        size = 1,
+        distribution = RoleDistribution(0, 0, 1)
+      )
+    )
+    pg.recordHeartbeat(hb("a"))
+    val row  = pg.claim(assignment("n1"), 30, None).toOption.get
+    val node = RunningNode(
+      nodeId = "n1",
+      poolKey = PoolKey("acme", "db", "bi"),
+      role = Role.Dual,
+      host = "10.0.0.1",
+      port = 21900,
+      token = row.assignment.get.token,
+      pid = None,
+      podName = None,
+      startedAt = Instant.parse("2026-01-01T00:00:00Z"),
+      serverName = Some("a")
+    )
+    pg.publishNode(node.copy(token = "another"), "acme-db-bi") shouldBe false
+    pg.nodeExists("n1") shouldBe false
+    pg.publishNode(node, "acme-db-bi") shouldBe true
+    pg.nodeExists("n1") shouldBe true
+  }
 
   it should "answer NoneFree, not NoneFits, when the only fitting server is locked by a concurrent claim" in withDb {
     (pg, url, _) =>

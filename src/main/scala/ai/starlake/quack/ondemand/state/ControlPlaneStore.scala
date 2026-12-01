@@ -204,6 +204,21 @@ trait ControlPlaneStore:
     * row, so the FK to `qodstate_pool.id` is supplied explicitly by the caller.
     */
   def upsertNode(n: RunningNode, poolId: String): Unit
+
+  /** [[upsertNode]] for a node a start returned. A fleet node (`serverName` set) is written only
+    * while its server still holds its claim (server, node id, token), judged under that server
+    * row's lock in the same transaction as the write: an orphan release holding the lock is waited
+    * for, and once it has released the claim nothing is written. False when nothing was written.
+    */
+  def publishNode(n: RunningNode, poolId: String): Boolean =
+    upsertNode(n, poolId)
+    true
+
+  /** Sets the max concurrency of the node row `nodeId` and nothing else; a node with no row is left
+    * to the write that publishes it. False when no row matched.
+    */
+  def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean
+
   def listNodes(poolId: String): List[RunningNode]
   def deleteNode(nodeId: String): Unit
 
