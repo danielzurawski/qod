@@ -234,6 +234,7 @@ class IcebergSetupSqlSpec extends AnyFlatSpec with Matchers:
     sql should include("""ENDPOINT_TYPE 'glue'""")
     sql should not include "AUTHORIZATION_TYPE"
     sql should not include "TYPE ICEBERG,\n  KEY_ID"
+    sql should not include "REFRESH"
     sql.indexOf("CREATE OR REPLACE SECRET") should be < sql.indexOf("ATTACH")
   }
 
@@ -246,7 +247,9 @@ class IcebergSetupSqlSpec extends AnyFlatSpec with Matchers:
     )
     val sql = IcebergSetupSql.render(v(cfg, "glue_lake"), readOnly = false)
     sql should include("INSTALL aws;\nLOAD aws;")
-    sql should include("PROVIDER credential_chain")
+    // REFRESH 'auto' renews temporary credentials (a task role, an instance profile) before reads
+    // fail with an expired token: without it the chain is resolved once, at CREATE SECRET.
+    sql should include("PROVIDER credential_chain,\n  REFRESH 'auto'")
     sql should not include "KEY_ID"
     sql should include("""SECRET "qod_ice_glue_lake"""")
   }
