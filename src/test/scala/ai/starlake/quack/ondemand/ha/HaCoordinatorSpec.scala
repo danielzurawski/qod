@@ -83,6 +83,37 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
     finally c.close()
   }
 
+  it should "hold no term while it follows and a new term each time it wins the lock" in {
+    requirePg()
+    val a = coordinator(); val b = coordinator()
+    try
+      a.tickNow(); b.tickNow()
+      val (leader, follower) = if a.isLeader then (a, b) else (b, a)
+      follower.leaderTerm shouldBe None
+      val first = leader.leaderTerm
+      first should not be empty
+      follower.close()
+      // Only the session holding the leader lock: other suites may run coordinators on this server.
+      val admin = java.sql.DriverManager.getConnection(url, pgUser, pgPass)
+      try
+        val st = admin.prepareStatement(
+          "SELECT pg_terminate_backend(l.pid) FROM pg_locks l " +
+            "WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 AND l.database = " +
+            "(SELECT oid FROM pg_database WHERE datname = current_database()) " +
+            "AND l.objid = (hashtext('qod-manager-leader')::bigint & 4294967295)::oid"
+        )
+        st.executeQuery()
+      finally admin.close()
+      // the next tick hits the dead socket and demotes; a later one wins the lock again
+      val deadline = System.nanoTime() + 10_000_000_000L
+      while leader.leaderTerm.forall(first.contains) && System.nanoTime() < deadline do
+        leader.tickNow(); Thread.sleep(100)
+      withClue("a new leadership term within 10 s: ")(
+        leader.leaderTerm.exists(t => first.exists(t > _)) shouldBe true
+      )
+    finally { a.close(); b.close() }
+  }
+
   it should "never resurrect after close()" in {
     requirePg()
     val a = coordinator()

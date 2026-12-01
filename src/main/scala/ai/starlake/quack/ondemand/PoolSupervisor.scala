@@ -986,10 +986,16 @@ final class PoolSupervisor(
     * long) is skipped with a WARN: the next NOTIFY, snapshot refresh or local mutation runs it. A
     * stall is bounded, never a hang.
     */
-  def restore(): Unit =
+  def restore(): Unit = tryRestore(): Unit
+
+  /** [[restore]], answering whether it ran now: false when it was deferred or skipped and is owed.
+    * A caller that must act on a complete cache (the leader duties) retries on false.
+    */
+  def tryRestore(): Boolean =
     if mutationDepth.get() > 0 then
       restoreOwed.set(true)
       logger.debug("restore: asked for inside a local mutation; runs once it is done")
+      false
     else
       val all  = PoolSupervisor.VersionsLockPermits
       val held =
@@ -1006,6 +1012,7 @@ final class PoolSupervisor(
       if held then
         try restoreUnlocked()
         finally versionsLock.release(all)
+        true
       else
         restoreOwed.set(true)
         logger.warn(
@@ -1013,6 +1020,7 @@ final class PoolSupervisor(
             s"${PoolSupervisor.RestoreLockWaitMs} ms; skipped, the next NOTIFY, snapshot refresh " +
             "or local mutation runs it"
         )
+        false
 
   /** Run at the end of every [[restore]], in registration order, a failing one logged and the rest
     * still run: caches kept outside the supervisor that a peer's write can make stale, which the
@@ -1402,15 +1410,19 @@ final class PoolSupervisor(
     * manager is up is respawned on the next tick. A throwing tick is logged and swallowed so one
     * bad pass doesn't kill the loop. Started as a cancelable fiber by `Main`; cancellation is
     * normal shutdown. Drained pools (zero distribution) are left alone. Each pass first retries the
-    * DuckLake inits a catalog lock timeout left pending ([[retryPendingDuckLakeInit]]).
+    * DuckLake inits a catalog lock timeout left pending ([[retryPendingDuckLakeInit]]). `gate` is
+    * read at the start of each pass, not once, so an HA replica starts reconciling on the first
+    * tick after it may lead and stops on the first tick after it may not.
     */
   def reconcileLoop(
       interval: scala.concurrent.duration.FiniteDuration,
       gate: () => Boolean = () => true
   ): IO[Unit] =
-    ((if gate() then retryPendingDuckLakeInit() *> reconcile() else IO.unit).handleErrorWith { t =>
-      IO.delay(logger.warn(s"reconcile loop: pass failed, continuing: ${t.getMessage}"))
-    } *> IO.sleep(interval)).foreverM.void
+    (IO
+      .defer(if gate() then retryPendingDuckLakeInit() *> reconcile() else IO.unit)
+      .handleErrorWith { t =>
+        IO.delay(logger.warn(s"reconcile loop: pass failed, continuing: ${t.getMessage}"))
+      } *> IO.sleep(interval)).foreverM.void
 
   /** A pool whose lock another holder has (a teardown draining it) is skipped this pass: the next
     * pass takes it again ([[lockFor]]).

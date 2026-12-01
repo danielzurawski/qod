@@ -965,7 +965,21 @@ See docs/superpowers/specs/2026-08-11-demand-scale-out-policy-design.md.
 `QOD_HA_ENABLED=true` (helm: `replicaCount > 1`) runs N active-active managers.
 All replicas serve REST + FlightSQL; one holds a Postgres session advisory lock
 (`HaCoordinator`) and runs the singleton duties (reconcile respawns, bootstrap,
-`qod serve` provisioning, DuckLake init, revoked-jti purge). Pool mutations serialize across replicas via
+`qod serve` provisioning, DuckLake init, revoked-jti purge). Each acquisition of the lock starts a
+new leadership term (`HaCoordinator.leaderTerm`). Every HA replica boots as a follower and binds
+REST first (a fleet claim waits for a heartbeat that only REST receives); `LeaderDutiesRunner`
+(`boot/`) runs the leader duties once per term on the HA refresh loop: at once when the loop starts,
+and on the next refresh tick after a promotion. Periodic reconcile waits for the prerequisites of
+the current term (bootstrap, a complete restore, provisioning, DuckLake init:
+`LeaderDuties.prerequisites`); a failing later step does not stop it. Discovery is a later step:
+reconcile lists each pool's live nodes itself (`QuackBackend.liveNodeIds`, failing open) and takes
+node rows and their tokens from the store, so it neither adopts through discovery nor starts a
+second node without it. Each tick whose prerequisites fail logs a WARN (`ha: reconcile waits in
+term N: the leader duty '<step>' ...`), every `LeaderDutiesRunner.StalledAfterTicks` (10, about 5
+minutes at the default 30 s refresh) consecutive failures in one term an ERROR (`ha: reconcile
+stalled in term N: ...`), and the tick that completes them after failures an INFO (`ha: reconcile
+open in term N after K failed ticks ...`). A single manager still runs the duties before it serves.
+Pool mutations serialize across replicas via
 per-pool advisory locks (`PoolLocker`; a single non-HA manager serializes them in-process
 through `PoolLocker.inProcess()`, so pool mutations are per-pool serialized on every runtime); caches propagate via LISTEN/NOTIFY on
 `qod_topology` / `qod_rbac` / `qod_revocation` with a periodic snapshot-refresh

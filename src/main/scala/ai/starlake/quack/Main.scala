@@ -20,6 +20,7 @@ import ai.starlake.quack.boot.{
   CatalogReaders,
   EdgeRewriters,
   LeaderDuties,
+  LeaderDutiesRunner,
   ManagementAuthWiring,
   NettyMemory
 }
@@ -2422,10 +2423,12 @@ object Main extends IOApp with LazyLogging:
       // BEFORE restore() so the supervisor cache reflects imported state and reconcile() can spawn
       // those pools (inverting leaves the REST/UI on an empty cache after boot); serve
       // provisioning creates through the supervisor AFTER it, before DuckLake init and reconcile.
-      // Extracted so they run either at boot or later on promotion (haRefreshFiber
-      // tick); leaderDutiesDone guards against running twice.
-      val leaderDutiesDone       = new java.util.concurrent.atomic.AtomicBoolean(false)
-      def leaderDuties: IO[Unit] =
+      // Extracted so they run either at boot (a single manager) or on the HA refresh loop
+      // (haRefreshFiber); leaderDutiesRunner runs them once per leadership term.
+      val leaderDutiesRunner = coordinator.fold(LeaderDutiesRunner.singleManager)(c =>
+        LeaderDutiesRunner.highlyAvailable(() => c.leaderTerm)
+      )
+      def leaderDuties: LeaderDuties =
         val bootstrap = DemoBootstrapHook.run(
           env = k => sys.env.get(k).orElse(sys.props.get(k)),
           readFile = path =>
@@ -2451,9 +2454,9 @@ object Main extends IOApp with LazyLogging:
           fedStore = manifestFedStore,
           requireEncryption = mgrCfg.requireEncryption
         )
-        LeaderDuties(
+        LeaderDuties.inOrder(
           bootstrap = bootstrap,
-          restore = IO.delay(sup.restore()),
+          restore = IO.blocking(sup.tryRestore()),
           provision = ServeProvisionHook.run(
             env = k => sys.env.get(k).orElse(sys.props.get(k)),
             sup = sup,
@@ -2474,13 +2477,16 @@ object Main extends IOApp with LazyLogging:
         )
 
       IO.delay(coordinator.foreach(_.tickNow())) *>
-        (if coordinator.forall(_.isLeader) then leaderDuties *> IO.delay(leaderDutiesDone.set(true))
-         else
-           IO.delay(
-             logger.info("ha: booting as follower; leader owns bootstrap/init/reconcile")
-           ) *>
-             IO.delay(sup.restore()) *>
-             IO.delay(sessionTokens.seedRevoked(store.listRevokedJti()))) *>
+        leaderDutiesRunner.beforeServe(
+          duties = leaderDuties,
+          replicaSync = IO.delay(
+            if coordinator.exists(_.isLeader) then
+              logger.info("ha: leading at boot; leader duties run once REST is up")
+            else logger.info("ha: booting as follower; leader owns bootstrap/init/reconcile")
+          ) *>
+            IO.delay(sup.restore()) *>
+            IO.delay(sessionTokens.seedRevoked(store.listRevokedJti()))
+        ) *>
         // One-shot purge at boot: single-manager mode never runs the HA leader's
         // periodic purge of expired denylist rows.
         IO.delay(store.purgeExpiredRevokedJti(java.time.Instant.now())) *>
@@ -2611,8 +2617,9 @@ object Main extends IOApp with LazyLogging:
                 val gracefulShutdown: IO[Unit] = shutdownCoordinator.gracefulShutdown
 
                 // Respawn nodes that die while the manager is up; under HA only the
-                // leader reconciles (the gate is true when HA is off).
-                val reconcileGate: () => Boolean = () => coordinator.forall(_.isLeader)
+                // leader reconciles, and only once the duties reconcile needs first ran for
+                // its current term (the gate is open after boot when HA is off).
+                val reconcileGate: () => Boolean = () => leaderDutiesRunner.reconcileMayRun
                 val reconcileFiber               =
                   if mgrCfg.reconcileIntervalSec > 0 then
                     logger.info(s"periodic reconcile every ${mgrCfg.reconcileIntervalSec}s")
@@ -2760,31 +2767,26 @@ object Main extends IOApp with LazyLogging:
                   case Some(c) =>
                     val period =
                       scala.concurrent.duration.DurationInt(mgrCfg.ha.topologyRefreshSec).seconds
-                    // On promotion, run the leader duties exactly once. A duty
-                    // failure neither sets the flag (retried next tick) nor aborts
-                    // the rest of this tick's refresh.
-                    val promoteDuties: IO[Unit] =
-                      if c.isLeader && !leaderDutiesDone.get then
-                        (leaderDuties *> IO.delay(leaderDutiesDone.set(true)))
+                    // The leader duties, once per leadership term. A duty failure neither
+                    // marks the term done (retried next tick) nor aborts the rest of this
+                    // tick's refresh.
+                    leaderDutiesRunner
+                      .refreshLoop(
+                        duties = leaderDuties,
+                        refresh = IO
+                          .blocking {
+                            sup.restore()
+                            sessionTokens.seedRevoked(store.listRevokedJti())
+                            if c.isLeader then store.purgeExpiredRevokedJti(java.time.Instant.now())
+                          }
                           .handleErrorWith(t =>
                             IO.delay(
-                              logger.warn(
-                                s"ha promotion: leader duties failed, will retry next tick: ${t.getMessage}"
-                              )
+                              logger.warn(s"ha refresh: pass failed, continuing: ${t.getMessage}")
                             )
-                          )
-                      else IO.unit
-                    (promoteDuties *> IO
-                      .blocking {
-                        sup.restore()
-                        sessionTokens.seedRevoked(store.listRevokedJti())
-                        if c.isLeader then store.purgeExpiredRevokedJti(java.time.Instant.now())
-                      }
-                      .handleErrorWith(t =>
-                        IO.delay(
-                          logger.warn(s"ha refresh: pass failed, continuing: ${t.getMessage}")
-                        )
-                      ) *> IO.sleep(period)).foreverM.void.start
+                          ),
+                        period = period
+                      )
+                      .start
                   case None => IO.unit.start
 
                 val journalFiber =

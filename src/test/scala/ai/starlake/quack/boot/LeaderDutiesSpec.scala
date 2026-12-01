@@ -4,27 +4,35 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import ai.starlake.quack.ondemand.runtime.testkit.LogCapture
+import ch.qos.logback.classic.Level
+import ch.qos.logback.classic.spi.ILoggingEvent
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.collection.mutable.ListBuffer
+import scala.concurrent.duration.DurationInt
 
-/** The leader's boot duties run in one order: serve provisioning after the supervisor has loaded
-  * the store, and before DuckLake init, pod discovery and reconcile, so what it creates is
-  * initialized and spawned in the same boot.
+/** The leader's duties run in one order: serve provisioning after the supervisor has loaded the
+  * store, and before DuckLake init, pod discovery and reconcile, so what it creates is initialized
+  * and spawned in the same boot. The runner runs them once per leadership term and opens the
+  * reconcile gate when the steps before reconcile have completed.
   */
 class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
 
   "LeaderDuties" should "run serve provisioning after restore and before reconcile" in {
     val ran                          = ListBuffer.empty[String]
     def duty(name: String): IO[Unit] = IO(ran += name).void
-    LeaderDuties(
+    val duties                       = LeaderDuties.inOrder(
       bootstrap = duty("bootstrap"),
-      restore = duty("restore"),
+      restore = duty("restore").as(true),
       provision = duty("provision"),
       initDuckLake = duty("initDuckLake"),
       discover = duty("discover"),
       reconcile = duty("reconcile"),
       seedRevoked = duty("seedRevoked")
-    ).unsafeRunSync()
+    )
+    (duties.prerequisites *> duties.afterPrerequisites).unsafeRunSync()
     ran.toList shouldBe List(
       "bootstrap",
       "restore",
@@ -35,3 +43,359 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
       "seedRevoked"
     )
   }
+
+  it should "stop the prerequisites at a restore that could not run now" in {
+    val ran                          = ListBuffer.empty[String]
+    def duty(name: String): IO[Unit] = IO(ran += name).void
+    val duties                       = LeaderDuties.inOrder(
+      bootstrap = duty("bootstrap"),
+      restore = duty("restore").as(false),
+      provision = duty("provision"),
+      initDuckLake = duty("initDuckLake"),
+      discover = duty("discover"),
+      reconcile = duty("reconcile"),
+      seedRevoked = duty("seedRevoked")
+    )
+    duties.prerequisites.attempt.unsafeRunSync().isLeft shouldBe true
+    ran.toList shouldBe List("bootstrap", "restore")
+  }
+
+  "LeaderDutiesRunner.beforeServe" should "run the duties of a single manager before it serves" in {
+    val runner = LeaderDutiesRunner.singleManager
+    val ran    = new Steps
+    val sync   = new AtomicInteger
+    runner
+      .beforeServe(duties = ran.duties, replicaSync = IO(sync.incrementAndGet()).void)
+      .unsafeRunSync()
+    (ran.prerequisites.get, ran.afterPrerequisites.get, sync.get) shouldBe (1, 1, 0)
+    runner.reconcileMayRun shouldBe true
+  }
+
+  it should "only sync an HA replica that leads, whose duties run on the first refresh tick" in {
+    val runner = LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+    val ran    = new Steps
+    val sync   = new AtomicInteger
+    runner
+      .beforeServe(duties = ran.duties, replicaSync = IO(sync.incrementAndGet()).void)
+      .unsafeRunSync()
+    (ran.prerequisites.get, sync.get, runner.reconcileMayRun) shouldBe (0, 1, false)
+    val ticks = new AtomicInteger
+    runner
+      .refreshLoop(
+        duties = ran.duties,
+        refresh = tick(ticks),
+        period = 1.hour
+      )
+      .background
+      .use(_ =>
+        IO.blocking {
+          awaitTicks(ticks, 1)
+          (ran.prerequisites.get, ran.afterPrerequisites.get, runner.reconcileMayRun) shouldBe (
+            1,
+            1,
+            true
+          )
+        }
+      )
+      .unsafeRunSync()
+  }
+
+  "LeaderDutiesRunner.refreshLoop" should "run the duties once, after a follower is promoted" in {
+    val term   = new AtomicReference[Option[Long]](None)
+    val runner = LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val ran    = new Steps
+    val ticks  = new AtomicInteger
+    refreshing(runner, ran.duties, ticks) {
+      awaitTicks(ticks, 3)
+      ran.afterPrerequisites.get shouldBe 0
+      runner.reconcileMayRun shouldBe false
+      term.set(Some(1L))
+      awaitTicks(ticks, ticks.get + 3)
+      (ran.prerequisites.get, ran.afterPrerequisites.get, runner.reconcileMayRun) shouldBe
+        (1, 1, true)
+    }
+  }
+
+  it should "run the duties again when the replica leads again after a demotion" in {
+    val term   = new AtomicReference[Option[Long]](Some(1L))
+    val runner = LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val ran    = new Steps
+    val ticks  = new AtomicInteger
+    refreshing(runner, ran.duties, ticks) {
+      awaitTicks(ticks, 2)
+      term.set(None)
+      awaitTicks(ticks, ticks.get + 2)
+      runner.reconcileMayRun shouldBe false
+      term.set(Some(2L))
+      awaitTicks(ticks, ticks.get + 2)
+      (ran.prerequisites.get, ran.afterPrerequisites.get) shouldBe (2, 2)
+    }
+  }
+
+  it should "run the duties again when the lock is lost and won back between two ticks" in {
+    val term   = new AtomicReference[Option[Long]](Some(1L))
+    val runner = LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val ran    = new Steps
+    val ticks  = new AtomicInteger
+    refreshing(runner, ran.duties, ticks) {
+      awaitTicks(ticks, 2)
+      term.set(Some(2L))
+      awaitTicks(ticks, ticks.get + 2)
+      (ran.prerequisites.get, ran.afterPrerequisites.get) shouldBe (2, 2)
+    }
+  }
+
+  it should "open the reconcile gate once the prerequisites completed, not before" in {
+    val term                          = new AtomicReference[Option[Long]](Some(1L))
+    val runner                        = LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val started                       = new AtomicInteger
+    val releases                      = Vector.fill(2)(new CountDownLatch(1))
+    def blocking(step: Int): IO[Unit] = IO.defer {
+      started.incrementAndGet()
+      IO.interruptible(releases(step).await())
+    }
+    val duties = LeaderDuties(prerequisites = blocking(0), afterPrerequisites = blocking(1))
+    val ticks  = new AtomicInteger
+    refreshing(runner, duties, ticks) {
+      await("the prerequisites to start")(started.get == 1)
+      runner.reconcileMayRun shouldBe false
+      releases(0).countDown()
+      await("the steps from reconcile to start")(started.get == 2)
+      runner.reconcileMayRun shouldBe true
+      releases(1).countDown()
+      awaitTicks(ticks, 1)
+      runner.reconcileMayRun shouldBe true
+    }
+  }
+
+  it should "keep the reconcile gate open and retry only the later steps when they fail" in {
+    val runner   = LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+    val prereqs  = new AtomicInteger
+    val attempts = new AtomicInteger
+    val duties   = LeaderDuties(
+      prerequisites = IO(prereqs.incrementAndGet()).void,
+      afterPrerequisites = IO {
+        if attempts.incrementAndGet() == 1 then throw new RuntimeException("reconcile failed")
+      }
+    )
+    val ticks = new AtomicInteger
+    runner
+      .refreshLoop(
+        duties = duties,
+        refresh = tick(ticks),
+        period = 5.millis
+      )
+      .background
+      .use(_ =>
+        IO.blocking {
+          awaitTicks(ticks, 1)
+          runner.reconcileMayRun shouldBe true
+          awaitTicks(ticks, 4)
+          (prereqs.get, attempts.get) shouldBe (1, 2)
+        }
+      )
+      .unsafeRunSync()
+  }
+
+  it should "keep the reconcile gate closed while the prerequisites fail, and retry them" in {
+    val runner   = LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+    val failing  = new java.util.concurrent.atomic.AtomicBoolean(true)
+    val attempts = new AtomicInteger
+    val duties   = LeaderDuties(
+      prerequisites = IO {
+        attempts.incrementAndGet()
+        if failing.get then throw new RuntimeException("discovery failed")
+      },
+      afterPrerequisites = IO.unit
+    )
+    val ticks = new AtomicInteger
+    runner
+      .refreshLoop(
+        duties = duties,
+        refresh = tick(ticks),
+        period = 5.millis
+      )
+      .background
+      .use(_ =>
+        IO.blocking {
+          awaitTicks(ticks, 3)
+          (attempts.get >= 3, runner.reconcileMayRun) shouldBe (true, false)
+          failing.set(false)
+          awaitTicks(ticks, ticks.get + 2)
+          runner.reconcileMayRun shouldBe true
+        }
+      )
+      .unsafeRunSync()
+  }
+
+  "LeaderDutiesRunner logging" should
+    "warn on each failed tick, then log an error naming the step, the term and the count" in {
+      val n       = LeaderDutiesRunner.StalledAfterTicks
+      val runner  = LeaderDutiesRunner.highlyAvailable(() => Some(3L))
+      val stepped = new SteppedRefresh
+      val duties  =
+        failingAt(initDuckLake = IO.raiseError(new RuntimeException("catalog lock timeout")))
+
+      val (_, events) = LogCapture.logged(classOf[LeaderDutiesRunner].getName)(
+        stepped.run(runner, duties)(stepped.awaitFailedTicks(n + 1))
+      )
+      val lines = runnerLines(events)
+      lines.take(n - 1).map(_._1).distinct shouldBe List(Level.WARN)
+      lines.take(n - 1).foreach { case (_, msg) =>
+        msg should (
+          include("'initDuckLake'") and include("term 3") and include("catalog lock timeout")
+        )
+      }
+      lines(n - 1)._1 shouldBe Level.ERROR
+      lines(n - 1)._2 should (
+        include("'initDuckLake'") and include("term 3") and include(s"$n consecutive ticks")
+      )
+      lines(n)._1 shouldBe Level.WARN
+    }
+
+  it should "log once at info when the prerequisites complete after failed ticks" in {
+    val runner  = LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+    val failing = new java.util.concurrent.atomic.AtomicBoolean(true)
+    val stepped = new SteppedRefresh
+
+    val (_, events) = LogCapture.logged(classOf[LeaderDutiesRunner].getName)(
+      stepped.run(runner, failingAt(restore = IO(!failing.get))) {
+        stepped.awaitFailedTicks(3)
+        failing.set(false)
+        stepped.release(1)
+        stepped.awaitTicks(4)
+        runner.reconcileMayRun shouldBe true
+        stepped.release(2)
+        stepped.awaitTicks(6)
+      }
+    )
+    val lines = runnerLines(events)
+    lines.count(_._1 == Level.WARN) shouldBe 3
+    lines.filter(_._1 == Level.INFO).map(_._2) shouldBe List(
+      "ha: reconcile open in term 1 after 3 failed ticks of the leader duties"
+    )
+  }
+
+  it should "count the failed ticks of each term on their own" in {
+    val n       = LeaderDutiesRunner.StalledAfterTicks
+    val term    = new AtomicReference[Option[Long]](Some(1L))
+    val runner  = LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val stepped = new SteppedRefresh
+    val duties  =
+      failingAt(initDuckLake = IO.raiseError(new RuntimeException("catalog lock timeout")))
+
+    val (_, events) = LogCapture.logged(classOf[LeaderDutiesRunner].getName)(
+      stepped.run(runner, duties) {
+        stepped.awaitFailedTicks(n - 1)
+        term.set(Some(2L))
+        stepped.awaitFailedTicks(2 * n - 1)
+      }
+    )
+    val lines = runnerLines(events)
+    lines.take(2 * n - 2).map(_._1).distinct shouldBe List(Level.WARN)
+    lines(2 * n - 2)._1 shouldBe Level.ERROR
+    lines(2 * n - 2)._2 should include("term 2")
+  }
+
+  it should "keep reconcile open while discovery fails on every tick, and warn without a stall" in {
+    val n       = LeaderDutiesRunner.StalledAfterTicks
+    val runner  = LeaderDutiesRunner.highlyAvailable(() => Some(2L))
+    val stepped = new SteppedRefresh
+    val duties  = failingAt(discover = IO.raiseError(new RuntimeException("pod list timed out")))
+
+    val (_, events) = LogCapture.logged(classOf[LeaderDutiesRunner].getName)(
+      stepped.run(runner, duties) {
+        stepped.awaitFailedTicks(1)
+        runner.reconcileMayRun shouldBe true
+        stepped.awaitFailedTicks(n + 1)
+        runner.reconcileMayRun shouldBe true
+      }
+    )
+    val lines = runnerLines(events)
+    lines.map(_._1).distinct shouldBe List(Level.WARN)
+    lines.size shouldBe n + 1
+    lines.head._2 should (include("'discover'") and include("term 2"))
+  }
+
+  /** Duties whose prerequisites fail at the step given a failing IO. */
+  private def failingAt(
+      restore: IO[Boolean] = IO.pure(true),
+      initDuckLake: IO[Unit] = IO.unit,
+      discover: IO[Unit] = IO.unit
+  ): LeaderDuties =
+    LeaderDuties.inOrder(
+      bootstrap = IO.unit,
+      restore = restore,
+      provision = IO.unit,
+      initDuckLake = initDuckLake,
+      discover = discover,
+      reconcile = IO.unit,
+      seedRevoked = IO.unit
+    )
+
+  private def runnerLines(events: List[ILoggingEvent]): List[(Level, String)] =
+    events.map(e => (e.getLevel, e.getFormattedMessage)).filter(_._2.startsWith("ha: "))
+
+  /** A refresh that parks the loop after each tick until the test releases it: `parked` counts the
+    * ticks whose duties are done and logged, so the test knows how many ran.
+    */
+  private final class SteppedRefresh:
+    private val permits = new java.util.concurrent.Semaphore(0)
+    private val parked  = new AtomicInteger
+
+    def run(runner: LeaderDutiesRunner, duties: LeaderDuties)(check: => Unit): Unit =
+      runner
+        .refreshLoop(
+          duties = duties,
+          refresh = IO.defer {
+            parked.incrementAndGet()
+            IO.interruptible(permits.acquire())
+          },
+          period = 1.millis
+        )
+        .background
+        .use(_ => IO.blocking(check))
+        .unsafeRunSync()
+
+    def release(ticks: Int): Unit = permits.release(ticks)
+
+    def awaitTicks(n: Int): Unit = await(s"$n ticks")(parked.get >= n)
+
+    /** Lets the loop run, one tick at a time, until `n` ticks are done. */
+    def awaitFailedTicks(n: Int): Unit =
+      while parked.get < n do
+        val before = parked.get
+        if before > 0 then release(1)
+        awaitTicks(before + 1)
+
+  /** Counts the runs of each part of the duties. */
+  private final class Steps:
+    val prerequisites = new AtomicInteger
+    val afterPrerequisites = new AtomicInteger
+    val duties        = LeaderDuties(
+      prerequisites = IO(prerequisites.incrementAndGet()).void,
+      afterPrerequisites = IO(afterPrerequisites.incrementAndGet()).void
+    )
+
+  private def tick(ticks: AtomicInteger): IO[Unit] = IO(ticks.incrementAndGet()).void
+
+  private def refreshing(runner: LeaderDutiesRunner, duties: LeaderDuties, ticks: AtomicInteger)(
+      check: => Unit
+  ): Unit =
+    runner
+      .refreshLoop(
+        duties = duties,
+        refresh = tick(ticks),
+        period = 5.millis
+      )
+      .background
+      .use(_ => IO.blocking(check))
+      .unsafeRunSync()
+
+  private def awaitTicks(ticks: AtomicInteger, n: Int): Unit =
+    await(s"$n refresh ticks")(ticks.get >= n)
+
+  private def await(what: String)(cond: => Boolean): Unit =
+    val deadlineNs = System.nanoTime() + 10_000_000_000L
+    while !cond && System.nanoTime() < deadlineNs do Thread.sleep(2)
+    withClue(s"waited 10 s for $what: ")(cond shouldBe true)
