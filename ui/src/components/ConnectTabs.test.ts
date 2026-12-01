@@ -22,6 +22,14 @@ describe('ConnectTabs', () => {
     expect(html).toContain('qod_pat_TEST');
     expect(html).toContain('Skip certificate verification');
   });
+  it('puts a copy icon on each setup snippet, after its code', () => {
+    const html = render(tenantUser);
+    const snips = [...html.matchAll(/<div class="connect-snip">(.*?)<\/div><\/div>/g)].map(m => m[1]);
+    expect(snips.length).toBeGreaterThan(0);
+    for (const s of snips) {
+      expect(s).toMatch(/<div class="snip-box"><pre>.*<\/pre><button [^>]*class="icon-btn copy-icon-btn snip-copy"[^>]*aria-label="Copy [^"]+"/s);
+    }
+  });
   it('gives a superuser only the 4 MCP tabs and no SQL controls', () => {
     const html = render({ superuser: true, staff: false });
     expect(html.match(/role="tab"/g)).toHaveLength(4);

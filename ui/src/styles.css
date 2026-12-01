@@ -959,6 +959,21 @@ tbody tr.cred-inactive td { opacity: .6; }
 .connect-tabs { margin-top: 12px; }
 .connect-snip { margin-bottom: 12px; }
 .connect-snip pre { margin: 4px 0 0; padding: 8px; overflow-x: auto; user-select: all; }
+/* Copy icons (CopyButton): on the right of the token field, in the top-right corner of a snippet. */
+button.copy-icon-btn {
+  background: transparent;
+  color: var(--text-mute);
+  border: 1px solid var(--border);
+  cursor: pointer;
+}
+button.copy-icon-btn:hover { color: var(--text); border-color: var(--text-mute); }
+.token-warning { color: var(--text); font-weight: 600; }
+.token-field { display: flex; align-items: center; gap: .5rem; margin: 8px 0; }
+.token-field code { flex: 1; min-width: 0; }
+.cred-minted .token-field code { margin: 0; }
+.snip-box { position: relative; }
+.snip-box pre { padding-right: 2.75rem; }
+button.snip-copy { position: absolute; top: .35rem; right: .35rem; background: var(--bg-card); }
 /* Quick Connect (/connect): the Access tokens panel's grid and tabs, the access choice on one row. */
 .quick-connect { max-width: 960px; }
 .quick-connect-row { margin-top: .75rem; }

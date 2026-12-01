@@ -4,6 +4,7 @@ import { flightSqlUrlFor, poolChoices, setupToolsFor } from '../connect/access';
 import { dbtNote } from '../connect/quickConnect';
 import { setupFor } from '../connect/setups';
 import { isMcp, labelOf, type ToolId } from '../connect/tools';
+import CopyButton from './CopyButton';
 
 interface Props {
   token: string;
@@ -79,7 +80,7 @@ export default function ConnectTabs({
         ) : snips.map(s => (
           <div key={s.title} className="connect-snip">
             <div className="subtle">{s.title}</div>
-            <pre>{s.code}</pre>
+            <div className="snip-box"><pre>{s.code}</pre><CopyButton text={s.code} label={`Copy ${s.title}`} className="snip-copy" /></div>
           </div>
         ))}
       </div>

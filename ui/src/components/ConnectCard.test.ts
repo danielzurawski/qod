@@ -76,12 +76,27 @@ describe('ConnectCard', () => {
     const html = render({ token: 'qod_pat_NEW' });
     expect(html).toContain('Copy your token now: it won&#x27;t be shown again.');
     expect(html).toMatch(/<code>qod_pat_NEW<\/code>/);
-    expect(html).toMatch(/<button[^>]*>Copy<\/button>/);
     expect(html.match(/role="tab"/g)).toHaveLength(8);
     expect(html).toContain('claude mcp add');
     // The pool is chosen above: the setups do not offer another pool select.
     expect(options(html, 'Pool')).toEqual(['default', 'etl']);
     expect(html.match(/<label>Pool<select/g)).toHaveLength(1);
+  });
+
+  it('copies the token with an icon on the right of the field, not a Copy button below it', () => {
+    const html = render({ token: 'qod_pat_NEW' });
+    const field = html.match(/<div class="token-field">(.*?)<\/div>/)?.[1] ?? '';
+    // The field first, then the icon button: the icon sits on its right.
+    expect(field).toMatch(/^<code>qod_pat_NEW<\/code><button [^>]*class="icon-btn copy-icon-btn"[^>]*><svg/);
+    expect(field).toContain('aria-label="Copy token"');
+    expect(field).toContain('title="Copy"');
+    expect(html).not.toMatch(/>Copy<\/button>/);
+  });
+
+  it('shows the token warning in the page text color, not as a green success notice', () => {
+    const html = render({ token: 'qod_pat_NEW' });
+    expect(html).toContain('<div class="token-warning">Copy your token now: it won&#x27;t be shown again.</div>');
+    expect(html).not.toContain('login-notice');
   });
 
   it('a failed creation shows the error with Try again and no token', () => {

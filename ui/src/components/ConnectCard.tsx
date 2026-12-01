@@ -1,9 +1,9 @@
-import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { ClientConfigResponse } from '../api/types';
 import { dbLabel, poolsOf, type ConnectDb } from '../connect/quickConnect';
 import { profileSectionPath } from '../pages/profileSections';
 import ConnectTabs from './ConnectTabs';
+import CopyButton from './CopyButton';
 
 export interface ConnectCardProps {
   databases: ConnectDb[];
@@ -26,20 +26,9 @@ export interface ConnectCardProps {
 }
 
 /** Quick Connect's card: pick a database and one of its pools, create one personal access token,
- *  copy the setup of any tool. Stateless but for the Copy feedback; `QuickConnect` holds the rest. */
+ *  copy the setup of any tool. Stateless: `QuickConnect` holds the state. */
 export default function ConnectCard(p: ConnectCardProps) {
-  const [copied, setCopied] = useState(false);
   const pools = poolsOf(p.databases, p.db);
-
-  async function copy() {
-    if (!p.token) return;
-    try {
-      await navigator.clipboard.writeText(p.token);
-      setCopied(true);
-    } catch {
-      // Clipboard can be unavailable (http origin); the token stays selectable.
-    }
-  }
 
   return (
     <div className="card quick-connect">
@@ -52,7 +41,7 @@ export default function ConnectCard(p: ConnectCardProps) {
       ) : (
         <>
           <div className="cred-grid">
-            <label>Database<select value={p.db} onChange={e => { setCopied(false); p.onDb(e.target.value); }}>
+            <label>Database<select value={p.db} onChange={e => { p.onDb(e.target.value); }}>
               {p.databases.map(d => <option key={d.name} value={d.name}>{dbLabel(d)}</option>)}
             </select></label>
             <label>Pool<select value={p.pool} onChange={e => p.onPool(e.target.value)} disabled={pools.length === 0}>
@@ -64,15 +53,15 @@ export default function ConnectCard(p: ConnectCardProps) {
             <legend>Access</legend>
             <label className="checkbox-label">
               <input type="radio" name="quick-connect-access" checked={p.readOnly}
-                onChange={() => { setCopied(false); p.onReadOnly(true); }} /> Read only
+                onChange={() => { p.onReadOnly(true); }} /> Read only
             </label>
             <label className="checkbox-label">
               <input type="radio" name="quick-connect-access" checked={!p.readOnly}
-                onChange={() => { setCopied(false); p.onReadOnly(false); }} /> Read and write
+                onChange={() => { p.onReadOnly(false); }} /> Read and write
             </label>
           </fieldset>
           <div className="cred-form-actions">
-            <button type="button" disabled={p.busy || pools.length === 0} onClick={() => { setCopied(false); p.onCreate(); }}>
+            <button type="button" disabled={p.busy || pools.length === 0} onClick={() => { p.onCreate(); }}>
               {p.busy ? 'Creating...' : 'Create token'}
             </button>
           </div>
@@ -85,12 +74,9 @@ export default function ConnectCard(p: ConnectCardProps) {
             </div>
           )}
           {p.token && (
-            <div className="login-notice cred-minted quick-connect-row">
-              <div>Copy your token now: it won't be shown again.</div>
-              <code>{p.token}</code>
-              <div className="cred-form-actions" style={{ marginTop: 0 }}>
-                <button type="button" onClick={() => { void copy(); }}>{copied ? 'Copied' : 'Copy'}</button>
-              </div>
+            <div className="cred-minted quick-connect-row">
+              <div className="token-warning">Copy your token now: it won't be shown again.</div>
+              <div className="token-field"><code>{p.token}</code><CopyButton key={p.token} text={p.token} label="Copy token" /></div>
               <ConnectTabs token={p.token} tenant={p.tenant} origin={p.origin}
                 pools={[]} scope={{ databases: [p.db], pools: [p.pool] }} pool={p.pool}
                 readOnly={p.readOnly} clientConfig={p.clientConfig}

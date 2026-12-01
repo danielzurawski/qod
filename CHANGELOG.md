@@ -21,6 +21,10 @@
   (the MCP clients, Python, DBeaver/JDBC, dbt, the qod CLI) for the chosen pool. A "Manage access
   tokens" link opens Profile > Access tokens. Superusers and staff do not see it and keep their
   landing. Branch databases are not offered.
+- **Copy icons on tokens and tool setups.** Quick Connect's new token has a copy icon on the right
+  of its field, and every tool setup, there and on Profile > Access tokens, has one in its top-right
+  corner; it turns to a check mark once copied. Quick Connect's "Copy your token now" warning is no
+  longer shown as a green success notice.
 - **`GET /api/profile/databases`** (`qod profile databases`): the databases a caller may connect
   to, those of the pools `/api/profile/pools` lists, each with its table count, on the profile
   allowlist so a tenant user can read it. `/api/database/list` entries carry `branchOf` (the
