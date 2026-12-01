@@ -102,7 +102,7 @@ of publishing `:latest-snapshot` and the matching Maven snapshot.
   the failing command + the manager logs.
 - **Feature idea** -> open an issue using the *Feature request*
   template, describe the use case before the design.
-- **Question** -> use [GitHub Discussions](https://github.com/starlake-ai/quack-on-demand/discussions)
+- **Question** -> use [GitHub Discussions](https://github.com/starlake-ai/qod/discussions)
   (linked from the README). Not an issue; we don't want the tracker to
   fill up with how-to threads.
 
