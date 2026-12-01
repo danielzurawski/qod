@@ -9121,6 +9121,7 @@ components:
       - label
       - href
       - audience
+      - group
       properties:
         module:
           type: string
@@ -9131,6 +9132,8 @@ components:
         href:
           type: string
         audience:
+          type: string
+        group:
           type: string
     ConsolePageView:
       title: ConsolePageView

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Module console links can sit under the Audit group.** `ConsoleLink` takes a `group`
+  (`ConsoleLinkGroup.Top`, the default: the top of the sidebar as before; or
+  `ConsoleLinkGroup.Audit`: inside the Audit group, after its own entries, for the audiences that
+  see Audit). `GET /api/config/client` carries it on each `consoleLinks` entry (`group`: `top` or
+  `audit`), and the link panel opens a grouped link like a top one. A hosted product can list its
+  Billing page beside Statements and Usage.
+
 ## 0.16.0
 
 ### Upgrading

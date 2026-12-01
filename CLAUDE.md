@@ -1435,6 +1435,10 @@ links; each opens a console panel at `/ui/link/<module>/<id>` (`ui/src/modules/L
 frames the page in the content area, the sidebar kept; a link the session
 may not see redirects to its landing page. The page is same-origin, so the session cookie rides, and
 it must not forbid framing (no `X-Frame-Options` / `frame-ancestors` on the module's mount).
+A link takes an optional `group: ConsoleLinkGroup` (`Top` by default, or `Audit`; wire `top` /
+`audit`, `group` on each `consoleLinks` entry): `Audit` puts it under the Audit group, after its own
+entries, so it shows to tenant admins on a deployment with telemetry like that group
+(`groupedLinkItems` / `withGroupLinks` in `consoleLinks.ts`); the panel route serves it all the same.
 
 **Manifest.** A top-level `platformRoles` section (`name`, `description`, `permissions`) and each
 tenant-less user's `platformRoles`. Import upserts the listed roles by name, ignoring case, and

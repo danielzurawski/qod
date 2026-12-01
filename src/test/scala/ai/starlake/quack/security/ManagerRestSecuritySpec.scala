@@ -946,13 +946,20 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
 
   it should "list the modules' console links in the client config, to anyone" in {
     import ai.starlake.quack.ondemand.module.ResolvedConsoleLink
-    import ai.starlake.quack.spi.ConsoleLinkAudience
+    import ai.starlake.quack.spi.{ConsoleLinkAudience, ConsoleLinkGroup}
     val fix = SecurityFixtures.freshStore()
     val h   = ManagerServerHarness.boot(
       fix.store,
       consoleLinks = List(
         ResolvedConsoleLink("hosted", "portal", "Portal", "/portal/", ConsoleLinkAudience.Tenant),
-        ResolvedConsoleLink("hosted", "ops", "Operations", "/ops/", ConsoleLinkAudience.Staff)
+        ResolvedConsoleLink(
+          "hosted",
+          "ops",
+          "Operations",
+          "/ops/",
+          ConsoleLinkAudience.Staff,
+          ConsoleLinkGroup.Audit
+        )
       )
     )
     try
@@ -966,8 +973,8 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
           .map(_.noSpaces)
         links shouldBe Some(
           "[" +
-            """{"module":"hosted","id":"portal","label":"Portal","href":"/portal/","audience":"tenant"},""" +
-            """{"module":"hosted","id":"ops","label":"Operations","href":"/ops/","audience":"staff"}""" +
+            """{"module":"hosted","id":"portal","label":"Portal","href":"/portal/","audience":"tenant","group":"top"},""" +
+            """{"module":"hosted","id":"ops","label":"Operations","href":"/ops/","audience":"staff","group":"audit"}""" +
             "]"
         )
       }

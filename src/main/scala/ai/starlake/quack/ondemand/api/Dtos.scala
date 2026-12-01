@@ -299,13 +299,16 @@ final case class ClientConfigResponse(
     consoleLinks: List[ConsoleLinkView] = Nil
 )
 
-/** A module's console sidebar link: `audience` is `tenant`, `staff` or `everyone`. */
+/** A module's console sidebar link: `audience` is `tenant`, `staff` or `everyone`; `group` is `top`
+  * or `audit`.
+  */
 final case class ConsoleLinkView(
     module: String,
     id: String,
     label: String,
     href: String,
-    audience: String
+    audience: String,
+    group: String = "top"
 )
 
 /** One row of the admin UI Config page: a single scalar from `application.conf` with its env-var

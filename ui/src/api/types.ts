@@ -286,6 +286,8 @@ export interface ConsoleLinkView {
   label: string;
   href: string;
   audience: 'tenant' | 'staff' | 'everyone';
+  /** Where the console places it: the top of the sidebar or its Audit group (absent before the groups, meaning top). */
+  group?: 'top' | 'audit';
 }
 
 /** One row of the Config page. `value` is masked ("(set)" / "(unset)")

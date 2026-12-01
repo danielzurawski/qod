@@ -158,7 +158,9 @@ final class ManagerServer(
 
   private val console          = new ConsoleHandlers(consolePages, credentials.platformCallerOf)
   private val consoleLinkViews =
-    consoleLinks.map(l => ConsoleLinkView(l.module, l.id, l.label, l.href, l.audience.wire))
+    consoleLinks.map(l =>
+      ConsoleLinkView(l.module, l.id, l.label, l.href, l.audience.wire, l.group.wire)
+    )
 
   private val sourceTypeList = new FederatedSourceTypeHandlers(sourceTypes, scopeOfToken)
 

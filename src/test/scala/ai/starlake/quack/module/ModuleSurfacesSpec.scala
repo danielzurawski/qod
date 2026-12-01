@@ -522,8 +522,13 @@ class ModuleSurfacesSpec extends AnyFlatSpec with Matchers:
     s.sourceTypes.flatMap(_.editorBundle) shouldBe List("/ops/editor.js")
   }
 
-  private def link(id: String, href: String, label: String = "Portal") =
-    ConsoleLink(id, label, href, ConsoleLinkAudience.Tenant)
+  private def link(
+      id: String,
+      href: String,
+      label: String = "Portal",
+      group: ConsoleLinkGroup = ConsoleLinkGroup.Top
+  ) =
+    ConsoleLink(id, label, href, ConsoleLinkAudience.Tenant, group)
 
   "A module console link" should "be listed under a mount, the root one and a trailing '/' included" in {
     val s = validate(
@@ -532,14 +537,21 @@ class ModuleSurfacesSpec extends AnyFlatSpec with Matchers:
         mounts = List(StaticMount("/portal", "/portal"), StaticMount("/", "/www")),
         links = List(
           link("portal", "/portal/"),
-          link("billing", "/portal/billing"),
+          link("billing", "/portal/billing", group = ConsoleLinkGroup.Audit),
           link("site", "/", "Website")
         )
       )
     ).toOption.get
     s.links shouldBe List(
       ResolvedConsoleLink("hosted", "portal", "Portal", "/portal/", ConsoleLinkAudience.Tenant),
-      ResolvedConsoleLink("hosted", "billing", "Portal", "/portal/billing", ConsoleLinkAudience.Tenant),
+      ResolvedConsoleLink(
+        "hosted",
+        "billing",
+        "Portal",
+        "/portal/billing",
+        ConsoleLinkAudience.Tenant,
+        ConsoleLinkGroup.Audit
+      ),
       ResolvedConsoleLink("hosted", "site", "Website", "/", ConsoleLinkAudience.Tenant)
     )
   }
@@ -554,7 +566,7 @@ class ModuleSurfacesSpec extends AnyFlatSpec with Matchers:
     r should include("not under any of the module's static mounts")
   }
 
-  it should "refuse an href that is not a plain origin-relative path" in {
+  it should "refuse an href that is not a plain origin-relative path" in
     List(
       "https://evil.example/",
       "//evil.example/x",
@@ -573,7 +585,6 @@ class ModuleSurfacesSpec extends AnyFlatSpec with Matchers:
         )
       }
     }
-  }
 
   it should "refuse a bad id, a duplicate id and a blank label" in {
     refused(mod("hosted", links = List(link("Portal!", "/ops/")))) should include("[a-z0-9-]+")
@@ -588,6 +599,14 @@ class ModuleSurfacesSpec extends AnyFlatSpec with Matchers:
       mod("a", links = List(link("home", "/ops/"))),
       mod("b", links = List(link("home", "/ops/")))
     ).toOption.get.links.map(l => s"${l.module}/${l.id}") shouldBe List("a/home", "b/home")
+  }
+
+  it should "default to the top of the sidebar" in {
+    ConsoleLink("p", "P", "/p/", ConsoleLinkAudience.Tenant).group shouldBe ConsoleLinkGroup.Top
+  }
+
+  it should "spell each group on the wire" in {
+    ConsoleLinkGroup.values.map(_.wire).toList shouldBe List("top", "audit")
   }
 
   it should "spell each audience on the wire" in {

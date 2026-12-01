@@ -79,7 +79,7 @@ import SidebarLayout from './nav/SidebarLayout';
 import TenantSwitcher from './nav/TenantSwitcher';
 import { NAV, visibleNav } from './nav/navModel';
 import { landingPath, layoutFor, platformNavItems, staffNavCtx } from './nav/platformNav';
-import { consoleLinkItems, linksFor, linkViewer } from './nav/consoleLinks';
+import { consoleLinkItems, groupedLinkItems, linksFor, linkViewer, withGroupLinks } from './nav/consoleLinks';
 import LinkPanel from './modules/LinkPanel';
 import { useConsolePages } from './modules/useConsolePages';
 import ModulePage from './modules/ModulePage';
@@ -111,7 +111,7 @@ function ProfileShell() {
     superuser: false, admin: false, telemetry: telemetryEnabled, fleet: fleetEnabled,
     starlake: !!starlakeUrl, scope: { kind: 'all' } as const,
   };
-  const items = [...visibleNav(consoleLinkItems(consoleLinks, 'tenant'), ctx), ...visibleNav(NAV, ctx)];
+  const items = [...visibleNav(consoleLinkItems(consoleLinks, 'tenant'), ctx), ...visibleNav(withGroupLinks(NAV, groupedLinkItems(consoleLinks, 'tenant')), ctx)];
   return (
     <SidebarLayout items={items} switcher={() => null}>
       <Routes>
@@ -132,7 +132,7 @@ function StaffShell() {
   const items = [
     ...visibleNav(consoleLinkItems(consoleLinks, 'staff'), ctx),
     ...visibleNav(platformNavItems(pages), ctx),
-    ...visibleNav(NAV, ctx),
+    ...visibleNav(withGroupLinks(NAV, groupedLinkItems(consoleLinks, 'staff')), ctx),
   ];
   if (loading) return <div className="loading">Loading pages...</div>;
   const landing = landingPath(pages);
@@ -213,7 +213,10 @@ function Shell() {
   const items = [
     ...visibleNav(consoleLinkItems(consoleLinks, linkViewer({ superuser: isSuperuser, staff: false })), navCtx),
     ...(isSuperuser ? visibleNav(platformNavItems(pages), navCtx) : []),
-    ...visibleNav(NAV, navCtx),
+    ...visibleNav(
+      withGroupLinks(NAV, groupedLinkItems(consoleLinks, linkViewer({ superuser: isSuperuser, staff: false }))),
+      navCtx,
+    ),
   ];
   return (
     <SidebarLayout
