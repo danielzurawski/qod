@@ -748,7 +748,8 @@ int main() {
 		capture.on = false;
 		auto chunk = files->HasError() ? nullptr : files->Fetch();
 		auto path = chunk && chunk->size() > 0 ? chunk->GetValue(0, 0).ToString() : files->GetError();
-		if (path.find("/lake_data/") == std::string::npos || path.find(".parquet") == std::string::npos) {
+		auto generic_path = fs::path(path).generic_string(); // Windows spells it with backslashes
+		if (generic_path.find("/lake_data/") == std::string::npos || path.find(".parquet") == std::string::npos) {
 			Fail("a superuser reads DuckLake's filename: got " + path);
 		}
 		auto copy_to = (fs::path(dir) / "filename-out.csv").generic_string();
