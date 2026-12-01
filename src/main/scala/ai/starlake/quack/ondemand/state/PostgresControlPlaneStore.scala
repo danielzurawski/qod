@@ -2414,14 +2414,16 @@ final class PostgresControlPlaneStore(
         val up = c.prepareStatement(
           """INSERT INTO qodstate_fleet_heartbeat
             |  (name, last_heartbeat_at, qod_version, os, duckdb_version, cpus, memory_bytes,
-            |   node_state, node_error, node_pid, node_started_at, source_addr, node_action)
-            |VALUES (?, now(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            |   node_state, node_error, node_pid, node_started_at, source_addr, node_action,
+            |   node_token_sha256, node_token_sha256_at)
+            |VALUES (?, now(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now())
             |ON CONFLICT (name) DO UPDATE SET
             |  last_heartbeat_at = now(), qod_version = EXCLUDED.qod_version, os = EXCLUDED.os,
             |  duckdb_version = EXCLUDED.duckdb_version, cpus = EXCLUDED.cpus, memory_bytes = EXCLUDED.memory_bytes,
             |  node_state = EXCLUDED.node_state, node_error = EXCLUDED.node_error, node_pid = EXCLUDED.node_pid,
             |  node_started_at = EXCLUDED.node_started_at, source_addr = EXCLUDED.source_addr,
-            |  node_action = EXCLUDED.node_action""".stripMargin
+            |  node_action = EXCLUDED.node_action, node_token_sha256 = EXCLUDED.node_token_sha256,
+            |  node_token_sha256_at = now()""".stripMargin
         )
         try
           up.setString(1, hb.name)
@@ -2434,6 +2436,7 @@ final class PostgresControlPlaneStore(
           setNullableInstant(up, 10, hb.node.startedAt)
           setNullable(up, 11, hb.sourceAddr)
           setNullable(up, 12, hb.node.action)
+          setNullable(up, 13, hb.node.tokenSha256)
           up.executeUpdate()
         finally up.close()
         if joined then HeartbeatOutcome.Joined else HeartbeatOutcome.Updated
@@ -2801,6 +2804,8 @@ final class PostgresControlPlaneStore(
     finally ps.close()
   }
 
+  // A heartbeat upsert of an earlier release sets the state and last_heartbeat_at but leaves the
+  // digest columns alone: the digest counts only when the same write stored it.
   private val FleetSelect =
     """SELECT s.name, s.advertise_host, s.node_port, s.joined_at, s.unschedulable, s.assigned_node_id,
       |  s.assignment::text AS assignment, s.assignment_epoch, s.claimed_at,
@@ -2809,7 +2814,9 @@ final class PostgresControlPlaneStore(
       |  EXTRACT(EPOCH FROM now() - s.claimed_at)::bigint AS claim_age_seconds,
       |  h.last_heartbeat_at, EXTRACT(EPOCH FROM now() - h.last_heartbeat_at)::bigint AS silent_seconds,
       |  h.qod_version, h.os, h.duckdb_version, h.cpus, h.memory_bytes,
-      |  h.node_state, h.node_error, h.node_pid, h.node_started_at, h.node_action
+      |  h.node_state, h.node_error, h.node_pid, h.node_started_at, h.node_action,
+      |  CASE WHEN h.node_token_sha256_at = h.last_heartbeat_at THEN h.node_token_sha256 END
+      |    AS node_token_sha256
       |FROM qodstate_fleet_server s JOIN qodstate_fleet_heartbeat h USING (name)""".stripMargin
 
   private def readFleetRow(c: Connection, name: String): Option[FleetServerRow] =
@@ -2855,6 +2862,7 @@ final class PostgresControlPlaneStore(
       sourceAddr = Option(rs.getString("source_addr")),
       approvedSource = Option(rs.getString("approved_source")),
       nodeAction = Option(rs.getString("node_action")),
+      nodeTokenSha256 = Option(rs.getString("node_token_sha256")),
       labels = labelsOf(rs.getString("name"), rs.getString("labels"))
     )
 

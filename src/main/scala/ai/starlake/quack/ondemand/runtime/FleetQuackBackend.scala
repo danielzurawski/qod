@@ -208,14 +208,18 @@ final class FleetQuackBackend(
     }
     claimAndWait
 
-  /** True when `row`'s node state answers `claim`: the row still holds that very claim, and a
-    * heartbeat was recorded after it. Claim and release never reset node_state, so a `running` or
-    * `failed` left by the previous assignment would otherwise read as the current one; both
-    * timestamps are the store's clock (Postgres now()), so HA replicas agree.
+  /** True when `row`'s node state answers `claim`: the row still holds that very claim, and the
+    * stored report names the claim's token. Claim and release never reset node_state, so a
+    * `running` or `failed` left by the previous assignment would otherwise read as the current one;
+    * and a heartbeat stamps its row at its transaction's start, so a report about the previous
+    * claim can carry a later stamp than this claim. A join process that sends no token digest
+    * (older than this release) is judged by time instead: a heartbeat recorded after the claim,
+    * both stamps on the store's clock (Postgres now()), so HA replicas agree.
     */
   private def reportsFor(row: FleetServerRow, claim: FleetClaim): Boolean =
-    FleetClaim.of(row).contains(claim) &&
-      row.claimedAt.exists(c => row.lastHeartbeatAt.isAfter(c))
+    FleetClaim.of(row).contains(claim) && (row.nodeTokenSha256 match
+      case Some(digest) => digest == FleetClaim.tokenSha256(claim.token)
+      case None         => row.claimedAt.exists(c => row.lastHeartbeatAt.isAfter(c)))
 
   private def awaitRunning(claim: FleetClaim): IO[Unit] =
     val deadline       = clock().plusSeconds(cfg.startupTimeoutSec.toLong)

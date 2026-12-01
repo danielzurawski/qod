@@ -1312,8 +1312,18 @@ read of the cache can show a node whose publication may still be refused. A drai
 under the server row's lock (`drainServer`): unschedulable, then the release of what the server
 holds, so neither a claim made after an undrain nor a node another manager moved elsewhere is
 released. `release(nodeId)` stays for a stop, which holds the pool lock, and inside
-`claimReplacing`. These guarantees hold once no manager of an earlier release, and none of its
-writes in flight, remains: such a manager still releases by node id.
+`claimReplacing`. A start takes a stored node state as the answer to its claim only when the report
+names the claim's token: `qod fleet join` sends the SHA-256 of its assignment's token
+(`node.tokenSha256`), kept in `qodstate_fleet_heartbeat.node_token_sha256` with the time of the
+heartbeat that wrote it (`node_token_sha256_at`, Liquibase `0063`). The heartbeat judges its state
+against an unlocked read of the server row and is stamped with its transaction's start, so neither
+the epoch nor the stamps can tell a report about the previous claim from one about this claim. The
+fleet row answers the digest only when `node_token_sha256_at` is the row's `last_heartbeat_at`: a
+heartbeat recorded by a manager of an earlier release writes the state and the time but neither
+digest column, so its report has no digest. A report without a digest (that one, or one from a join
+process of an earlier release) is judged by `last_heartbeat_at > claimed_at`, as before. These
+guarantees hold once no manager of an earlier release, and none of its writes in flight, remains:
+such a manager still releases by node id.
 Join approval (Liquibase `0041`): a new server row starts unapproved and the claim query skips
 it (`AND s.approved`), so a pending server never receives an assignment or its credentials. The
 heartbeat handler resolves the client address from the TCP peer (`X-Forwarded-For` only when the

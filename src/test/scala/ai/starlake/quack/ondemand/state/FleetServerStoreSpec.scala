@@ -337,6 +337,22 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
         s.get("a").get.assignedNodeId shouldBe None
       }
 
+    it should "store the token digest of the latest report" in
+      withStore { h =>
+        val s      = h.store
+        val digest = FleetClaim.tokenSha256("tok")
+        s.recordHeartbeat(hb("a"))
+        s.get("a").get.nodeTokenSha256 shouldBe None
+        s.recordHeartbeat(
+          hb(
+            "a",
+            node =
+              NodeReport(1, Some("n1"), "running", None, None, None, tokenSha256 = Some(digest))
+          )
+        )
+        s.get("a").get.nodeTokenSha256 shouldBe Some(digest)
+      }
+
     it should "releaseOrphanClaim keep an expired claim whose node a node row tracks" in
       withStore { h =>
         val s = h.store
@@ -954,6 +970,46 @@ class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
   }
 
   "PostgresControlPlaneStore as FleetServerStore" should behave like storeBehaviour(withFresh)
+
+  it should "not answer a digest that a heartbeat of an earlier release left behind" in withDb {
+    (pg, _, dbName) =>
+      pg.recordHeartbeat(hb("a"))
+      val row    = pg.claim(assignment("n1"), 30, None).toOption.get
+      val digest = FleetClaim.tokenSha256("tok")
+      pg.recordHeartbeat(
+        hb(
+          "a",
+          node = NodeReport(
+            row.assignmentEpoch,
+            Some("n1"),
+            "running",
+            Some(1L),
+            None,
+            None,
+            tokenSha256 = Some(digest)
+          )
+        )
+      )
+      pg.get("a").get.nodeTokenSha256 shouldBe Some(digest)
+      // The heartbeat upsert of a manager that predates the digest column, as it runs today.
+      TestPostgres.psql(
+        dbName,
+        """INSERT INTO qodstate_fleet_heartbeat
+          |  (name, last_heartbeat_at, qod_version, os, duckdb_version, cpus, memory_bytes,
+          |   node_state, node_error, node_pid, node_started_at, source_addr, node_action)
+          |VALUES ('a', now(), '0.9.7', 'linux', '1.5.5', 16, 1, 'running', NULL, 2, NULL,
+          |  '10.0.0.1', NULL)
+          |ON CONFLICT (name) DO UPDATE SET
+          |  last_heartbeat_at = now(), qod_version = EXCLUDED.qod_version, os = EXCLUDED.os,
+          |  duckdb_version = EXCLUDED.duckdb_version, cpus = EXCLUDED.cpus,
+          |  memory_bytes = EXCLUDED.memory_bytes, node_state = EXCLUDED.node_state,
+          |  node_error = EXCLUDED.node_error, node_pid = EXCLUDED.node_pid,
+          |  node_started_at = EXCLUDED.node_started_at, source_addr = EXCLUDED.source_addr,
+          |  node_action = EXCLUDED.node_action""".stripMargin.replace('\n', ' ')
+      )
+      val after = pg.get("a").get
+      (after.nodeState, after.nodePid, after.nodeTokenSha256) shouldBe ("running", Some(2L), None)
+  }
 
   it should "not write the node row of a claim an orphan release clears while it waits" in withDb {
     (pg, url, _) =>

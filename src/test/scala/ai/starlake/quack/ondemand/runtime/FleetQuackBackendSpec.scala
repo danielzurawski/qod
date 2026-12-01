@@ -5,6 +5,7 @@ import ai.starlake.quack.model.{NodePlacement, NodeSpec, NodeToleration, PoolKey
 import ai.starlake.quack.ondemand.fleet.ServerLiveness
 import ai.starlake.quack.ondemand.runtime.testkit.LogCapture
 import ai.starlake.quack.ondemand.state.{
+  ClaimMiss,
   FleetAssignment,
   FleetClaim,
   FleetServerRow,
@@ -51,10 +52,14 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers:
       labels: Map[String, String] = Map.empty
   ):
     @volatile var reportAs: String = "running"
+    // An agent older than the token digest reports none.
+    @volatile var sendsTokenDigest: Boolean = true
     // Like the real agent: once unassigned, it keeps reporting `stopped` with the epoch and node
     // id of the assignment it last ran (never the server row's bumped epoch).
-    @volatile private var lastRun: Option[FleetAssignment] = None
-    def beat(): Unit                                       =
+    @volatile private var lastRun: Option[FleetAssignment]   = None
+    private def digestOf(a: FleetAssignment): Option[String] =
+      Option.when(sendsTokenDigest)(FleetClaim.tokenSha256(a.token))
+    def beat(): Unit =
       clockNow = clockNow.plusSeconds(1)
       val node = store.get(name).flatMap(_.assignment) match
         case Some(a) =>
@@ -65,12 +70,22 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers:
             reportAs,
             Some(1L),
             if reportAs == "failed" then Some("boom") else None,
-            Some(Instant.EPOCH)
+            Some(Instant.EPOCH),
+            tokenSha256 = digestOf(a)
           )
         case None =>
           lastRun match
-            case Some(a) => NodeReport(a.epoch, Some(a.nodeId), "stopped", None, None, None)
-            case None    => NodeReport(0, None, "none", None, None, None)
+            case Some(a) =>
+              NodeReport(
+                a.epoch,
+                Some(a.nodeId),
+                "stopped",
+                None,
+                None,
+                None,
+                tokenSha256 = digestOf(a)
+              )
+            case None => NodeReport(0, None, "none", None, None, None)
       store.recordHeartbeat(
         Heartbeat(
           name,
@@ -617,6 +632,58 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers:
     backend.nodeRowExists = _ => false
     backend.discoverExisting().unsafeRunSync() shouldBe Nil
     store.get("srv-1").get.assignedNodeId shouldBe Some("quack-acme-db-bi__maint-1")
+  }
+
+  "start (stale reports)" should "not confirm on a report of the claim it replaced in place" in {
+    val (inner, _, _, _) = fixture()
+    val agent            = new FakeAgent(inner, "srv-1"); agent.beat()
+    inner.claim(
+      FleetAssignment(0, "n1", pk, 21900, "t-old", "memory", Map.empty, "", "", ""),
+      30,
+      None
+    )
+    agent.beat()
+    // The replacement's transaction takes its now() first; the old node's heartbeat then reads the
+    // row before the replacement commits and is stamped later than the new claim.
+    final class OldReportStampedLater(underlying: InMemoryFleetServerStore)
+        extends FleetServerStore:
+      export underlying.{claimReplacing as _, get as _, *}
+      @volatile private var claimed = false
+      def claimReplacing(
+          assignment: FleetAssignment,
+          reachableWithinSec: Int,
+          requiredMemoryBytes: Option[Long],
+          selector: Map[String, String]
+      ): Either[ClaimMiss, FleetServerRow] =
+        val began = clockNow
+        agent.beat()
+        val reportedAt = clockNow
+        clockNow = began
+        val result =
+          underlying.claimReplacing(assignment, reachableWithinSec, requiredMemoryBytes, selector)
+        clockNow = reportedAt
+        claimed = true
+        result
+      // After one poll, the start's deadline passes.
+      def get(name: String): Option[FleetServerRow] =
+        val row = underlying.get(name)
+        if claimed then clockNow = clockNow.plusSeconds(60)
+        row
+    val backend = new FleetQuackBackend(
+      new OldReportStampedLater(inner),
+      FleetConfig(joinToken = "j", startupTimeoutSec = 2, stopTimeoutSec = 1),
+      clock = () => clockNow,
+      pollInterval = 20.millis,
+      nodeFiles = ai.starlake.quack.NodeFilesConfig()
+    )
+    a[FleetStartTimeout] should be thrownBy backend.start(spec("n1")).unsafeRunSync()
+  }
+
+  it should "confirm on the claim's own report from an agent that sends no token digest" in {
+    val (store, backend, _, _) = fixture()
+    val agent                  = new FakeAgent(store, "srv-1"); agent.sendsTokenDigest = false
+    agent.beat()
+    withAgent(agent)(backend.start(spec("n1"))).serverName shouldBe Some("srv-1")
   }
 
   "start (stale reports)" should "ignore a failed state left by the previous assignment" in {

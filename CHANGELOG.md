@@ -55,6 +55,18 @@
   transaction, so it never releases a claim made after an undrain or a node moved to another server.
   These guarantees hold once every manager runs this release and no write of an older one is still
   in flight: an older manager releases by node id. No schema change.
+- **A fleet start confirms only on a report of its own claim.** A heartbeat checks its node state
+  against the server row without a lock, and the store stamps it with its transaction's start, so a
+  report about the previous claim of a server could carry a later stamp than a replacement claim and
+  confirm it (or fail it) before the server ran the new assignment; the start then returned a node
+  that did not accept its token. `qod fleet join` now reports the SHA-256 of its assignment's token
+  (`node.tokenSha256`), the manager stores it with the node state and the time of that heartbeat
+  (Liquibase `0063`, two new nullable columns of `qodstate_fleet_heartbeat`), and a start waits for
+  a report that names its own token, also after a server was removed and joined again with its
+  epoch restarted. A report without a digest is judged by time, as before: one from a join process
+  of an earlier release, and one that a manager of an earlier release recorded during a rolling
+  upgrade (the digest of an earlier report is not read once a later heartbeat replaced its state).
+  Upgrade the fleet servers with the manager.
 
 ## 0.16.1
 

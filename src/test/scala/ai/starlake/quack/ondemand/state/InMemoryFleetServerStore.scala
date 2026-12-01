@@ -98,6 +98,7 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
             sourceAddr = hb.sourceAddr,
             approvedSource = if hb.autoApprove then hb.sourceAddr else None,
             nodeAction = hb.node.action,
+            nodeTokenSha256 = hb.node.tokenSha256,
             labels = hb.labels.getOrElse(Map.empty)
           )
         )
@@ -145,6 +146,7 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
             nodePid = hb.node.pid,
             nodeStartedAt = hb.node.startedAt,
             nodeAction = hb.node.action,
+            nodeTokenSha256 = hb.node.tokenSha256,
             labels = hb.labels.getOrElse(r.labels),
             approved = keepsApproval || hb.autoApprove,
             approvedAt = if keepsApproval then r.approvedAt else Option.when(hb.autoApprove)(now),

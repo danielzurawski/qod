@@ -54,6 +54,7 @@ final class FleetHandlers(
   type Out[A] = IO[Either[(StatusCode, ErrorResponse), A]]
 
   private val ValidStates = Set("none", "starting", "running", "failed", "stopped")
+  private val Sha256Hex   = "[0-9a-f]{64}".r
 
   // Parsed once; FleetConfig validated both at boot.
   private val autoApproveList = cfg.autoApproveCidrs
@@ -104,6 +105,8 @@ final class FleetHandlers(
     else if startedAt.contains(None) then
       IO.pure(Left(FleetErrors.invalidStartedAt(req.node.startedAt.getOrElse(""))))
     else if labelProblem.isDefined then IO.pure(Left(FleetErrors.invalidLabels(labelProblem.get)))
+    else if req.node.tokenSha256.exists(d => !Sha256Hex.matches(d)) then
+      IO.pure(Left(FleetErrors.invalidTokenSha256))
     else
       val report = NodeReport(
         req.node.assignmentEpoch,
@@ -112,7 +115,8 @@ final class FleetHandlers(
         req.node.pid,
         req.node.error,
         startedAt.flatten,
-        action = req.node.action
+        action = req.node.action,
+        tokenSha256 = req.node.tokenSha256
       )
       val source = ClientAddress.resolve(peer, forwardedFor, trustedProxies)
       val autoOk = source.exists(a => Cidr.anyContains(autoApproveList, a))

@@ -323,6 +323,18 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
       Left("invalid_node_state")
   }
 
+  it should "400 a token digest that is not a hex SHA-256" in {
+    val (_, h) = fixture()
+    val bad    = req().copy(node =
+      FleetNodeReportDto(0, None, "none", None, None, None, tokenSha256 = Some("x" * 64))
+    )
+    h.heartbeat(bad, Some("secret"), loopback, None)
+      .unsafeRunSync()
+      .left
+      .map(e => (e._1, e._2.error)) shouldBe
+      Left((StatusCode.BadRequest, "invalid_token_sha256"))
+  }
+
   it should "400 a malformed startedAt instead of failing the request" in {
     val (_, h) = fixture()
     val bad    =

@@ -129,3 +129,5 @@ databaseChangeLog:
       file: db/changelog/0061-platform-roles.yaml
   - include:
       file: db/changelog/0062-row-policy-name-command.yaml
+  - include:
+      file: db/changelog/0063-fleet-heartbeat-node-token.yaml

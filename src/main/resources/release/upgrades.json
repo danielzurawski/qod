@@ -231,7 +231,7 @@
     },
     {
       "version": "0.16.2",
-      "changesets": ["0062-row-policy-name-command"],
+      "changesets": ["0062-row-policy-name-command", "0063-fleet-heartbeat-node-token"],
       "min_from_version": "0.10.0",
       "rollback_without_restore": false,
       "rollback_blocked_by": [

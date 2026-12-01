@@ -1,4 +1,5 @@
 import io
+import hashlib
 import json
 import os
 import pathlib
@@ -184,6 +185,7 @@ def test_assignment_starts_node_with_spawn_contract_and_reports_running(tmp_path
     member.run_once()
     node = http.requests[1][1]["node"]
     assert node["state"] == "running" and node["assignmentEpoch"] == 3 and node["nodeId"] == "quack-acme-db-bi-1"
+    assert node["tokenSha256"] == hashlib.sha256(b"tok").hexdigest()
 
 
 def test_epoch_change_restarts_and_null_assignment_stops_and_clears_pidfile(tmp_path):

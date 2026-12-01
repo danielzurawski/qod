@@ -45,6 +45,14 @@ object FleetClaim:
   def of(row: FleetServerRow): Option[FleetClaim] =
     row.assignment.map(a => FleetClaim(row.name, a.nodeId, a.token))
 
+  /** What a join process reports for the claim it runs: the hex SHA-256 of its token. */
+  def tokenSha256(token: String): String =
+    java.security.MessageDigest
+      .getInstance("SHA-256")
+      .digest(token.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      .map(b => f"${b & 0xff}%02x")
+      .mkString
+
 /** The node block of a heartbeat. */
 final case class NodeReport(
     assignmentEpoch: Long,
@@ -54,7 +62,9 @@ final case class NodeReport(
     error: Option[String],
     startedAt: Option[Instant],
     // The join process's suggested fix for a failed node; None when healthy or unclassified.
-    action: Option[String] = None
+    action: Option[String] = None,
+    // The SHA-256 (hex) of the token of the assignment this report is about.
+    tokenSha256: Option[String] = None
 )
 
 /** One server, joined over its heartbeat row. `silentSeconds` is computed by the store from ITS
@@ -99,6 +109,9 @@ final case class FleetServerRow(
     approvedSource: Option[String],
     // The suggested fix for the node's failure (`node_action`, Liquibase 0046), from the report.
     nodeAction: Option[String] = None,
+    // The SHA-256 of the token of the assignment the stored node state is about
+    // (`node_token_sha256`, Liquibase 0063); None from a join process that does not send it.
+    nodeTokenSha256: Option[String] = None,
     // What the server says about itself (Liquibase 0040), matched against a cohort nodeSelector.
     labels: Map[String, String] = Map.empty
 )
