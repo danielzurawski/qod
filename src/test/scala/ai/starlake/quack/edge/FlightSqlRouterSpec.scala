@@ -2319,6 +2319,31 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       s"BEGIN; CALL ducklake_set_commit_message('$db', 'tenant:acme/user:alice', 'flightsql insert')"
     sql should include("INSERT INTO t VALUES (1)")
 
+  // #314: MCP judges a commit the member's own by comparing its author to
+  // BranchMergeSql.author(tenant, user); the stamp a FlightSQL write carries must be that string.
+  it should "stamp a write with exactly the author MCP reads as the member's own" in:
+    val f    = stampedFixture()
+    val meta = f.sup.get(poolKey).get.metastore
+    List("bob", "Bob", "o'brien").foreach { user =>
+      val prelude = f.router.stampPrelude(
+        ai.starlake.quack.model.StatementKind.Dml,
+        "ducklake",
+        meta,
+        txOpen = false,
+        user = user,
+        tenant = poolKey.tenant,
+        sql = "INSERT INTO t VALUES (1)",
+        message = None
+      )
+      val author =
+        ai.starlake.quack.ondemand.branch.BranchMergeSql.author(poolKey.tenant, user)
+      withClue(s"$user: $prelude") {
+        prelude.get should include(
+          s", ${ai.starlake.quack.model.SqlLiterals.duckdbLiteral(author)}, "
+        )
+      }
+    }
+
   it should "stamp DDL with the verb in the commit message" in:
     val (router, _, _, calls) = stampedSetup()
     router.execute("c-s2", "alice", poolKey, "CREATE TABLE t2 (i INT)").unsafeRunSync()

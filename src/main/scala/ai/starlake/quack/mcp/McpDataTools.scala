@@ -467,7 +467,8 @@ final class McpDataTools(
       "Snapshot history of one table: who changed it, when, and how (change verbs). Unless you " +
         "are an admin and while you hold a row policy, rowsAdded, rowsRemoved, filesAdded and " +
         "filesRemoved are -1 " +
-        "(withheld). Use the " +
+        "(withheld). Unless you are an admin and while you hold a column or a row policy, author " +
+        "and commitMessage are null on every commit but your own. Use the " +
         "snapshot ids with run_sql time travel: AT (VERSION => n). For an iceberg source, " +
         "snapshot ids are strings; time travel with run_sql AT (VERSION => <id>).",
     inputSchema = objectSchema(
@@ -552,9 +553,13 @@ final class McpDataTools(
         "table's or whose columns were renamed is hidden too, as for time travel. When a " +
         "snapshot also touched a table you cannot read or has a change that names no table, its " +
         "commitMessage is null and rowsAdded, filesAdded and filesRemoved are -1 (withheld); " +
-        "the counts are also -1 while you hold a row policy. You may get fewer than limit: it " +
+        "the counts are also -1 while you hold a row policy. While you hold a column or a row " +
+        "policy, author and commitMessage are null on every snapshot but your own commits. " +
+        "You may get fewer than limit: it " +
         "applies to the newest 1000 snapshots at most. You get the tags of every snapshot you " +
-        "can see, however old. Gaps in snapshot ids and jumps in schemaVersion show that a " +
+        "can see, however old, except that while you hold a column or a row policy a tag whose " +
+        "createdBy is set and is not your user name is left out (its snapshot stays). " +
+        "Gaps in snapshot ids and jumps in schemaVersion show that a " +
         "write or a DDL you cannot see took place, not where.",
     inputSchema = objectSchema(
       required = List("database"),

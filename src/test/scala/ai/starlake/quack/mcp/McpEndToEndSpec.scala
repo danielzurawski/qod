@@ -25,6 +25,7 @@ import ai.starlake.quack.ondemand.state.{
   PatStore,
   PoolPermission,
   RbacRole,
+  RoleColumnPolicy,
   RolePermission,
   RoleRowPolicy,
   UserGrant,
@@ -312,16 +313,35 @@ class McpEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll w
   /** The `limit` the last `listSnapshots` read was given (the window the tool asked for). */
   private val lastSnapshotWindow = new AtomicInteger(-1)
 
+  /** The one commit `table_history` answers by default, for any table of the catalog. */
+  private val defaultHistory = List(
+    CatalogHistoryCommit(
+      snapshotId = 3L,
+      committedAt = "2026-11-23T00:00:00Z",
+      operation = HistoryOperation.Insert,
+      author = None,
+      commitMessage = None,
+      schemaChanged = false,
+      schemaVersion = 1L,
+      rowsAdded = 10L,
+      rowsRemoved = 2L,
+      filesAdded = 1,
+      filesRemoved = 0
+    )
+  )
+
   /** A catalog of two schemas: `sales.orders` (bob's grant below), `sales.secret`, `hr.salaries`,
     * whose history is `snaps` (newest first); the ids in `unaccounted` have a change no table was
     * attributed to. It reads a member's snapshots by window or by ids, like the real reader. Under
     * a policy, a table whose name history is not stable (`stableName` false) is left out of a
     * snapshot, which then counts as one with a change no visible table is attributed to.
+    * `table_history` answers `history` (newest first) for any table the catalog has.
     */
   private def memberCatalogOf(
       snaps: List[CatalogSnapshotEntry] = catalogSnapshots,
       unaccounted: Set[Long] = Set.empty,
-      stableName: ((String, String)) => Boolean = _ => true
+      stableName: ((String, String)) => Boolean = _ => true,
+      history: List[CatalogHistoryCommit] = defaultHistory
   ): (String, String) => DuckLakeCatalogReader = (_, _) =>
     new DuckLakeCatalogReader(null):
       private def asMember(s: CatalogSnapshotEntry) =
@@ -390,27 +410,7 @@ class McpEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll w
           limit: Int,
           before: Option[Long]
       ): Option[TableHistoryPage] =
-        getTable(schema, table).map(_ =>
-          TableHistoryPage(
-            7L,
-            List(
-              CatalogHistoryCommit(
-                snapshotId = 3L,
-                committedAt = "2026-11-23T00:00:00Z",
-                operation = HistoryOperation.Insert,
-                author = None,
-                commitMessage = None,
-                schemaChanged = false,
-                schemaVersion = 1L,
-                rowsAdded = 10L,
-                rowsRemoved = 2L,
-                filesAdded = 1,
-                filesRemoved = 0
-              )
-            ),
-            hasMore = false
-          )
-        )
+        getTable(schema, table).map(_ => TableHistoryPage(7L, history, hasMore = false))
 
   private val memberCatalog: (String, String) => DuckLakeCatalogReader = memberCatalogOf()
 
@@ -1027,15 +1027,24 @@ class McpEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll w
       }
     }
 
-  it should "keep the commit message of a member holding a row policy, whose counts are withheld" in
+  // #314 replaced "keep the commit message of a member holding a row policy, whose counts are
+  // withheld": under a row policy, a commit that is not the member's own (carol's here) shows
+  // neither its author nor its message.
+  it should "withhold the counts of a member holding a row policy, and the author and message of a commit not theirs" in
     withHarness(prepare = snapshotsForFilteredBob, catalogReader = Some(memberCatalog)) { h =>
       val bob        = mintPat(Some(SecurityFixtures.TenantId), SecurityFixtures.BobUsername)
       val (_, text)  = callTool(h, bob, "list_snapshots", acmeMain)
       val (snaps, _) = parsedSnapshots(text)
       withClue(text) {
-        stringOf(snaps(1L), "commitMessage") shouldBe Some("commit 1")
+        snaps.keySet shouldBe Set(1L, 3L)
         countsOf(snaps(1L)) shouldBe withheldCounts
         stringOf(snaps(3L), "commitMessage") shouldBe None
+        snaps.values.foreach { s =>
+          stringOf(s, "author") shouldBe None
+          stringOf(s, "commitMessage") shouldBe None
+        }
+        text should not include "commit 1"
+        text should not include "carol"
       }
     }
 
@@ -1052,6 +1061,382 @@ class McpEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll w
         text should not include "commit 1"
       }
     }
+
+  // ------------------------------------------------------------------
+  // #314: while a member holds a column or a row policy, the author and the commit message of a
+  // commit are theirs to see only when the commit is their own (author exactly
+  // `tenant:<tenant id>/user:<their user name>`); on any other both are null. The snapshot id, its
+  // date and its kind of change stay. A member holding no policy, an admin and a superuser keep
+  // today's answer.
+  // ------------------------------------------------------------------
+
+  /** bob's own author stamp: the tenant's id, then his user name. */
+  private val bobOwnAuthor = "tenant:acme/user:bob"
+
+  /** Commit times relative to the run: `id` hours after a base 100 hours ago. */
+  private val authoredBase =
+    java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS)
+
+  private def authoredAt(id: Long): String =
+    authoredBase.minus(java.time.Duration.ofHours(100L - id)).toString
+
+  /** One commit of the authored catalog: its author stamp, a message found nowhere else, the kind
+    * of change `table_history` reports, and the tables its snapshot touched.
+    */
+  private final case class Authored(
+      id: Long,
+      author: Option[String],
+      message: String,
+      operation: String,
+      what: String,
+      tables: List[(String, String)] = List("sales" -> "orders")
+  )
+
+  private val ownCommit =
+    Authored(
+      9L,
+      Some(bobOwnAuthor),
+      "note-9-written-by-bob-himself",
+      HistoryOperation.Insert,
+      "own"
+    )
+  private val otherUserCommit = Authored(
+    10L,
+    Some("tenant:acme/user:carol"),
+    "note-10-written-by-carol",
+    HistoryOperation.Delete,
+    "another user's"
+  )
+  private val otherTenantCommit = Authored(
+    11L,
+    Some("tenant:t-globex01/user:bob"),
+    "note-11-written-by-the-globex-bob",
+    HistoryOperation.Update,
+    "a user of the same name in another tenant's"
+  )
+  private val userCaseCommit = Authored(
+    12L,
+    Some("tenant:acme/user:Bob"),
+    "note-12-written-by-capital-bob",
+    HistoryOperation.Insert,
+    "a user name differing in case only's"
+  )
+  private val tenantCaseCommit = Authored(
+    13L,
+    Some("tenant:ACME/user:bob"),
+    "note-13-written-under-upper-acme",
+    HistoryOperation.Insert,
+    "a tenant differing in case only's"
+  )
+  private val prefixCommit = Authored(
+    14L,
+    Some("tenant:acme/user:bobby"),
+    "note-14-written-by-bobby",
+    HistoryOperation.Insert,
+    "a user whose name starts with the member's"
+  )
+  private val noAuthorCommit =
+    Authored(15L, None, "note-15-written-by-nobody", HistoryOperation.Insert, "an authorless")
+  private val mergeCommit = Authored(
+    16L,
+    Some("tenant:acme/user:alice"),
+    "merge branch feature [mg-16] proposed by bob",
+    HistoryOperation.Insert,
+    "a merge the member proposed and another user approved"
+  )
+  private val ownUnaccountedCommit = Authored(
+    17L,
+    Some(bobOwnAuthor),
+    "note-17-by-bob-with-an-unattributed-change",
+    HistoryOperation.Insert,
+    "own, with a change no table is attributed to"
+  )
+  private val ownSharedCommit = Authored(
+    18L,
+    Some(bobOwnAuthor),
+    "note-18-by-bob-also-on-secret",
+    HistoryOperation.Insert,
+    "own, that also touched a table the member cannot read",
+    List("sales" -> "orders", "sales" -> "secret")
+  )
+
+  /** The commits that are not bob's own: author and message both hidden under a policy. */
+  private val notOwnCommits = List(
+    otherUserCommit,
+    otherTenantCommit,
+    userCaseCommit,
+    tenantCaseCommit,
+    prefixCommit,
+    noAuthorCommit,
+    mergeCommit
+  )
+
+  /** Newest first. */
+  private val authoredCommits = (List(ownCommit) ++ notOwnCommits ++ List(
+    ownUnaccountedCommit,
+    ownSharedCommit
+  )).sortBy(-_.id)
+
+  private def authoredSnapshot(c: Authored): CatalogSnapshotEntry =
+    CatalogSnapshotEntry(
+      snapshotId = c.id,
+      committedAt = authoredAt(c.id),
+      schemaVersion = 1L,
+      changes = c.tables.indices.map(i => s"inserted_into_table:${i + 1}").mkString(","),
+      rowsAdded = c.id * 10L + 5L,
+      filesAdded = 2,
+      filesRemoved = 1,
+      affectedTables = c.tables.map(CatalogTableRef(_, _)),
+      author = c.author,
+      commitMessage = Some(c.message)
+    )
+
+  private def authoredHistoryCommit(c: Authored): CatalogHistoryCommit =
+    CatalogHistoryCommit(
+      snapshotId = c.id,
+      committedAt = authoredAt(c.id),
+      operation = c.operation,
+      author = c.author,
+      commitMessage = Some(c.message),
+      schemaChanged = false,
+      schemaVersion = 1L,
+      rowsAdded = c.id * 10L + 5L,
+      rowsRemoved = 3L,
+      filesAdded = 2,
+      filesRemoved = 1
+    )
+
+  private val authoredSnapshots = authoredCommits.map(authoredSnapshot)
+
+  private def authoredStored(c: Authored): CatalogSnapshotEntry =
+    authoredSnapshots.find(_.snapshotId == c.id).get
+
+  /** The catalog whose snapshots and `sales.orders` history are the authored commits. */
+  private val authoredCatalog = memberCatalogOf(
+    snaps = authoredSnapshots,
+    unaccounted = Set(ownUnaccountedCommit.id),
+    history = authoredCommits.map(authoredHistoryCommit)
+  )
+
+  /** bob's grant on `sales.orders`, plus a column policy (a mask) on it through the same role, and
+    * no row policy.
+    */
+  private def grantBobOrdersMasked(fix: SecurityFixtures.Fixture): Unit =
+    grantBobOrders(fix)
+    fix.store.insertColumnPolicy(
+      RoleColumnPolicy("rcp-orders", "r-orders", "*", "sales", "orders", "id", "mask", Some("0"))
+    )
+
+  private def snapshotsForMaskedBob(fix: SecurityFixtures.Fixture): Unit =
+    duckLakeWithTags(fix)
+    grantBobOrdersMasked(fix)
+
+  /** The two policies that each turn the rule on, by name. */
+  private val memberPolicies: List[(String, SecurityFixtures.Fixture => Unit)] = List(
+    "a row policy"    -> snapshotsForFilteredBob,
+    "a column policy" -> snapshotsForMaskedBob
+  )
+
+  /** A `table_history` reply's commits by snapshot id. */
+  private def parsedHistory(text: String): Map[Long, Json] =
+    val json = parse(text).toOption.getOrElse(fail(s"not JSON: $text"))
+    json.hcursor
+      .downField("commits")
+      .as[List[Json]]
+      .toOption
+      .getOrElse(fail(s"no commits in $text"))
+      .map(c => c.hcursor.get[Long]("snapshotId").toOption.get -> c)
+      .toMap
+
+  /** `field` is in `entry`, and null. */
+  private def shouldBeNull(entry: Json, field: String): Unit =
+    withClue(s"$field of $entry: ")(entry.hcursor.downField(field).focus shouldBe Some(Json.Null))
+
+  /** Neither the author nor the message of `c` appears anywhere in the reply `text`. */
+  private def nowhereIn(text: String, c: Authored): Unit =
+    text should not include c.message
+    c.author.foreach(a => text should not include s"\"$a\"")
+
+  /** What stays of commit `c` in a `list_snapshots` reply: its id, its date and its tables. */
+  private def snapshotKept(s: Json, c: Authored): Unit =
+    s.hcursor.get[Long]("snapshotId").toOption shouldBe Some(c.id)
+    stringOf(s, "committedAt") shouldBe Some(authoredAt(c.id))
+    tablesOf(s) shouldBe List("sales" -> "orders")
+
+  /** What stays of commit `c` in a `table_history` reply: its id, its date and its operation. */
+  private def commitKept(commit: Json, c: Authored): Unit =
+    commit.hcursor.get[Long]("snapshotId").toOption shouldBe Some(c.id)
+    stringOf(commit, "committedAt") shouldBe Some(authoredAt(c.id))
+    stringOf(commit, "operation") shouldBe Some(c.operation)
+
+  private val authoredIds = authoredCommits.map(_.id).toSet
+
+  private val superuserTenant = "tenant" -> Json.fromString(SecurityFixtures.TenantId)
+
+  // The column-policy fixture is a policy as the tools judge it: as for a row policy, a table
+  // whose name history is not stable is hidden from it (the tool's documented rule).
+  it should "hide every snapshot of a table whose name history is not stable from a member holding a column policy" in
+    withHarness(
+      prepare = snapshotsForMaskedBob,
+      catalogReader = Some(memberCatalogOf(stableName = _ => false))
+    ) { h =>
+      val (err, text) = callTool(h, bobPat, "list_snapshots", acmeMain)
+      withClue(text) {
+        err shouldBe false
+        parsedSnapshots(text) shouldBe ((Map.empty[Long, Json], Nil))
+      }
+    }
+
+  memberPolicies.foreach { (policy, prepare) =>
+    it should s"show a member holding $policy the author and the message of their own commit" in
+      withHarness(prepare = prepare, catalogReader = Some(authoredCatalog)) { h =>
+        val (err, text) = callTool(h, bobPat, "list_snapshots", acmeMain)
+        withClue(text) {
+          err shouldBe false
+          val snaps = parsedSnapshots(text)._1
+          snaps.keySet shouldBe authoredIds
+          snapshotKept(snaps(ownCommit.id), ownCommit)
+          stringOf(snaps(ownCommit.id), "author") shouldBe Some(bobOwnAuthor)
+          stringOf(snaps(ownCommit.id), "commitMessage") shouldBe Some(ownCommit.message)
+        }
+      }
+
+    notOwnCommits.foreach { c =>
+      it should s"hide from a member holding $policy the author and the message of ${c.what} commit, keeping its id and date" in
+        withHarness(prepare = prepare, catalogReader = Some(authoredCatalog)) { h =>
+          val (err, text) = callTool(h, bobPat, "list_snapshots", acmeMain)
+          withClue(text) {
+            err shouldBe false
+            val snaps = parsedSnapshots(text)._1
+            snaps.keySet shouldBe authoredIds
+            snapshotKept(snaps(c.id), c)
+            shouldBeNull(snaps(c.id), "author")
+            shouldBeNull(snaps(c.id), "commitMessage")
+            nowhereIn(text, c)
+            // The member's own commit in the same reply keeps both.
+            stringOf(snaps(ownCommit.id), "commitMessage") shouldBe Some(ownCommit.message)
+          }
+        }
+    }
+
+    List(ownUnaccountedCommit, ownSharedCommit).foreach { c =>
+      it should s"hide from a member holding $policy the message of their ${c.what} commit, keeping its author" in
+        withHarness(prepare = prepare, catalogReader = Some(authoredCatalog)) { h =>
+          val (err, text) = callTool(h, bobPat, "list_snapshots", acmeMain)
+          withClue(text) {
+            err shouldBe false
+            val snaps = parsedSnapshots(text)._1
+            snaps.keySet shouldBe authoredIds
+            snapshotKept(snaps(c.id), c)
+            stringOf(snaps(c.id), "author") shouldBe Some(bobOwnAuthor)
+            shouldBeNull(snaps(c.id), "commitMessage")
+            text should not include c.message
+          }
+        }
+    }
+
+    it should s"show a member holding $policy, in table_history, the author and the message of their own commit" in
+      withHarness(prepare = prepare, catalogReader = Some(authoredCatalog)) { h =>
+        val (err, text) = callTool(h, bobPat, "table_history", tableArgs("sales", "orders")*)
+        withClue(text) {
+          err shouldBe false
+          val commits = parsedHistory(text)
+          commits.keySet shouldBe authoredIds
+          commitKept(commits(ownCommit.id), ownCommit)
+          stringOf(commits(ownCommit.id), "author") shouldBe Some(bobOwnAuthor)
+          stringOf(commits(ownCommit.id), "commitMessage") shouldBe Some(ownCommit.message)
+          // Their other own commits keep their author.
+          List(ownUnaccountedCommit, ownSharedCommit).foreach(c =>
+            stringOf(commits(c.id), "author") shouldBe Some(bobOwnAuthor)
+          )
+        }
+      }
+
+    notOwnCommits.foreach { c =>
+      it should s"hide from a member holding $policy, in table_history, the author and the message of ${c.what} commit, keeping its id, date and operation" in
+        withHarness(prepare = prepare, catalogReader = Some(authoredCatalog)) { h =>
+          val (err, text) = callTool(h, bobPat, "table_history", tableArgs("sales", "orders")*)
+          withClue(text) {
+            err shouldBe false
+            val commits = parsedHistory(text)
+            commits.keySet shouldBe authoredIds
+            commitKept(commits(c.id), c)
+            shouldBeNull(commits(c.id), "author")
+            shouldBeNull(commits(c.id), "commitMessage")
+            nowhereIn(text, c)
+            stringOf(commits(ownCommit.id), "commitMessage") shouldBe Some(ownCommit.message)
+          }
+        }
+    }
+  }
+
+  it should "keep the counts of a member holding a column policy and no row policy, in list_snapshots and table_history" in
+    withHarness(prepare = snapshotsForMaskedBob, catalogReader = Some(authoredCatalog)) { h =>
+      val (sErr, snapsText)   = callTool(h, bobPat, "list_snapshots", acmeMain)
+      val (hErr, historyText) =
+        callTool(h, bobPat, "table_history", tableArgs("sales", "orders")*)
+      withClue(s"$snapsText / $historyText") {
+        List(sErr, hErr) shouldBe List(false, false)
+        val stored = authoredStored(otherUserCommit)
+        countsOf(parsedSnapshots(snapsText)._1(otherUserCommit.id)) shouldBe
+          List(stored.rowsAdded, stored.filesAdded.toLong, stored.filesRemoved.toLong)
+        val commit = parsedHistory(historyText)(otherUserCommit.id)
+        List("rowsAdded", "rowsRemoved", "filesAdded", "filesRemoved").map(f =>
+          commit.hcursor.get[Long](f).toOption
+        ) shouldBe List(Some(stored.rowsAdded), Some(3L), Some(2L), Some(1L))
+      }
+    }
+
+  it should "leave unchanged the authors and messages a member holding no policy sees" in
+    withHarness(prepare = snapshotsForBob, catalogReader = Some(authoredCatalog)) { h =>
+      val (sErr, snapsText)   = callTool(h, bobPat, "list_snapshots", acmeMain)
+      val (hErr, historyText) =
+        callTool(h, bobPat, "table_history", tableArgs("sales", "orders")*)
+      withClue(s"$snapsText / $historyText") {
+        List(sErr, hErr) shouldBe List(false, false)
+        val snaps   = parsedSnapshots(snapsText)._1
+        val commits = parsedHistory(historyText)
+        snaps.keySet shouldBe authoredIds
+        commits.keySet shouldBe authoredIds
+        (ownCommit :: notOwnCommits).foreach { c =>
+          stringOf(snaps(c.id), "author") shouldBe c.author
+          stringOf(snaps(c.id), "commitMessage") shouldBe Some(c.message)
+          stringOf(commits(c.id), "author") shouldBe c.author
+          stringOf(commits(c.id), "commitMessage") shouldBe Some(c.message)
+        }
+        // #321 alone: the message of a snapshot shared with a hidden table, or with a change no
+        // table is attributed to, is withheld; its author stays.
+        List(ownUnaccountedCommit, ownSharedCommit).foreach { c =>
+          stringOf(snaps(c.id), "author") shouldBe c.author
+          stringOf(snaps(c.id), "commitMessage") shouldBe None
+        }
+      }
+    }
+
+  List(
+    "an admin"    -> (() => (alicePat, Seq.empty[(String, Json)])),
+    "a superuser" -> (() => (mintPat(None, SecurityFixtures.RootUsername), Seq(superuserTenant)))
+  ).foreach { (who, credentials) =>
+    it should s"leave unchanged the authors and messages $who sees" in
+      withHarness(prepare = snapshotsForFilteredBob, catalogReader = Some(authoredCatalog)) { h =>
+        val (pat, extra)        = credentials()
+        val (sErr, snapsText)   = callTool(h, pat, "list_snapshots", (acmeMain +: extra)*)
+        val (hErr, historyText) =
+          callTool(h, pat, "table_history", (tableArgs("sales", "orders") ++ extra)*)
+        withClue(s"$snapsText / $historyText") {
+          List(sErr, hErr) shouldBe List(false, false)
+          val snaps   = parsedSnapshots(snapsText)._1
+          val commits = parsedHistory(historyText)
+          snaps.keySet shouldBe authoredIds
+          commits.keySet shouldBe authoredIds
+          authoredCommits.foreach { c =>
+            shouldBeAsStored(snaps(c.id), authoredStored(c))
+            stringOf(commits(c.id), "author") shouldBe c.author
+            stringOf(commits(c.id), "commitMessage") shouldBe Some(c.message)
+          }
+        }
+      }
+  }
 
   /** The newest 59 snapshots touch `sales.secret` alone (ids 60 to 2), then comes the one of
     * `sales.orders` (1) and the unresolved one (0): beyond a member's window of 50 for `limit` 1.
@@ -1091,6 +1476,257 @@ class McpEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll w
         parsedSnapshots(one)._2 shouldBe List("visible-tag")
       }
     }
+
+  // ------------------------------------------------------------------
+  // #314, tags: under a column or a row policy, list_snapshots leaves out of `tags` every tag whose
+  // createdBy is set and is not exactly the member's user name. Only a branch merge sets createdBy,
+  // and the name `merge-<branch>-<id>` with its createdBy would give back the author and message
+  // the rule hides. The snapshot stays listed. A tag with no createdBy (made by hand) and one whose
+  // createdBy is exactly the member's name stay. Unchanged for a member holding no policy, an
+  // admin and a superuser.
+  // ------------------------------------------------------------------
+
+  /** A merge tag another user made: its name and its creator appear nowhere else in a reply. */
+  private val othersMergeTag   = "merge-feature-7f3a9c21"
+  private val othersMergeMaker = "dora"
+
+  /** A merge tag made by a user whose name differs from bob's in case only. */
+  private val caseMergeTag = "merge-hotfix-2b8e4d10"
+
+  /** A merge tag bob made himself, and a tag made by hand (no createdBy). */
+  private val ownMergeTag = "merge-cleanup-5c1d0e99"
+  private val manualTag   = "release-candidate-1"
+
+  /** The authored catalog's tags: name, snapshot id, createdBy. */
+  private val createdByTags: List[(String, Long, Option[String])] = List(
+    (othersMergeTag, mergeCommit.id, Some(othersMergeMaker)),
+    (caseMergeTag, otherUserCommit.id, Some("Bob")),
+    (ownMergeTag, ownSharedCommit.id, Some(SecurityFixtures.BobUsername)),
+    (manualTag, ownCommit.id, None)
+  )
+
+  /** The tags `tags` (name, snapshot id, createdBy) on the fixture's tenant-db. */
+  private def tagCreatedBy(tags: List[(String, Long, Option[String])])(
+      fix: SecurityFixtures.Fixture
+  ): Unit =
+    tags.foreach { (name, snapshotId, createdBy) =>
+      fix.store.createSnapshotTag(
+        SnapshotTag(
+          id = s"tag-$name",
+          tenant = SecurityFixtures.TenantId,
+          tenantDb = SecurityFixtures.TenantDbName,
+          name = name,
+          snapshotId = snapshotId,
+          createdBy = createdBy
+        )
+      )
+    }
+
+  /** `prepare`, then the tags `tags` (by default the authored catalog's). */
+  private def withCreatedByTags(
+      prepare: SecurityFixtures.Fixture => Unit,
+      tags: List[(String, Long, Option[String])] = createdByTags
+  ): SecurityFixtures.Fixture => Unit = fix =>
+    prepare(fix)
+    tagCreatedBy(tags)(fix)
+
+  /** A `list_snapshots` reply's tags, name -> createdBy. */
+  private def tagsCreatedBy(text: String): Map[String, Option[String]] =
+    parse(text).toOption
+      .getOrElse(fail(s"not JSON: $text"))
+      .hcursor
+      .downField("tags")
+      .as[List[Json]]
+      .toOption
+      .getOrElse(fail(s"no tags in $text"))
+      .map(t => t.hcursor.get[String]("name").toOption.get -> stringOf(t, "createdBy"))
+      .toMap
+
+  memberPolicies.foreach { (policy, prepare) =>
+    it should s"omit from a member holding $policy the tag of a merge another user made, keeping its snapshot" in
+      withHarness(prepare = withCreatedByTags(prepare), catalogReader = Some(authoredCatalog)) {
+        h =>
+          val (err, text) = callTool(h, bobPat, "list_snapshots", acmeMain)
+          withClue(text) {
+            err shouldBe false
+            val (snaps, tags) = parsedSnapshots(text)
+            snaps.keySet shouldBe authoredIds
+            snapshotKept(snaps(mergeCommit.id), mergeCommit)
+            // A tag made by hand on a snapshot the member sees stays (the rule reaches tags at all).
+            tags should contain(manualTag)
+            tags should not contain othersMergeTag
+            text should not include othersMergeTag
+            text should not include othersMergeMaker
+          }
+      }
+
+    it should s"omit from a member holding $policy the tag of a merge by a user whose name differs from theirs in case only" in
+      withHarness(prepare = withCreatedByTags(prepare), catalogReader = Some(authoredCatalog)) {
+        h =>
+          val (err, text) = callTool(h, bobPat, "list_snapshots", acmeMain)
+          withClue(text) {
+            err shouldBe false
+            val (snaps, tags) = parsedSnapshots(text)
+            snaps.keySet should contain(otherUserCommit.id)
+            tags should contain(manualTag)
+            tags should not contain caseMergeTag
+            tagsCreatedBy(text).values.flatten should not contain "Bob"
+            text should not include caseMergeTag
+          }
+      }
+
+    it should s"keep for a member holding $policy a tag made by hand and the tag of a merge they made" in
+      withHarness(prepare = withCreatedByTags(prepare), catalogReader = Some(authoredCatalog)) {
+        h =>
+          val (err, text) = callTool(h, bobPat, "list_snapshots", acmeMain)
+          withClue(text) {
+            err shouldBe false
+            val created = tagsCreatedBy(text)
+            created.get(manualTag) shouldBe Some(None)
+            created.get(ownMergeTag) shouldBe Some(Some(SecurityFixtures.BobUsername))
+          }
+      }
+
+    it should s"omit from a member holding $policy the tag of another user's merge on a snapshot older than the window" in
+      withHarness(
+        prepare = withCreatedByTags(
+          prepare,
+          List(
+            ("merge-archive-0a1b2c3d", 1L, Some(othersMergeMaker)),
+            ("old-manual-tag", 1L, None)
+          )
+        ),
+        catalogReader = Some(memberCatalogOf(longHistory))
+      ) { h =>
+        val (err, one) =
+          callTool(h, bobPat, "list_snapshots", acmeMain, "limit" -> Json.fromInt(1))
+        withClue(one) {
+          err shouldBe false
+          val tags = parsedSnapshots(one)._2
+          // The tag made by hand on snapshot 1 (orders), beyond the window, stays.
+          tags should contain("old-manual-tag")
+          tags should not contain "merge-archive-0a1b2c3d"
+          one should not include "merge-archive-0a1b2c3d"
+          one should not include othersMergeMaker
+        }
+      }
+  }
+
+  it should "leave every tag, with its creator, to a member holding no policy" in
+    withHarness(
+      prepare = withCreatedByTags(snapshotsForBob),
+      catalogReader = Some(authoredCatalog)
+    ) { h =>
+      val (err, text) = callTool(h, bobPat, "list_snapshots", acmeMain)
+      withClue(text) {
+        err shouldBe false
+        val created = tagsCreatedBy(text)
+        createdByTags.foreach((name, _, by) => created.get(name) shouldBe Some(by))
+      }
+    }
+
+  List(
+    "an admin"    -> (() => (alicePat, Seq.empty[(String, Json)])),
+    "a superuser" -> (() => (mintPat(None, SecurityFixtures.RootUsername), Seq(superuserTenant)))
+  ).foreach { (who, credentials) =>
+    it should s"leave every tag, with its creator, to $who" in
+      withHarness(
+        prepare = withCreatedByTags(snapshotsForFilteredBob),
+        catalogReader = Some(authoredCatalog)
+      ) { h =>
+        val (pat, extra) = credentials()
+        val (err, text)  = callTool(h, pat, "list_snapshots", (acmeMain +: extra)*)
+        withClue(text) {
+          err shouldBe false
+          val created = tagsCreatedBy(text)
+          createdByTags.foreach((name, _, by) => created.get(name) shouldBe Some(by))
+        }
+      }
+  }
+
+  // ------------------------------------------------------------------
+  // #314 with a token narrowed to some roles: the policies are kept (Attenuation), so a PAT
+  // limited to the role that grants the table still hides another's author and message.
+  // ------------------------------------------------------------------
+
+  /** bob reads `sales.orders` through `orders_reader` (no policy) and holds `policy` through
+    * `policy_holder` (no permission).
+    */
+  private def bobSplitRoles(policy: String)(fix: SecurityFixtures.Fixture): Unit =
+    duckLakeTagged()(fix)
+    grantBobOrders(fix)
+    fix.store.upsertRole(RbacRole("r-policy", SecurityFixtures.TenantId, "policy_holder"))
+    policy match
+      case "a row policy" =>
+        fix.store.insertRowPolicy(
+          RoleRowPolicy("rrp-split", "r-policy", "*", "sales", "orders", "id > 5")
+        )
+      case _ =>
+        fix.store.insertColumnPolicy(
+          RoleColumnPolicy("rcp-split", "r-policy", "*", "sales", "orders", "id", "mask", Some("0"))
+        )
+    fix.store.addUserRole(fix.bobUserId, "r-policy")
+
+  /** A PAT of bob's limited to the role that grants `sales.orders`. */
+  private def bobOrdersOnlyPat: String =
+    val uid = users
+      .userIdOf(Some(SecurityFixtures.TenantId), SecurityFixtures.BobUsername)
+      .getOrElse(fail("bob missing"))
+    pats
+      .mint(
+        uid,
+        "mcp-bob-orders-only",
+        TokenRestriction.Unrestricted.copy(roles = Some(Set("orders_reader"))),
+        None,
+        0
+      )
+      ._2
+
+  List("a row policy", "a column policy").foreach { policy =>
+    it should s"hide another's author and message from a token limited to the granting role, $policy coming from another role" in
+      withHarness(prepare = bobSplitRoles(policy), catalogReader = Some(authoredCatalog)) { h =>
+        val pat                 = bobOrdersOnlyPat
+        val (sErr, snapsText)   = callTool(h, pat, "list_snapshots", acmeMain)
+        val (hErr, historyText) =
+          callTool(h, pat, "table_history", tableArgs("sales", "orders")*)
+        withClue(s"$snapsText / $historyText") {
+          List(sErr, hErr) shouldBe List(false, false)
+          val snaps   = parsedSnapshots(snapsText)._1
+          val commits = parsedHistory(historyText)
+          snaps.keySet shouldBe authoredIds
+          commits.keySet shouldBe authoredIds
+          stringOf(snaps(ownCommit.id), "commitMessage") shouldBe Some(ownCommit.message)
+          stringOf(commits(ownCommit.id), "commitMessage") shouldBe Some(ownCommit.message)
+          notOwnCommits.foreach { c =>
+            shouldBeNull(snaps(c.id), "author")
+            shouldBeNull(snaps(c.id), "commitMessage")
+            shouldBeNull(commits(c.id), "author")
+            shouldBeNull(commits(c.id), "commitMessage")
+            nowhereIn(snapsText, c)
+            nowhereIn(historyText, c)
+          }
+        }
+      }
+  }
+
+  // #314 and #321: in table_history, the member's own commit keeps its message even when its
+  // snapshot also touched a table they cannot read or has a change no table is attributed to
+  // (#321 only withholds it in list_snapshots).
+  memberPolicies.foreach { (policy, prepare) =>
+    it should s"keep for a member holding $policy, in table_history, the message of their own commit whose snapshot is shared or unattributed" in
+      withHarness(prepare = prepare, catalogReader = Some(authoredCatalog)) { h =>
+        val (err, text) = callTool(h, bobPat, "table_history", tableArgs("sales", "orders")*)
+        withClue(text) {
+          err shouldBe false
+          val commits = parsedHistory(text)
+          List(ownUnaccountedCommit, ownSharedCommit).foreach { c =>
+            commitKept(commits(c.id), c)
+            stringOf(commits(c.id), "author") shouldBe Some(bobOwnAuthor)
+            stringOf(commits(c.id), "commitMessage") shouldBe Some(c.message)
+          }
+        }
+      }
+  }
 
   it should "judge a member's tags on any snapshot of the real catalog, not on the page (real DuckLake)" in
     withCatalog("mcpsnapstags", engineWrites) { (reader, _) =>
