@@ -200,7 +200,15 @@ final class FleetQuackBackend(
           }
           poll(waited).guaranteeCase {
             case Outcome.Succeeded(_) => IO.unit
-            case _                    => IO.blocking(store.release(spec.nodeId)).attempt.void
+            case _                    =>
+              IO.blocking(
+                store.releaseAt(
+                  nodeId = spec.nodeId,
+                  server = row.name,
+                  epoch = row.assignmentEpoch
+                )
+              ).attempt
+                .void
           }
       }
     }
@@ -314,9 +322,10 @@ final class FleetQuackBackend(
         // starting.
         val orphan =
           r.nodeState != "running" && r.claimAgeSeconds.exists(_ > cfg.startupTimeoutSec.toLong)
-        if orphan && !nodeRowExists(id) then
+        if orphan && !nodeRowExists(id) &&
+          store.releaseAt(nodeId = id, server = r.name, epoch = r.assignmentEpoch)
+        then
           logger.warn(s"fleet: releasing orphan assignment $id on ${r.name} (state=${r.nodeState})")
-          store.release(id)
       }
     }
     Nil

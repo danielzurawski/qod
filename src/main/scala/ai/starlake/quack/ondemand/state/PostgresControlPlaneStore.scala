@@ -2534,6 +2534,21 @@ final class PostgresControlPlaneStore(
 
   override def release(nodeId: String): Option[String] = withConn(c => releaseIn(c, nodeId))
 
+  override def releaseAt(nodeId: String, server: String, epoch: Long): Boolean = withConn { c =>
+    val ps = c.prepareStatement(
+      """UPDATE qodstate_fleet_server
+        |SET assigned_node_id = NULL, assignment = NULL, claimed_at = NULL,
+        |  assignment_epoch = assignment_epoch + 1
+        |WHERE assigned_node_id = ? AND name = ? AND assignment_epoch = ?""".stripMargin
+    )
+    try
+      ps.setString(1, nodeId)
+      ps.setString(2, server)
+      ps.setLong(3, epoch)
+      ps.executeUpdate() == 1
+    finally ps.close()
+  }
+
   private def releaseIn(c: Connection, nodeId: String): Option[String] =
     val ps = c.prepareStatement(
       """UPDATE qodstate_fleet_server SET assigned_node_id = NULL, assignment = NULL, claimed_at = NULL,

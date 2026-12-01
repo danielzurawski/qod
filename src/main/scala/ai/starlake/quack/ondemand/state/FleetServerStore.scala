@@ -217,6 +217,12 @@ trait FleetServerStore:
     */
   def release(nodeId: String): Option[String]
 
+  /** [[release]] of one observed claim: only while `server` still holds `nodeId` at `epoch`. A
+    * claim made after the observation, at a new epoch or on another server, is left alone. True
+    * when a row was released.
+    */
+  def releaseAt(nodeId: String, server: String, epoch: Long): Boolean
+
   def get(name: String): Option[FleetServerRow]
   def list(): List[FleetServerRow]
   def byNodeId(nodeId: String): Option[FleetServerRow]

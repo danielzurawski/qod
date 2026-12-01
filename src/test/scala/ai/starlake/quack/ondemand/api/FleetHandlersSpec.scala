@@ -351,6 +351,7 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
       ): Either[ClaimMiss, FleetServerRow] = Left(ClaimMiss.NoneFree)
       def setAssignment(name: String, a: FleetAssignment): Unit   = ()
       def release(nodeId: String): Option[String]                 = None
+      def releaseAt(nodeId: String, server: String, epoch: Long)  = false
       def get(name: String): Option[FleetServerRow]               = None
       def list(): List[FleetServerRow]                            = Nil
       def byNodeId(nodeId: String): Option[FleetServerRow]        = None
@@ -942,6 +943,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
     def release(nodeId: String): Option[String]               =
       released += nodeId
       inner.release(nodeId)
+    def releaseAt(nodeId: String, server: String, epoch: Long): Boolean =
+      inner.releaseAt(nodeId, server, epoch)
     def get(name: String): Option[FleetServerRow]               = inner.get(name)
     def list(): List[FleetServerRow]                            = inner.list()
     def byNodeId(nodeId: String): Option[FleetServerRow]        = inner.byNodeId(nodeId)

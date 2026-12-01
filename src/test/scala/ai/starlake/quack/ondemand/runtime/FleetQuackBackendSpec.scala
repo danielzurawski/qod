@@ -490,6 +490,35 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers:
     store.get("srv-1").get.assignedNodeId shouldBe None
   }
 
+  it should "leave a claim that another manager made after the rows were read" in {
+    val (inner, _, setNow, now) = fixture()
+    val agent = new FakeAgent(inner, "srv-1"); agent.reportAs = "starting"; agent.beat()
+    val orphan = FleetAssignment(0, "orphan", pk, 21900, "t", "memory", Map.empty, "", "", "")
+    inner.claim(orphan, 30, None)
+    setNow(now().plusSeconds(10)); agent.beat()
+    // The rows this manager reads, then another manager claims the node id again at a new epoch
+    // before this one acts on what it read.
+    final class ReassignedAfterList(underlying: InMemoryFleetServerStore) extends FleetServerStore:
+      export underlying.{list as _, *}
+      def list(): List[FleetServerRow] =
+        val observed = underlying.list()
+        underlying.claimReplacing(orphan, 30, None)
+        observed
+    val backend = new FleetQuackBackend(
+      new ReassignedAfterList(inner),
+      FleetConfig(joinToken = "j", startupTimeoutSec = 2, stopTimeoutSec = 1),
+      clock = () => clockNow,
+      pollInterval = 20.millis,
+      nodeFiles = ai.starlake.quack.NodeFilesConfig()
+    )
+    backend.nodeRowExists = _ => false
+    val observedEpoch = inner.get("srv-1").get.assignmentEpoch
+    backend.discoverExisting().unsafeRunSync() shouldBe Nil
+    val row = inner.byNodeId("orphan")
+    row.map(_.assignedNodeId) shouldBe Some(Some("orphan"))
+    row.get.assignmentEpoch should be > observedEpoch
+  }
+
   it should "measure claim age on the store clock, not on a manager clock running ahead" in {
     val (store, _, setNow, now) = fixture()
     val agent = new FakeAgent(store, "srv-1"); agent.reportAs = "starting"; agent.beat()
@@ -576,6 +605,31 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers:
     (the[RuntimeException] thrownBy backend.start(spec("n1")).unsafeRunSync()).getMessage shouldBe
       "pg down"
     inner.get("srv-1").get.assignedNodeId shouldBe None
+  }
+
+  it should "leave a claim that another manager made while the failed start was waiting" in {
+    val (inner, _, _, _) = fixture()
+    new FakeAgent(inner, "srv-1").beat()
+    // The start's poll fails after another manager claimed the same node id at a new epoch.
+    final class ReclaimedThenFails(underlying: InMemoryFleetServerStore) extends FleetServerStore:
+      export underlying.{get as _, *}
+      def get(name: String): Option[FleetServerRow] =
+        underlying.claimReplacing(
+          FleetAssignment(0, "n1", pk, 21900, "t2", "memory", Map.empty, "", "", ""),
+          30,
+          None
+        )
+        throw new RuntimeException("pg down")
+    val backend = new FleetQuackBackend(
+      new ReclaimedThenFails(inner),
+      FleetConfig(joinToken = "j", startupTimeoutSec = 2, stopTimeoutSec = 1),
+      clock = () => clockNow,
+      pollInterval = 20.millis,
+      nodeFiles = ai.starlake.quack.NodeFilesConfig()
+    )
+    (the[RuntimeException] thrownBy backend.start(spec("n1")).unsafeRunSync()).getMessage shouldBe
+      "pg down"
+    inner.byNodeId("n1").flatMap(_.assignment).map(_.token) shouldBe Some("t2")
   }
 
   it should "release the claim when the start is cancelled" in {

@@ -243,6 +243,13 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
     }
   }
 
+  def releaseAt(nodeId: String, server: String, epoch: Long): Boolean = synchronized {
+    rows
+      .get(server)
+      .filter(r => r.assignedNodeId.contains(nodeId) && r.assignmentEpoch == epoch)
+      .exists(_ => release(nodeId).isDefined)
+  }
+
   def get(name: String): Option[FleetServerRow] = synchronized(rows.get(name).map(withSilent))
   def list(): List[FleetServerRow]              = synchronized(rows.values.toList.map(withSilent))
   def byNodeId(nodeId: String): Option[FleetServerRow] =

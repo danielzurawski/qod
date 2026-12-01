@@ -268,6 +268,22 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
       s.release("n1") shouldBe None
     }
 
+    it should "releaseAt release only the claim observed, on its server and epoch" in withStore {
+      h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        s.recordHeartbeat(hb("b", host = "10.0.0.2", source = Some("10.0.0.2")))
+        val observed = s.claim(assignment("n1"), 30, None).toOption.get
+        val server   = observed.name
+        val epoch    = observed.assignmentEpoch
+        s.releaseAt(nodeId = "n1", server = "b", epoch = epoch) shouldBe false
+        s.releaseAt(nodeId = "n1", server = server, epoch = epoch - 1) shouldBe false
+        s.get(server).get.assignedNodeId shouldBe Some("n1")
+        s.releaseAt(nodeId = "n1", server = server, epoch = epoch) shouldBe true
+        val row = s.get(server).get
+        (row.assignedNodeId, row.assignmentEpoch, row.claimedAt) shouldBe (None, epoch + 1, None)
+    }
+
     it should "claimReplacing release the old holder only when a replacement exists" in withStore {
       h =>
         val s = h.store
