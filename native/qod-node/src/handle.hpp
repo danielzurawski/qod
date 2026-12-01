@@ -79,8 +79,10 @@ struct Handle {
 //! serve.
 //! Version 4 is protocol 6's: its nodes have no native row-policy enforcement. Version 5 requires
 //! rowPolicies even when empty, and keeps an older node from silently serving native-RLS traffic.
-//! Version 7 requires signed row-policy snapshots; version 8 adds native column policies.
-constexpr int64_t kHandleVersion = 8;
+//! Version 7 requires signed row-policy snapshots; version 8 adds native column policies. Version 9 is
+//! protocol 11's: a node that reads version 8 neither refuses DuckLake's `filename` (each data file's
+//! URL, the operator's bucket for a managed database) nor hides the files EXPLAIN ANALYZE lists.
+constexpr int64_t kHandleVersion = 9;
 
 //! How far ahead of this node's clock a handle may expire: the manager mints them for 60 s, and the
 //! rest tolerates a manager clock up to 4 minutes ahead of the node's. That is the one direction it

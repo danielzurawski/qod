@@ -692,12 +692,28 @@ final class ManagerServer(
                     )
                 )
               case _ =>
-                val answer = withBoundedBody(req, limits.maxBodyBytes)(routes)
-                if tokenScope.exists(_.superuser) then answer
+                if tokenScope.exists(_.superuser) then
+                  withBoundedBody(req, limits.maxBodyBytes)(routes)
                 else
-                  answer.semiflatMap(
-                    ManagerServer.withServerTextWithheld(pools.textForTenant, safePath)
-                  )
+                  // The request as read (its body is in memory by now): what the caller wrote,
+                  // which the bucket mask leaves as written in the answer.
+                  val shownToTenant = HttpRoutes[IO] { read =>
+                    OptionT.liftF(read.body.compile.to(Array)).flatMap { bytes =>
+                      val said = ManagerServer.requestText(read, bytes)
+                      routes(BoundedBody.replay(read, bytes))
+                        .semiflatMap(
+                          ManagerServer.withServerTextWithheld(pools.textForTenant, safePath)
+                        )
+                        .semiflatMap(
+                          ManagerServer.withManagedBucketMasked(
+                            pools.managedBucketMask,
+                            read.method,
+                            said
+                          )
+                        )
+                    }
+                  }
+                  withBoundedBody(req, limits.maxBodyBytes)(shownToTenant)
         }
     }
 
@@ -1460,6 +1476,53 @@ object ManagerServer extends com.typesafe.scalalogging.LazyLogging:
   /** Whether a path's decoded segments hold `.` or `..`, which no API route takes (#239). */
   private[ondemand] def holdsDotSegment(segments: Vector[String]): Boolean =
     segments.exists(s => s == "." || s == "..")
+
+  /** What a request wrote: its target, decoded, and its body as text. */
+  private[ondemand] def requestText(req: Request[IO], body: Array[Byte]): String =
+    val target  = req.uri.renderString
+    val decoded =
+      scala.util
+        .Try(java.net.URLDecoder.decode(target, java.nio.charset.StandardCharsets.UTF_8))
+        .getOrElse(target)
+    s"$target\n$decoded\n${new String(body, java.nio.charset.StandardCharsets.UTF_8)}"
+
+  /** `resp` as a caller who is not a superuser reads it, as to the managed bucket
+    * ([[ai.starlake.quack.ondemand.storage.ManagedBucketMask]]). The structured fields are masked
+    * by their handlers already; this also covers free text (statement history, maintenance, branch
+    * merge and restart errors). An error answer (4xx, 5xx) is error text throughout and gets the
+    * broad mask; any other answer gets `maskBody`: its error fields broadly, every other value
+    * strictly, so that what a tenant may send back or act on (an object store) only loses the
+    * managed bucket itself, and query results and SQL text not at all. What `said` (the request,
+    * [[requestText]]) wrote stays as written, so an answer that echoes it tells no correct guess
+    * from a wrong one. Left as it is, byte for byte: an answer to a HEAD, one with no Content-Type
+    * or a non-textual one, an event stream, one where nothing names the managed location, and every
+    * answer when managed storage is off. A rewritten body keeps its charset.
+    */
+  private[ondemand] def withManagedBucketMasked(
+      mask: ai.starlake.quack.ondemand.storage.ManagedBucketMask,
+      method: Method,
+      said: String = ""
+  )(resp: Response[IO]): IO[Response[IO]] =
+    val textual = resp.contentType.exists { ct =>
+      val mt = ct.mediaType
+      (mt.mainType == "text" && mt.subType != "event-stream") || mt.subType == "json" ||
+      mt.subType.endsWith("+json")
+    }
+    if mask.isNoop || method == Method.HEAD || !textual then IO.pure(resp)
+    else
+      resp.body.compile.to(Array).map { bytes =>
+        val charset = resp.contentType
+          .flatMap(_.charset)
+          .fold(java.nio.charset.StandardCharsets.UTF_8)(_.nioCharset)
+        val body  = new String(bytes, charset)
+        val shown = mask.maskBody(body, error = resp.status.code >= 400, said = said)
+        if shown eq body then resp.withBodyStream(fs2.Stream.emits(bytes).covary[IO])
+        else
+          val out = shown.getBytes(charset)
+          resp
+            .withBodyStream(fs2.Stream.emits(out).covary[IO])
+            .putHeaders(org.http4s.headers.`Content-Length`.unsafeFromLong(out.length.toLong))
+      }
 
   /** `resp` as a caller who is not a superuser reads it. A server failure or a conflict can carry a
     * client library's text on QoD's Postgres server, and `shown` keeps what it does not name. Only

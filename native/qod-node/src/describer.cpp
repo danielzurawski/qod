@@ -1438,6 +1438,10 @@ public:
 	//! is reported as such first).
 	void CheckSession();
 
+	//! After the walk, which counted every reference of the plan: each table scan whose `filename` the
+	//! statement uses. Refused to anyone but a superuser or the system principal; else described.
+	void LocationReads();
+
 	std::string Canonical(const std::string &statement) const {
 		return CanonicalJson(JsonObject({{"control", ToArray(control_)},
 		                                 {"functions", ToArray(functions_)},
@@ -1527,6 +1531,22 @@ private:
 	Elements settings_;
 	Elements control_;
 	std::set<std::string> written_;
+	//! Per column binding (table index, column index), the bound column references to it in the whole
+	//! plan, correlated ones (depth > 0) included. Read only once the walk is over: a correlated
+	//! subquery, a LATERAL or an unnest references a scan from a sibling subtree, walked after the scan.
+	std::map<std::pair<idx_t, idx_t>, idx_t> column_refs_;
+	//! The bindings an UPDATE, DELETE or MERGE names as its row ids (Binder::BindRowIdColumns): the
+	//! references the binder adds for the write, past the values it writes. Each is the write's own use
+	//! of its target scan's column, and is allowed that one reference.
+	std::set<std::pair<idx_t, idx_t>> row_id_refs_;
+	//! The table scans that bind a `filename` virtual column, judged by LocationReads.
+	struct LocationScan {
+		LogicalGet *get;
+		TableCatalogEntry *table;
+		std::string via;
+	};
+	std::vector<LocationScan> location_scans_;
+	void RowIds(LogicalOperator &op);
 };
 
 // ---- objects ---------------------------------------------------------------------------------
@@ -1708,6 +1728,13 @@ std::string Walker::ViewKind(const QualifiedName &name) {
 
 // ---- operators -------------------------------------------------------------------------------
 
+//! The virtual columns of a table scan that name where its data lives: a multi-file scan's (DuckLake's, an
+//! Iceberg or Delta table's) `filename`, the data file each row comes from. DuckLake's `file_index` and
+//! `file_row_number` are numbers, its `rowid` and `snapshot_id` too.
+bool LocationVirtualColumn(const std::string &name) {
+	return StringUtil::CIEquals(name, "filename");
+}
+
 void Walker::Get(LogicalGet &get, const std::string &via) {
 	auto table = get.GetTable();
 	if (table) {
@@ -1728,6 +1755,12 @@ void Walker::Get(LogicalGet &get, const std::string &via) {
 		} else {
 			AddEntry("table", "read", *table, columns, via);
 		}
+		for (auto &index : get.GetColumnIds()) {
+			if (index.IsVirtualColumn() && LocationVirtualColumn(Text(get.GetColumnName(index)))) {
+				location_scans_.push_back({&get, table.get(), via});
+				break;
+			}
+		}
 		return;
 	}
 	auto &qualified = get.function.GetQualifiedName();
@@ -1736,6 +1769,102 @@ void Walker::Get(LogicalGet &get, const std::string &via) {
 		Unsupported("qod_session outside the prelude");
 	}
 	AddFunction("table", qualified, TableArgs(get, name, via), via);
+}
+
+//! The scans of LocationScan, judged now that every reference of the plan is counted. A scan's
+//! `filename` is read when the plan references it more often than the row ids of a write name it: an
+//! UPDATE, DELETE or MERGE on DuckLake binds it on its target scan as a row id, which the write consumes
+//! through that one reference; any other (a SET, a WHERE, a correlated subquery, another scan of the
+//! table) carries the value somewhere the caller sees or tests it.
+void Walker::LocationReads() {
+	for (auto &scan : location_scans_) {
+		auto &ids = scan.get->GetColumnIds();
+		std::set<std::string> read;
+		for (idx_t i = 0; i < ids.size(); i++) {
+			if (!ids[i].IsVirtualColumn()) {
+				continue;
+			}
+			auto name = Text(scan.get->GetColumnName(ids[i]));
+			if (!LocationVirtualColumn(name)) {
+				continue;
+			}
+			std::pair<idx_t, idx_t> binding {scan.get->table_index.index, i};
+			auto refs = column_refs_.find(binding);
+			idx_t used = refs == column_refs_.end() ? 0 : refs->second;
+			idx_t allowed = row_id_refs_.count(binding) ? 1 : 0;
+			if (used > allowed) {
+				read.insert(StringUtil::Lower(name));
+			}
+		}
+		if (read.empty()) {
+			continue;
+		}
+		auto &schema = scan.table->ParentSchema();
+		auto &catalog = schema.ParentCatalog();
+		auto qualified = Text(catalog.GetName()) + "." + Text(schema.name) + "." + Text(scan.table->name);
+		if (!Trusted()) {
+			// The value is the data file's full URL: for a managed database the operator's bucket.
+			throw PermissionException("QoD: reading the " + *read.begin() + " column of " + qualified +
+			                          " names where its data files are stored, which only superusers read");
+		}
+		AddObject("table", "read", Text(catalog.GetName()), catalog.GetCatalogType(), catalog.IsTemporaryCatalog(),
+		          Text(schema.name), Text(scan.table->name), {}, scan.via, false, false, false,
+		          {{"virtual", Strings(std::vector<std::string>(read.begin(), read.end()))}});
+	}
+}
+
+//! The row ids `op`, an UPDATE, DELETE or MERGE, writes by: the bound column references the binder adds
+//! after the values it writes. A DELETE's own expressions are only those. An UPDATE's and a MERGE's sit
+//! at the end of the projection under them: past the last column the UPDATE's values read, from the
+//! MERGE's row_id_start. Any other shape names none, so every `filename` reference counts as a read.
+void Walker::RowIds(LogicalOperator &op) {
+	auto add = [&](duckdb::Expression &expr) {
+		if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return;
+		}
+		auto &ref = expr.Cast<BoundColumnRefExpression>();
+		if (ref.Depth() == 0 && ref.Binding().column_index.IsValid()) {
+			row_id_refs_.insert({ref.Binding().table_index.index, ref.Binding().column_index.GetIndex()});
+		}
+	};
+	if (op.type == LogicalOperatorType::LOGICAL_DELETE) {
+		for (auto &expr : op.expressions) {
+			if (expr) {
+				add(*expr);
+			}
+		}
+		return;
+	}
+	if (op.children.size() != 1 || !op.children[0] ||
+	    op.children[0]->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return;
+	}
+	auto &projection = op.children[0]->Cast<LogicalProjection>();
+	idx_t start = 0;
+	if (op.type == LogicalOperatorType::LOGICAL_MERGE_INTO) {
+		start = op.Cast<LogicalMergeInto>().row_id_start;
+	} else {
+		for (auto &expr : op.expressions) {
+			// Each value an UPDATE writes is a column of the projection; anything else is a shape this walk
+			// does not know where the row ids start in.
+			if (!expr || expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+				return;
+			}
+			auto &binding = expr->Cast<BoundColumnRefExpression>().Binding();
+			if (!(binding.table_index == projection.table_index) || !binding.column_index.IsValid()) {
+				return;
+			}
+			start = std::max(start, binding.column_index.GetIndex() + 1);
+		}
+		if (start == 0) {
+			return;
+		}
+	}
+	for (idx_t i = start; i < projection.expressions.size(); i++) {
+		if (projection.expressions[i]) {
+			add(*projection.expressions[i]);
+		}
+	}
 }
 
 //! Names as DuckDB resolves identifiers: without case.
@@ -2724,6 +2853,7 @@ void Walker::Operator(LogicalOperator &op, const std::string &via) {
 	}
 	case LogicalOperatorType::LOGICAL_UPDATE: {
 		auto &update = op.Cast<LogicalUpdate>();
+		RowIds(op);
 		AddTable(update.table, "update", via);
 		if (update.return_chunk) {
 			Returning(update.table, via);
@@ -2732,6 +2862,7 @@ void Walker::Operator(LogicalOperator &op, const std::string &via) {
 	}
 	case LogicalOperatorType::LOGICAL_DELETE: {
 		auto &del = op.Cast<LogicalDelete>();
+		RowIds(op);
 		AddTable(del.table, "delete", via);
 		if (del.return_chunk) {
 			Returning(del.table, via);
@@ -2740,6 +2871,7 @@ void Walker::Operator(LogicalOperator &op, const std::string &via) {
 	}
 	case LogicalOperatorType::LOGICAL_MERGE_INTO: {
 		auto &merge = op.Cast<LogicalMergeInto>();
+		RowIds(op);
 		for (auto &entry : merge.actions) {
 			for (auto &action : entry.second) {
 				switch (action->action_type) {
@@ -3041,6 +3173,13 @@ void Walker::Expr(duckdb::Expression &expr, const std::string &via) {
 	case ExpressionClass::BOUND_AGGREGATE:
 		AddFunction("aggregate", expr.Cast<BoundAggregateExpression>().Function().GetQualifiedName(), {}, via);
 		break;
+	case ExpressionClass::BOUND_COLUMN_REF: {
+		auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		if (binding.column_index.IsValid()) {
+			column_refs_[{binding.table_index.index, binding.column_index.GetIndex()}]++;
+		}
+		break;
+	}
 	case ExpressionClass::BOUND_WINDOW: {
 		auto &window = expr.Cast<BoundWindowExpression>();
 		if (window.AggregateFunction()) {
@@ -3349,6 +3488,7 @@ Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan
 	try {
 		Walker walker(context, principal, statement_text, plan);
 		walker.Operator(plan, "");
+		walker.LocationReads();
 		walker.CheckSession();
 		if (!principal.superuser && !principal.system && statement_text) {
 			// Item 32 B: every call name the statement reaches, as written, which the plan may not show:

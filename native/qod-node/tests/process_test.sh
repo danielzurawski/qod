@@ -102,7 +102,7 @@ new_node_dirs shared
 
 # --- build marker ---------------------------------------------------------------------------------
 marker="$("$node_bin" --build-info)"
-if [[ ! "$marker" =~ ^qod-node-build-info:protocol=10\;duckdb=v[0-9]+\.[0-9]+\.[0-9]+\;duckdb_source=[0-9a-f]+$ ]]; then
+if [[ ! "$marker" =~ ^qod-node-build-info:protocol=11\;duckdb=v[0-9]+\.[0-9]+\.[0-9]+\;duckdb_source=[0-9a-f]+$ ]]; then
   fail "unexpected build marker: $marker"
 fi
 

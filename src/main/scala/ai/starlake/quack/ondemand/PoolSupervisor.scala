@@ -45,7 +45,7 @@ import ai.starlake.quack.ondemand.state.{
   RbacUser,
   RolePermission
 }
-import ai.starlake.quack.ondemand.storage.ManagedPrefix
+import ai.starlake.quack.ondemand.storage.{ManagedBucketMask, ManagedPrefix}
 import ai.starlake.quack.route.{NodeUnhealthy, PoolSnapshot}
 import ai.starlake.quack.spi.ManagerEvent
 import cats.effect.{IO, Outcome, Ref}
@@ -855,7 +855,7 @@ final class PoolSupervisor(
       .flatMap(poolRows.get)
       .flatMap(p => tenantDbs.get(p.tenantDbId))
       .flatMap(blockOf)
-      .map(b => TenantDb.textShownToTenant(b.reason, defaultMetastore))
+      .map(b => textForTenant(b.reason))
 
   /** What this replica found wrong while restoring and initializing its databases, for the boot
     * banner: every blocked tenant-db (its pools are never started) and every tenant-db whose
@@ -2551,6 +2551,30 @@ final class PoolSupervisor(
     * `pgPassword`.
     */
   def metastoreDefaults: Map[String, String] = defaultMetastore
+
+  /** What a caller who is not a superuser reads in place of the managed bucket's location
+    * ([[ManagedBucketMask]]): [[ManagedBucketMask.Noop]] when managed storage is off.
+    */
+  val managedBucketMask: ManagedBucketMask = ManagedBucketMask.of(managedStore)
+
+  /** Whether `td` keeps its data in the managed bucket: it signs with the operator's managed key,
+    * its data path is in the managed bucket, or it is a managed database or a branch of one (a
+    * branch holds its parent's objectStore). The cheap checks first; false when managed storage is
+    * off.
+    */
+  def isManagedRow(td: TenantDb): Boolean =
+    !managedBucketMask.isNoop && (
+      managedStore.exists(c =>
+        c.accessKeyId.nonEmpty && td.objectStore.get("s3_access_key_id").contains(c.accessKeyId)
+      ) || managedBucketMask.mask(td.dataPath) != td.dataPath ||
+        store.managedPrefix(td.branchOf.getOrElse(td.id)).isDefined
+    )
+
+  /** An error's text as a caller who is not a superuser reads it: nothing of QoD's Postgres server
+    * ([[TenantDb.textShownToTenant]]) and nothing of the managed bucket ([[managedBucketMask]]).
+    */
+  def textForTenant(text: String): String =
+    managedBucketMask.maskError(TenantDb.textShownToTenant(text, defaultMetastore))
 
   // ---------- Tenant-of-resource lookups (RBAC scope check) ----------
 

@@ -58,11 +58,13 @@ object NodeHandles:
     * `readOnly`, so a superuser could write into a read-only catalog there), version 3 is protocol
     * 5's (a DuckLake read at an earlier snapshot described under the name it had then, so another
     * table's grant could cover it: review M1). Version 4 is protocol 6's, without native RLS.
-    * Version 7 requires signed row-policy snapshots; version 8 also requires native CLS. This keeps
-    * an older node unhealthy and never routed to on every backend (Kubernetes pods and fleet
+    * Version 7 requires signed row-policy snapshots; version 8 also requires native CLS. Version 9
+    * is node protocol 11's: an older node neither refuses DuckLake's `filename` (a data file's URL,
+    * the operator's bucket for a managed database) nor hides the files EXPLAIN ANALYZE lists. This
+    * keeps an older node unhealthy and never routed to on every backend (Kubernetes pods and fleet
     * servers are not checked by [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
     */
-  val Version: Int = 8
+  val Version: Int = 9
 
   /** A wire/memory bound, not a policy-count limit across the user's databases. */
   val MaxPayloadBytes: Int         = 2 * 1024 * 1024

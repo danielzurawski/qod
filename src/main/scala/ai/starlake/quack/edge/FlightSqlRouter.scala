@@ -430,24 +430,26 @@ final class FlightSqlRouter(
         // never forwarded to a node - the fail-closed contract of the admin dialect.
         // recordExecution follows the same probe-suppression contract as the routed path
         // (Prepare-time DESCRIBE probes must not show up in the UI's statement list).
-        if ai.starlake.quack.edge.admin.AdminSqlParser.isUndrop(sql) &&
-          sessions.get(connectionId).exists(_.txOpen)
-        then IO.pure(Left(FlightSqlRouter.UndropInTransaction))
-        else if !recordExecution then exec.execute(user, poolKey, sql, effectiveSet, connectionId)
-        else
-          IO.monotonic.flatMap { t0 =>
-            exec.execute(user, poolKey, sql, effectiveSet, connectionId).flatMap { result =>
-              IO.monotonic.map { t1 =>
-                recordAdmin(
-                  user,
-                  poolKey,
-                  (t1 - t0).toMillis,
-                  status = if result.isRight then "ok" else "denied"
-                )
-                result
+        val answered =
+          if ai.starlake.quack.edge.admin.AdminSqlParser.isUndrop(sql) &&
+            sessions.get(connectionId).exists(_.txOpen)
+          then IO.pure(Left(FlightSqlRouter.UndropInTransaction))
+          else if !recordExecution then exec.execute(user, poolKey, sql, effectiveSet, connectionId)
+          else
+            IO.monotonic.flatMap { t0 =>
+              exec.execute(user, poolKey, sql, effectiveSet, connectionId).flatMap { result =>
+                IO.monotonic.map { t1 =>
+                  recordAdmin(
+                    user,
+                    poolKey,
+                    (t1 - t0).toMillis,
+                    status = if result.isRight then "ok" else "denied"
+                  )
+                  result
+                }
               }
             }
-          }
+        answered.map(_.left.map(shownTo(effectiveSet, sql)))
       case _ =>
         // Every request here runs on a node connection of its own (QuackHttpClient), so a
         // transaction exists only within one request: one that opens a transaction it does not
@@ -734,7 +736,22 @@ final class FlightSqlRouter(
         failInTransaction,
         purpose,
         commitMessage
-      )
+      ).map(_.left.map(shownTo(effectiveSet, sql)))
+
+  /** `failure` as the principal of `effectiveSet` reads it: a node's error can name the managed
+    * bucket (an httpfs error quotes the object's URL), which only a superuser and the manager
+    * itself read; anyone else reads the display bucket ([[PoolSupervisor.managedBucketMask]]).
+    * Every front door's answer passes here: FlightSQL, the native Quack front door, the REST data
+    * edge and the routed executor behind MCP and the REST previews. The history row keeps the real
+    * text. What `sql`, the caller's own statement, wrote stays as written (DuckDB quotes a literal
+    * and echoes the statement), so the answer never tells a correct guess from a wrong one.
+    */
+  private def shownTo(effectiveSet: Option[EffectiveSet], sql: String)(
+      failure: RouterFailure
+  ): RouterFailure =
+    val mask = supervisor.managedBucketMask
+    if mask.isNoop || effectiveSet.exists(e => e.system || e.user.isSuperuser) then failure
+    else FlightSqlRouter.withReason(failure, mask.maskError(failure.reason, sql))
 
   /** [[executeWith]] past its dry-run principal check. */
   private def executeFor[A](
@@ -2101,14 +2118,19 @@ object FlightSqlRouter:
     * 25): of the same kind, its reason prefixed, since the client did not write the evaluated SQL.
     */
   def computingLocation(failure: RouterFailure): RouterFailure =
-    val reason = s"computing the file location: ${failure.reason}"
-    failure match
-      case RouterFailure.AccessDenied(_)  => RouterFailure.AccessDenied(reason)
-      case RouterFailure.NotFound(_)      => RouterFailure.NotFound(reason)
-      case RouterFailure.BadRequest(_)    => RouterFailure.BadRequest(reason)
-      case RouterFailure.Unavailable(_)   => RouterFailure.Unavailable(reason)
-      case RouterFailure.Internal(_)      => RouterFailure.Internal(reason)
-      case RouterFailure.AlreadyExists(_) => RouterFailure.AlreadyExists(reason)
+    withReason(failure, s"computing the file location: ${failure.reason}")
+
+  /** `failure` of the same kind, its reason `reason`. */
+  def withReason(failure: RouterFailure, reason: String): RouterFailure =
+    if reason == failure.reason then failure
+    else
+      failure match
+        case RouterFailure.AccessDenied(_)  => RouterFailure.AccessDenied(reason)
+        case RouterFailure.NotFound(_)      => RouterFailure.NotFound(reason)
+        case RouterFailure.BadRequest(_)    => RouterFailure.BadRequest(reason)
+        case RouterFailure.Unavailable(_)   => RouterFailure.Unavailable(reason)
+        case RouterFailure.Internal(_)      => RouterFailure.Internal(reason)
+        case RouterFailure.AlreadyExists(_) => RouterFailure.AlreadyExists(reason)
 
   /** The history status of a failure answered before any node ran the statement. */
   def failureStatus(failure: RouterFailure): String = failure match

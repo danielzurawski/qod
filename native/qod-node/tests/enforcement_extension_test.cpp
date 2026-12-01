@@ -70,6 +70,23 @@ std::string Run(duckdb::Connection &con, const std::string &sql) {
 	return out;
 }
 
+//! `sql` on `con`: every value of every row, joined by '\n', or "ERROR: <message>".
+std::string RunAll(duckdb::Connection &con, const std::string &sql) {
+	auto result = con.Query(sql);
+	if (result->HasError()) {
+		return "ERROR: " + result->GetError();
+	}
+	std::string out;
+	while (auto chunk = result->FetchRaw()) {
+		for (duckdb::idx_t row = 0; row < chunk->size(); row++) {
+			for (duckdb::idx_t column = 0; column < chunk->ColumnCount(); column++) {
+				out += chunk->GetValue(column, row).ToString() + "\n";
+			}
+		}
+	}
+	return out;
+}
+
 } // namespace
 
 int main() {
@@ -160,6 +177,65 @@ int main() {
 	}
 	if (!feed_read) {
 		Fail("tina's change feed was not decided as a read of lake.main.t");
+	}
+
+	// ---- where the data files are: never shown to a tenant user, whatever the decision endpoint says.
+	// DuckLake's `filename` virtual column is refused by the node itself, wherever the statement references
+	// it (a correlated subquery here, which the walk reaches after the scan); DuckLake's own UPDATE, DELETE
+	// and MERGE, which bind it as a row id, run. EXPLAIN ANALYZE runs, without the scans' file names, which
+	// a superuser still reads.
+	{
+		auto refused = as_tina("SELECT (SELECT t.filename) FROM t");
+		if (refused.find("filename column of lake.main.t") == std::string::npos) {
+			Fail("tina reads filename through a correlated subquery: " + refused);
+		}
+		refused = as_tina("SELECT * FROM t, LATERAL (SELECT t.filename AS f) s");
+		if (refused.find("filename column of lake.main.t") == std::string::npos) {
+			Fail("tina reads filename through a LATERAL: " + refused);
+		}
+		expect("tina deletes", as_tina("DELETE FROM t WHERE id = 2"), "1");
+		expect("tina merges", as_tina("MERGE INTO t USING (SELECT 1 AS id) s ON t.id = s.id "
+		                              "WHEN MATCHED THEN UPDATE SET v = 'm' WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'n')"),
+		       "1");
+		expect("tina reads after her writes", as_tina("SELECT string_agg(id || v, ',' ORDER BY id) FROM t"), "1m");
+		// Rows in a data file again, so the scans below read one.
+		auto flushed_again = as_tina("CALL ducklake_flush_inlined_data('lake')");
+		if (flushed_again.rfind("ERROR: ", 0) == 0) {
+			Fail("tina flushes again: " + flushed_again);
+		}
+		auto analyzed = as_tina("EXPLAIN ANALYZE SELECT * FROM t WHERE v = 'm'");
+		if (analyzed.rfind("ERROR: ", 0) == 0 || analyzed.find("analyzed_plan") == std::string::npos) {
+			Fail("tina's EXPLAIN ANALYZE does not run: " + analyzed);
+		}
+		auto tina_all = [&](const std::string &sql) {
+			auto installed = Run(tina, HandleOn("u-tina", "lake.main"));
+			return installed.rfind("ERROR: ", 0) == 0 ? installed : RunAll(tina, "USE lake.main; " + sql);
+		};
+		analyzed = tina_all("EXPLAIN ANALYZE SELECT * FROM t WHERE v = 'm'");
+		for (auto *path : {"Filename", "lake_data", "ducklake-", ".parquet", dir.c_str()}) {
+			if (analyzed.find(path) != std::string::npos) {
+				Fail(std::string("tina's EXPLAIN ANALYZE shows ") + path + ":\n" + analyzed);
+			}
+		}
+		if (analyzed.find("Total Files Read") == std::string::npos) {
+			Fail("tina's EXPLAIN ANALYZE lost the scan's other metrics:\n" + analyzed);
+		}
+		duckdb::Connection root(db);
+		root.context->registered_state->Insert(qod::kQuackSessionKey, duckdb::make_shared_ptr<FakeQuackSession>());
+		qod_test::MintSpec spec;
+		spec.principal_id = "u-root";
+		spec.superuser = true;
+		spec.exp = now_ms + 60000;
+		spec.path = "lake.main";
+		expect("root installs", Run(root, qod_test::Prelude(qod_test::MintWith(spec))), "true");
+		auto root_analyzed = RunAll(root, "USE lake.main; EXPLAIN ANALYZE SELECT * FROM t WHERE v = 'm'");
+		if (root_analyzed.find("Filename(s)") == std::string::npos) {
+			Fail("a superuser's EXPLAIN ANALYZE lacks the file names:\n" + root_analyzed);
+		}
+		auto root_files = Run(root, "SELECT filename FROM lake.main.t LIMIT 1");
+		if (root_files.find("lake_data") == std::string::npos || root_files.find(".parquet") == std::string::npos) {
+			Fail("a superuser reads filename: " + root_files);
+		}
 	}
 
 	size_t on_metadata = 0;

@@ -23,21 +23,28 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
+#include "duckdb/main/profiler/profiling_node.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_subquery_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_copy_to_file.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_prepare.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <iostream>
 #include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 namespace qod {
 namespace {
@@ -654,6 +661,114 @@ void ScreenFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	}
 }
 
+// ---- scan metrics ---------------------------------------------------------------------------------
+
+//! A scan's metrics entry that names where its data is: a multi-file scan's `Filename(s)` (every data file
+//! EXPLAIN ANALYZE and the profiler list, the operator's bucket for a managed database), or any entry
+//! whose value is a URL. A scan reports them at run time (get_metrics), so no setting suppresses them.
+bool NamesLocation(const std::string &key, const std::string &value) {
+	auto lowered = StringUtil::Lower(key);
+	return lowered.find("filename") != std::string::npos || lowered.find("file name") != std::string::npos ||
+	       lowered.find("path") != std::string::npos || value.find("://") != std::string::npos;
+}
+
+void DropLocations(OperatorMetrics &metrics) {
+	InsertionOrderPreservingMap<string> kept;
+	auto dropped = false;
+	for (auto &entry : metrics.GetExtraInfo()) {
+		if (NamesLocation(entry.first, entry.second)) {
+			dropped = true;
+		} else {
+			kept.insert(entry.first, entry.second);
+		}
+	}
+	if (dropped) {
+		metrics.SetExtraInfo(std::move(kept));
+	}
+}
+
+//! get_metrics takes no state of its own, so each scan function's is wrapped by one of a fixed set of
+//! trampolines, the slot holding the function it wraps: the original's metrics, then DropLocations.
+constexpr size_t kMetricsSlots = 64;
+
+std::array<std::atomic<table_function_get_metrics_t>, kMetricsSlots> &MetricsOriginals() {
+	static std::array<std::atomic<table_function_get_metrics_t>, kMetricsSlots> originals {};
+	return originals;
+}
+
+template <size_t N>
+void MetricsWithoutLocations(TableFunctionGetMetricsInput &input) {
+	auto original = MetricsOriginals()[N].load(std::memory_order_acquire);
+	if (original) {
+		original(input);
+	}
+	DropLocations(input.operator_metrics);
+}
+
+template <size_t... N>
+std::array<table_function_get_metrics_t, sizeof...(N)> MetricsTrampolines(std::index_sequence<N...>) {
+	return {{&MetricsWithoutLocations<N>...}};
+}
+
+//! The get_metrics that reports what `original` does, without the entries of NamesLocation. Null when no
+//! slot is left: the scan then reports no metrics of its own, never its files.
+table_function_get_metrics_t WithoutLocations(table_function_get_metrics_t original) {
+	static const auto trampolines = MetricsTrampolines(std::make_index_sequence<kMetricsSlots>());
+	static std::mutex mutex;
+	static std::map<table_function_get_metrics_t, table_function_get_metrics_t> wrapped;
+	if (!original || std::find(trampolines.begin(), trampolines.end(), original) != trampolines.end()) {
+		return original;
+	}
+	std::lock_guard<std::mutex> guard(mutex);
+	auto found = wrapped.find(original);
+	if (found != wrapped.end()) {
+		return found->second;
+	}
+	if (wrapped.size() == kMetricsSlots) {
+		return nullptr;
+	}
+	auto slot = wrapped.size();
+	MetricsOriginals()[slot].store(original, std::memory_order_release);
+	wrapped[original] = trampolines[slot];
+	return trampolines[slot];
+}
+
+//! Every scan of `op` reports its metrics without the files it read: for a principal who is not a
+//! superuser, EXPLAIN ANALYZE (or any profile) keeps its rows, times and counts, never a data file path.
+void HideScanLocations(LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = op.Cast<LogicalGet>();
+		get.function.get_metrics = WithoutLocations(get.function.get_metrics);
+	}
+	std::function<void(Expression &)> subqueries = [&](Expression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
+			auto &subquery = expr.Cast<BoundSubqueryExpression>().SubqueryMutable();
+			if (subquery.plan) {
+				HideScanLocations(*subquery.plan);
+			}
+		}
+		ExpressionIterator::EnumerateChildren(expr, subqueries);
+	};
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *child) {
+		if (*child) {
+			subqueries(**child);
+		}
+	});
+	for (auto &child : op.children) {
+		if (child) {
+			HideScanLocations(*child);
+		}
+	}
+}
+
+//! Whether `context` runs a statement for a principal who may read where data is stored: a superuser or
+//! the system principal. False when the session holds no current principal (fail closed).
+bool ReadsLocations(ClientContext &context, NodeAuthz &authz) {
+	Installed installed;
+	return SessionSnapshot(context, authz.Now(), installed) &&
+	       (installed.principal.superuser || installed.principal.system);
+}
+
 // ---- post_bind, pre_optimize -----------------------------------------------------------------------
 
 //! The manager's prelude as DuckDB binds it: CALL qod_session(...) is a projection of that one scan.
@@ -910,6 +1025,9 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 		}
 	}
 	Enforce(context, gate, *statement.plan);
+	if (!ReadsLocations(context, *gate.authz)) {
+		HideScanLocations(*statement.plan);
+	}
 }
 
 //! Extensions loaded after qod-node may register a post_bind of their own that changes the plan
@@ -920,6 +1038,17 @@ void PreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &pl
 		return;
 	}
 	Enforce(context, *static_cast<GateOptimizerInfo &>(*input.info).gate, *plan);
+}
+
+//! After every optimizer: a scan an optimizer created or copied hides its files too.
+void PostOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	auto &context = input.context;
+	if (!plan || !IsQuackSession(context)) {
+		return;
+	}
+	if (!ReadsLocations(context, *static_cast<GateOptimizerInfo &>(*input.info).gate->authz)) {
+		HideScanLocations(*plan);
+	}
 }
 
 } // namespace
@@ -963,6 +1092,7 @@ void RegisterNodeAuthz(DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz, P
 
 	OptimizerExtension optimizer;
 	optimizer.pre_optimize_function = PreOptimize;
+	optimizer.optimize_function = PostOptimize;
 	optimizer.optimizer_info = make_shared_ptr<GateOptimizerInfo>(gate);
 	OptimizerExtension::Register(DBConfig::GetConfig(db), optimizer);
 }

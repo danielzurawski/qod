@@ -184,6 +184,8 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
             .toRealPath()}/data/');
            |CREATE TABLE lake.main.docs AS SELECT * FROM memory.main.docs;
            |ALTER TABLE lake.main.docs RENAME TO renamed_docs;
+           |CREATE TABLE lake.main.filed AS SELECT * FROM memory.main.docs;
+           |CALL ducklake_flush_inlined_data('lake', table_name => 'filed');
            |CREATE TABLE memory.main.t AS SELECT 1 AS v;
            |ATTACH '$file' AS $Alias;
            |CREATE TABLE $Alias.main.t AS SELECT 2 AS v;
@@ -369,4 +371,56 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       principal,
       "SELECT id FROM lake.main.docs AT (VERSION => 1)"
     ).left.toOption.get should include("snapshot")
+  }
+
+  "a data file's location" should "be refused to a tenant user and read by a superuser" in {
+    val mia      = NodePrincipal.of(Some(AllTables), MemoryPool, DecidePurpose.Live)
+    val refusals = List(
+      // DuckLake's filename virtual column: each row's data file, a full URL.
+      "SELECT filename FROM lake.main.filed"                                -> "filename column",
+      "SELECT count(*) FROM lake.main.filed WHERE filename LIKE '%parquet'" -> "filename column",
+      // A reference the describer meets after the scan: correlated, LATERAL, unnest.
+      "SELECT (SELECT f.filename) FROM lake.main.filed f"                   -> "filename column",
+      "SELECT * FROM lake.main.filed f, LATERAL (SELECT f.filename AS x) s" -> "filename column",
+      "SELECT x FROM lake.main.filed f, unnest([f.filename]) AS u(x)"       -> "filename column",
+      // The other routes to it: the catalog metadata, the file listing, the secrets, the settings.
+      "SELECT value FROM __ducklake_metadata_lake.main.ducklake_metadata WHERE key = 'data_path'" ->
+        "DuckLake catalog metadata",
+      "SELECT data_file FROM ducklake_list_files('lake', 'renamed_docs')" -> "superuser",
+      "SELECT name FROM duckdb_secrets()"                                 -> "superuser",
+      "SELECT current_setting('s3_endpoint')"                             -> "superuser"
+    )
+    for (sql, why) <- refusals do
+      withClue(sql) {
+        val out = raw(mia, sql)
+        out.isLeft shouldBe true
+        out.left.toOption.get should include(why)
+      }
+    // EXPLAIN ANALYZE runs for a tenant user who may read the table, without the files it read.
+    val reader = NodePrincipal.of(
+      Some(
+        user("u-lia", "lake_reader", RolePermission("p-lake", "r-lake", "lake", "*", "*", "RO"))
+      ),
+      MemoryPool,
+      DecidePurpose.Live
+    )
+    raw(reader, "SELECT count(*) FROM lake.main.filed") shouldBe Right(List("2"))
+    val analyzed = raw(reader, "EXPLAIN ANALYZE SELECT id FROM lake.main.filed")
+    withClue(analyzed) {
+      analyzed.isRight shouldBe true
+      val text = analyzed.toOption.get.mkString("\n")
+      text should include("Total Files Read")
+      text should not include "Filename"
+      text should not include dir.toRealPath().toString
+    }
+    // The table's rows are in a data file: a superuser reads its full path, and EXPLAIN ANALYZE
+    // lists it.
+    val files = raw(Root, "SELECT filename FROM lake.main.filed LIMIT 1")
+    withClue(files) {
+      files.toOption.get should have size 1
+      files.toOption.get.head should startWith(dir.toRealPath().resolve("data").toString)
+      files.toOption.get.head should endWith(".parquet")
+    }
+    val rootAnalyzed = raw(Root, "EXPLAIN ANALYZE SELECT id FROM lake.main.filed")
+    withClue(rootAnalyzed)(rootAnalyzed.toOption.get.mkString("\n") should include("Filename(s)"))
   }

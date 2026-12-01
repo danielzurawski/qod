@@ -104,7 +104,20 @@ final class CatalogHandlers(
     gated("tables", tenant, tenantDb, apiKey)(scopeOf) { (tid, db) =>
       if isDuckLake(tid, db) then Right(resolveReader(tid, db).listTables(schema))
       else fromNode(List.empty[CatalogTableEntry])(_.listTables(tid, db, schema))
-    }
+    }.map(ts => if scopeOf(apiKey).superuser then ts else ts.map(shownToTenant))
+
+  /** A table's folder as a caller who is not a superuser reads it: never the managed bucket. */
+  private def shownToTenant(t: CatalogTableEntry): CatalogTableEntry =
+    t.copy(folder = t.folder.map(sup.managedBucketMask.mask(_)))
+
+  /** A table's detail as a caller who is not a superuser reads it: its folder and its data files
+    * name the display bucket in place of the managed one.
+    */
+  private def shownToTenant(d: CatalogTableDetailResponse): CatalogTableDetailResponse =
+    d.copy(
+      table = shownToTenant(d.table),
+      dataFiles = d.dataFiles.map(f => f.copy(path = sup.managedBucketMask.mask(f.path)))
+    )
 
   def listSnapshots(
       tenant: String,
@@ -167,6 +180,20 @@ final class CatalogHandlers(
     * snapshot's committedAt would cost an extra JDBC roundtrip per table read.
     */
   def getTable(
+      tenant: String,
+      tenantDb: String,
+      schema: String,
+      table: String,
+      asOf: Option[Long],
+      asOfTag: Option[String],
+      asOfTs: Option[java.time.Instant],
+      apiKey: Option[String]
+  )(scopeOf: SessionScope.Resolver): Res[CatalogTableDetailResponse] =
+    getTableAsIs(tenant, tenantDb, schema, table, asOf, asOfTag, asOfTs, apiKey)(scopeOf)
+      .map(d => if scopeOf(apiKey).superuser then d else shownToTenant(d))
+
+  /** [[getTable]] before what a caller who is not a superuser is not shown is taken out. */
+  private def getTableAsIs(
       tenant: String,
       tenantDb: String,
       schema: String,

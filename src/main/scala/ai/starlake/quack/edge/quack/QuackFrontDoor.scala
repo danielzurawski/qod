@@ -93,7 +93,7 @@ final class QuackFrontDoor(
               expire(s).as(encodeError("Connection heartbeat lease expired"))
             else
               s.renewLease(now)
-              dispatch(s, f)
+              dispatch(s, f).map(shownToSession(s, _))
 
   /** Whether `connectionId` names a session here: how much of a message's body the listener reads.
     */
@@ -216,6 +216,7 @@ final class QuackFrontDoor(
     decodePrepareRequest(f) match
       case Left(e)     => IO.pure(encodeError(s"malformed PREPARE_REQUEST: ${e.message}"))
       case Right(prep) =>
+        s.statementText.set(prep.sql)
         // A new statement supersedes the previous one; an abandoned result is never committed.
         finishCurrent(s, commit = false) *> {
           s.txAborted.get() match
@@ -926,6 +927,28 @@ final class QuackFrontDoor(
         )
         encodeError(ai.starlake.quack.edge.policy.StatementExcerpt.Unreadable)
 
+  /** An answer as the session's principal reads it: a node's error can name the managed bucket (an
+    * httpfs error quotes the object's URL), and the front door relays a FETCH's or SEND_DATA's
+    * answer as the node sent it, so an ERROR_RESPONSE's message names the display bucket instead
+    * ([[ai.starlake.quack.ondemand.PoolSupervisor.managedBucketMask]]) for anyone but a superuser,
+    * but for what the client's statement wrote itself (its echo), so a correct guess reads like a
+    * wrong one. Every other byte stays; an error the manager cannot read is not relayed to such a
+    * session.
+    */
+  private def shownToSession(s: QuackSession, resp: Array[Byte]): Array[Byte] =
+    val mask = router.supervisor.managedBucketMask
+    if mask.isNoop || messageType(resp) != Type.ErrorResponse ||
+      s.bound.grants.rollbackOnly.user.isSuperuser
+    then resp
+    else
+      QuackWire.mapErrorMessage(resp, mask.maskError(_, s.statementText.get()), Set.empty) match
+        case Right(out) => out
+        case Left(why)  =>
+          logger.error(
+            s"unreadable node error on quack session ${s.connectionId.take(8)}: ${why.getMessage}"
+          )
+          encodeError(QuackFrontDoor.UnreadableNodeError)
+
   private def forwardToCurrent(s: QuackSession, f: Frame, onNone: Array[Byte]): IO[Array[Byte]] =
     s.current.get() match
       case None     => IO.pure(onNone)
@@ -1047,6 +1070,12 @@ final class QuackFrontDoor(
 object QuackFrontDoor:
   /** The one Quack protocol version the front door speaks: DuckDB 2.0 clients only. */
   val ProtocolVersion: Long = 3L
+
+  /** What a session that is not a superuser's reads in place of a node error the manager cannot
+    * read, which may name the managed bucket.
+    */
+  val UnreadableNodeError: String =
+    "the node answered an error the manager cannot read: see its log"
 
   def clientVersionMessage(hello: QuackWire.ConnectionRequest): String =
     s"quack-on-demand requires a DuckDB 2.0 client (Quack protocol $ProtocolVersion); this " +

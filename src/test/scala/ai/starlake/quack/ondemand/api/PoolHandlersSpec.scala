@@ -885,3 +885,122 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
       .map(_.nodes.size) shouldBe
       Right(2)
+
+  // ---------- Managed storage: the real bucket is a superuser's to see ----------
+
+  private val TenantAdmin = SessionScope(superuser = false, manageableTenants = Set("acme"))
+
+  /** A pool on a managed database, and the database's id. */
+  private def managedPool(): (PoolHandlers, PoolSupervisor, String) =
+    val tracker = new NodeLoadTracker
+    val sup     = new PoolSupervisor(
+      stubBackend,
+      tracker,
+      new InMemoryControlPlaneStore(),
+      dbAdmin = ai.starlake.quack.ondemand.state.NoopDbAdmin,
+      managedStore = Some(
+        ai.starlake.quack.ManagedObjectStoreConfig(
+          enabled = true,
+          endpoint = "http://127.0.0.1:19000",
+          bucket = "qod-managed",
+          accessKeyId = "AKOPERATOR"
+        )
+      )
+    )
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    val td = sup
+      .createTenantDb(
+        "acme",
+        "sales",
+        TenantDbKind.DuckLake,
+        Map(
+          "pgHost"     -> "h",
+          "pgPort"     -> "0",
+          "pgUser"     -> "u",
+          "pgPassword" -> "s",
+          "schemaName" -> "main"
+        ),
+        "",
+        managedStorage = true,
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+      .fold(e => fail(e.message), identity)
+    sup
+      .createPool(
+        PoolKey("acme", "acme_sales", "p"),
+        RoleDistribution(0, 0, 1),
+        startSuspended = true
+      )
+      .unsafeRunSync()
+    (new PoolHandlers(sup, tracker), sup, td.id)
+
+  "listPools and poolStatus (managed storage)" should "show a tenant admin the display bucket" in:
+    val (h, sup, tdId) = managedPool()
+    sup.blockDataPathForTest(
+      tdId,
+      "its dataPath s3://qod-managed/acme_sales-0/ is not the path its DuckLake catalog " +
+        "recorded, http://127.0.0.1:19000/qod-managed/elsewhere/"
+    )
+    val listed = h.listPools(None)(_ => TenantAdmin).unsafeRunSync().toOption.get.pools
+    val status =
+      h.poolStatus("acme", "acme_sales", "p", None)(_ => TenantAdmin).unsafeRunSync().toOption.get
+    for p <- status :: listed do
+      p.metastore("dataPath") should startWith("s3://managed-storage/acme_sales-")
+      p.statusDetail.getOrElse("") should include("s3://managed-storage/acme_sales-0/")
+      p.toString should not include "qod-managed"
+      p.toString should not include "127.0.0.1:19000"
+
+  it should "show a superuser the real values" in:
+    val (h, sup, tdId) = managedPool()
+    sup.blockDataPathForTest(tdId, "its dataPath s3://qod-managed/acme_sales-0/ moved")
+    val status = h
+      .poolStatus("acme", "acme_sales", "p", None)(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+      .toOption
+      .get
+    status.metastore("dataPath") should startWith("s3://qod-managed/acme_sales-")
+    status.statusDetail.getOrElse("") should include("s3://qod-managed/acme_sales-0/")
+
+  "setInitSql (managed storage)" should "keep a pool's real initSql when a tenant admin sends the shown one back" in:
+    val (h, sup, _) = managedPool()
+    val key         = PoolKey("acme", "acme_sales", "p")
+    val real        = "SELECT count(*) FROM 's3://qod-managed/acme_sales-0123abcd/x.parquet'"
+    h.setInitSql(SetPoolInitSqlRequest("acme", "acme_sales", "p", real), None)(_ =>
+      SessionScope.Superuser
+    ).unsafeRunSync()
+      .isRight shouldBe true
+    val shown =
+      h.poolStatus("acme", "acme_sales", "p", None)(_ => TenantAdmin).unsafeRunSync().toOption.get
+    shown.initSql shouldBe
+      "SELECT count(*) FROM 's3://managed-storage/acme_sales-0123abcd/x.parquet'"
+    val back = h
+      .setInitSql(SetPoolInitSqlRequest("acme", "acme_sales", "p", shown.initSql), None)(_ =>
+        TenantAdmin
+      )
+      .unsafeRunSync()
+    withClue(back)(back.isRight shouldBe true)
+    sup.poolId(key).flatMap(sup.poolEntity).map(_.initSql) shouldBe Some(real)
+
+  it should "show a tenant admin the pool initSql a tenant wrote as written, a correct guess like a wrong one" in:
+    val (h, sup, _) = managedPool()
+    val key         = PoolKey("acme", "acme_sales", "p")
+    for guess <- List("s3://qod-managed/x", "s3://not-it-at/x") do
+      val own = s"SELECT count(*) FROM '$guess'"
+      sup.setPoolInitSql(key, own, writerTrusted = false).unsafeRunSync().isRight shouldBe true
+      val shown =
+        h.poolStatus("acme", "acme_sales", "p", None)(_ => TenantAdmin).unsafeRunSync().toOption.get
+      withClue(guess)(shown.initSql shouldBe own)
+
+  it should "refuse a tenant admin's pool initSql that newly names the display bucket" in:
+    val (h, sup, _) = managedPool()
+    val key         = PoolKey("acme", "acme_sales", "p")
+    val out         = h
+      .setInitSql(
+        SetPoolInitSqlRequest("acme", "acme_sales", "p", "SELECT 's3://managed-storage/x/'"),
+        None
+      )(_ => TenantAdmin)
+      .unsafeRunSync()
+    out.left.toOption.map(_._1) shouldBe Some(StatusCode.BadRequest)
+    out.left.toOption.get._2.error shouldBe "masked_location"
+    sup.poolId(key).flatMap(sup.poolEntity).map(_.initSql) shouldBe Some("")

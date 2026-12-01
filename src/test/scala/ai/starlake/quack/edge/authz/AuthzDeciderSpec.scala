@@ -510,6 +510,41 @@ class AuthzDeciderSpec extends AnyFlatSpec with Matchers:
     )
   }
 
+  "a read of a data file's location (the filename virtual column)" should
+    "be refused even under *.*.* ALL" in {
+      val all = principal(eff(List(perm("p-9", "*", "*", "*", "ALL"))))
+      refused(
+        plan(objects = List(obj("orders"), obj("orders").copy(virtualColumns = List("filename")))),
+        "reading the filename column of acme_lake.main.orders names where its data files are " +
+          "stored, which only superusers read",
+        all
+      )
+    }
+
+  it should "be allowed to a superuser" in {
+    val f    = new Fixture()
+    val root = NodePrincipal("root", "root", None, superuser = true, system = false)
+    val d    = plan(objects = List(obj("orders").copy(virtualColumns = List("filename"))))
+    f.decider.decidePlan(DecidePrincipal(root, None), d) shouldBe Decision.Allow
+  }
+
+  "the routes to a data file's location other than filename" should
+    "be superuser-only by the committed classification" in {
+      for (name, tpe) <- List(
+          "ducklake_list_files" -> "table",
+          "duckdb_secrets"      -> "table",
+          "which_secret"        -> "table",
+          "duckdb_settings"     -> "table",
+          "duckdb_databases"    -> "table", // its tags carry a DuckLake catalog's data_path
+          "current_setting"     -> "scalar",
+          "ducklake_options"    -> "table",
+          "ducklake_settings"   -> "table"
+        )
+      do
+        withClue(name)(FunctionClasses.of("", "", name, tpe) shouldBe Some(FunctionClass.Superuser))
+      SettingClasses.of("s3_endpoint") shouldBe Some(SettingClass.Superuser)
+    }
+
   "macros, triggers and secure views" should "be created, altered or dropped by superusers only" in {
     val all = principal(eff(List(perm("p-9", "*", "*", "*", "ALL"))))
     refused(

@@ -259,7 +259,9 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       /** Told every manager event as it is emitted, on the emitting fiber. */
       onEvent: ManagerEvent => Unit = _ => (),
       /** The column policies the session's principal holds. */
-      columnPolicies: List[RoleColumnPolicy] = Nil
+      columnPolicies: List[RoleColumnPolicy] = Nil,
+      /** Managed object storage, as Main hands it to the supervisor. */
+      managedStore: Option[ai.starlake.quack.ManagedObjectStoreConfig] = None
   ): Fixture =
     val backend = new QuackBackend:
       def allowsLocalFiles = true
@@ -295,7 +297,8 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       tracker,
       new InMemoryControlPlaneStore(),
       duckLakeInitializer = (_, _, _) => (),
-      drainTimeout = drainTimeout
+      drainTimeout = drainTimeout,
+      managedStore = managedStore
     )
     sup.createTenant(Tenant(poolKey.tenant)).unsafeRunSync()
     val (kind, metastore, dataPath) =
@@ -537,6 +540,51 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       resp
     errorText(fetched(List(mask))) shouldBe head
     fetched(Nil) shouldBe err
+
+  it should "name the display bucket to a session that is not a superuser's, the real one else" in:
+    val cfg = ai.starlake.quack.ManagedObjectStoreConfig(
+      enabled = true,
+      endpoint = "http://127.0.0.1:19000",
+      bucket = "qod-managed"
+    )
+    val err = encodeError(
+      "IO Error: HTTP GET error on 'http://127.0.0.1:19000/qod-managed/acme_x-1/f.parquet'"
+    )
+    def fetched(superuser: Boolean): Array[Byte] =
+      val fx = setup(superuser = superuser, managedStore = Some(cfg))
+      fx.transport.prepareNeedsMore = true
+      val connId = connect(fx)
+      prepare(fx, connId, "SELECT 1") shouldBe prepareResp(true)
+      fx.transport.fetchReply = Some(err)
+      fetch(fx, connId)
+    errorText(fetched(superuser = false)) shouldBe
+      "IO Error: HTTP GET error on 's3://managed-storage/acme_x-1/f.parquet'"
+    fetched(superuser = true) shouldBe err
+
+  it should "leave in a relayed error what the statement wrote, a correct guess like a wrong one" in:
+    val cfg = ai.starlake.quack.ManagedObjectStoreConfig(
+      enabled = true,
+      endpoint = "http://127.0.0.1:19000",
+      bucket = "qod-managed"
+    )
+    for guess <- List("s3://qod-managed/x", "s3://not-it-at/x", "qod-managed") do
+      val sql  = s"SELECT CAST('$guess' AS INT)"
+      val echo = s"Conversion Error: Could not convert string '$guess' to INT32\n\nLINE 1: $sql"
+      val fx   = setup(managedStore = Some(cfg))
+      fx.transport.prepareNeedsMore = true
+      val connId = connect(fx)
+      prepare(fx, connId, sql) shouldBe prepareResp(true)
+      fx.transport.fetchReply = Some(encodeError(echo))
+      withClue(guess)(errorText(fetch(fx, connId)) shouldBe echo)
+
+  it should "name the display bucket in a PREPARE's node error to a session that is not a superuser's" in:
+    val cfg    = ai.starlake.quack.ManagedObjectStoreConfig(enabled = true, bucket = "qod-managed")
+    val fx     = setup(managedStore = Some(cfg))
+    val connId = connect(fx)
+    fx.transport.prepareError = Some("IO Error: cannot open s3://qod-managed/acme_x-1/f.parquet")
+    val text = errorText(prepare(fx, connId, "SELECT 1"))
+    text should include("s3://managed-storage/acme_x-1/f.parquet")
+    text should not include "qod-managed"
 
   it should "reach a policy holder without the offsets its extra info carries, others as sent" in:
     // Under errors_as_json a node's error keeps `position` and `location`, offsets into the

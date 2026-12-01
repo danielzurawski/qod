@@ -1,7 +1,7 @@
 package ai.starlake.quack.ondemand.api
 
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
-import ai.starlake.quack.model.{RoleDistribution, Tenant}
+import ai.starlake.quack.model.{RoleDistribution, Tenant, TenantDbKind}
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
@@ -567,3 +567,189 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
     out.isRight shouldBe true
     // Response metastore is the sparse stored row (dbName only), password-free.
     out.toOption.get.metastore shouldBe Map("dbName" -> "acme_prod")
+
+  // ---------- Managed storage: the real bucket is a superuser's to see ----------
+
+  private val managedCfg = ai.starlake.quack.ManagedObjectStoreConfig(
+    enabled = true,
+    endpoint = "http://127.0.0.1:19000",
+    bucket = "qod-managed",
+    accessKeyId = "AKOPERATOR",
+    secretAccessKey = "SKOPERATOR"
+  )
+
+  private val managedMeta = Map(
+    "pgHost" -> "h", "pgPort" -> "0", "pgUser" -> "u",
+    "pgPassword" -> "s", "dbName" -> "ignored", "schemaName" -> "main"
+  )
+
+  private val TenantAdmin = SessionScope(superuser = false, manageableTenants = Set("acme"))
+
+  private def managedHandlers(): TenantDbHandlers = managedPair()._2
+
+  private def managedPair(): (PoolSupervisor, TenantDbHandlers) =
+    val sup = new PoolSupervisor(
+      new StubQuackBackend(),
+      new NodeLoadTracker,
+      new InMemoryControlPlaneStore(),
+      defaultMetastore = managedMeta,
+      dbAdmin = ai.starlake.quack.ondemand.state.NoopDbAdmin,
+      managedStore = Some(managedCfg)
+    )
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    (sup, new TenantDbHandlers(sup, managedEnabled = true, requireEncryption = false))
+
+  private def createManaged(h: TenantDbHandlers, scope: SessionScope): TenantDbResponse =
+    val out = h.createTenantDb(
+      TenantDbRequest(
+        tenant = "acme", name = "sales", kind = "ducklake", managedStorage = true
+      ),
+      None
+    )(_ => scope).unsafeRunSync()
+    out.fold(e => fail(s"managed create refused: $e"), identity)
+
+  /** Nothing of the operator's bucket, endpoint or key in `shown`. */
+  private def leakFree(shown: TenantDbResponse): Unit =
+    val text = shown.toString
+    text should not include "qod-managed"
+    text should not include "127.0.0.1:19000"
+    text should not include "AKOPERATOR"
+
+  "TenantDbHandlers (managed storage)" should "show a tenant admin the display bucket" in:
+    val h       = managedHandlers()
+    val created = createManaged(h, TenantAdmin)
+    created.dataPath should fullyMatch regex "s3://managed-storage/acme_sales-[0-9a-f]{8}/"
+    created.objectStore shouldBe empty
+    leakFree(created)
+    val listed = h.listTenantDbs("acme", None)(_ => TenantAdmin).unsafeRunSync().toOption.get
+      .tenantDbs.find(_.name == "acme_sales").get
+    listed.dataPath shouldBe created.dataPath
+    listed.effectiveDataPath should (be("") or startWith("s3://managed-storage/acme_sales-"))
+    listed.objectStore shouldBe empty
+    leakFree(listed)
+
+  it should "show a superuser the real bucket and the operator's store, secret withheld" in:
+    val h      = managedHandlers()
+    val tdId   = createManaged(h, SessionScope.Superuser).id
+    val listed = h.listTenantDbs("acme", None)(_ => SessionScope.Superuser).unsafeRunSync()
+      .toOption.get.tenantDbs.find(_.id == tdId).get
+    listed.dataPath should fullyMatch regex "s3://qod-managed/acme_sales-[0-9a-f]{8}/"
+    listed.objectStore("s3_access_key_id") shouldBe "AKOPERATOR"
+    listed.objectStore("s3_endpoint") shouldBe "http://127.0.0.1:19000"
+    listed.objectStore.contains("s3_secret_access_key") shouldBe false
+
+  it should "leave a tenant's own bucket and store as they are" in:
+    val h   = managedHandlers()
+    val out = h.createTenantDb(
+      TenantDbRequest(
+        tenant = "acme", name = "own", kind = "ducklake",
+        dataPath = "s3://qod-managed-tenant/own/",
+        objectStore = Map("s3_access_key_id" -> "AKTENANT", "s3_secret_access_key" -> "SKT")
+      ),
+      None
+    )(_ => SessionScope.Superuser).unsafeRunSync()
+    out.isRight shouldBe true
+    val listed = h.listTenantDbs("acme", None)(_ => TenantAdmin).unsafeRunSync().toOption.get
+      .tenantDbs.find(_.name == "acme_own").get
+    listed.dataPath shouldBe "s3://qod-managed-tenant/own/"
+    listed.objectStore("s3_access_key_id") shouldBe "AKTENANT"
+
+  // ---------- Managed storage: what a tenant admin sends back ----------
+
+  private val legacyPath = "s3://qod-managed/acme_legacy-0123abcd/"
+  private val legacySql  = s"SET threads = 2; SELECT count(*) FROM '${legacyPath}x.parquet'"
+
+  /** A row a superuser wrote naming the managed bucket in its metastore and initSql. */
+  private def legacyRow(h: TenantDbHandlers): TenantDbResponse =
+    h.createTenantDb(
+      TenantDbRequest(
+        tenant = "acme", name = "legacy", kind = "ducklake",
+        metastore = Map("dataPath" -> legacyPath),
+        dataPath = legacyPath,
+        objectStore = Map("s3_access_key_id" -> "AKTENANT", "s3_secret_access_key" -> "SKT"),
+        initSql = legacySql
+      ),
+      None
+    )(_ => SessionScope.Superuser).unsafeRunSync().fold(e => fail(s"create refused: $e"), identity)
+
+  private def shownToAdmin(h: TenantDbHandlers): TenantDbResponse =
+    h.listTenantDbs("acme", None)(_ => TenantAdmin).unsafeRunSync().toOption.get
+      .tenantDbs.find(_.name == "acme_legacy").get
+
+  it should "show a tenant admin the row's metastore and initSql masked" in:
+    val h = managedHandlers()
+    legacyRow(h)
+    val shown = shownToAdmin(h)
+    shown.metastore("dataPath") shouldBe "s3://managed-storage/acme_legacy-0123abcd/"
+    shown.initSql shouldBe
+      "SET threads = 2; SELECT count(*) FROM 's3://managed-storage/acme_legacy-0123abcd/x.parquet'"
+    leakFree(shown.copy(objectStore = Map.empty))
+
+  it should "show a tenant admin the initSql a tenant wrote as written, a correct guess like a wrong one" in:
+    val (sup, h) = managedPair()
+    for (guess, name) <- List("s3://qod-managed/x" -> "own1", "s3://not-it-at/x" -> "own2") do
+      sup.createTenantDb(
+        "acme", name, TenantDbKind.InMemory, Map.empty, "",
+        initSql = s"SELECT count(*) FROM '$guess'", initSqlTrusted = false, writerTrusted = false
+      ).unsafeRunSync().fold(e => fail(s"create refused: $e"), identity)
+      val shown = h.listTenantDbs("acme", None)(_ => TenantAdmin).unsafeRunSync().toOption.get
+        .tenantDbs.find(_.name == s"acme_$name").get
+      withClue(guess)(shown.initSql shouldBe s"SELECT count(*) FROM '$guess'")
+
+  it should "keep the real values when a tenant admin sends the shown ones back" in:
+    val (sup, h) = managedPair()
+    legacyRow(h)
+    val shown = shownToAdmin(h)
+    val out   = h.update(
+      UpdateTenantDbRequest(
+        tenant = "acme", name = "acme_legacy",
+        metastore = Some(shown.metastore),
+        initSql = Some(shown.initSql),
+        defaultSchema = Some("main")
+      ),
+      None
+    )(_ => TenantAdmin).unsafeRunSync()
+    withClue(out)(out.isRight shouldBe true)
+    val stored = sup.findTenantDb("acme", "acme_legacy").get
+    stored.metastore("dataPath") shouldBe legacyPath
+    stored.initSql shouldBe legacySql
+
+  it should "refuse a tenant admin's value that newly introduces the display bucket" in:
+    val (sup, h) = managedPair()
+    legacyRow(h)
+    val shown = shownToAdmin(h)
+    val out   = h.update(
+      UpdateTenantDbRequest(
+        tenant = "acme", name = "acme_legacy",
+        initSql = Some(shown.initSql + "; SET threads = 4")
+      ),
+      None
+    )(_ => TenantAdmin).unsafeRunSync()
+    out.left.toOption.map(_._1) shouldBe Some(StatusCode.BadRequest)
+    out.left.toOption.get._2.error shouldBe "masked_location"
+    out.left.toOption.get._2.message should include("s3://managed-storage")
+    sup.findTenantDb("acme", "acme_legacy").get.initSql shouldBe legacySql
+
+  it should "refuse a tenant admin's create naming the display bucket" in:
+    val h   = managedHandlers()
+    val out = h.createTenantDb(
+      TenantDbRequest(
+        tenant = "acme", name = "copy", kind = "ducklake",
+        initSql = "SELECT * FROM 's3://managed-storage/acme_legacy-0123abcd/x.parquet'"
+      ),
+      None
+    )(_ => TenantAdmin).unsafeRunSync()
+    out.left.toOption.map(_._1) shouldBe Some(StatusCode.BadRequest)
+    out.left.toOption.get._2.error shouldBe "masked_location"
+
+  it should "let a superuser write the display bucket" in:
+    val h = managedHandlers()
+    legacyRow(h)
+    val out = h.update(
+      UpdateTenantDbRequest(
+        tenant = "acme", name = "acme_legacy",
+        initSql = Some("SELECT 's3://managed-storage/x'")
+      ),
+      None
+    )(_ => SessionScope.Superuser).unsafeRunSync()
+    withClue(out)(out.isRight shouldBe true)

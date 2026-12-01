@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Upgrading
+
+- **Restart every node after upgrading: this release speaks node protocol 11** (session handle
+  version 9). A node an earlier release started refuses this manager's handles, the health probe's
+  included, so it is never routed to until it restarts; on Kubernetes pull this release's node
+  image, and fleet servers need this release's `qod fleet join`. Only a protocol 11 node refuses a
+  tenant's read of a table's `filename` column and keeps file names out of EXPLAIN ANALYZE (see
+  Security), which is why an older one may not serve.
+
 ### Added
 
 - **Quick Connect in the admin console.** A tenant admin or a tenant user finds Quick Connect
@@ -22,6 +31,32 @@
   see Audit). `GET /api/config/client` carries it on each `consoleLinks` entry (`group`: `top` or
   `audit`), and the link panel opens a grouped link like a top one. A hosted product can list its
   Billing page beside Statements and Usage.
+
+### Security
+
+- **The operator's managed bucket is no longer shown to tenants.** With managed storage on, a caller
+  who is not a superuser (a tenant admin, a tenant user, their tokens, MCP) reads
+  `s3://<display bucket>/<tenant>_<name>-<id8>/` where the real bucket or endpoint would appear:
+  database, pool and catalog answers, and error texts (statement history, maintenance runs, branch
+  merges, restarts, SQL errors on FlightSQL, the native Quack front door, REST and MCP). A managed
+  database's `objectStore` comes back empty (it carried the operator's endpoint and access key id).
+  What a tenant wrote is not rewritten: query results (`run_sql`, previews), the SQL text in
+  statement history, an initSql a tenant wrote, and the part of an error that echoes the caller's
+  own statement or request read as written, so the answer to a correct guess of the bucket or
+  endpoint is the same as to a wrong one. A tenant's own bucket, endpoint or URL on the same
+  provider reads as written. A tenant admin who sends a shown value back keeps the stored one, and
+  a value that newly names the display bucket is refused with `400 masked_location`. qod-node now
+  refuses a tenant's statement that uses a table's `filename` virtual column (each row's data file
+  URL) anywhere in its plan, correlated subqueries, LATERAL and `unnest` included; an UPDATE,
+  DELETE or MERGE that uses it only as DuckLake's row id runs. EXPLAIN ANALYZE still runs for a
+  tenant, without the scans' file names (`Filename(s)`). DuckLake's metadata tables,
+  `ducklake_list_files`, `duckdb_secrets()`, `duckdb_databases()` and `current_setting()` were
+  already superuser-only. The display name is the new `managedObjectStore.displayBucket`
+  (`QOD_MANAGED_STORE_DISPLAY_BUCKET`, default `managed-storage`), which must be an S3 bucket name
+  other than the managed bucket: the manager refuses to start otherwise. The mask hides where the
+  data is; it does not keep a guessable name secret from a tenant whose statements reach that
+  bucket, since the object store's own answer differs. Use a bucket name and endpoint host with a
+  random part when that matters. Superusers see the real values.
 
 ## 0.16.0
 

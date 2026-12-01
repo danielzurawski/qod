@@ -716,6 +716,136 @@ int main() {
 		           "\"statement\":\"PROJECTION\",\"v\":1}");
 		con.Query("DETACH old10");
 	}
+	// ---- DuckLake's `filename` virtual column names each row's data file, the operator's bucket for a
+	// managed database: a statement that reads it is refused to anyone but a superuser, whichever operator
+	// the reference sits in (a correlated subquery, a LATERAL or an unnest reference the scan from a
+	// sibling subtree, which a walk reaches after the scan). An UPDATE, DELETE or MERGE binds it on its
+	// target scan as one of the row ids DuckLake writes by: that one reference is the write's own.
+	{
+		try {
+			qod::RunStrict(con, "CREATE TABLE lake.fu (id INTEGER, v VARCHAR)", "create fu");
+			qod::RunStrict(con, "INSERT INTO lake.fu VALUES (1, 'a'), (2, 'b')", "insert fu");
+			qod::RunStrict(con, "CALL ducklake_flush_inlined_data('lake')", "flush");
+			qod::RunStrict(con, "CREATE TABLE memory.main.fmem (id INTEGER, v VARCHAR)", "create fmem");
+		} catch (std::exception &error) {
+			Fail(std::string("filename setup: ") + error.what());
+		}
+		const std::string reads_filename = "\"virtual\":[\"filename\"]";
+		const std::string refusal = "filename column of lake.main.";
+		auto described = [&](const std::string &sql) {
+			std::string error;
+			auto own = feed(sql, error);
+			std::string joined;
+			for (auto &d : own) {
+				joined += d;
+			}
+			return std::make_pair(joined, error);
+		};
+		// A superuser reads it: the data file's path.
+		capture.principal = qod_test::Root();
+		capture.on = true;
+		auto files = con.Query("SELECT filename FROM lake.t ORDER BY id LIMIT 1");
+		capture.on = false;
+		auto chunk = files->HasError() ? nullptr : files->Fetch();
+		auto path = chunk && chunk->size() > 0 ? chunk->GetValue(0, 0).ToString() : files->GetError();
+		if (path.find("/lake_data/") == std::string::npos || path.find(".parquet") == std::string::npos) {
+			Fail("a superuser reads DuckLake's filename: got " + path);
+		}
+		auto copy_to = (fs::path(dir) / "filename-out.csv").generic_string();
+		for (const std::string sql : {
+		         // read directly
+		         std::string("SELECT filename FROM lake.t"), std::string("SELECT id, upper(filename) AS f FROM lake.t ORDER BY id"),
+		         std::string("SELECT count(*) FROM lake.t WHERE filename LIKE 's3://%'"),
+		         std::string("SELECT * FROM (SELECT filename AS f FROM lake.t) s"),
+		         std::string("SELECT id FROM lake.t WHERE id IN (SELECT length(filename) FROM lake.t)"),
+		         // correlated, LATERAL, unnest: the reference is in a sibling of the scan, walked after it
+		         std::string("SELECT (SELECT t.filename) FROM lake.t"),
+		         std::string("SELECT * FROM lake.t, LATERAL (SELECT t.filename AS f) s"),
+		         std::string("SELECT array_agg(f) FROM lake.t, LATERAL (SELECT filename AS f)"),
+		         std::string("SELECT * FROM lake.t t1 JOIN LATERAL (SELECT t1.filename AS f) s ON true"),
+		         std::string("SELECT x FROM lake.t, unnest([t.filename]) AS u(x)"),
+		         std::string("SELECT id, (SELECT max(fu.v) || t.filename FROM lake.fu) FROM lake.t"),
+		         std::string("SELECT * FROM query('SELECT (SELECT t.filename) FROM lake.t')"),
+		         std::string("SELECT id FROM lake.t WHERE EXISTS (SELECT 1 WHERE starts_with(t.filename, 's3://a'))"),
+		         std::string("SELECT * FROM lake.t WHERE (SELECT t.filename) IS NOT NULL"),
+		         std::string("SELECT id, any_value(x) FROM lake.t, LATERAL (SELECT t.filename AS x) GROUP BY id"),
+		         std::string("SELECT id FROM lake.t WHERE EXISTS (SELECT 1 FROM lake.fu WHERE fu.v <> t.filename)"),
+		         std::string("SELECT * FROM lake.fu, LATERAL (SELECT filename FROM lake.t WHERE t.id = fu.id) s"),
+		         // writes that store it, or decide by it
+		         std::string("UPDATE lake.t SET v = filename WHERE id = 2"),
+		         std::string("UPDATE lake.t SET v = 'w' WHERE filename LIKE '%x%'"),
+		         std::string("UPDATE lake.t SET v = t2.filename FROM lake.t AS t2 WHERE t.id = t2.id"),
+		         std::string("UPDATE lake.t SET v = (SELECT t.filename) WHERE id = 1"),
+		         std::string("UPDATE lake.fu SET v = (SELECT t.filename FROM (SELECT 1) WHERE t.id = fu.id) FROM lake.t "
+		                     "WHERE t.id = fu.id"),
+		         std::string("UPDATE lake.t SET v = (SELECT filename FROM lake.t LIMIT 1) WHERE id = 1"),
+		         std::string("UPDATE lake.t SET v = 'z' FROM (SELECT filename AS f FROM lake.t LIMIT 1) s WHERE t.id = 1"),
+		         std::string("UPDATE lake.fu SET v = t.filename FROM lake.t WHERE t.id = fu.id"),
+		         std::string("UPDATE lake.fu SET v = 'q' FROM lake.t WHERE t.id = fu.id AND t.filename <> fu.v"),
+		         std::string("DELETE FROM lake.t WHERE filename = 'none'"),
+		         std::string("DELETE FROM lake.fu USING lake.t WHERE t.id = fu.id AND t.filename = 'x'"),
+		         std::string("DELETE FROM lake.t WHERE id IN (SELECT length(filename) FROM lake.t)"),
+		         std::string("MERGE INTO lake.t USING (SELECT 2 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = filename"),
+		         std::string("MERGE INTO lake.fu USING (SELECT id, filename AS f FROM lake.t) s ON fu.id = s.id "
+		                     "WHEN MATCHED THEN UPDATE SET v = s.f"),
+		         std::string("MERGE INTO lake.t USING lake.t AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.filename"),
+		         std::string("MERGE INTO lake.t USING (SELECT id + 100 AS id, filename AS f FROM lake.t) s ON t.id = s.id "
+		                     "WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.f)"),
+		         std::string("MERGE INTO lake.t USING (SELECT 2 AS id) s ON t.id = s.id WHEN NOT MATCHED BY SOURCE "
+		                     "THEN UPDATE SET v = filename"),
+		         std::string("INSERT INTO lake.fu SELECT id, filename FROM lake.t"),
+		         std::string("INSERT INTO memory.main.fmem SELECT id, filename FROM lake.t"),
+		         // CTEs, set operations and the other operators
+		         std::string("WITH c AS (SELECT filename AS f FROM lake.t) SELECT * FROM c"),
+		         std::string("WITH c AS MATERIALIZED (SELECT filename AS f FROM lake.t) SELECT * FROM c"),
+		         std::string("WITH c AS MATERIALIZED (SELECT *, filename AS f FROM lake.t) SELECT id FROM c"),
+		         std::string("WITH RECURSIVE r(f) AS (SELECT filename FROM lake.t UNION SELECT f FROM r) SELECT * FROM r"),
+		         std::string("COPY (SELECT filename FROM lake.t) TO '") + copy_to + "'",
+		         std::string("EXPLAIN ANALYZE SELECT filename FROM lake.t"),
+		         std::string("SELECT x.id FROM lake.t x POSITIONAL JOIN (SELECT filename FROM lake.t) y"),
+		         std::string("SELECT * FROM lake.t QUALIFY row_number() OVER (ORDER BY filename) = 1"),
+		         std::string("SELECT id FROM lake.t ORDER BY filename"),
+		         std::string("SELECT id FROM lake.t GROUP BY id, filename"),
+		         std::string("SELECT list(filename) OVER () FROM lake.t"),
+		         std::string("SELECT * FROM lake.t PIVOT (count(*) FOR filename IN ('a'))"),
+		         std::string("SELECT id FROM lake.t UNION ALL SELECT length(filename) FROM lake.t"),
+		         std::string("SELECT id FROM lake.t t1 JOIN lake.t t2 USING (id) WHERE t1.filename <> t2.filename"),
+		         std::string("SELECT * FROM query('SELECT filename FROM lake.t')"),
+		         std::string("SELECT filename FROM ducklake_table_insertions('lake', 'main', 't', 0, 100)"),
+		         std::string("SELECT filename FROM lake.t AT (VERSION => 1)")}) {
+			auto got = described(sql);
+			// Refused for the tenant user, as the reading of filename: never run, never a value. A COPY to a
+			// location of the node's may be refused for that location first.
+			auto copy = sql.rfind("COPY", 0) == 0;
+			auto refused = got.second.find("Permission Error: QoD: ") != std::string::npos &&
+			               (copy || got.second.find(refusal) != std::string::npos);
+			if (!refused) {
+				Fail("a read of DuckLake's filename is not refused to a tenant user: " + sql + "\n  got " + got.first +
+				     "\n  error " + got.second);
+			}
+		}
+		for (auto *sql : {"SELECT * FROM lake.t", "SELECT id, v FROM lake.t WHERE id = 2",
+		                  "SELECT * FROM lake.t, LATERAL (SELECT t.id + 1 AS n) s",
+		                  "SELECT (SELECT t.v) FROM lake.t",
+		                  "UPDATE lake.t SET v = 'd' WHERE id = 2", "DELETE FROM lake.t WHERE id = 99",
+		                  "UPDATE lake.t SET v = (SELECT t.v) WHERE id = 1",
+		                  "UPDATE lake.t SET v = DEFAULT WHERE id = 1", "UPDATE lake.t SET id = id + 0, v = v WHERE id = 1",
+		                  "UPDATE lake.fu SET v = t.v FROM lake.t WHERE t.id = fu.id",
+		                  "UPDATE lake.t SET v = 'q' FROM lake.t AS t2 WHERE t.id = t2.id AND t2.id = 1",
+		                  "DELETE FROM lake.fu USING lake.t WHERE t.id = fu.id AND t.v = 'none'",
+		                  "MERGE INTO lake.t USING (SELECT 2 AS id) s ON t.id = s.id "
+		                  "WHEN MATCHED THEN UPDATE SET v = 'm'",
+		                  "MERGE INTO lake.t USING (SELECT 99 AS id) s ON t.id = s.id WHEN MATCHED THEN DELETE",
+		                  "MERGE INTO lake.t USING (SELECT 98 AS id) s ON t.id = s.id "
+		                  "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'n')",
+		                  "MERGE INTO lake.fu USING lake.t AS s ON fu.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v"}) {
+			auto got = described(sql);
+			if (!got.second.empty() || got.first.empty() || got.first.find(reads_filename) != std::string::npos) {
+				Fail(std::string("a statement that does not read filename does not run for a tenant user: ") + sql +
+				     "\n  got " + got.first + "\n  error " + got.second);
+			}
+		}
+	}
 	con.Query("DETACH lake");
 	fs::remove_all(scratch);
 

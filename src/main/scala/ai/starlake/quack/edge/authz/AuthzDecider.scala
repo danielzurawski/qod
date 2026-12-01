@@ -208,6 +208,13 @@ final class AuthzDecider(
       refuse(s"the description names an unknown access '${o.access}'")
     else if IdentifierFold.fold(o.catalog).startsWith(DuckLakeMetadataPrefix) then
       refuse(s"${o.qualified} is DuckLake catalog metadata, which only superusers reach")
+    else if o.virtualColumns.nonEmpty then
+      // `filename` is each row's data file, a full URL: for a managed database the operator's
+      // bucket, which only a superuser reads (CHANGELOG, managed storage).
+      refuse(
+        s"reading the ${o.virtualColumns.mkString(", ")} column of ${o.qualified} names where " +
+          "its data files are stored, which only superusers read"
+      )
     else if ProtectedKinds.contains(o.kind) && DdlAccesses.contains(o.access) then
       refuse(s"${o.access} ${o.kind.replace('_', ' ')} ${o.qualified} is superuser-only")
     else if IdentifierFold.same(o.catalog, "system") && o.access != "read" then

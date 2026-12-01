@@ -1493,7 +1493,25 @@ export QOD_MANAGED_STORE_SECRET_ACCESS_KEY=...
 export QOD_MANAGED_STORE_URL_STYLE=path                   # path (S3-compatible) | vhost (AWS)
 export QOD_MANAGED_STORE_RETAIN_DAYS=7                    # retention after delete, 0 = immediate
 export QOD_MANAGED_STORE_PURGE_SWEEP_SEC=300              # purge worker cadence, 60s floor
+export QOD_MANAGED_STORE_DISPLAY_BUCKET=managed-storage    # bucket name tenants are shown
 ```
+
+**Tenants never see the real bucket.** Only a superuser reads the bucket and
+endpoint above. Everyone else (tenant admins, tenant users, their tokens, MCP)
+reads `s3://<display bucket>/<tenant>_<name>-<id8>/` in database, pool and
+catalog answers, in error texts (statement history, maintenance, SQL errors),
+and gets an empty `objectStore` for a managed database. The display name is
+`QOD_MANAGED_STORE_DISPLAY_BUCKET` (`managed-storage` by default), which must
+be an S3 bucket name other than the real one. A tenant's own buckets and
+endpoints are shown as written, even on the same provider, and so are query
+results, SQL text, a tenant's initSql and an error's echo of the caller's own
+statement: a correct guess of the bucket reads like a wrong one. Sending a
+shown value back unchanged keeps the real one; a value that newly names the
+display bucket is refused (`400 masked_location`). Reading a table's
+`filename` column (each data file's URL) is refused to anyone but a superuser,
+and EXPLAIN ANALYZE shows them no file names (node protocol 11). The mask
+hides the location, it does not keep a guessable bucket name secret: use a
+name with a random part when that matters.
 
 **The root bucket must have versioning OFF.** On a versioned bucket a delete
 writes a delete marker instead of removing the object: the purge worker's next
@@ -1507,7 +1525,8 @@ In HA, replicas race that first create, so the losing ones can log one false
 
 ```bash
 # Create a managed database. No data path, no object store: the server resolves
-# both. The response's dataPath is s3://<bucket>/<tenant>_<name>-<id8>/ where
+# both. The response's dataPath is s3://<bucket>/<tenant>_<name>-<id8>/ (for a
+# caller who is not a superuser, s3://<display bucket>/<tenant>_<name>-<id8>/) where
 # id8 is the first 8 chars of the tenant-db surrogate id, so recreating a
 # deleted name always lands on a fresh empty prefix.
 qod database create --tenant acme --name sales --kind ducklake --managed-storage

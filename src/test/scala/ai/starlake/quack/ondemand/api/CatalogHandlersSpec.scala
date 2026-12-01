@@ -251,3 +251,67 @@ class CatalogHandlersSpec extends AnyFlatSpec with Matchers:
       new CatalogHandlers((_, _) => reader, sup, store, (_, _) => Some(TenantDbKind.DuckDbFile))
     bare.listSchemas("acme", "acme_default", NoKey)(SuperuserScope) shouldBe Right(Nil)
     bare.listTables("acme", "acme_default", "sales", NoKey)(SuperuserScope) shouldBe Right(Nil)
+
+  // ---------- Managed storage: the real bucket is a superuser's to see ----------
+
+  /** The [[Stubs]] reader's tables live in the managed bucket here. */
+  trait ManagedStubs extends Stubs:
+    override val region =
+      CatalogTableEntry("tpch1", "region", 5L, 1, Some("s3://qod-managed/acme_default-0/region/"))
+    override val file = CatalogDataFileEntry(
+      "http://127.0.0.1:19000/qod-managed/acme_default-0/region/f.parquet",
+      2048L,
+      5L,
+      1L
+    )
+    val managedSup: PoolSupervisor =
+      val st = new InMemoryControlPlaneStore()
+      st.upsertTenant(Tenant(id = "acme", displayName = "acme", authProvider = "db"))
+      st.upsertTenantDb(
+        TenantDb(
+          id = "td-default01",
+          tenantId = "acme",
+          name = "acme_default",
+          kind = TenantDbKind.DuckLake,
+          metastore = Map.empty,
+          dataPath = ""
+        )
+      )
+      val s = new PoolSupervisor(
+        stubBackend,
+        new NodeLoadTracker,
+        st,
+        managedStore = Some(
+          ai.starlake.quack.ManagedObjectStoreConfig(
+            enabled = true,
+            endpoint = "http://127.0.0.1:19000",
+            bucket = "qod-managed"
+          )
+        )
+      )
+      s.restore()
+      s
+    val managed = new CatalogHandlers((_, _) => reader, managedSup, store)
+    val TenantAdmin: SessionScope.Resolver =
+      _ => SessionScope(superuser = false, manageableTenants = Set("acme"))
+
+  "listTables and getTable (managed storage)" should "show a tenant the display bucket" in new ManagedStubs:
+    val tables = managed.listTables("acme", "acme_default", "tpch1", NoKey)(TenantAdmin)
+    tables.toOption.get.map(_.folder) shouldBe
+      List(Some("s3://managed-storage/acme_default-0/region/"))
+    val detail = managed
+      .getTable("acme", "acme_default", "tpch1", "region", None, None, None, NoKey)(TenantAdmin)
+      .toOption
+      .get
+    detail.table.folder shouldBe Some("s3://managed-storage/acme_default-0/region/")
+    detail.dataFiles.map(_.path) shouldBe
+      List("s3://managed-storage/acme_default-0/region/f.parquet")
+
+  it should "show a superuser the real paths" in new ManagedStubs:
+    managed.listTables("acme", "acme_default", "tpch1", NoKey)(SuperuserScope) shouldBe
+      Right(List(region))
+    managed
+      .getTable("acme", "acme_default", "tpch1", "region", None, None, None, NoKey)(SuperuserScope)
+      .toOption
+      .get
+      .dataFiles shouldBe List(file)

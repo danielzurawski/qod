@@ -39,7 +39,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   )
 
   private def setup(
-      nodeCount: Int = 1
+      nodeCount: Int = 1,
+      managedStore: Option[ai.starlake.quack.ManagedObjectStoreConfig] = None
   ): Fixture =
     val backend = new QuackBackend:
       def allowsLocalFiles = true
@@ -65,7 +66,13 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
     val tracker = new NodeLoadTracker
-    val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
+    val sup     =
+      new PoolSupervisor(
+        backend,
+        tracker,
+        new InMemoryControlPlaneStore(),
+        managedStore = managedStore
+      )
     sup.createTenant(Tenant(poolKey.tenant)).unsafeRunSync()
     sup
       .createTenantDb(
@@ -529,3 +536,83 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
     val preludes = List(authorize(), authorize())
     seen.map(m => ai.starlake.quack.edge.authz.NodeHandles.prelude(m.text)).toList shouldBe preludes
     seen.map(_.nonce).distinct should have size 2
+
+  // ---------- Managed storage: the real bucket is a superuser's to see ----------
+
+  private val managedCfg = ai.starlake.quack.ManagedObjectStoreConfig(
+    enabled = true,
+    endpoint = "http://127.0.0.1:19000",
+    bucket = "qod-managed"
+  )
+
+  private val nodeError =
+    "IO Error: HTTP GET error on 'http://127.0.0.1:19000/qod-managed/acme_x-1/f.parquet' (404)"
+
+  private def failingOn(
+      fx: Fixture,
+      effectiveSet: Option[ai.starlake.quack.ondemand.rbac.EffectiveSet]
+  ) =
+    val send: FlightSqlRouter.NodeSend[String] =
+      (_, _, _, _, _) => IO.pure(NodeOutcome.Permanent(nodeError, 1L))
+    fx.router
+      .executeWith(
+        "c-managed",
+        "alice",
+        poolKey,
+        "SELECT * FROM t",
+        effectiveSet,
+        send,
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+      )
+      .unsafeRunSync()
+
+  "executeWith (managed storage)" should "name the display bucket in a node's error" in:
+    val fx     = setup(managedStore = Some(managedCfg))
+    val reason = failingOn(fx, None).left.toOption.get.reason
+    reason should include("s3://managed-storage/acme_x-1/f.parquet")
+    reason should not include "qod-managed"
+    reason should not include "127.0.0.1:19000"
+
+  it should "answer a superuser's session with the real location" in:
+    val fx   = setup(managedStore = Some(managedCfg))
+    val root = ai.starlake.quack.ondemand.rbac.EffectiveSet(
+      ai.starlake.quack.ondemand.state.RbacUser("u-root", None, "root", kind = "admin"),
+      Nil,
+      Nil,
+      Nil,
+      Nil
+    )
+    failingOn(fx, Some(root)).left.toOption.get.reason should include(
+      "http://127.0.0.1:19000/qod-managed/acme_x-1/f.parquet"
+    )
+
+  it should "leave in a node's error what the statement wrote, a correct guess like a wrong one" in:
+    val fx                            = setup(managedStore = Some(managedCfg))
+    def reason(guess: String): String =
+      val sql  = s"SELECT CAST('$guess' AS INT)"
+      val echo = s"Conversion Error: Could not convert string '$guess' to INT32\n\nLINE 1: $sql"
+      val send: FlightSqlRouter.NodeSend[String] =
+        (_, _, _, _, _) => IO.pure(NodeOutcome.Permanent(echo, 1L))
+      val got = fx.router
+        .executeWith(
+          "c-guess",
+          "alice",
+          poolKey,
+          sql,
+          None,
+          send,
+          purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        )
+        .unsafeRunSync()
+        .left
+        .toOption
+        .get
+        .reason
+      got should include(echo)
+      got
+    for (right, wrong) <- List(
+        "s3://qod-managed/x"                   -> "s3://not-it-at/x",
+        "qod-managed"                          -> "not-it-at",
+        "http://127.0.0.1:19000/qod-managed/x" -> "http://127.0.0.1:19000/not-it-at/x"
+      )
+    do withClue(right)(reason(right).replace(right, wrong) shouldBe reason(wrong))

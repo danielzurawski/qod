@@ -7,7 +7,7 @@ DuckDB 2.0.1 C++ planner interfaces. The gateway SQL rewrite and enforcement sel
 have been removed. `QOD_RLS_ENABLED=false` disables row policies; every manager replica
 must use the same setting.
 
-Node protocol 10 and signed handle version 8 are mandatory, the same generation as
+Node protocol 10 and signed handle version 8 or later are mandatory (this release: protocol 11, handle version 9), the same generation as
 [native column security](node-column-security.md).
 Rebuild and vendor every platform's qod-node binary, deploy the matching node image
 and fleet CLI, and restart the nodes before enabling the feature. Older handles and nodes fail closed. No policy-table or DuckLake metadata migration is required.

@@ -1568,9 +1568,28 @@ final case class ManagedObjectStoreConfig(
       envVar = "QOD_MANAGED_STORE_PURGE_SWEEP_SEC",
       description = "Purge worker sweep interval in seconds; clamped to a 60s floor."
     )
-    purgeSweepSec: Int = 300
+    purgeSweepSec: Int = 300,
+    @field @ConfigField(
+      envVar = "QOD_MANAGED_STORE_DISPLAY_BUCKET",
+      description = "Bucket name shown to every caller who is not a superuser in place of the " +
+        "real bucket and endpoint: s3://<displayBucket>/<prefix>/. Must be an S3 bucket name " +
+        "(3 to 63 lowercase letters, digits, dots and hyphens) other than bucket; the manager " +
+        "refuses to start otherwise. It hides where the data is, it does not keep a guess " +
+        "secret: choose a bucket name and endpoint host with a random part when that matters."
+    )
+    displayBucket: String = "managed-storage"
 ):
   require(retainDays >= 0, "managedObjectStore: retainDays must be >= 0")
+  // Shown in place of the real bucket inside JSON, SQL and error text, and read as a bucket name:
+  // anything else is refused at boot.
+  ai.starlake.quack.ondemand.storage.ManagedBucketMask
+    .displayBucketError(displayBucket)
+    .foreach(why => throw new IllegalArgumentException(s"managedObjectStore: $why"))
+  // The display name is what a tenant reads in place of the bucket: the bucket itself hides nothing.
+  require(
+    bucket.trim.isEmpty || !bucket.trim.equalsIgnoreCase(displayBucket.trim),
+    "managedObjectStore: displayBucket must differ from bucket, the name it is shown in place of"
+  )
   require(
     urlStyle == "path" || urlStyle == "vhost",
     "managedObjectStore: urlStyle must be path or vhost"

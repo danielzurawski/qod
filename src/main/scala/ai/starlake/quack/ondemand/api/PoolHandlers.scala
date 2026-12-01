@@ -44,9 +44,15 @@ final class PoolHandlers(
     */
   def fleetEnabled: Boolean = sup.fleetEnabled
 
-  /** An error's text as a caller who is not a superuser reads it. */
+  /** An error's text as a caller who is not a superuser reads it, as to QoD's Postgres server (the
+    * managed bucket is [[managedBucketMask]]'s, applied to the whole answer).
+    */
   def textForTenant(text: String): String =
     ai.starlake.quack.model.TenantDb.textShownToTenant(text, sup.metastoreDefaults)
+
+  /** What a caller who is not a superuser reads in place of the managed bucket's location. */
+  def managedBucketMask: ai.starlake.quack.ondemand.storage.ManagedBucketMask =
+    sup.managedBucketMask
 
   /** Fleet server liveness by name, read ONCE per listing request off the compute pool. Any error
     * degrades to empty (serverState None): server state is decoration, the listing must not fail
@@ -120,18 +126,25 @@ final class PoolHandlers(
               PoolSupervisor.tenantDisabledMessage(p.key.tenant)
             )
           )
-          .orElse(Option.when(held.nonEmpty)(held.mkString(" "))),
+          .orElse(Option.when(held.nonEmpty)(held.mkString(" ")))
+          .map(d => if viewer.superuser then d else sup.managedBucketMask.maskError(d)),
         metastore = HandlerResolvers.metastoreFor(
           viewer,
           p.metastore,
           sup.findTenantDb(key.tenant, key.tenantDb).fold(Map.empty[String, String])(_.metastore),
-          sup.metastoreDefaults
+          sup.metastoreDefaults,
+          sup.managedBucketMask
         ),
         disabled = p.disabled,
         suspended = p.suspended,
         id = sup.poolId(key).getOrElse(""),
         cohorts = poolEntityCohorts.map(PoolCohortDto.fromModel),
-        initSql = p.initSql,
+        // Strict: a tenant admin sends it back to edit it (setInitSql restores the real value). One
+        // a tenant wrote reads as written: masking it would confirm a guess it holds.
+        initSql =
+          if viewer.superuser || !sup.poolId(key).flatMap(sup.poolEntity).exists(_.initSqlTrusted)
+          then p.initSql
+          else sup.managedBucketMask.mask(p.initSql),
         cpu = p.cpu,
         memory = p.memory,
         minNodes = band.map(_._1),
@@ -217,9 +230,18 @@ final class PoolHandlers(
           bandShapeErr.getOrElse("elastic pools cannot use authored cohorts (scaling clears them)")
         )
       else bandShapeErr
-    // The marker text, and a tenant admin's initSql over the size cap.
+    // The marker text, a tenant admin's initSql over the size cap or naming the display bucket.
     val initSqlRefusal = req.initSql.flatMap(sql =>
-      InitSqlTrust.markerRefusal(sql).orElse(InitSqlTrust.sizeRefusal(sql, gateBypass))
+      InitSqlTrust
+        .markerRefusal(sql)
+        .orElse(InitSqlTrust.sizeRefusal(sql, gateBypass))
+        .orElse(
+          Option
+            .when(!gateBypass)(
+              sup.managedBucketMask.writtenBack("initSql", sql, None).left.toOption
+            )
+            .flatten
+        )
     )
     if req.cpu.nonEmpty && !QuantitySyntax.validCpu(req.cpu) then
       IO.pure(
@@ -747,44 +769,63 @@ final class PoolHandlers(
         val key           = PoolKey(req.tenant, req.tenantDb, req.pool)
         val writerTrusted = SuperuserCheck.reject(apiKey)(scopeOf).isEmpty
         val stored        = sup.poolId(key).flatMap(sup.poolEntity).map(_.initSql)
-        InitSqlTrust
-          .markerRefusal(req.initSql)
-          .orElse(InitSqlTrust.sizeRefusal(req.initSql, writerTrusted)) match
-          case Some(msg) =>
-            IO.pure(Left((StatusCode.BadRequest, ErrorResponse("init_sql_refused", msg))))
-          case None if stored.isEmpty =>
-            IO.pure(Left((StatusCode.NotFound, ErrorResponse("not_found", s"pool $key not found"))))
-          case None =>
-            InitSqlChecker
-              .writeCheck(initSqlChecker, writerTrusted, req.initSql, stored)
-              .flatMap {
-                case Left(message) =>
-                  IO.pure(Left((StatusCode.BadRequest, ErrorResponse("init_sql_refused", message))))
-                case Right(warning) =>
-                  sup.setPoolInitSql(key, req.initSql, writerTrusted).map {
-                    case Left(err) =>
-                      Left((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
-                    case Right(_) =>
-                      // The field name only, never the SQL: init SQL may carry credentials.
-                      audit.rest(
-                        apiKey,
-                        "control-plane",
-                        AuditActions.PoolSetInitSql,
-                        "ok",
-                        tenant = Some(req.tenant),
-                        target = Some(key.toString)
+        // What a tenant admin sends back as it was shown is the stored text; a text newly naming
+        // the display bucket is refused (TenantDbHandlers.shownWrittenBack).
+        val written =
+          if writerTrusted then Right(req.initSql)
+          else sup.managedBucketMask.writtenBack("initSql", req.initSql, stored)
+        written match
+          case Left(msg) =>
+            IO.pure(Left((StatusCode.BadRequest, ErrorResponse("masked_location", msg))))
+          case Right(sql) =>
+            setInitSqlWritten(req.copy(initSql = sql), key, writerTrusted, stored, apiKey)(scopeOf)
+
+  /** [[setInitSql]] of the text to store. */
+  private def setInitSqlWritten(
+      req: SetPoolInitSqlRequest,
+      key: PoolKey,
+      writerTrusted: Boolean,
+      stored: Option[String],
+      apiKey: Option[String]
+  )(scopeOf: SessionScope.Resolver): Out[PoolResponse] =
+    InitSqlTrust
+      .markerRefusal(req.initSql)
+      .orElse(InitSqlTrust.sizeRefusal(req.initSql, writerTrusted)) match
+      case Some(msg) =>
+        IO.pure(Left((StatusCode.BadRequest, ErrorResponse("init_sql_refused", msg))))
+      case None if stored.isEmpty =>
+        IO.pure(Left((StatusCode.NotFound, ErrorResponse("not_found", s"pool $key not found"))))
+      case None =>
+        InitSqlChecker
+          .writeCheck(initSqlChecker, writerTrusted, req.initSql, stored)
+          .flatMap {
+            case Left(message) =>
+              IO.pure(Left((StatusCode.BadRequest, ErrorResponse("init_sql_refused", message))))
+            case Right(warning) =>
+              sup.setPoolInitSql(key, req.initSql, writerTrusted).map {
+                case Left(err) =>
+                  Left((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
+                case Right(_) =>
+                  // The field name only, never the SQL: init SQL may carry credentials.
+                  audit.rest(
+                    apiKey,
+                    "control-plane",
+                    AuditActions.PoolSetInitSql,
+                    "ok",
+                    tenant = Some(req.tenant),
+                    target = Some(key.toString)
+                  )
+                  respond(key, Map.empty, scopeOf(apiKey)) match
+                    case Some(r) => Right(r.copy(initSqlWarning = warning))
+                    case None    =>
+                      Left(
+                        (
+                          StatusCode.NotFound,
+                          ErrorResponse("not_found", s"pool $key disappeared after update")
+                        )
                       )
-                      respond(key, Map.empty, scopeOf(apiKey)) match
-                        case Some(r) => Right(r.copy(initSqlWarning = warning))
-                        case None    =>
-                          Left(
-                            (
-                              StatusCode.NotFound,
-                              ErrorResponse("not_found", s"pool $key disappeared after update")
-                            )
-                          )
-                  }
               }
+          }
 
   def setResources(req: SetPoolResourcesRequest, apiKey: Option[String])(
       scopeOf: SessionScope.Resolver
