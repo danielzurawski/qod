@@ -74,7 +74,7 @@ import {
 } from './pages/TenantPages';
 import { ScopedLayout, usePrincipal } from './nav/TenantScope';
 import { TenantsProvider } from './nav/TenantsContext';
-import { defaultScope, parseScope, scopeRedirect, type Scope } from './nav/scope';
+import { defaultScope, parseScope, SCOPE_CATCH_ALL, scopeRedirect, type Scope } from './nav/scope';
 import SidebarLayout from './nav/SidebarLayout';
 import TenantSwitcher from './nav/TenantSwitcher';
 import { NAV, visibleNav } from './nav/navModel';
@@ -175,7 +175,7 @@ function scopedRoutes() {
       <Route path="audit/control-plane" element={<Audit />} />
       <Route path="audit/statements" element={<History />} />
       <Route path="audit/usage" element={<Usage />} />
-      <Route path="*" element={<Navigate to="dashboard" replace />} />
+      <Route path="*" element={<Navigate to={SCOPE_CATCH_ALL} replace />} />
     </>
   );
 }

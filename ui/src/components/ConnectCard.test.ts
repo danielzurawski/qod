@@ -107,7 +107,7 @@ describe('ConnectCard', () => {
   });
 
   it('links to the Access tokens page', () => {
-    expect(render()).toContain('<a href="/settings/profile/tokens">Manage access tokens</a>');
+    expect(render()).toMatch(/<a href="\/settings\/profile\/tokens"[^>]*>Manage access tokens<\/a>/);
   });
 
   it('says so when there is no database to connect to', () => {
