@@ -9285,12 +9285,16 @@ components:
       type: object
       required:
       - roleId
+      - name
       - catalogName
       - schemaName
       - tableName
       - predicateSql
+      - command
       properties:
         roleId:
+          type: string
+        name:
           type: string
         catalogName:
           type: string
@@ -9299,6 +9303,10 @@ components:
         tableName:
           type: string
         predicateSql:
+          type: string
+        command:
+          type: string
+        withCheckSql:
           type: string
     DataDiffEntry:
       title: DataDiffEntry
@@ -11536,6 +11544,8 @@ components:
       - schemaName
       - tableName
       - predicateSql
+      - command
+      - name
       properties:
         id:
           type: string
@@ -11548,6 +11558,10 @@ components:
         tableName:
           type: string
         predicateSql:
+          type: string
+        command:
+          type: string
+        name:
           type: string
     RowPolicyListResponse:
       title: RowPolicyListResponse
@@ -12419,11 +12433,16 @@ components:
       type: object
       required:
       - id
-      - predicateSql
       properties:
         id:
           type: string
         predicateSql:
+          type: string
+        name:
+          type: string
+        roleId:
+          type: string
+        withCheckSql:
           type: string
     UpdateTenantDbRequest:
       title: UpdateTenantDbRequest

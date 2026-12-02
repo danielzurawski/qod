@@ -6,7 +6,7 @@ import ai.starlake.quack.ondemand.branch.BranchNames
 import ai.starlake.quack.ondemand.fleet.MissingSlots
 import ai.starlake.quack.ondemand.ha.PoolLocker
 import ai.starlake.quack.ondemand.runtime.{KubernetesQuackBackend, QuackBackend}
-import ai.starlake.quack.ondemand.state.{ControlPlaneStore, DbAdmin, InMemoryControlPlaneStore, RbacRole, RbacUser, RoleColumnPolicy}
+import ai.starlake.quack.ondemand.state.{ControlPlaneStore, DbAdmin, InMemoryControlPlaneStore, RbacRole, RbacUser, RoleColumnPolicy, RowPolicyCommand}
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
@@ -2868,11 +2868,17 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       refusal(
         sup.createColumnPolicy(role.id, cat, sch, tbl, "c_email", "mask", Some("'***'")).unsafeRunSync()
       ) should include(field)
-      refusal(sup.createRowPolicy(role.id, cat, sch, tbl, "1 = 1").unsafeRunSync()) should include(field)
+      refusal(
+        sup
+          .createRowPolicy(role.id, cat, sch, tbl, "p", RowPolicyCommand.All, Some("1 = 1"), None)
+          .unsafeRunSync()
+      ) should include(field)
     store.listColumnPolicies(role.id) shouldBe Nil
     store.listRowPolicies(role.id) shouldBe Nil
     // '*' stays the way to cover every one.
-    sup.createRowPolicy(role.id, "*", "*", "*", "1 = 1").unsafeRunSync() shouldBe a[Right[?, ?]]
+    sup
+      .createRowPolicy(role.id, "*", "*", "*", "p", RowPolicyCommand.All, Some("1 = 1"), None)
+      .unsafeRunSync() shouldBe a[Right[?, ?]]
 
   // ---------- row policy create: comment-carrying predicates rejected ----------
 
@@ -2887,7 +2893,10 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
         "*",
         "tpch1",
         "customer",
-        "tenant = ${tenantId} -- scope to caller"
+        "p",
+        RowPolicyCommand.All,
+        Some("tenant = ${tenantId} -- scope to caller"),
+        None
       )
       .unsafeRunSync()
     out shouldBe a[Left[?, ?]]

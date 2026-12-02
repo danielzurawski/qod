@@ -350,13 +350,31 @@ CASES = [
         "GET", "/api/role/row-policy/list", {"roleId": "r1"}, None,
     ),
     (
-        ["role", "row-policy", "create", "--role-id", "r1", "--catalog", "c", "--schema", "s", "--table", "t", "--predicate-sql", "region = 'EU'"],
+        ["role", "row-policy", "create", "--role-id", "r1", "--name", "eu", "--catalog", "c", "--schema", "s", "--table", "t", "--predicate-sql", "region = 'EU'"],
         "POST", "/api/role/row-policy/create", {},
-        {"roleId": "r1", "catalogName": "c", "schemaName": "s", "tableName": "t", "predicateSql": "region = 'EU'"},
+        {"roleId": "r1", "name": "eu", "catalogName": "c", "schemaName": "s", "tableName": "t", "predicateSql": "region = 'EU'", "command": "ALL"},
+    ),
+    (
+        ["role", "row-policy", "create", "--role-id", "r1", "--name", "eu", "--catalog", "c", "--schema", "s", "--table", "t", "--predicate-sql", "1=1", "--command", "select"],
+        "POST", "/api/role/row-policy/create", {},
+        {"roleId": "r1", "name": "eu", "catalogName": "c", "schemaName": "s", "tableName": "t", "predicateSql": "1=1", "command": "SELECT"},
+    ),
+    (
+        ["role", "row-policy", "create", "--role-id", "r1", "--name", "eu", "--catalog", "c", "--schema", "s", "--table", "t", "--predicate-sql", "1=1", "--with-check-sql", "x > 0"],
+        "POST", "/api/role/row-policy/create", {},
+        {"roleId": "r1", "name": "eu", "catalogName": "c", "schemaName": "s", "tableName": "t", "predicateSql": "1=1", "command": "ALL", "withCheckSql": "x > 0"},
     ),
     (
         ["role", "row-policy", "update", "rw1", "--predicate-sql", "1=1"],
         "POST", "/api/role/row-policy/update", {}, {"id": "rw1", "predicateSql": "1=1"},
+    ),
+    (
+        ["role", "row-policy", "update", "rw1", "--name", "n2"],
+        "POST", "/api/role/row-policy/update", {}, {"id": "rw1", "name": "n2"},
+    ),
+    (
+        ["role", "row-policy", "update", "rw1", "--role-id", "r2"],
+        "POST", "/api/role/row-policy/update", {}, {"id": "rw1", "roleId": "r2"},
     ),
     (["role", "row-policy", "delete", "rw1"], "POST", "/api/role/row-policy/delete", {}, {"id": "rw1"}),
     (

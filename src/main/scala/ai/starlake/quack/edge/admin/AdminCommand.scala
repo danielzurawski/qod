@@ -15,6 +15,10 @@ enum PolicyFilter:
   case OnTable(ref: TableRef)
   case ForRole(role: String)
 
+enum RowPolicyChange:
+  case Rename(newName: String)
+  case Set(role: Option[String], usingSql: Option[String], withCheckSql: Option[String])
+
 /** `ON POOL bi` (qualifier None) or `ON POOL tpch.bi` (qualifier Some("tpch")). */
 final case class PoolTarget(qualifier: Option[String], pool: String)
 
@@ -32,8 +36,16 @@ enum AdminCommand:
   case RevokeTable(verb: Option[String], ref: TableRef, role: String) // None = any verb
   case GrantPool(pool: PoolTarget, to: Principal)
   case RevokePool(pool: PoolTarget, from: Principal)
-  case CreateRowPolicy(ref: TableRef, role: String, predicateSql: String, orReplace: Boolean)
-  case DropRowPolicy(ref: TableRef, role: String, ifExists: Boolean)
+  case CreateRowPolicy(
+      name: String,
+      ref: TableRef,
+      role: String,
+      command: ai.starlake.quack.ondemand.state.RowPolicyCommand,
+      usingSql: Option[String],
+      withCheckSql: Option[String]
+  )
+  case AlterRowPolicy(name: String, ref: TableRef, change: RowPolicyChange)
+  case DropRowPolicy(name: String, ref: TableRef, ifExists: Boolean)
   case CreateColumnPolicy(
       ref: TableRef,
       column: String,

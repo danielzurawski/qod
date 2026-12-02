@@ -1387,18 +1387,26 @@ final case class RowPolicyDto(
     catalogName: String,
     schemaName: String,
     tableName: String,
-    predicateSql: String
+    predicateSql: String,
+    command: String,
+    name: String
 )
 final case class CreateRowPolicyRequest(
     roleId: String,
+    name: String,
     catalogName: String = "*",
     schemaName: String = "*",
     tableName: String = "*",
-    predicateSql: String
+    predicateSql: String,
+    command: String = "ALL",
+    withCheckSql: Option[String] = None
 )
 final case class UpdateRowPolicyRequest(
     id: String,
-    predicateSql: String
+    predicateSql: Option[String] = None,
+    name: Option[String] = None,
+    roleId: Option[String] = None,
+    withCheckSql: Option[String] = None
 )
 final case class DeleteRowPolicyRequest(id: String)
 final case class RowPolicyListResponse(policies: List[RowPolicyDto])
@@ -2210,7 +2218,7 @@ object Dtos:
   // RBAC: row policies
   given Codec[RowPolicyDto]           = deriveCodec
   given Codec[CreateRowPolicyRequest] = ConfiguredCodec.derived
-  given Codec[UpdateRowPolicyRequest] = deriveCodec
+  given Codec[UpdateRowPolicyRequest] = ConfiguredCodec.derived
   given Codec[DeleteRowPolicyRequest] = deriveCodec
   given Codec[RowPolicyListResponse]  = deriveCodec
 

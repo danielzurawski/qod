@@ -5245,13 +5245,21 @@ final class PoolSupervisor(
     }
   }
 
-  /** The refusal of a policy create whose names fold to those of the role's policy `existingId`
-    * ([[rbac.PolicyScope]]): the node would apply both, row policies combined with OR.
+  /** The refusal of a column policy create whose names fold to those of the role's policy
+    * `existingId` ([[rbac.PolicyScope]]): the node would apply both.
     */
   private def scopeTaken(existingId: String): SupervisorError =
     SupervisorError.PolicyExists(
       s"the role already holds policy $existingId on the same names as DuckDB binds them " +
         s"(ASCII letters folded): update or delete $existingId instead"
+    )
+
+  /** The refusal of a row policy write whose name the tenant's policy `p` already holds on the same
+    * table, compared as DuckDB binds names ([[rbac.PolicyScope.of]]).
+    */
+  private def rowPolicyNameTaken(p: state.RoleRowPolicy): SupervisorError =
+    SupervisorError.PolicyExists(
+      s"a row policy named ${p.name} already exists on ${p.catalogName}.${p.schemaName}.${p.tableName} (${p.id})"
     )
 
   /** [[updateColumnPolicy]] that also writes the policy's names as given, which must fold to the
@@ -5364,98 +5372,120 @@ final class PoolSupervisor(
   def tenantForRowPolicy(id: String): Option[String] =
     store.getRowPolicy(id).flatMap(p => tenantForRole(p.roleId))
 
+  /** Creates the row policy `name` on `catalogName`.`schemaName`.`tableName` for the statements of
+    * `command`, refused when the role is built-in, the name breaks [[state.RowPolicyName]], the
+    * definition breaks [[ai.starlake.quack.edge.rls.RowPolicyDefinition]], or a policy of the
+    * role's tenant already holds the name on that table.
+    */
   def createRowPolicy(
       roleId: String,
       catalogName: String,
       schemaName: String,
       tableName: String,
-      predicateSql: String
+      name: String,
+      command: state.RowPolicyCommand,
+      usingSql: Option[String],
+      withCheckSql: Option[String]
   ): IO[Either[SupervisorError, state.RoleRowPolicy]] = IO.blocking {
     withCacheRecovery("createRowPolicy") {
-      builtinRoleError(roleId)
-        .toLeft(())
-        .flatMap { _ =>
-          ai.starlake.quack.edge.rls.RowPolicyDefinition
-            .validate(catalogName, schemaName, tableName, predicateSql)
-            .left
-            .map(SupervisorError.InvalidArgument.apply)
-        }
-        .map { canon =>
-          state.RoleRowPolicy(
-            id = newId("rp"),
-            roleId = roleId,
-            catalogName = catalogName,
-            schemaName = schemaName,
-            tableName = tableName,
-            predicateSql = canon
+      for
+        tenant <- tenantForRole(roleId).toRight(SupervisorError.NotFound(s"role $roleId not found"))
+        _      <- builtinRoleError(roleId).toLeft(())
+        _      <- state.RowPolicyName.validate(name).left.map(SupervisorError.InvalidArgument.apply)
+        canon  <- ai.starlake.quack.edge.rls.RowPolicyDefinition
+          .validate(catalogName, schemaName, tableName, command, usingSql, withCheckSql)
+          .left
+          .map(SupervisorError.InvalidArgument.apply)
+        persisted <- store
+          .insertRowPolicyIfNameFree(
+            state.RoleRowPolicy(
+              newId("rp"),
+              roleId,
+              catalogName,
+              schemaName,
+              tableName,
+              canon,
+              command,
+              name
+            ),
+            tenant
           )
-        }
-        .flatMap { p =>
-          store.insertRowPolicyIfScopeFree(p).left.map(e => scopeTaken(e.id)).map { persisted =>
-            invalidateEffectiveCache()
-            persisted
-          }
-        }
+          .left
+          .map(rowPolicyNameTaken)
+      yield
+        invalidateEffectiveCache()
+        persisted
     }
   }
 
-  /** [[updateRowPolicy]] that also writes the policy's names as given, which must fold to the
-    * stored ones ([[rbac.PolicyScope]]): a `CREATE OR REPLACE` spelling the table in another ASCII
-    * case rewrites the one policy, spelled the new way.
+  /** Changes the name, the role or the USING predicate of row policy `id` (never its table or its
+    * command), in this order of refusals: the policy exists (404); neither its role nor a new role
+    * is built-in; at least one change is given; a new role belongs to the policy's tenant; a new
+    * name passes [[state.RowPolicyName]]; the clauses pass
+    * [[ai.starlake.quack.edge.rls.RowPolicyDefinition]] with the stored command; the name is free
+    * in the tenant and table. Answers the row as the store read it under the tenant's lock and as
+    * it wrote it, which is what an audit of the change reads.
     */
-  def replaceRowPolicy(
+  def alterRowPolicy(
       id: String,
-      catalogName: String,
-      schemaName: String,
-      tableName: String,
-      predicateSql: String
-  ): IO[Either[SupervisorError, Unit]] = IO.blocking {
-    withCacheRecovery("replaceRowPolicy") {
-      store
-        .getRowPolicy(id)
-        .toRight(SupervisorError.NotFound(s"row policy $id not found"))
-        .flatMap { existing =>
-          val respelled =
-            existing.copy(catalogName = catalogName, schemaName = schemaName, tableName = tableName)
-          builtinRoleError(existing.roleId)
-            .orElse(
-              Option.when(rbac.PolicyScope.of(respelled) != rbac.PolicyScope.of(existing))(
-                SupervisorError.InvalidArgument(s"row policy $id covers another table")
-              )
-            )
-            .toLeft(())
-            .flatMap { _ =>
-              ai.starlake.quack.edge.rls.RowPredicateValidator.validate(predicateSql) match
-                case ai.starlake.quack.edge.rls.RowPredicateValidator.Invalid(reason) =>
-                  Left(SupervisorError.InvalidArgument(s"invalid predicateSql: $reason"))
-                case ai.starlake.quack.edge.rls.RowPredicateValidator.Valid(canon) =>
-                  Right(respelled.copy(predicateSql = canon))
-            }
-        }
-        .flatMap { policy =>
-          if store.replaceRowPolicy(policy) then
-            invalidateEffectiveCache()
-            Right(())
-          else Left(SupervisorError.NotFound(s"row policy $id not found"))
-        }
+      name: Option[String],
+      roleId: Option[String],
+      usingSql: Option[String],
+      withCheckSql: Option[String]
+  ): IO[Either[SupervisorError, state.RowPolicyAltered]] = IO.blocking {
+    withCacheRecovery("alterRowPolicy") {
+      for
+        existing <- store
+          .getRowPolicy(id)
+          .toRight(SupervisorError.NotFound(s"row policy $id not found"))
+        tenant <- tenantForRole(existing.roleId)
+          .toRight(SupervisorError.NotFound(s"row policy $id not found"))
+        _ <- builtinRoleError(existing.roleId).toLeft(())
+        _ <- Either.cond(
+          name.nonEmpty || roleId.nonEmpty || usingSql.nonEmpty || withCheckSql.nonEmpty,
+          (),
+          SupervisorError.InvalidArgument(
+            "nothing to change: give a name, a role, USING or WITH CHECK"
+          )
+        )
+        newRole <- roleId match
+          case None    => Right(existing.roleId)
+          case Some(r) =>
+            if !tenantForRole(r).contains(tenant) then
+              Left(SupervisorError.InvalidArgument(s"role $r is not a role of the policy's tenant"))
+            else builtinRoleError(r).toLeft(r)
+        newName <- name.fold(Right(existing.name))(n =>
+          state.RowPolicyName.validate(n).left.map(SupervisorError.InvalidArgument.apply)
+        )
+        canon <- ai.starlake.quack.edge.rls.RowPolicyDefinition
+          .validate(
+            existing.catalogName,
+            existing.schemaName,
+            existing.tableName,
+            existing.command,
+            usingSql.orElse(Option(existing.predicateSql)),
+            withCheckSql
+          )
+          .left
+          .map(SupervisorError.InvalidArgument.apply)
+        // Only the changes the request gave: the store applies them to the row it reads under the
+        // tenant's lock, so a concurrent alter of another field is never reverted.
+        written <- store
+          .alterRowPolicyIfNameFree(
+            id,
+            tenant,
+            name.map(_ => newName),
+            roleId.map(_ => newRole),
+            usingSql.map(_ => canon)
+          )
+          .left
+          .map(rowPolicyNameTaken)
+        altered <- written.toRight(SupervisorError.NotFound(s"row policy $id not found"))
+      yield
+        invalidateEffectiveCache()
+        altered
     }
   }
-
-  def updateRowPolicy(id: String, predicateSql: String): IO[Either[SupervisorError, Unit]] =
-    IO.blocking {
-      withCacheRecovery("updateRowPolicy") {
-        store.getRowPolicy(id).flatMap(p => builtinRoleError(p.roleId)) match
-          case Some(err) => Left(err)
-          case None      =>
-            ai.starlake.quack.edge.rls.RowPredicateValidator.validate(predicateSql) match
-              case ai.starlake.quack.edge.rls.RowPredicateValidator.Invalid(reason) =>
-                Left(SupervisorError.InvalidArgument(s"invalid predicateSql: $reason"))
-              case ai.starlake.quack.edge.rls.RowPredicateValidator.Valid(canon) =>
-                val ok = store.updateRowPolicy(id, canon)
-                if ok then { invalidateEffectiveCache(); Right(()) }
-                else Left(SupervisorError.NotFound(s"row policy $id not found"))
-      }
-    }
 
   def deleteRowPolicy(id: String): IO[Either[SupervisorError, Unit]] = IO.blocking {
     withCacheRecovery("deleteRowPolicy") {

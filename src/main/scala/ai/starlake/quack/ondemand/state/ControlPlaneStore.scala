@@ -437,12 +437,42 @@ trait ControlPlaneStore:
   // ----- Row policies -----
   def insertRowPolicy(p: RoleRowPolicy): RoleRowPolicy
 
-  /** [[insertColumnPolicyIfScopeFree]] for a row policy. */
-  def insertRowPolicyIfScopeFree(p: RoleRowPolicy): Either[RoleRowPolicy, RoleRowPolicy]
+  /** Every row policy of every role of `tenantId`. */
+  def listTenantRowPolicies(tenantId: String): List[RoleRowPolicy]
 
-  /** Writes every field of `p` but its id and role onto the row policy `p.id`; false when none. */
-  def replaceRowPolicy(p: RoleRowPolicy): Boolean
-  def updateRowPolicy(id: String, predicateSql: String): Boolean
+  /** Inserts `p` unless a policy of `tenantId` holds its name on its table (`PolicyScope.of`):
+    * Left(that policy). Checked and written atomically.
+    */
+  def insertRowPolicyIfNameFree(
+      p: RoleRowPolicy,
+      tenantId: String
+  ): Either[RoleRowPolicy, RoleRowPolicy]
+
+  /** Alters row policy `id` under `tenantId`'s lock on row-policy names: reads the row there and
+    * writes it back with only the changes given (its name, its role, its USING predicate; never its
+    * table or command), so concurrent alters of one policy compose and none reverts a field another
+    * changed. Left(that policy) when another policy of `tenantId` holds the resulting name on the
+    * row's table (`PolicyScope.of`), Right(None) when no row `id` exists, else Right(Some(the row
+    * as read under the lock and as written)). Read, checked and written in one transaction.
+    */
+  def alterRowPolicyIfNameFree(
+      id: String,
+      tenantId: String,
+      name: Option[String],
+      roleId: Option[String],
+      predicateSql: Option[String]
+  ): Either[RoleRowPolicy, Option[RowPolicyAltered]]
+
+  /** Takes the lock on row-policy names that [[insertRowPolicyIfNameFree]] and
+    * [[alterRowPolicyIfNameFree]] take, for each of `tenantIds`, one after another in one fixed
+    * order, each held until the calling thread's [[atomically]] transaction ends; outside one a
+    * lock would end with its own statement, so it throws. A writer of row-policy names that does
+    * not go through those two (the manifest import) takes it first in its transaction, before any
+    * write: a write that bumps a tenant's policy version row-locks the tenant, which an interactive
+    * writer holding the name lock waits for, so a name lock taken after such a write could deadlock
+    * with it.
+    */
+  def lockRowPolicyNames(tenantIds: Seq[String]): Unit
   def deleteRowPolicy(id: String): Boolean
   def getRowPolicy(id: String): Option[RoleRowPolicy]
   def listRowPolicies(roleId: String): List[RoleRowPolicy]

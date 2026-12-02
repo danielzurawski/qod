@@ -73,3 +73,28 @@ object TestPostgres:
       "PGPASSWORD" -> pgPass
     ).!
     assert(rc == 0, s"psql ($sql) exit=$rc")
+
+  /** Waits until a session of the database `ds` connects to waits for an advisory lock, polling
+    * `pg_locks` on a connection of its own; fails the calling test after `timeoutMs`.
+    */
+  def awaitAdvisoryLockWaiter(ds: javax.sql.DataSource, timeoutMs: Long = 10000): Unit =
+    val deadline       = System.nanoTime() + timeoutMs * 1000000L
+    def waiters(): Int =
+      val c = ds.getConnection
+      try
+        val st = c.createStatement()
+        try
+          val rs = st.executeQuery(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND " +
+              "database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+          )
+          try
+            rs.next()
+            rs.getInt(1)
+          finally rs.close()
+        finally st.close()
+      finally c.close()
+    while waiters() == 0 do
+      if System.nanoTime() > deadline then
+        org.scalatest.Assertions.fail(s"no session waited for an advisory lock in $timeoutMs ms")
+      Thread.sleep(20)

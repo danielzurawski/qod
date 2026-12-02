@@ -85,7 +85,7 @@ class RbacOwnerLookupSpec extends AnyFlatSpec with Matchers with SecurityHttpHel
   it should "refuse a tenant-A admin's row policy create" in
     refused(
       "role/row-policy/create",
-      s"""{"roleId":"$RoleId","tableName":"orders","predicateSql":"1 = 1"}"""
+      s"""{"roleId":"$RoleId","name":"p","tableName":"orders","predicateSql":"1 = 1"}"""
     )(_.store.listRowPolicies(RoleId).map(_.id) shouldBe List(RowPolId))
 
   "an uncached tenant-B role permission" should "refuse a tenant-A admin's revoke" in

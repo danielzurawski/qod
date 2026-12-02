@@ -1920,8 +1920,8 @@ final class PostgresControlPlaneStore(
   def insertRowPolicy(p: RoleRowPolicy): RoleRowPolicy = withConn { c =>
     val ps = c.prepareStatement(
       """INSERT INTO qodstate_role_row_policy
-        |  (id, role_id, catalog_name, schema_name, table_name, predicate_sql)
-        |VALUES (?, ?, ?, ?, ?, ?)""".stripMargin
+        |  (id, role_id, catalog_name, schema_name, table_name, predicate_sql, command, name)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
     )
     try
       ps.setString(1, p.id)
@@ -1930,46 +1930,125 @@ final class PostgresControlPlaneStore(
       ps.setString(4, p.schemaName)
       ps.setString(5, p.tableName)
       ps.setString(6, p.predicateSql)
+      ps.setString(7, p.command.sql)
+      ps.setString(8, p.name)
       ps.executeUpdate()
       p
     finally ps.close()
   }
 
-  def insertRowPolicyIfScopeFree(p: RoleRowPolicy): Either[RoleRowPolicy, RoleRowPolicy] =
+  // Row-policy names are unique per tenant and table, compared as DuckDB binds names
+  // (`PolicyScope.of`), which no index can express: the check and the write run in one
+  // transaction holding this tenant-wide lock.
+  private def lockTenantRowPolicyNames(c: Connection, tenantId: String): Unit =
+    val ps = c.prepareStatement(
+      "SELECT pg_advisory_xact_lock(hashtext('qod-row-policy-names'), hashtext(?))"
+    )
+    try
+      ps.setString(1, tenantId)
+      ps.executeQuery().close()
+    finally ps.close()
+
+  // In the order of the lock keys, not of the ids: two ids may hash to one key, and every taker of
+  // several of these locks still takes them in one order. The single-tenant writers above take
+  // the same key, hashtext of the id.
+  def lockRowPolicyNames(tenantIds: Seq[String]): Unit =
+    if ControlPlaneTx.joined(jdbcUrl).isEmpty then
+      throw new IllegalStateException(
+        "lockRowPolicyNames runs inside atomically: outside a transaction its locks would end " +
+          "with their own statement"
+      )
+    if tenantIds.nonEmpty then
+      withConn { c =>
+        val keys =
+          val ps = c.prepareStatement(
+            "SELECT DISTINCT hashtext(t) AS k FROM unnest(?::text[]) AS t ORDER BY k"
+          )
+          try
+            ps.setArray(1, c.createArrayOf("text", tenantIds.distinct.toArray[AnyRef]))
+            val rs = ps.executeQuery()
+            try drain(rs)(_.getInt("k"))
+            finally rs.close()
+          finally ps.close()
+        val lock =
+          c.prepareStatement("SELECT pg_advisory_xact_lock(hashtext('qod-row-policy-names'), ?)")
+        try
+          keys.foreach { k =>
+            lock.setInt(1, k)
+            lock.executeQuery().close()
+          }
+        finally lock.close()
+      }
+
+  def listTenantRowPolicies(tenantId: String): List[RoleRowPolicy] = withConn { c =>
+    val ps = c.prepareStatement(
+      """SELECT rp.id, rp.role_id, rp.catalog_name, rp.schema_name, rp.table_name,
+        |       rp.predicate_sql, rp.command, rp.name
+        |FROM qodstate_role_row_policy rp JOIN qodstate_role r ON r.id = rp.role_id
+        |WHERE r.tenant_id = ? ORDER BY rp.id""".stripMargin
+    )
+    try
+      ps.setString(1, tenantId)
+      val rs = ps.executeQuery()
+      try drain(rs)(readRowPolicy)
+      finally rs.close()
+    finally ps.close()
+  }
+
+  def insertRowPolicyIfNameFree(
+      p: RoleRowPolicy,
+      tenantId: String
+  ): Either[RoleRowPolicy, RoleRowPolicy] =
     atomically {
-      withConn(c => lockRolePolicies(c, p.roleId))
+      withConn(c => lockTenantRowPolicyNames(c, tenantId))
       val key = ai.starlake.quack.ondemand.rbac.PolicyScope.of(p)
-      listRowPolicies(p.roleId).find(ai.starlake.quack.ondemand.rbac.PolicyScope.of(_) == key) match
+      listTenantRowPolicies(tenantId).find(
+        ai.starlake.quack.ondemand.rbac.PolicyScope.of(_) == key
+      ) match
         case Some(existing) => Left(existing)
         case None           => Right(insertRowPolicy(p))
     }
 
-  def replaceRowPolicy(p: RoleRowPolicy): Boolean = withConn { c =>
-    val ps = c.prepareStatement(
-      """UPDATE qodstate_role_row_policy
-        |SET catalog_name = ?, schema_name = ?, table_name = ?, predicate_sql = ?
-        |WHERE id = ?""".stripMargin
-    )
-    try
-      ps.setString(1, p.catalogName)
-      ps.setString(2, p.schemaName)
-      ps.setString(3, p.tableName)
-      ps.setString(4, p.predicateSql)
-      ps.setString(5, p.id)
-      ps.executeUpdate() > 0
-    finally ps.close()
-  }
-
-  def updateRowPolicy(id: String, predicateSql: String): Boolean = withConn { c =>
-    val ps = c.prepareStatement(
-      "UPDATE qodstate_role_row_policy SET predicate_sql = ? WHERE id = ?"
-    )
-    try
-      ps.setString(1, predicateSql)
-      ps.setString(2, id)
-      ps.executeUpdate() > 0
-    finally ps.close()
-  }
+  /** Reads row `id` under the tenant's lock, in the transaction that writes it, and applies only
+    * the changes given: concurrent alters of one policy compose, and none reverts a field another
+    * changed. Answers the row as read there and as written.
+    */
+  def alterRowPolicyIfNameFree(
+      id: String,
+      tenantId: String,
+      name: Option[String],
+      roleId: Option[String],
+      predicateSql: Option[String]
+  ): Either[RoleRowPolicy, Option[RowPolicyAltered]] =
+    atomically {
+      withConn(c => lockTenantRowPolicyNames(c, tenantId))
+      getRowPolicy(id) match
+        case None         => Right(None)
+        case Some(stored) =>
+          val updated = stored.copy(
+            roleId = roleId.getOrElse(stored.roleId),
+            name = name.getOrElse(stored.name),
+            predicateSql = predicateSql.getOrElse(stored.predicateSql)
+          )
+          val key = ai.starlake.quack.ondemand.rbac.PolicyScope.of(updated)
+          listTenantRowPolicies(tenantId).find(o =>
+            o.id != id && ai.starlake.quack.ondemand.rbac.PolicyScope.of(o) == key
+          ) match
+            case Some(other) => Left(other)
+            case None        =>
+              withConn { c =>
+                val ps = c.prepareStatement(
+                  "UPDATE qodstate_role_row_policy SET role_id = ?, name = ?, predicate_sql = ? WHERE id = ?"
+                )
+                try
+                  ps.setString(1, updated.roleId)
+                  ps.setString(2, updated.name)
+                  ps.setString(3, updated.predicateSql)
+                  ps.setString(4, id)
+                  Right(Option.when(ps.executeUpdate() > 0)(RowPolicyAltered(stored, updated)))
+                finally ps.close()
+              }
+    }
 
   def deleteRowPolicy(id: String): Boolean = withConn { c =>
     val ps = c.prepareStatement("DELETE FROM qodstate_role_row_policy WHERE id = ?")
@@ -1981,7 +2060,7 @@ final class PostgresControlPlaneStore(
 
   def getRowPolicy(id: String): Option[RoleRowPolicy] = withConn { c =>
     val ps = c.prepareStatement(
-      """SELECT id, role_id, catalog_name, schema_name, table_name, predicate_sql
+      """SELECT id, role_id, catalog_name, schema_name, table_name, predicate_sql, command, name
         |FROM qodstate_role_row_policy WHERE id = ?""".stripMargin
     )
     try
@@ -1994,7 +2073,7 @@ final class PostgresControlPlaneStore(
 
   def listRowPolicies(roleId: String): List[RoleRowPolicy] = withConn { c =>
     val ps = c.prepareStatement(
-      """SELECT id, role_id, catalog_name, schema_name, table_name, predicate_sql
+      """SELECT id, role_id, catalog_name, schema_name, table_name, predicate_sql, command, name
         |FROM qodstate_role_row_policy WHERE role_id = ? ORDER BY id""".stripMargin
     )
     try
@@ -2012,7 +2091,11 @@ final class PostgresControlPlaneStore(
       catalogName = rs.getString("catalog_name"),
       schemaName = rs.getString("schema_name"),
       tableName = rs.getString("table_name"),
-      predicateSql = rs.getString("predicate_sql")
+      predicateSql = rs.getString("predicate_sql"),
+      command = RowPolicyCommand
+        .parse(rs.getString("command"))
+        .getOrElse(throw new IllegalStateException("row policy command outside the CHECK")),
+      name = rs.getString("name")
     )
 
   // ---------------- HA: revocation + liveness ----------------
@@ -2145,7 +2228,7 @@ final class PostgresControlPlaneStore(
       ),
       rowPolicies = selectAll(
         c,
-        "SELECT id, role_id, catalog_name, schema_name, table_name, predicate_sql FROM qodstate_role_row_policy ORDER BY id",
+        "SELECT id, role_id, catalog_name, schema_name, table_name, predicate_sql, command, name FROM qodstate_role_row_policy ORDER BY id",
         readRowPolicy
       )
     )

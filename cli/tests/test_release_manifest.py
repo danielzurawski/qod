@@ -403,14 +403,24 @@ _ADD_COLUMN = "databaseChangeLog:\n  - changeSet:\n      id: x\n      changes:\n
 _DROP_COLUMN = "databaseChangeLog:\n  - changeSet:\n      id: x\n      changes:\n        - dropColumn:\n"
 
 
-def _list_in_last_release(repo: pathlib.Path, name: str, rollback: bool = True) -> None:
+def _list_in_synthetic_release(repo: pathlib.Path, name: str, rollback: bool = True) -> None:
+    """List `name` in a made-up release after the newest real one, so no case depends on what the
+    real entries say. check_upgrades only needs version.sbt's release to be listed, and it still is."""
     path, data = _upgrades(repo)
-    data["releases"][-1]["changesets"].append(name)
-    # Stated either way, so the case does not depend on what the newest real entry says.
-    if rollback:
-        data["releases"][-1].update(rollback_without_restore=True, rollback_blocked_by=[])
-    else:
-        data["releases"][-1].update(rollback_without_restore=False, rollback_blocked_by=["drops a column"])
+    last = data["releases"][-1]
+    major, minor, patch = (int(p) for p in last["version"].split("."))
+    following = f"{major}.{minor}.{patch + 1}"
+    data["releases"].append(
+        {
+            "version": following,
+            "changesets": [name],
+            "min_from_version": last["min_from_version"],
+            "rollback_without_restore": rollback,
+            "rollback_blocked_by": [] if rollback else ["drops a column"],
+            "notes": f"https://github.com/starlake-ai/qod/blob/v{following}/CHANGELOG.md",
+            "steps": [],
+        }
+    )
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
@@ -419,17 +429,17 @@ def test_check_pins_refuses_a_changelog_file_no_release_lists(tmp_path):
     _changelog(repo, "0999-new-thing", _ADD_COLUMN)
     with pytest.raises(release_manifest.ManifestError, match="no release lists 0999-new-thing"):
         release_manifest.check_upgrades(repo)
-    _list_in_last_release(repo, "0999-new-thing")
+    _list_in_synthetic_release(repo, "0999-new-thing")
     release_manifest.check_upgrades(repo)
 
 
 def test_check_pins_refuses_a_release_listing_a_missing_or_shared_changelog_file(tmp_path):
     repo = _fake_repo(tmp_path)
-    _list_in_last_release(repo, "0999-not-there")
+    _list_in_synthetic_release(repo, "0999-not-there")
     with pytest.raises(release_manifest.ManifestError, match="does not hold"):
         release_manifest.check_upgrades(repo)
     repo = _fake_repo(tmp_path / "again")
-    _list_in_last_release(repo, "0055-drop-pool-lockdown")
+    _list_in_synthetic_release(repo, "0055-drop-pool-lockdown")
     with pytest.raises(release_manifest.ManifestError, match="is listed by both 0.11.0"):
         release_manifest.check_upgrades(repo)
 
@@ -437,19 +447,19 @@ def test_check_pins_refuses_a_release_listing_a_missing_or_shared_changelog_file
 def test_check_pins_refuses_a_one_way_change_in_a_release_that_rolls_back(tmp_path):
     repo = _fake_repo(tmp_path)
     _changelog(repo, "0999-drop-it", _DROP_COLUMN)
-    _list_in_last_release(repo, "0999-drop-it")
+    _list_in_synthetic_release(repo, "0999-drop-it")
     with pytest.raises(release_manifest.ManifestError, match="holds 'dropColumn'"):
         release_manifest.check_upgrades(repo)
     repo = _fake_repo(tmp_path / "declared")
     _changelog(repo, "0999-drop-it", _DROP_COLUMN)
-    _list_in_last_release(repo, "0999-drop-it", rollback=False)
+    _list_in_synthetic_release(repo, "0999-drop-it", rollback=False)
     release_manifest.check_upgrades(repo)
 
 
 def test_a_comment_naming_a_one_way_change_is_not_one(tmp_path):
     repo = _fake_repo(tmp_path)
     _changelog(repo, "0999-additive", _ADD_COLUMN + "        # unlike a dropColumn, this keeps the old shape\n")
-    _list_in_last_release(repo, "0999-additive")
+    _list_in_synthetic_release(repo, "0999-additive")
     release_manifest.check_upgrades(repo)
 
 

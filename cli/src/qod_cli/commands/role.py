@@ -90,42 +90,79 @@ def row_policy_list(ctx: typer.Context, role_id: str = typer.Option(..., "--role
     "/api/role/row-policy/create",
     {
         "roleId": "--role-id",
+        "name": "--name",
         "catalogName": "--catalog",
         "schemaName": "--schema",
         "tableName": "--table",
         "predicateSql": "--predicate-sql",
+        "command": "--command",
+        "withCheckSql": "--with-check-sql",
     },
 )
 def row_policy_create(
     ctx: typer.Context,
     role_id: str = typer.Option(..., "--role-id"),
+    name: str = typer.Option(..., "--name", help="Policy name, unique per tenant and table."),
     catalog: str = typer.Option(..., "--catalog"),
     schema: str = typer.Option(..., "--schema"),
     table: str = typer.Option(..., "--table"),
     predicate_sql: str = typer.Option(..., "--predicate-sql"),
+    command: str = typer.Option(
+        "ALL",
+        "--command",
+        help="ALL (the default) or SELECT, which today both filter reads; INSERT, UPDATE and "
+        "DELETE are refused until governed writes ship.",
+    ),
+    with_check_sql: str | None = typer.Option(
+        None, "--with-check-sql", help="Refused until governed writes ship."
+    ),
 ):
-    call(
-        ctx,
-        "POST",
-        "/api/role/row-policy/create",
-        body={
-            "roleId": role_id,
-            "catalogName": catalog,
-            "schemaName": schema,
-            "tableName": table,
-            "predicateSql": predicate_sql,
-        },
-    )
+    body = {
+        "roleId": role_id,
+        "name": name,
+        "catalogName": catalog,
+        "schemaName": schema,
+        "tableName": table,
+        "predicateSql": predicate_sql,
+        "command": command.upper(),
+    }
+    if with_check_sql is not None:
+        body["withCheckSql"] = with_check_sql
+    call(ctx, "POST", "/api/role/row-policy/create", body=body)
 
 
 @row_policy_app.command("update")
-@covers("POST", "/api/role/row-policy/update", {"id": "ID", "predicateSql": "--predicate-sql"})
+@covers(
+    "POST",
+    "/api/role/row-policy/update",
+    {
+        "id": "ID",
+        "predicateSql": "--predicate-sql",
+        "name": "--name",
+        "roleId": "--role-id",
+        "withCheckSql": "--with-check-sql",
+    },
+)
 def row_policy_update(
     ctx: typer.Context,
     policy_id: str = typer.Argument(..., metavar="ID"),
-    predicate_sql: str = typer.Option(..., "--predicate-sql"),
+    predicate_sql: str | None = typer.Option(None, "--predicate-sql"),
+    name: str | None = typer.Option(None, "--name"),
+    role_id: str | None = typer.Option(None, "--role-id"),
+    with_check_sql: str | None = typer.Option(
+        None, "--with-check-sql", help="Refused until governed writes ship."
+    ),
 ):
-    call(ctx, "POST", "/api/role/row-policy/update", body={"id": policy_id, "predicateSql": predicate_sql})
+    body = {"id": policy_id}
+    for key, value in (
+        ("predicateSql", predicate_sql),
+        ("name", name),
+        ("roleId", role_id),
+        ("withCheckSql", with_check_sql),
+    ):
+        if value is not None:
+            body[key] = value
+    call(ctx, "POST", "/api/role/row-policy/update", body=body)
 
 
 @row_policy_app.command("delete")

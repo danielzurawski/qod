@@ -127,3 +127,5 @@ databaseChangeLog:
       file: db/changelog/0060-tenant-disabled-policy-version.yaml
   - include:
       file: db/changelog/0061-platform-roles.yaml
+  - include:
+      file: db/changelog/0062-row-policy-name-command.yaml

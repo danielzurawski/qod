@@ -793,19 +793,27 @@ export interface RowPolicyDto {
   schemaName:   string;
   tableName:    string;
   predicateSql: string;
+  command:      string;
+  name:         string;
 }
 
 export interface CreateRowPolicyRequest {
   roleId:       string;
+  name:         string;
   catalogName:  string;
   schemaName:   string;
   tableName:    string;
   predicateSql: string;
+  command?:     string;
+  withCheckSql?: string;
 }
 
 export interface UpdateRowPolicyRequest {
-  id:           string;
-  predicateSql: string;
+  id:            string;
+  predicateSql?: string;
+  name?:         string;
+  roleId?:       string;
+  withCheckSql?: string;
 }
 
 export interface DeleteRowPolicyRequest { id: string; }

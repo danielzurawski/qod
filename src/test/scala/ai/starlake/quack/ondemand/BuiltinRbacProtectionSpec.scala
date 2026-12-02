@@ -7,7 +7,8 @@ import ai.starlake.quack.ondemand.state.{
   BuiltinRbac,
   InMemoryControlPlaneStore,
   RoleColumnPolicy,
-  RoleRowPolicy
+  RoleRowPolicy,
+  RowPolicyCommand
 }
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
@@ -71,7 +72,10 @@ class BuiltinRbacProtectionSpec extends AnyFlatSpec with Matchers:
   it should "refuse column and row policies" in {
     val f = fx()
     protectedErr(f.sup.createColumnPolicy(f.allTables, "c", "s", "t", "col", "deny", None))
-    protectedErr(f.sup.createRowPolicy(f.allTables, "c", "s", "t", "1 = 1"))
+    protectedErr(
+      f.sup
+        .createRowPolicy(f.allTables, "c", "s", "t", "p", RowPolicyCommand.All, Some("1 = 1"), None)
+    )
   }
   it should "refuse update and delete of a column or row policy planted on a built-in role" in {
     val f  = fx()
@@ -81,8 +85,19 @@ class BuiltinRbacProtectionSpec extends AnyFlatSpec with Matchers:
     val rp = f.store.insertRowPolicy(RoleRowPolicy("rp-x", f.allTables, "c", "s", "t", "1 = 1"))
     protectedErr(f.sup.updateColumnPolicy(cp.id, "deny", None))
     protectedErr(f.sup.deleteColumnPolicy(cp.id))
-    protectedErr(f.sup.updateRowPolicy(rp.id, "2 = 2"))
+    protectedErr(f.sup.alterRowPolicy(rp.id, None, None, Some("2 = 2"), None))
     protectedErr(f.sup.deleteRowPolicy(rp.id))
+  }
+  it should "refuse moving a row policy to a built-in role" in {
+    val f      = fx()
+    val custom = f.sup.createRole("acme", "analyst").unsafeRunSync().toOption.get.id
+    val rp     = f.sup
+      .createRowPolicy(custom, "c", "s", "t", "p", RowPolicyCommand.All, Some("1 = 1"), None)
+      .unsafeRunSync()
+      .toOption
+      .get
+    protectedErr(f.sup.alterRowPolicy(rp.id, None, Some(f.allTables), None, None))
+    f.store.getRowPolicy(rp.id).map(_.roleId) shouldBe Some(custom)
   }
   it should "still 404 a missing id" in {
     val f = fx()

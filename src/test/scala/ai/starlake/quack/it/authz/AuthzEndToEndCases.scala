@@ -445,6 +445,7 @@ abstract class AuthzEndToEndCases(
       "/api/role/row-policy/create",
       obj(
         "roleId"       -> s(fedRows),
+        "name"         -> s("fed_orders"),
         "catalogName"  -> s("pgfed"),
         "schemaName"   -> s("e2e"),
         "tableName"    -> s("orders"),
@@ -456,6 +457,7 @@ abstract class AuthzEndToEndCases(
       "/api/role/row-policy/create",
       obj(
         "roleId"       -> s(fedRows),
+        "name"         -> s("ledger_rows"),
         "catalogName"  -> s(lake),
         "schemaName"   -> s("main"),
         "tableName"    -> s("rp_ledger"),

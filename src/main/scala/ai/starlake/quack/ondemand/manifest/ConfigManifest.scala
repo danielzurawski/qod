@@ -240,7 +240,10 @@ final case class ManifestRoleRowPolicy(
     catalog: String = "*",
     schema: String,
     table: String,
-    predicateSql: String
+    predicateSql: String,
+    command: String = "ALL",
+    withCheckSql: Option[String] = None,
+    name: Option[String] = None
 )
 
 final case class ManifestRole(
