@@ -6,7 +6,7 @@ export default defineConfig({
   plugins: [react()],
   base: '/ui/',
   build: {
-    outDir: path.resolve(__dirname, '../src/main/resources/ui'),
+    outDir: path.resolve(import.meta.dirname, '../src/main/resources/ui'),
     emptyOutDir: true
   },
   server: {
