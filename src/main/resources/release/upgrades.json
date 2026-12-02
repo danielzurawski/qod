@@ -224,7 +224,7 @@
       "min_from_version": "0.10.0",
       "rollback_without_restore": true,
       "rollback_blocked_by": [],
-      "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.16.1/CHANGELOG.md",
+      "notes": "https://github.com/starlake-ai/qod/blob/v0.16.1/CHANGELOG.md#upgrading",
       "steps": [
         { "when": "after", "boot_refuses_until_done": false, "text": "Restart every node so it runs node protocol 11: a node an earlier release started refuses this manager's handles (version 9) and is never routed to. On Kubernetes pull this release's node image; fleet servers need this release's qod fleet join." }
       ]
