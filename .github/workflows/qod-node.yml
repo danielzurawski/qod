@@ -21,15 +21,19 @@ on:
   push:
     paths:
       - 'native/qod-node/**'
+      - 'native/cmake/**'
       - 'scripts/spawn-quack-node.ps1'
       - 'scripts/release/glibc-floor.sh'
+      - 'scripts/release/macos-floor.sh'
       - 'project/Versions.scala'
       - '.github/workflows/qod-node.yml'
   pull_request:
     paths:
       - 'native/qod-node/**'
+      - 'native/cmake/**'
       - 'scripts/spawn-quack-node.ps1'
       - 'scripts/release/glibc-floor.sh'
+      - 'scripts/release/macos-floor.sh'
       - 'project/Versions.scala'
       - '.github/workflows/qod-node.yml'
   workflow_dispatch:
@@ -147,7 +151,9 @@ jobs:
 
       # On Linux the shipped binary is built in a manylinux_2_28 container, not on the runner: it links
       # the glibc it is built against, and the runner's would refuse to start on older distributions
-      # (scripts/release/glibc-floor.sh). The tests above and below stay on the runner.
+      # (scripts/release/glibc-floor.sh). The tests above and below stay on the runner. On macOS the
+      # deployment target comes from native/cmake/macos-deployment-target.cmake, which CMakeLists.txt
+      # includes, and scripts/release/macos-floor.sh checks the binary against it.
       - name: Build the vendored binary (relative rpath only)
         env:
           MANYLINUX_IMAGE: ${{ matrix.manylinux_image }}
@@ -164,6 +170,8 @@ jobs:
             glibc_floor_check native/qod-node/build-release/qod-node
           else
             bash -euc "$build"
+            source scripts/release/macos-floor.sh
+            macos_floor_check native/qod-node/build-release/qod-node
           fi
           source scripts/release/qod-node-build-info.sh
           qod_node_check_marker native/qod-node/build-release/qod-node

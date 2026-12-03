@@ -37,20 +37,24 @@ on:
     branches: [main]
     paths:
       - 'native/quackwire/**'
+      - 'native/cmake/**'
       - 'libquackwire/**'
       - 'build.sbt'
       - 'project/Versions.scala'
       - 'scripts/release/quackwire-build-info.sh'
       - 'scripts/release/glibc-floor.sh'
+      - 'scripts/release/macos-floor.sh'
       - '.github/workflows/quackwire.yml'
   pull_request:
     paths:
       - 'native/quackwire/**'
+      - 'native/cmake/**'
       - 'libquackwire/**'
       - 'build.sbt'
       - 'project/Versions.scala'
       - 'scripts/release/quackwire-build-info.sh'
       - 'scripts/release/glibc-floor.sh'
+      - 'scripts/release/macos-floor.sh'
       - '.github/workflows/quackwire.yml'
   workflow_dispatch:
 
@@ -199,6 +203,8 @@ jobs:
           ls -l /usr/local/lib/libduckdb.so /usr/local/include/duckdb.hpp
           ls /usr/local/include/duckdb/common/serializer/binary_serializer.hpp
 
+      # The deployment target comes from native/cmake/macos-deployment-target.cmake, which
+      # CMakeLists.txt includes; Verify artifact checks the library against it.
       - name: CMake configure and build (macOS)
         if: matrix.os == 'macos'
         working-directory: native/quackwire
@@ -249,6 +255,10 @@ jobs:
               || { echo "::error::${{ matrix.libname }} is not linked with -z now"; exit 1; }
             source "$GITHUB_WORKSPACE/scripts/release/glibc-floor.sh"
             glibc_floor_check "${{ matrix.libname }}"
+          else
+            # macOS: no newer minimum than the deployment target (scripts/release/macos-floor.sh).
+            source "$GITHUB_WORKSPACE/scripts/release/macos-floor.sh"
+            macos_floor_check "${{ matrix.libname }}"
           fi
 
       - name: Upload native artifact

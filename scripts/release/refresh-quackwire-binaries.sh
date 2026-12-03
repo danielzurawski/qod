@@ -7,7 +7,9 @@
 # platforms from a green 'quackwire native build' CI run of the commit being
 # refreshed (a Linux host takes its own platform from CI too: a binary links the
 # glibc it is built against, so only CI's manylinux_2_28 build meets the floor of
-# glibc-floor.sh), checks every binary's compiled build marker against the pin
+# glibc-floor.sh; an osx-* binary needing a macOS newer than the deployment
+# target of native/cmake/macos-deployment-target.cmake is refused, see
+# macos-floor.sh), checks every binary's compiled build marker against the pin
 # (Quack protocol, DuckDB release, duckdb-quack commit: see
 # quackwire-build-info.sh), regenerates the .sha256 companions and the VERSION
 # stamp, and STOPS. Nothing in libquackwire/binaries/ changes unless every
@@ -28,6 +30,8 @@ cd "$REPO_DIR"
 source "$REPO_DIR/scripts/release/quackwire-build-info.sh"
 # shellcheck source=SCRIPTDIR/glibc-floor.sh
 source "$REPO_DIR/scripts/release/glibc-floor.sh"
+# shellcheck source=SCRIPTDIR/macos-floor.sh
+source "$REPO_DIR/scripts/release/macos-floor.sh"
 
 version="$(grep -E '^val libquackwireVersion' build.sbt | sed -E 's/.*"(.*)".*/\1/')"
 [[ -n "$version" ]] || { echo "cannot read libquackwireVersion from build.sbt" >&2; exit 1; }
@@ -81,6 +85,7 @@ if [[ "$build_host" == "1" ]]; then
   host_built="native/quackwire/build/libquackwire.$host_ext"
   quackwire_check_build_marker "$host_built" "$version" \
     || { echo "the host build does not match $version; nothing was changed." >&2; exit 1; }
+  macos_floor_check "$host_built" || { echo "nothing was changed." >&2; exit 1; }
 fi
 
 # --- fetch the other platforms from CI (ported from step 4) ---
@@ -116,6 +121,8 @@ for d in "$tmp_artifacts"/quackwire-*; do
       || { echo "CI run $ci_run_id: the $plat artifact does not match $version; nothing was changed." >&2; exit 1; }
     if [[ "$plat" == linux-* ]]; then
       glibc_floor_check "$f" || { echo "CI run $ci_run_id: nothing was changed." >&2; exit 1; }
+    elif [[ "$plat" == osx-* ]]; then
+      macos_floor_check "$f" || { echo "CI run $ci_run_id: nothing was changed." >&2; exit 1; }
     fi
     staged+=("$plat:$f")
   done

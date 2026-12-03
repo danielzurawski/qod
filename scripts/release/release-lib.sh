@@ -28,6 +28,9 @@ source "$REPO_DIR/scripts/release/qod-node-build-info.sh"
 # glibc_floor_check, used by both verify_* functions on the Linux binaries.
 # shellcheck source=SCRIPTDIR/glibc-floor.sh
 source "$REPO_DIR/scripts/release/glibc-floor.sh"
+# macos_floor_check, used by both verify_* functions on the macOS binaries (skipped off macOS).
+# shellcheck source=SCRIPTDIR/macos-floor.sh
+source "$REPO_DIR/scripts/release/macos-floor.sh"
 
 REGISTRY_IMAGE="${REGISTRY_IMAGE:-starlakeai/quack-on-demand}"
 # Larger heap/stack for the signed publish + scaladoc steps.
@@ -103,7 +106,9 @@ sha256_of() {
 # working tree's libquackwire/binaries/ match the pinned version, its own
 # checksums and, per binary, its compiled build marker" rather than "is it on
 # Central". The VERSION stamp alone vouches for the whole set, so only the
-# marker catches a binary left over from an earlier DuckDB. Shared by
+# marker catches a binary left over from an earlier DuckDB. Linux binaries are
+# held to the glibc floor, macOS ones to the deployment target (on a Mac only:
+# macos-floor.sh). Shared by
 # release.sh's phase 1 and by release.yml before any CI channel publishes.
 verify_quackwire_binaries() {
   local version stamped
@@ -142,13 +147,16 @@ verify_quackwire_binaries() {
     quackwire_check_build_marker "$f" "$version" || return 1
     if [[ "$f" == libquackwire/binaries/linux-* ]]; then
       glibc_floor_check "$f" || return 1
+    elif [[ "$f" == libquackwire/binaries/osx-* ]]; then
+      macos_floor_check "$f" || return 1
     fi
   done
   echo "phase 1 OK: vendored libquackwire binaries match $version"
 }
 
 # The vendored qod-node binaries (native/qod-node/binaries/, bundled by build.sbt): every Linux and
-# macOS platform present, its checksum right, its build marker on the pin, and one DuckDB source id
+# macOS platform present, its checksum right, its build marker on the pin, within the glibc floor
+# (Linux) or the macOS deployment target (macOS, checked on a Mac only), and one DuckDB source id
 # for the whole set, which the VERSION stamp names. Shared by release.sh's phase 1 and by
 # release.yml / snapshot.yml before any channel publishes.
 verify_qod_node_binaries() {
@@ -167,6 +175,8 @@ verify_qod_node_binaries() {
     ids+=("$id")
     if [[ "$plat" == linux-* ]]; then
       glibc_floor_check "$f" || return 1
+    elif [[ "$plat" == osx-* ]]; then
+      macos_floor_check "$f" || return 1
     fi
   done
   [[ "$(printf '%s\n' "${ids[@]}" | sort -u | wc -l | tr -d ' ')" == "1" ]] \

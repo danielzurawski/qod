@@ -1,4 +1,6 @@
-import type { PatCreateRequest, ProfileDatabase, ProfilePool } from '../api/types';
+import type {
+  PatCreateRequest, PatCreateResponse, PatEntry, ProfileDatabase, ProfilePool,
+} from '../api/types';
 import type { ToolId } from './tools';
 
 /** A database as the Quick Connect page reads it, from `/api/database/list` (a tenant admin) or
@@ -70,19 +72,68 @@ export function selectedPool(dbs: ConnectDb[], db: string, pool: string): string
   return ps.includes(pool) ? pool : (ps[0] ?? '');
 }
 
-/** The one personal access token the page creates: scoped to `db`, named `<db> · <YYYY-MM-DD>`,
- *  living [[QUICK_TOKEN_DAYS]] days, read only (`verbCeiling: 'RO'`) unless writes are allowed. It
- *  never carries the creator's admin standing: a token handed to a tool queries, it does not
- *  administer the tenant (the Access tokens form is where an admin token is made on purpose). */
-export function quickTokenRequest(db: string, readOnly: boolean, now: Date): PatCreateRequest {
+/** The personal access token the page creates: named `name` (trimmed), scoped to `db`, living
+ *  [[QUICK_TOKEN_DAYS]] days, read only (`verbCeiling: 'RO'`) unless writes are allowed. It never
+ *  carries the creator's admin standing: a token handed to a tool queries, it does not administer
+ *  the tenant (the Access tokens form is where an admin token is made on purpose). */
+export function quickTokenRequest(name: string, db: string, readOnly: boolean, now: Date): PatCreateRequest {
   return {
-    name: `${db} · ${now.toISOString().slice(0, 10)}`,
+    name: name.trim(),
     databases: [db],
     ...(readOnly ? { verbCeiling: 'RO' as const } : {}),
     dropAdmin: true,
     expiresAt: new Date(now.getTime() + QUICK_TOKEN_DAYS * DAY_MS).toISOString(),
   };
 }
+
+/** The list entry of a token just created from `req`, as `/api/auth/pat/list` would read it, so the
+ *  page offers it and checks names against it without reading the list again. */
+export function createdEntry(made: PatCreateResponse, req: PatCreateRequest, now: Date): PatEntry {
+  return {
+    id: made.id,
+    name: made.name,
+    createdAt: now.toISOString(),
+    expiresAt: made.expiresAt ?? null,
+    revoked: false,
+    scope: { databases: req.databases ?? null, verbCeiling: req.verbCeiling ?? null, dropAdmin: req.dropAdmin ?? null },
+  };
+}
+
+/** Whether `name` is already the name of one of the caller's tokens, trimmed and ignoring case.
+ *  Every listed token counts, a revoked or expired one included: the Access tokens page lists it
+ *  under that name until it is deleted. */
+export function tokenNameTaken(name: string, tokens: Pick<PatEntry, 'name'>[]): boolean {
+  const n = name.trim().toLowerCase();
+  return n !== '' && tokens.some(t => t.name.trim().toLowerCase() === n);
+}
+
+/** The caller's tokens a tool can use on `db` through `pool`: neither revoked nor expired at `now`,
+ *  and not restricted away from that database or that pool. Newest first. */
+export function usableTokens(tokens: PatEntry[], db: string, pool: string, now: Date): PatEntry[] {
+  const allows = (axis: string[] | null | undefined, v: string) => axis == null || axis.includes(v);
+  return tokens
+    .filter(t => !t.revoked && (t.expiresAt == null || new Date(t.expiresAt) > now))
+    .filter(t => allows(t.scope?.databases, db) && allows(t.scope?.pools, pool))
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+}
+
+/** Whether a token can only read (its verb ceiling is RO). */
+export function tokenReadOnly(t: Pick<PatEntry, 'scope'>): boolean {
+  return t.scope?.verbCeiling === 'RO';
+}
+
+/** `name (read only)` for a read-only token, else the bare name. */
+export function tokenLabel(t: Pick<PatEntry, 'name' | 'scope'>): string {
+  return tokenReadOnly(t) ? `${t.name} (read only)` : t.name;
+}
+
+/** `id` when it is one of `tokens`, else '' (a new token). */
+export function selectedToken(tokens: Pick<PatEntry, 'id'>[], id: string): string {
+  return tokens.some(t => t.id === id) ? id : '';
+}
+
+/** What an existing token's setups show in place of its secret, which was shown only once. */
+export const TOKEN_PLACEHOLDER = '<YOUR_TOKEN>';
 
 /** The note a tool's setup carries for this token: dbt cannot build models with a read-only one. */
 export function dbtNote(tool: ToolId, readOnly: boolean): string | null {

@@ -86,6 +86,25 @@
   tenants from being created, so a leader that runs it on promotion never imports over tenants
   another replica creates meanwhile. It waits at most 5 seconds for tenant writes in progress; past
   that the duty fails and is retried on the next tick, with the warnings above.
+### Changed
+
+- **Quick Connect: pick one of your tokens, or name the new one.** A Token select offers New token
+  and your live tokens open to the chosen database and pool (newest first, a read-only one marked
+  so). Picking one shows every tool setup with `<YOUR_TOKEN>` in place of its secret, which was
+  shown only once, when it was created. A new token is no longer named `<db> · <date>` for you:
+  Create token needs a name, and refuses one that any of your listed tokens already holds (ignoring
+  case and surrounding spaces, a revoked or expired one included until it is deleted).
+
+### Fixed
+
+- **The macOS natives run on macOS 11.0 and later.** qod-node and libquackwire took the macOS of
+  the machine that built them: on Apple Silicon 0.15.0 to 0.16.1 required macOS 26 (most earlier
+  releases 15 or 26), on Intel macOS 15, so on an earlier macOS libquackwire could not load and the
+  manager refused to boot. Both natives now build for macOS 11.0, the minimum of the libduckdb they
+  load and of the Temurin 25 runtime the CLI provisions (`native/cmake/macos-deployment-target.cmake`),
+  and the release gate refuses a macOS binary that needs a newer one
+  (`scripts/release/macos-floor.sh`). `qod serve --demo --s3` on Apple Silicon needs macOS 13, the
+  minimum of the SeaweedFS it runs.
 
 ## 0.16.1
 

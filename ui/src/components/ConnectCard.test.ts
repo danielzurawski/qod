@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
+import type { PatEntry } from '../api/types';
 import ConnectCard, { type ConnectCardProps } from './ConnectCard';
 
 const noop = () => {};
@@ -11,12 +12,17 @@ const TWO = [
   { name: 'empty', tableCount: 0, pools: ['p'] },
   { name: 'x', pools: ['q'] },
 ];
+const TOKENS: PatEntry[] = [
+  { id: 'pat-ci', name: 'ci', createdAt: '2026-11-20T00:00:00Z', revoked: false, scope: { verbCeiling: 'RO' } },
+  { id: 'pat-dbt', name: 'dbt laptop', createdAt: '2026-11-10T00:00:00Z', revoked: false, scope: null },
+];
 const props = (over: Partial<ConnectCardProps> = {}): ConnectCardProps => ({
-  databases: TWO, db: 'acme_default', pool: 'etl', readOnly: true,
+  databases: TWO, db: 'acme_default', pool: 'etl',
+  tokens: TOKENS, tokenId: '', name: 'my laptop', nameTaken: false, readOnly: true,
   token: null, error: null, busy: false,
   tenant: 'acme', origin: 'https://qod.example',
   clientConfig: { flightSqlHost: 'qod.example', flightSqlPort: 31338, flightSqlTls: true },
-  onDb: noop, onPool: noop, onReadOnly: noop, onCreate: noop,
+  onDb: noop, onPool: noop, onToken: noop, onName: noop, onReadOnly: noop, onCreate: noop,
   ...over,
 });
 const render = (over: Partial<ConnectCardProps> = {}) =>
@@ -49,6 +55,41 @@ describe('ConnectCard', () => {
     expect(options(html, 'Pool')).toEqual(['default', 'etl']);
     expect(html).toMatch(/<option value="etl" selected="">etl<\/option>/);
     expect(options(render({ db: 'sales', pool: 'reports' }), 'Pool')).toEqual(['reports']);
+  });
+
+  it('offers a new token first, then your tokens open to this database and pool', () => {
+    const html = render();
+    expect(options(html, 'Token')).toEqual(['New token', 'ci (read only)', 'dbt laptop']);
+    expect(html).toMatch(/<option value="" selected="">New token<\/option>/);
+    expect(options(render({ tokens: [] }), 'Token')).toEqual(['New token']);
+  });
+
+  it('asks a new token for its name', () => {
+    const html = render({ name: '' });
+    expect(html).toMatch(/<label class="cred-wide">Name<input type="text"[^>]*required=""/);
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Create token<\/button>/);
+    expect(render({ name: '   ' })).toMatch(/<button[^>]*disabled=""[^>]*>Create token<\/button>/);
+    expect(render({ name: 'my laptop' })).toMatch(/<button type="button">Create token<\/button>/);
+  });
+
+  it('refuses a name one of your tokens already holds', () => {
+    const html = render({ name: ' ci ', nameTaken: true });
+    expect(html).toContain('You already have a token named &quot;ci&quot;: pick another name.');
+    expect(html).toContain('aria-invalid="true"');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Create token<\/button>/);
+    expect(render()).not.toContain('You already have a token named');
+  });
+
+  it('shows the setups of an existing token with a placeholder for its secret, and no creation', () => {
+    const html = render({ tokenId: 'pat-ci' });
+    expect(html).toMatch(/<option value="pat-ci" selected="">ci \(read only\)<\/option>/);
+    expect(html).toContain('The secret of <strong>ci</strong> was shown only once');
+    expect(html).toContain('&lt;YOUR_TOKEN&gt;');
+    expect(html.match(/role="tab"/g)).toHaveLength(8);
+    expect(html).not.toMatch(/>Create token</);
+    expect(html).not.toContain('<legend>Access</legend>');
+    expect(html).not.toMatch(/>Name<input/);
+    expect(html).not.toContain("won't be shown again");
   });
 
   it('offers Read only (the default) and Read and write', () => {
