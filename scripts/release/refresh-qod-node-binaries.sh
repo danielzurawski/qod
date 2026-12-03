@@ -13,10 +13,11 @@
 # macOS platforms from a green 'qod-node' CI run of the commit being refreshed (FETCH_CI=0
 # vendors the host platform alone). A Linux host takes its own platform from CI too: a binary links
 # the glibc it is built against, so only CI's manylinux_2_28 build meets the floor of
-# glibc-floor.sh (with FETCH_CI=0 a Linux build past the floor is refused). Then it
-# checks every binary's build marker against the pin (node
-# protocol, DuckDB release, and one DuckDB source id for the whole set), regenerates the .sha256
-# companions and the VERSION stamp, and STOPS. Nothing under native/qod-node/binaries/ changes
+# glibc-floor.sh (with FETCH_CI=0 a Linux build past the floor is refused). The macOS builds take
+# their deployment target from native/cmake/macos-deployment-target.cmake, and macos-floor.sh refuses
+# an osx-* binary that needs a newer macOS. Then it checks every binary's build marker against the
+# pin (node protocol, DuckDB release, and one DuckDB source id for the whole set), regenerates the
+# .sha256 companions and the VERSION stamp, and STOPS. Nothing under native/qod-node/binaries/ changes
 # unless every binary passes. Review the diff and commit like any other change.
 #
 # The CI run defaults to the latest successful qod-node.yml run whose head commit is HEAD (push it
@@ -31,6 +32,8 @@ cd "$REPO_DIR"
 source "$REPO_DIR/scripts/release/qod-node-build-info.sh"
 # shellcheck source=SCRIPTDIR/glibc-floor.sh
 source "$REPO_DIR/scripts/release/glibc-floor.sh"
+# shellcheck source=SCRIPTDIR/macos-floor.sh
+source "$REPO_DIR/scripts/release/macos-floor.sh"
 
 FETCH_CI="${FETCH_CI:-1}"
 VENDORED=native/qod-node/binaries
@@ -83,6 +86,8 @@ if [[ "$build_host" == "1" ]]; then
     || { echo "the host build does not match the pin; nothing was changed." >&2; exit 1; }
   if [[ "$host_os" == linux ]]; then
     glibc_floor_check "$host_built" || { echo "nothing was changed." >&2; exit 1; }
+  else
+    macos_floor_check "$host_built" || { echo "nothing was changed." >&2; exit 1; }
   fi
   staged=("$host_platform:$host_built")
 fi
@@ -114,6 +119,8 @@ if [[ "$FETCH_CI" == "1" ]]; then
       || { echo "CI run $ci_run_id: $plat is built against DuckDB source $id, the rest of the set against $source_id; nothing was changed." >&2; exit 1; }
     if [[ "$plat" == linux-* ]]; then
       glibc_floor_check "$f" || { echo "CI run $ci_run_id: nothing was changed." >&2; exit 1; }
+    else
+      macos_floor_check "$f" || { echo "CI run $ci_run_id: nothing was changed." >&2; exit 1; }
     fi
     staged+=("$plat:$f")
   done

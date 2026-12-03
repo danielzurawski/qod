@@ -734,6 +734,10 @@ own platform from CI, whose manylinux_2_28 build holds both natives to the glibc
 `scripts/release/glibc-floor.sh`, also checked by the release gate), which also
 refreshes the copies the qod wheel bundles for `qod fleet join` (`cli/src/qod_cli/qod-node/`, gated
 by `cli/tests/test_qod_node_bundle.py`). `verify_qod_node_binaries` gates releases and snapshots.
+Both natives build for macOS 11.0 (libduckdb's own minimum), set once in
+`native/cmake/macos-deployment-target.cmake`, and `scripts/release/macos-floor.sh` holds every vendored
+Mach-O to it in the refresh scripts, the macOS CI legs and the release gate (skipped off macOS, so
+release.yml's Linux run does not check it).
 Windows' static `qod-node.exe` is too large to bundle: release.yml publishes
 `qod-node-windows-<arch>.exe` with each release (qod-node.yml refreshes the snapshot's), and
 `qod start` / `qod serve` / `run-jar.ps1` download the one of the jar's release. The Kubernetes node
