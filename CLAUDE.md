@@ -458,6 +458,29 @@ S3 endpoint, so an S3-compatible (non-AWS) warehouse is read only with users' ow
 credentials. A change of the default metastore's `dataPath`
 in the configuration bumps no policy version: restart the nodes after one.
 
+**Credential refresh under the lock-down.** A `PROVIDER credential_chain` secret created with
+`REFRESH 'auto'` (`qod_data_s3`, an Iceberg source's `qod_ice_<alias>`) stores its options in
+`refresh_info`. httpfs and iceberg renew it by replaying them through the provider, which the aws
+extension refuses once `enable_external_access` is false (`QOD_NODE_ALLOW_LOCAL_FILES=false`); they
+log that only at DEBUG and keep the old keys, so every read fails once the session token expires.
+On such a node only, qod-node renews these secrets itself (`credential_refresh.cpp`): after the init
+SQL it records every such TEMPORARY secret and checks that a private in-memory DuckDB loads the aws
+and httpfs extensions (the node's extension policy and `extension_directory`, no install; when it
+cannot, one line at start says the credentials will expire). 15 min before a secret's credentials
+expire (every 15 min when they name no expiry; when they expire sooner, every minute, or after half
+their remaining life when that is shorter) it creates the secret again with the recorded options in
+such a database, which keeps external access and is closed after each refresh, and installs the
+result as a static secret of the same name, type, scope and storage, without `refresh_info`. The
+install checks, in its own transaction, that the secret still holds the keys the refresher last saw:
+a secret a superuser dropped or replaced after start is left as it is and no longer renewed
+(logged). A failure keeps the current keys, logs `cannot refresh the credentials of secret`, and is
+retried after a minute. So is a chain that hands out no keys for a secret that has some (with
+`VALIDATION 'none'`, as `qod_data_s3` has, a credential source that is down hands out none instead
+of failing); for a secret without keys (a node without credentials) it is asked again after 15 min.
+A chain that has not answered within a minute is logged once and its answer used when it comes;
+stopping the node does not wait for it. Retries run on the steady clock, refreshes before an expiry
+on both clocks. A PERSISTENT chain secret is not renewed (logged at start).
+
 **Node S3 hardening (decision 23).** Every node opens with `enable_external_file_cache` and
 `enable_http_metadata_cache` false (both are node-wide and keyed by path, so a session could read
 bytes another user's keys fetched). Nodes hold no unscoped `quack_s3` any more (only the manager's own
@@ -518,7 +541,10 @@ loaded as a local path; `allowed_paths` set to the five CA bundles httpfs looks 
 the list at every DuckDB pin bump), since it reads them through DuckDB's file system and refuses every
 HTTPS request when it may not ask; `enable_external_access` false. Then nothing on the node opens a local
 path outside DuckDB's own temp directory and those five files, for anyone, a catalog's file list,
-deletion schedule or Iceberg manifest included (`Permission Error: Cannot access file ...`), and DuckDB
+deletion schedule or Iceberg manifest included (`Permission Error: Cannot access file ...`), except
+qod-node's own credential refresh (above): its private database, which no statement reaches, loads the
+aws and httpfs extension files, and the AWS credential chain reads the AWS config and credentials files
+and may start a `credential_process`, as it did for the init SQL. DuckDB
 refuses SET or RESET of `enable_external_access`, `allowed_directories`, `allowed_paths` and
 `temp_directory` while it runs. Spills keep working. It applies at each node's next start, and the health
 probe checks it: with `false` it also reads `current_setting('enable_external_access')` on each node, as
