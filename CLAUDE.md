@@ -1236,10 +1236,20 @@ first page. One card: a database select (always shown; `name (N tables)`, `(1 ta
 yet)`, the bare name when the count is unknown or -1; branches hidden), read from
 `/api/database/list` for a tenant admin and `/api/profile/databases` for anyone else; a pool select
 of that database's pools from `/api/profile/pools` (a database change selects its first pool);
+a Token select: New token (the default) or one of the caller's own PATs (`/api/auth/pat/list`)
+that `usableTokens` keeps, neither revoked nor expired and not restricted away from the database or
+the pool, newest first, `(read only)` after a `verbCeiling: 'RO'` one. An existing token's secret was
+shown only once, so its setups carry `TOKEN_PLACEHOLDER` (`<YOUR_TOKEN>`) and a note saying to
+replace it; its own ceiling drives the dbt read-only note. For a new token: a required Name, which
+`tokenNameTaken` refuses when any listed token of the caller holds it (trimmed, case-insensitive,
+dead ones included, since the Access tokens page lists them until deleted; the check is the UI's
+alone, the server accepts duplicates), and
 Read only (default, `verbCeiling: 'RO'`) or Read and write; Create token mints one PAT scoped to
-the database, named `<db> · <YYYY-MM-DD>`, expiring in 90 days, `dropAdmin: false` as the Access
-tokens form defaults. Changing the database or the access hides the token; changing the pool only
-updates the setups (`ConnectTabs` with a fixed `pool`, and the dbt read-only note). A "Manage
+the database under that name, expiring in 90 days, `dropAdmin: true`, then adds it to the page's
+list (`createdEntry`) without reading the list again and clears the name. Changing the database,
+the access or the token pick hides the new token; changing the pool only updates the setups
+(`ConnectTabs` with a fixed `pool`, and the dbt read-only note), and drops a pick the new pool
+does not allow. A "Manage
 access tokens" link opens Profile > Access tokens.
 
 ### Account lockout, SMTP, and self-service password reset

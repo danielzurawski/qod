@@ -38,6 +38,15 @@
   `update_row_policy` (MCP) and `qod role row-policy update` take `name` and `role_id` beside the
   predicate.
 
+### Changed
+
+- **Quick Connect: pick one of your tokens, or name the new one.** A Token select offers New token
+  and your live tokens open to the chosen database and pool (newest first, a read-only one marked
+  so). Picking one shows every tool setup with `<YOUR_TOKEN>` in place of its secret, which was
+  shown only once, when it was created. A new token is no longer named `<db> · <date>` for you:
+  Create token needs a name, and refuses one that any of your listed tokens already holds (ignoring
+  case and surrounding spaces, a revoked or expired one included until it is deleted).
+
 ### Fixed
 
 - **The macOS natives run on macOS 11.0 and later.** qod-node and libquackwire took the macOS of
