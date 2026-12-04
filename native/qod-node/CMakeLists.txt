@@ -174,6 +174,7 @@ set(QOD_NODE_CORE_SOURCES
   src/authz.cpp
   src/authz_stats.cpp
   src/build_info.cpp
+  src/credential_refresh.cpp
   src/credentials.cpp
   src/crypto.cpp
   src/decide_client.cpp
@@ -352,6 +353,10 @@ if(QOD_NODE_TESTS)
   add_test(NAME node_config COMMAND node_config_test)
   qod_node_test(spill_dir_test)
   add_test(NAME spill_dir COMMAND spill_dir_test)
+  qod_node_test(credential_refresh_test)
+  add_test(NAME credential_refresh COMMAND credential_refresh_test refresher)
+  add_test(NAME credential_refresh_chain COMMAND credential_refresh_test chain)
+  set_tests_properties(credential_refresh_chain PROPERTIES SKIP_RETURN_CODE 77)
   qod_node_test(s3_env_test)
   add_test(NAME s3_env COMMAND s3_env_test)
   # Fake credentials in this test's environment only, never in the shell's.

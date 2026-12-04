@@ -2890,8 +2890,12 @@ eviction are opt-in knobs.
   opens a local path outside DuckDB's own temp directory and the system's CA bundle, for
   anyone, superusers included, whatever a catalog's file list, deletion schedule or Iceberg
   manifest names ("Permission Error: Cannot access file ... file system operations are
-  disabled by configuration"), and nothing turns it back on while the node runs. Spills
-  keep working, and so do DuckLake, merges, maintenance, users' S3 credentials and Iceberg
+  disabled by configuration"), and nothing turns it back on while the node runs. The one
+  exception is qod-node's own renewal of AWS `credential_chain` secrets created with
+  `REFRESH 'auto'`: a private database of its own, which no statement reaches, loads the
+  aws and httpfs extensions, and the AWS credential chain reads the AWS config and
+  credentials files and may start a `credential_process`, as it did at the node's start.
+  Spills keep working, and so do DuckLake, merges, maintenance, users' S3 credentials and Iceberg
   over REST on object storage. It applies at each node's next start: restart the nodes
   after setting it. The health probe then reads it on every node: one that does not show it
   off (an older image or `qod fleet join`, a node started before the setting, a switch that
