@@ -2477,8 +2477,9 @@ object Main extends IOApp with LazyLogging:
           ),
           planDuckLakeInit = sup.planDuckLakeInit(),
           initDuckLake = inTerm => sup.runPlannedDuckLakeInit(inTerm),
-          // Repopulate the K8s per-pod token cache from the qod-token-* Secrets
-          // before reconcile() adopts pods; no-op in local mode.
+          // Refills the K8s per-pod token cache from the qod-token-* Secrets, and on a fleet
+          // releases claims a crashed manager left; no-op in local mode. Reconcile takes node
+          // tokens from the store and does not depend on it (see LeaderDuties).
           discover = backend
             .discoverExisting()
             .flatMap(found =>

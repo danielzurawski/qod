@@ -17,6 +17,14 @@
   deletes the others, its `DROP ROW POLICY ON <table> FOR ROLE <role>` deletes every policy of that
   role on the table, named ones included, and its creates fail.
 - **Upgrade the `qod` CLI:** `qod role row-policy create` needs `--name`.
+- **Fleet: upgrade `qod fleet join` on every server with the managers.** A join process of this
+  release reports the SHA-256 of its assignment's token, which the manager needs to tell a report
+  about a new claim from a late one about the server's previous claim. Until a server runs it, a
+  start on that server is confirmed by time as before, and a new leader's discovery judges that
+  server's reports by their state alone, so a late report about its previous claim can still
+  release a maintenance or merge node running there. The claim fencing (see Fixed) holds once no
+  manager of an earlier release, and none of its writes, remains. The order is free: both releases
+  read each other's heartbeats.
 
 ### Breaking
 
@@ -37,55 +45,12 @@
   command, and the edit form renames a policy, moves it to another role and changes its predicate.
   `update_row_policy` (MCP) and `qod role row-policy update` take `name` and `role_id` beside the
   predicate.
+- **Two HA gauges for the leader duties.** Each replica exports `qod_ha_reconcile_waiting` (1 while
+  it leads and the prerequisites of its current term's leader duties, which periodic reconcile
+  waits for, have not completed) and `qod_ha_leader_term` (how many times it has won the leader
+  lock since it started, 0 while it follows, 1 on a single manager; not comparable across
+  replicas), so a reconcile held back after a leader change shows without INFO or WARN logging.
 
-### Fixed
-
-- **A fleet release no longer clears a claim made after it was read.** A node start, the orphan
-  release of a leader's discovery and a drain identified a claim by its node id (with the epoch,
-  which restarts when a server is removed and joins again), so a release could clear a newer claim
-  of the same node, made by another manager or after a re-join, and a start could take a newer
-  claim's node for its own. A claim is now its server, its node id and its assignment's random
-  token: a start whose claim was replaced fails as a lost claim, and its cleanup releases only its
-  own claim. The orphan release judges again at the write whether the claim is still unconfirmed,
-  not `running` and not tracked by a node row, so a maintenance or merge node that reports `running`
-  meanwhile is kept, and so is a node whose start returned meanwhile: a start writes its node row
-  only while its claim holds, under the same server row lock the release takes, and a change of a
-  node's max concurrency never writes a row that the start has not published (the published row
-  takes the value). A drain marks its server unschedulable and releases what it holds in one
-  transaction, so it never releases a claim made after an undrain or a node moved to another server.
-  These guarantees hold once every manager runs this release and no write of an older one is still
-  in flight: an older manager releases by node id. No schema change.
-- **A fleet start confirms only on a report of its own claim.** A heartbeat checks its node state
-  against the server row without a lock, and the store stamps it with its transaction's start, so a
-  report about the previous claim of a server could carry a later stamp than a replacement claim and
-  confirm it (or fail it) before the server ran the new assignment; the start then returned a node
-  that did not accept its token. `qod fleet join` now reports the SHA-256 of its assignment's token
-  (`node.tokenSha256`), the manager stores it with the node state and the time of that heartbeat
-  (Liquibase `0063`, two new nullable columns of `qodstate_fleet_heartbeat`), and a start waits for
-  a report that names its own token, also after a server was removed and joined again with its
-  epoch restarted. A report without a digest is judged by time, as before: one from a join process
-  of an earlier release, and one that a manager of an earlier release recorded during a rolling
-  upgrade (the digest of an earlier report is not read once a later heartbeat replaced its state).
-  Upgrade the fleet servers with the manager.
-- **An HA manager that becomes leader after its boot now reconciles and runs the leader duties.** A
-  manager that booted as a follower never ran a reconcile pass or the leader duties after it won the
-  advisory lock (`ha: acquired leadership`), so after a rolling manager restart a node whose fleet
-  server then stopped stayed on that server, with `pending` 0, until `POST /api/node/restart`. A
-  manager that won the lock during its own boot logged `ha: booting as follower` and ran the leader
-  duties on every HA refresh tick. Every HA replica now boots as a follower and serves first; the
-  leader runs the duties once each time it wins the lock (also when it wins it back after a
-  demotion), on the first HA refresh tick, and reconciles once bootstrap, a complete restore,
-  provisioning and DuckLake init completed; discovery does not hold reconcile back. While those
-  steps fail, each refresh tick logs a WARN naming the step and the term (`ha: reconcile waits in
-  term N: ...`), every 10 consecutive failures (about 5 minutes) an ERROR (`ha: reconcile stalled in
-  term N: ...`), and the tick that completes them an INFO (`ha: reconcile open in term N after K
-  failed ticks of the leader duties`). A manager that loses the lock stops reconciling. A manager
-  that leads at boot now logs `ha: leading at boot; leader duties run once REST is up`. The demo
-  bootstrap (`QOD_BOOTSTRAP_YAML`), one of the leader duties, skips a store that holds a tenant
-  without waiting for any lock, and imports into an empty one in a transaction that keeps other
-  tenants from being created, so a leader that runs it on promotion never imports over tenants
-  another replica creates meanwhile. It waits at most 5 seconds for tenant writes in progress; past
-  that the duty fails and is retried on the next tick, with the warnings above.
 ### Changed
 
 - **Quick Connect: pick one of your tokens, or name the new one.** A Token select offers New token
@@ -97,6 +62,119 @@
 
 ### Fixed
 
+- **A fleet release no longer clears a claim made after it was read.** A node start, the orphan
+  release of a leader's discovery and a drain identified a claim by its node id (with the epoch,
+  which restarts when a server is removed and joins again), so a release could clear a newer claim
+  of the same node, made by another manager or after a re-join, and a start could take a newer
+  claim's node for its own. A claim is now its server, its node id and its assignment's random
+  token: a start whose claim was replaced fails as a lost claim, and its cleanup releases only its
+  own claim. The orphan release judges again at the write whether the claim is still unconfirmed,
+  not reported running and not tracked by a node row, so a maintenance or merge node that reports
+  `running` meanwhile is kept, and so is a node whose start returned meanwhile: a start writes its
+  node row only while its claim holds, under the same server row lock the release takes, and a
+  change of a node's max concurrency never inserts a row. A drain marks its server unschedulable
+  and releases what it holds in one transaction, so it never releases a claim made after an
+  undrain or a node moved to another server. These guarantees hold once every manager runs this
+  release and no write of an older one is still in flight: an older manager releases by node id.
+  This fix needs no schema change.
+- **A fleet start confirms only on a report of its own claim.** A heartbeat checks its node state
+  against the server row without a lock, and the store stamps it with its transaction's start, so a
+  report about the previous claim of a server could carry a later stamp than a replacement claim and
+  confirm it (or fail it) before the server ran the new assignment; the start then returned a node
+  that did not accept its token. `qod fleet join` now reports the SHA-256 of its assignment's token
+  (`node.tokenSha256`), the manager stores it with the node state and the time of that heartbeat
+  (Liquibase `0063`, two new nullable columns of `qodstate_fleet_heartbeat`), and a start waits for
+  a report that names its own token, also after a server was removed and joined again with its
+  epoch restarted. A report without a digest is judged by time, as before: one from a join process
+  of an earlier release, and one that a manager of an earlier release recorded during a rolling
+  upgrade (the digest of an earlier report is not read once a later heartbeat replaced its state).
+  Upgrade `qod fleet join` with the managers (see Upgrading).
+- **A fleet orphan release judges only a report about its own claim.** A new leader's discovery
+  released a claim with no node row whenever its server's latest report was not `running`, so a
+  late `stopped` about the server's previous claim, or a `none` recorded before the claim, could
+  release a maintenance or merge node just claimed there and end its run. A report now counts only
+  as one about that claim: a report naming another claim's token keeps the claim, and `none`
+  counts only when recorded after the claim. A claim with no node row on a server silent longer
+  than the fleet calls a server dead (the larger of `QOD_FLEET_HEARTBEAT_TIMEOUT_SEC` and
+  `QOD_FLEET_REASSIGN_AFTER_SEC`, the threshold at which reconcile moves a dead server's nodes;
+  never with `QOD_FLEET_REASSIGN_AFTER_SEC=-1`) is released whatever its last report, a running
+  maintenance or merge node's included, so a server silent since before the claim no longer holds
+  it for good. A server whose `qod fleet join` predates this release sends no token digest, so its
+  reports are still judged by their state alone.
+- **An HA manager that becomes leader after its boot now reconciles and runs the leader duties.** A
+  manager that booted as a follower never ran a reconcile pass or the leader duties after it won the
+  advisory lock (`ha: acquired leadership`), so after a rolling manager restart a node whose fleet
+  server then stopped stayed on that server, with `pending` 0, until `POST /api/node/restart`. A
+  manager that won the lock during its own boot logged `ha: booting as follower` and ran the leader
+  duties on every HA refresh tick. Every HA replica now serves before it runs the leader duties, and
+  the leader runs them once each time it wins the lock (also when it wins it back after a
+  demotion), at once: winning the lock wakes the HA refresh loop, so a promotion no longer waits
+  for the next refresh tick (`QOD_TOPOLOGY_REFRESH_SEC`), which only retries the steps a term has
+  not completed. A replica whose boot tick wins the lock logs `ha: leading at boot; leader duties
+  run once REST is up` and runs them as soon as REST is up. Periodic reconcile waits for bootstrap,
+  a complete restore and provisioning; with `QOD_RECONCILE_INTERVAL_SEC=0` a term's only reconcile
+  is the leader duty's, which runs after the DuckLake inits and discovery and so waits for them.
+  While those steps fail, the first failed tick of a term logs an ERROR naming the step and the
+  term (`ha: reconcile waits in term N: ...`), each later one the same line as a WARN, every 10
+  consecutive failures (about 5 minutes) an ERROR (`ha: reconcile stalled in term N: ...`), and the
+  tick that completes them an INFO (`ha: reconcile open in term N after K failed ticks of the
+  leader duties`). A manager that loses the lock stops reconciling and starts no further leader
+  duty, with one INFO (`ha: term N ended while its leader duties ran; ...`): a duty already
+  running, a reconcile pass included, finishes, and the DuckLake init pass stops before its next
+  database. The demo bootstrap (`QOD_BOOTSTRAP_YAML`), one of the leader duties, skips a store that
+  holds a tenant without waiting for any lock, and imports into an empty one in a transaction that
+  keeps other tenants from being created, so a leader that runs it on promotion never imports over
+  tenants another replica creates meanwhile. It waits at most 5 seconds for tenant writes in
+  progress; past that the duty fails and is retried on the next tick, with the logs above.
+- **One slow catalog no longer holds back every pool after a leader change.** A new leader ran the
+  DuckLake init of every database, one after the other, before its first reconcile, and again at
+  every new term, so one slow or unreachable catalog kept the dead nodes of every database from
+  being respawned. The inits now run after the term's reconcile opens, one database at a time, and
+  reconcile holds back only the pools of the databases whose init the term has not attempted yet
+  (INFO `reconcile: holding N pool(s) of tenant-db '<db>' until its DuckLake init has run`),
+  releasing each database's pools once its init ran, failed or timed out. A catalog this manager
+  process already initialized, whose row has not changed and whose last init succeeded, is not
+  initialized again at each new term; a new or changed row, or one whose init failed, timed out or
+  was refused, is. A catalog changed outside QoD while its row stays the same is initialized again
+  only once the manager restarts.
+- **The DuckLake init no longer waits without bound on a catalog's Postgres.** The init lock
+  (`qod-ducklake-init:<db>`) had no lock timeout, so a node spawning against the catalog or another
+  manager's init held the init as long as it ran. The init now waits at most 5 seconds for that
+  lock, as for the catalog's table locks, and is retried later. Every connection it opens to the
+  catalog's server has a 10 second connect timeout and TCP keepalive, and its JDBC connections a
+  20 second login and a 60 second answer timeout, so an unreachable server, or one that stops
+  answering those connections, fails the init, which is retried, instead of holding it.
+- **A new leader's reconcile is no longer held back by local writes.** A restore of the caches was
+  skipped whenever local writes held the lock it needs for 5 seconds, and the term's reconcile
+  waited for a complete restore, so a steady stream of overlapping writes on the leader kept
+  reconcile closed for every database. A restore waiting for the lock now holds new local writes on
+  that replica back until it has run (at most 5 seconds); once a restore times out behind a long
+  write (a slow database create), that hold is lifted until the writes admitted before the timeout
+  have ended, so other writes go on. A restore that read the store after the term's bootstrap step
+  now counts for the term, whatever ran it (a NOTIFY, a snapshot refresh). A restore owed after a
+  timeout runs at a write's end only when no other write holds the lock, so it no longer makes an
+  unrelated request wait up to 5 seconds.
+- **A fleet node whose row write is refused leaves the pool at once.** When a node's claim was
+  released between its start and its row write (a drain, an orphan release), the node got no row
+  but stayed in a single manager's pool cache, and the create, scale-up or resume that started it
+  listed it, until a later pass replaced it. Such a node now leaves the pool cache and the health
+  tracker at once, a create, scale-up or resume answers only the nodes it recorded, and the next
+  reconcile pass starts the slot again.
+- **A fleet node restart whose replacement loses its claim answers `503 claim_lost`.** `qod node
+  restart` (`POST /api/node/restart`, MCP `restart_node`) reported success when the replacement's
+  server was drained, or its claim released, between its start and its row write: the restart
+  cleared the node's quarantine and the pool listed a node no server ran. It now answers `503
+  claim_lost` (retryable, audited as an error): the node is stopped, its row and any quarantine are
+  kept for now, and reconcile starts it again; retry the restart.
+- **A node's max concurrency set during a restart, a respawn or a scale is no longer lost.** `qod
+  node set-max-concurrent` (`POST /api/node/setMaxConcurrent`, MCP `set_node_max_concurrent`) could
+  land while a restart or a respawn started the node's replacement and be overwritten, or leave the
+  node row and the cap routing uses disagreeing, and it answered success for a node with no row. It
+  now takes the pool's lock, so it waits for a create, scale, restart or reconcile pass in progress
+  (up to the node startup timeout) and applies to the node the pool then holds, and it answers `404
+  not_found`, changing nothing, for a node with no row yet. A restart's replacement takes the max
+  concurrency of the node's row, and a scale or a pool delete acts on the pool as it finds it once
+  it holds the lock.
 - **The macOS natives run on macOS 11.0 and later.** qod-node and libquackwire took the macOS of
   the machine that built them: on Apple Silicon 0.15.0 to 0.16.1 required macOS 26 (most earlier
   releases 15 or 26), on Intel macOS 15, so on an earlier macOS libquackwire could not load and the

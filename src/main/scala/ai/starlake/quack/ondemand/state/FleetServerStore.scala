@@ -318,10 +318,11 @@ object FleetServerStore:
     *     releases, a late report about the previous claim included.
     *
     * Whatever the report, `silentPastDead` (the server silent longer than the fleet calls a server
-    * dead, `reassignAfterSec`, on the store clock) releases: a server silent since before the
-    * claim, or one whose last report is about another claim, would otherwise hold the claim until
-    * an operator drains it, and a merge node has no other releaser. Reconcile moves a dead server's
-    * pool nodes at that same threshold. A `running` report within it keeps the claim.
+    * dead, the larger of `heartbeatTimeoutSec` and `reassignAfterSec`, on the store clock)
+    * releases: a server silent since before the claim, or one whose last report is about another
+    * claim, would otherwise hold the claim until an operator drains it, and a merge node has no
+    * other releaser. Reconcile moves a dead server's pool nodes at that same threshold. A `running`
+    * report within it keeps the claim.
     */
   def orphanReportReleases(
       claim: FleetClaim,

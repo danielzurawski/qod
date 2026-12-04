@@ -218,8 +218,9 @@ trait ControlPlaneStore:
     */
   def publishNode(n: RunningNode, poolId: String): Boolean
 
-  /** Sets the max concurrency of the node row `nodeId` and nothing else; a node with no row is left
-    * to the write that publishes it. False when no row matched.
+  /** Sets the max concurrency of the node row `nodeId` and nothing else. It never writes a row: a
+    * node with no row gets none here (its publication writes the value it was started with). False
+    * when no row matched.
     */
   def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean
 

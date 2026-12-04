@@ -44,8 +44,10 @@ import java.sql.DriverManager
   * ([[boundLockWaits]]); past it the init fails with [[CatalogLockTimeoutException]], which the
   * supervisor retries rather than blocking on. Every connection to the catalog's Postgres has a
   * connect bound and keepalive, and every JDBC one a login and a socket bound
-  * ([[catalogJdbcProperties]]), so an unreachable or hung server fails the init instead of holding
-  * it.
+  * ([[catalogJdbcProperties]]), so an unreachable server, or one that stops answering a JDBC
+  * connection, fails the init instead of holding it. The ATTACH's libpq connection has no answer
+  * bound of its own: keepalive finds a peer that vanished, and its lock waits are bounded, but a
+  * live server that never answers one of its statements holds the init.
   *
   * Pure JVM - no `duckdb` CLI on the manager host required (the duckdb JDBC driver ships its own
   * embedded engine), no shell-out, no extra script in the image.
@@ -498,7 +500,8 @@ object DuckLakeInitializer extends LazyLogging:
     * (the side connection that takes the init lock, the admin connection that creates a missing
     * catalog database, the probe that a catalog database exists): the login plus
     * [[CatalogConnectTimeoutSec]], [[CatalogLoginTimeoutSec]], [[CatalogSocketTimeoutSec]] and TCP
-    * keepalive, so no connection waits on an unreachable or hung server without bound.
+    * keepalive, so none of these JDBC connections waits on an unreachable or hung server without
+    * bound (the ATTACH's libpq connection is bounded only by connect, keepalive and lock waits).
     */
   private[ondemand] def catalogJdbcProperties(
       user: String,

@@ -318,7 +318,8 @@ final class FleetQuackBackend(
     * judged by the store at the release (`FleetServerStore.orphanReportReleases`): a report about
     * another claim of the server (a late `stopped` of the previous one, a `none` recorded before
     * the claim) keeps the claim, until the server has been silent longer than the fleet calls a
-    * server dead (`reassignAfterSec`, the threshold at which reconcile moves its pool nodes), past
+    * server dead (the larger of `heartbeatTimeoutSec` and `reassignAfterSec`, [[deadAfterSec]], the
+    * threshold at which reconcile moves its pool nodes; never with `reassignAfterSec = -1`), past
     * which any claim with no node row is released whatever its last report. A `running` claim with
     * no node row on a server that is not dead is deliberately left alone, for two reasons:
     *   - ephemeral maintenance and merge nodes are claimed, run and released without ever getting a

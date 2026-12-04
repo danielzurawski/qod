@@ -35,7 +35,8 @@ final class LeaderDutiesRunner private (
 
   /** Registers `qod_ha_reconcile_waiting` (1 while [[reconcileWaiting]], else 0) and
     * `qod_ha_leader_term` (this replica's current term, 0 while it follows; a single manager's is
-    * 1), both read on each scrape.
+    * 1), both read on each scrape. A term is this replica's own count of the times it won the lock
+    * since it started, so two replicas' terms are not comparable.
     */
   def bindMetrics(registry: MeterRegistry): Unit =
     Gauge
@@ -44,8 +45,8 @@ final class LeaderDutiesRunner private (
         () => java.lang.Double.valueOf(if reconcileWaiting then 1.0 else 0.0): Number
       )
       .description(
-        "1 while this replica leads and the leader duties periodic reconcile waits for have not " +
-          "completed in its current term, else 0"
+        "1 while this replica leads and the prerequisites of its current term's leader duties, " +
+          "which periodic reconcile waits for, have not completed, else 0"
       )
       .register(registry)
     Gauge
@@ -53,13 +54,17 @@ final class LeaderDutiesRunner private (
         LeaderDutiesRunner.LeaderTermMetric,
         () => java.lang.Long.valueOf(term().getOrElse(0L)): Number
       )
-      .description("This replica's current leadership term, 0 while it follows")
+      .description(
+        "This replica's current leadership term (how many times it has won the leader lock " +
+          "since it started; not comparable across replicas), 0 while it follows"
+      )
       .register(registry)
 
   /** A single manager runs the duties before its listeners are up, so dead nodes are respawned
-    * before the edge serves. An HA replica only runs `replicaSync`: a fleet claim waits for the
-    * server's heartbeat, which reaches a manager only through the REST listener, so its duties run
-    * in [[refreshLoop]] once that listener is up.
+    * before the edge serves; a step that fails there fails the boot, nothing retries it (the log
+    * line, shared with HA, still reads "retried next tick"). An HA replica only runs `replicaSync`:
+    * a fleet claim waits for the server's heartbeat, which reaches a manager only through the REST
+    * listener, so its duties run in [[refreshLoop]] once that listener is up.
     */
   def beforeServe(duties: LeaderDuties, replicaSync: IO[Unit]): IO[Unit] =
     if highlyAvailable then replicaSync else forCurrentTerm(duties)
