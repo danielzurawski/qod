@@ -471,7 +471,8 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       val runner = ai.starlake.quack.boot.LeaderDutiesRunner.highlyAvailable(() => term.get)
       val duties = ai.starlake.quack.boot.LeaderDuties.inOrder(
         bootstrap = IO.unit,
-        restore = IO.pure(true),
+        restoreMark = IO.pure(0L),
+        restore = _ => IO.pure(true),
         provision = IO.unit,
         planDuckLakeInit = IO.unit,
         initDuckLake = IO.unit,

@@ -25,7 +25,8 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
     def duty(name: String): IO[Unit] = IO(ran += name).void
     val duties                       = LeaderDuties.inOrder(
       bootstrap = duty("bootstrap"),
-      restore = duty("restore").as(true),
+      restoreMark = duty("restoreMark").as(7L),
+      restore = mark => duty(s"restore since $mark").as(true),
       provision = duty("provision"),
       planDuckLakeInit = duty("planDuckLakeInit"),
       initDuckLake = duty("initDuckLake"),
@@ -36,7 +37,8 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
     (duties.prerequisites *> duties.afterPrerequisites).unsafeRunSync()
     ran.toList shouldBe List(
       "bootstrap",
-      "restore",
+      "restoreMark",
+      "restore since 7",
       "provision",
       "planDuckLakeInit",
       "initDuckLake",
@@ -51,7 +53,8 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
     def duty(name: String): IO[Unit] = IO(ran += name).void
     val duties                       = LeaderDuties.inOrder(
       bootstrap = duty("bootstrap"),
-      restore = duty("restore").as(false),
+      restoreMark = duty("restoreMark").as(7L),
+      restore = mark => duty(s"restore since $mark").as(false),
       provision = duty("provision"),
       planDuckLakeInit = duty("planDuckLakeInit"),
       initDuckLake = duty("initDuckLake"),
@@ -60,7 +63,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
       seedRevoked = duty("seedRevoked")
     )
     duties.prerequisites.attempt.unsafeRunSync().isLeft shouldBe true
-    ran.toList shouldBe List("bootstrap", "restore")
+    ran.toList shouldBe List("bootstrap", "restoreMark", "restore since 7")
   }
 
   "LeaderDutiesRunner.beforeServe" should "run the duties of a single manager before it serves" in {
@@ -232,7 +235,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
   }
 
   "LeaderDutiesRunner logging" should
-    "warn on each failed tick, then log an error naming the step, the term and the count" in {
+    "log the first failed tick as an error, then warn, and an error every tenth tick" in {
       val n       = LeaderDutiesRunner.StalledAfterTicks
       val runner  = LeaderDutiesRunner.highlyAvailable(() => Some(3L))
       val stepped = new SteppedRefresh
@@ -243,12 +246,16 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
         stepped.run(runner, duties)(stepped.awaitFailedTicks(n + 1))
       )
       val lines = runnerLines(events)
-      lines.take(n - 1).map(_._1).distinct shouldBe List(Level.WARN)
+      // The first failed tick of the term is an ERROR, once: the default level hides a WARN.
+      lines.head._1 shouldBe Level.ERROR
+      lines.head._2 should include("(tick 1)")
+      lines.slice(1, n - 1).map(_._1).distinct shouldBe List(Level.WARN)
       lines.take(n - 1).foreach { case (_, msg) =>
         msg should (
           include("'planDuckLakeInit'") and include("term 3") and include("cache read failed")
         )
       }
+      lines.take(n - 1).map(_._2).distinct.size shouldBe n - 1
       lines(n - 1)._1 shouldBe Level.ERROR
       lines(n - 1)._2 should (
         include("'planDuckLakeInit'") and include("term 3") and include(s"$n consecutive ticks")
@@ -273,7 +280,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
       }
     )
     val lines = runnerLines(events)
-    lines.count(_._1 == Level.WARN) shouldBe 3
+    lines.map(_._1) shouldBe List(Level.ERROR, Level.WARN, Level.WARN, Level.INFO)
     lines.filter(_._1 == Level.INFO).map(_._2) shouldBe List(
       "ha: reconcile open in term 1 after 3 failed ticks of the leader duties"
     )
@@ -295,9 +302,12 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
       }
     )
     val lines = runnerLines(events)
-    lines.take(2 * n - 2).map(_._1).distinct shouldBe List(Level.WARN)
-    lines(2 * n - 2)._1 shouldBe Level.ERROR
-    lines(2 * n - 2)._2 should include("term 2")
+    // Each term's first failed tick is an ERROR; the rest WARN until the term's tenth.
+    lines.zipWithIndex.collect { case ((Level.ERROR, msg), i) => (i, msg) }.map(_._1) shouldBe
+      List(0, n - 1, 2 * n - 2)
+    lines.head._2 should (include("term 1") and include("(tick 1)"))
+    lines(n - 1)._2 should (include("term 2") and include("(tick 1)"))
+    lines(2 * n - 2)._2 should (include("term 2") and include(s"$n consecutive ticks"))
   }
 
   it should "keep reconcile open while discovery fails on every tick, and warn without a stall" in {
@@ -328,7 +338,8 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
   ): LeaderDuties =
     LeaderDuties.inOrder(
       bootstrap = IO.unit,
-      restore = restore,
+      restoreMark = IO.pure(0L),
+      restore = _ => restore,
       provision = IO.unit,
       planDuckLakeInit = planDuckLakeInit,
       initDuckLake = IO.unit,

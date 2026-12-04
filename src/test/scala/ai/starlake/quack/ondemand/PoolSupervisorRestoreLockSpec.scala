@@ -1,14 +1,17 @@
 package ai.starlake.quack.ondemand
 
+import ai.starlake.quack.boot.{LeaderDuties, LeaderDutiesRunner}
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.model.{Tenant, TenantAcl, TenantAclPatch}
 import ai.starlake.quack.ondemand.runtime.testkit.{LogCapture, StubQuackBackend}
 import ai.starlake.quack.ondemand.state.{ControlPlaneSnapshot, InMemoryControlPlaneStore}
+import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.locks.LockSupport
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.{DurationInt, DurationLong}
@@ -199,3 +202,142 @@ class PoolSupervisorRestoreLockSpec extends AnyFlatSpec with Matchers:
       sup.policyVersions.current("acme") shouldBe store.policyVersions()("acme")
       sup.getTenant("acme").flatMap(_.acl.mode) shouldBe Some("opa")
     }
+
+  /** Local mutations (ACL writes) relayed across two threads: each holds its permit until the next
+    * one has entered its store write, or [[HandOffMs]] passed, so while they relay a permit is held
+    * at every instant. `stop` ends the relay; `start` answers once both loops are done.
+    */
+  private final class Relay(sup: PoolSupervisor, store: SlowSnapshotStore):
+    val HandOffMs = 1_000L
+    val entered   = new AtomicInteger(0)
+    val handOffs  = new AtomicInteger(0)
+    val stop      = new AtomicBoolean(false)
+
+    store.onAclWrite.set { () =>
+      val me         = entered.incrementAndGet()
+      val deadlineNs = System.nanoTime() + HandOffMs * 1_000_000L
+      while entered.get == me && !stop.get && System.nanoTime() < deadlineNs do
+        LockSupport.parkNanos(100_000L)
+      if entered.get != me then handOffs.incrementAndGet()
+      ()
+    }
+
+    def start(): Future[Unit] =
+      def loop(mode: String): Future[Unit] = Future {
+        while !stop.get do
+          sup
+            .setTenantAcl("acme", TenantAclPatch(mode = Some(mode)), "", "qod")
+            .unsafeRunSync()
+            .isRight shouldBe true
+      }
+      loop("qod").zip(loop("qod")).map(_ => ())
+
+    /** Waits until `n` mutations handed their permit to the next one. */
+    def awaitHandOffs(n: Int): Unit =
+      awaitThat(s"$n hand-offs between overlapping mutations")(handOffs.get >= n)
+
+  private def awaitThat(what: String)(cond: => Boolean): Unit =
+    val deadlineNs = System.nanoTime() + 10_000_000_000L
+    while !cond && System.nanoTime() < deadlineNs do Thread.sleep(2)
+    withClue(s"waited 10 s for $what: ")(cond shouldBe true)
+
+  "a restore queued behind overlapping mutations" should
+    "hold new mutations back, so it runs and the term's reconcile gate opens" in {
+      val store  = new SlowSnapshotStore
+      val sup    = supervisor(store)
+      val relay  = new Relay(sup, store)
+      val runner = LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+      val duties = LeaderDuties.inOrder(
+        bootstrap = IO.unit,
+        restoreMark = IO.delay(sup.restoreMark()),
+        restore = mark => IO.blocking(sup.tryRestoreSince(mark)),
+        provision = IO.unit,
+        planDuckLakeInit = IO.unit,
+        initDuckLake = IO.unit,
+        discover = IO.unit,
+        reconcile = IO.unit,
+        seedRevoked = IO.unit
+      )
+      val relaying = relay.start()
+      try
+        // The mutations overlap: each one waited for the next to start before it gave its permit
+        // back, so without the preference the restore never had every permit (one tick fails
+        // after RestoreLockWaitMs, and the next is an hour away).
+        relay.awaitHandOffs(4)
+        val snaps = store.snapshots.get()
+        runner
+          .refreshLoop(duties = duties, refresh = IO.unit, period = 1.hour)
+          .background
+          .use(_ => IO.blocking(awaitThat("the reconcile gate to open")(runner.reconcileMayRun)))
+          .unsafeRunSync()
+        // The duty's own restore ran: the relay let it in rather than the restore giving up.
+        store.snapshots.get() should be > snaps
+        // The relay goes on once the restore is done.
+        val after = relay.handOffs.get()
+        relay.awaitHandOffs(after + 2)
+      finally relay.stop.set(true)
+      Await.result(relaying, 10.seconds)
+    }
+
+  "a mutation nested in another while a restore is queued" should
+    "get its permit at once, and the restore run once the outer one is done" in {
+      val store    = new SlowSnapshotStore
+      val sup      = supervisor(store)
+      val held     = new CountDownLatch(1)
+      val mutating = Future(
+        sup.mutationForTest {
+          held.countDown()
+          // The restore queues for every permit while this thread holds one.
+          awaitThat("the restore to queue")(sup.restoresQueuedForTest == 1)
+          sup.mutationForTest("nested")
+        }
+      )
+      held.await(10, TimeUnit.SECONDS) shouldBe true
+      val restoring = Future(sup.tryRestore())
+      // Well inside RestoreLockWaitMs: the nested mutation did not wait for the queued restore.
+      Await.result(mutating, 3.seconds) shouldBe "nested"
+      Await.result(restoring, 10.seconds) shouldBe true
+      sup.restoresQueuedForTest shouldBe 0
+    }
+
+  "the term's restore" should
+    "count a restore another path completed after the mark, without waiting for the lock" in {
+      val store = new SlowSnapshotStore
+      val sup   = supervisor(store)
+      val mark  = sup.restoreMark()
+      sup.restore() // the snapshot refresh, a NOTIFY or an owed restore
+      val held = new CountDownLatch(1)
+      val go   = new CountDownLatch(1)
+      store.onAclWrite.set { () =>
+        held.countDown()
+        go.await(30, TimeUnit.SECONDS)
+        ()
+      }
+      val mutating = Future(sup.setTenantAcl("acme", Opa, "", "qod").unsafeRunSync())
+      try
+        held.await(10, TimeUnit.SECONDS) shouldBe true
+        val t0       = System.nanoTime()
+        val restored = sup.tryRestoreSince(mark)
+        val waitedMs = (System.nanoTime() - t0) / 1_000_000L
+        (restored, waitedMs < 1_000L) shouldBe (true, true)
+      finally go.countDown()
+      Await.result(mutating, 10.seconds).isRight shouldBe true
+    }
+
+  it should "not count a restore that read the store before the mark, and run its own" in {
+    val store = new SlowSnapshotStore
+    val sup   = supervisor(store)
+    store.armed.set(true)
+    val restoring = Future(sup.restore())
+    // That restore has read the store and holds its snapshot: what bootstrap writes now is not in
+    // it, though it completes after the mark.
+    store.entered.await(10, TimeUnit.SECONDS) shouldBe true
+    val mark = sup.restoreMark()
+    store.release.countDown()
+    Await.result(restoring, 10.seconds)
+    sup.restoredSince(mark) shouldBe false
+    val snaps = store.snapshots.get()
+    sup.tryRestoreSince(mark) shouldBe true
+    store.snapshots.get() should be > snaps
+    sup.restoredSince(mark) shouldBe true
+  }

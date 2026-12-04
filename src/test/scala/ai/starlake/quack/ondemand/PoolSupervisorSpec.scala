@@ -971,7 +971,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val runner = ai.starlake.quack.boot.LeaderDutiesRunner.highlyAvailable(() => Some(1L))
     val duties = ai.starlake.quack.boot.LeaderDuties.inOrder(
       bootstrap = IO.unit,
-      restore = IO.pure(true),
+      restoreMark = IO.pure(0L),
+      restore = _ => IO.pure(true),
       provision = IO.unit,
       planDuckLakeInit = IO.unit,
       initDuckLake = IO.unit,
@@ -2407,7 +2408,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
     val duties: ai.starlake.quack.boot.LeaderDuties = ai.starlake.quack.boot.LeaderDuties.inOrder(
       bootstrap = IO.unit,
-      restore = IO.pure(true),
+      restoreMark = IO.pure(0L),
+      restore = _ => IO.pure(true),
       provision = IO.unit,
       planDuckLakeInit = sup.planDuckLakeInit(),
       initDuckLake = sup.runPlannedDuckLakeInit(),

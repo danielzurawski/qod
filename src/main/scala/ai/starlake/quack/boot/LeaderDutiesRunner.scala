@@ -35,7 +35,8 @@ final class LeaderDutiesRunner private (term: () => Option[Long], highlyAvailabl
   /** The leadership is read on every tick, the first one as soon as the loop starts, so a replica
     * that leads runs the duties at once and one promoted between two ticks runs them on the next. A
     * failure is logged and the next tick retries the steps the term has not completed. While the
-    * prerequisites fail, reconcile waits: each failed tick logs a WARN, and every
+    * prerequisites fail, reconcile waits: the first failed tick of a term logs an ERROR, as the
+    * default log level shows nothing below it, each later one a WARN, and every
     * [[LeaderDutiesRunner.StalledAfterTicks]] consecutive ones in the same term an ERROR.
     */
   def refreshLoop(duties: LeaderDuties, refresh: IO[Unit], period: FiniteDuration): IO[Unit] =
@@ -60,17 +61,17 @@ final class LeaderDutiesRunner private (term: () => Option[Long], highlyAvailabl
   private def prerequisitesFailed(t: Long, e: Throwable): Unit =
     val count =
       failedTicks.updateAndGet(f => FailedTicks(t, if f.term == t then f.count + 1 else 1)).count
+    val waits =
+      s"ha: reconcile waits in term $t: the leader duty ${stepOf(e)} failed (tick $count); " +
+        "retried next tick"
     if count % LeaderDutiesRunner.StalledAfterTicks == 0 then
       logger.error(
         s"ha: reconcile stalled in term $t: the leader duty ${stepOf(e)} failed on $count " +
           "consecutive ticks; retried next tick",
         e
       )
-    else
-      logger.warn(
-        s"ha: reconcile waits in term $t: the leader duty ${stepOf(e)} failed (tick $count); " +
-          "retried next tick"
-      )
+    else if count == 1 then logger.error(waits, e)
+    else logger.warn(waits)
 
   private def prerequisitesCompleted(t: Long): Unit =
     prerequisitesDoneFor.set(t)

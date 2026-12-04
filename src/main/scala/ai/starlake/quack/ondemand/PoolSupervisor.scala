@@ -964,7 +964,8 @@ final class PoolSupervisor(
     * cache swap and publish, so it never swaps the caches to a snapshot read before a local commit
     * while that commit's refresh publishes the newer version over them. Not fair: a mutation nested
     * in another gets its permit at once even while a restore waits, so a waiting restore never
-    * deadlocks a mutation that already holds one.
+    * deadlocks a mutation that already holds one. A restore queued for it holds back new outermost
+    * mutations instead ([[restoreQueue]]).
     */
   private val versionsLock =
     new java.util.concurrent.Semaphore(PoolSupervisor.VersionsLockPermits, false)
@@ -977,10 +978,48 @@ final class PoolSupervisor(
     */
   private val restoreOwed = new java.util.concurrent.atomic.AtomicBoolean(false)
 
-  /** `body` as one local mutation, holding one permit of [[versionsLock]]. Once the outermost
-    * mutation of this thread has given its permit back, it runs a [[restore]] still owed.
+  /** Writer preference for the restore: while a restore waits for every permit of [[versionsLock]]
+    * ([[restoresQueued]] > 0), a new outermost mutation (depth 0 on its thread) waits before it
+    * takes its permit, so mutations that overlap one another cannot keep a permit held at every
+    * instant of the restore's wait (they did: the semaphore lets each new one in ahead of the
+    * queued restore). A nested mutation (depth > 0) never waits here and still gets its permit at
+    * once, ahead of the restore.
+    *
+    * It cannot deadlock. A thread that waits here holds no permit of this supervisor (its depth is
+    * 0, and the depth counts every permit the thread holds), so the queued restore, which waits for
+    * permits only, never waits for it; a thread that holds a permit (depth > 0) never waits here,
+    * and the restore runs only once that thread gave its permit back; and a restore never queues on
+    * a thread holding a permit ([[tryRestore]] defers it there). The wait is also bounded: a
+    * restore stays queued at most [[PoolSupervisor.RestoreLockWaitMs]] (then it is skipped and
+    * owed, and dequeues), so even a permit holder that waits for a mutation it started on another
+    * thread holds that mutation back for no longer than one restore's wait, as the restore cannot
+    * have every permit while the holder keeps its own. What it adds over the semaphore alone is the
+    * wait before the permit, never a cycle: while a restore runs, a new mutation already waited for
+    * it, at the semaphore.
+    */
+  private val restoreQueue    = new java.util.concurrent.locks.ReentrantLock()
+  private val restoreDequeued = restoreQueue.newCondition()
+
+  /** The restores waiting for every permit of [[versionsLock]], guarded by [[restoreQueue]]. */
+  private var restoresQueued = 0
+
+  /** The restore order: every [[restoreMark]] and every restore's read of the store take the next
+    * value, so comparing two of them says which came first in this process (monotonic, never the
+    * wall clock).
+    */
+  private val restoreClock = new java.util.concurrent.atomic.AtomicLong(0L)
+
+  /** The [[restoreClock]] value of the latest completed restore's read of the store, whatever ran
+    * it (the leader duties, a NOTIFY, the snapshot refresh, an owed restore).
+    */
+  private val restoredAt = new java.util.concurrent.atomic.AtomicLong(0L)
+
+  /** `body` as one local mutation, holding one permit of [[versionsLock]]. An outermost one first
+    * lets a queued restore in ([[restoreQueue]]). Once the outermost mutation of this thread has
+    * given its permit back, it runs a [[restore]] still owed.
     */
   private def mutation[A](body: => A): A =
+    if mutationDepth.get() == 0 then awaitNoQueuedRestore()
     versionsLock.acquireUninterruptibly()
     mutationDepth.set(mutationDepth.get() + 1)
     try body
@@ -996,19 +1035,48 @@ final class PoolSupervisor(
               e
             )
 
+  /** Waits, uninterruptibly like the permit itself, while a restore is queued ([[restoreQueue]]).
+    */
+  private def awaitNoQueuedRestore(): Unit =
+    restoreQueue.lock()
+    try
+      while restoresQueued > 0 do restoreDequeued.awaitUninterruptibly()
+    finally restoreQueue.unlock()
+
+  private def queueRestore(): Unit =
+    restoreQueue.lock()
+    try restoresQueued += 1
+    finally restoreQueue.unlock()
+
+  private def dequeueRestore(): Unit =
+    restoreQueue.lock()
+    try
+      restoresQueued -= 1
+      if restoresQueued == 0 then restoreDequeued.signalAll()
+    finally restoreQueue.unlock()
+
+  /** Test-only seam: the restores waiting for the versions lock. */
+  private[ondemand] def restoresQueuedForTest: Int =
+    restoreQueue.lock()
+    try restoresQueued
+    finally restoreQueue.unlock()
+
+  /** Test-only seam: `body` as one local mutation of this supervisor, on the calling thread. */
+  private[ondemand] def mutationForTest[A](body: => A): A = mutation(body)
+
   /** Rebuild every cache from the store, under every permit of [[versionsLock]], and never without
     * them (amendment A7): a restore never publishes a version over caches a local mutation is still
     * changing. Asked for on a thread inside a mutation of this supervisor (a failing nested
     * mutation's recovery, a NOTIFY handled on the writer's thread), it is deferred to the moment
-    * the outermost one gives its permit back, which waiting here would deadlock. One that cannot
-    * have every permit within [[PoolSupervisor.RestoreLockWaitMs]] (a local mutation running that
-    * long) is skipped with a WARN: the next NOTIFY, snapshot refresh or local mutation runs it. A
-    * stall is bounded, never a hang.
+    * the outermost one gives its permit back, which waiting here would deadlock. While it waits, no
+    * new outermost mutation starts ([[restoreQueue]]). One that cannot have every permit within
+    * [[PoolSupervisor.RestoreLockWaitMs]] (a local mutation running that long) is skipped with a
+    * WARN: the next NOTIFY, snapshot refresh or local mutation runs it. A stall is bounded, never a
+    * hang.
     */
   def restore(): Unit = tryRestore(): Unit
 
   /** [[restore]], answering whether it ran now: false when it was deferred or skipped and is owed.
-    * A caller that must act on a complete cache (the leader duties) retries on false.
     */
   def tryRestore(): Boolean =
     if mutationDepth.get() > 0 then
@@ -1016,7 +1084,8 @@ final class PoolSupervisor(
       logger.debug("restore: asked for inside a local mutation; runs once it is done")
       false
     else
-      val all  = PoolSupervisor.VersionsLockPermits
+      val all = PoolSupervisor.VersionsLockPermits
+      queueRestore()
       val held =
         try
           versionsLock.tryAcquire(
@@ -1028,6 +1097,7 @@ final class PoolSupervisor(
           case _: InterruptedException =>
             Thread.currentThread().interrupt()
             false
+        finally dequeueRestore()
       if held then
         try restoreUnlocked()
         finally versionsLock.release(all)
@@ -1041,6 +1111,26 @@ final class PoolSupervisor(
         )
         false
 
+  /** A point in the restore order ([[restoreClock]]): a restore whose read of the store comes later
+    * reflects every store write completed before this call. The leader duties take one once their
+    * bootstrap step, which writes the store outside the versions lock, has completed.
+    */
+  def restoreMark(): Long = restoreClock.incrementAndGet()
+
+  /** Whether a restore that read the store after `mark` ([[restoreMark]]) has completed, whatever
+    * ran it.
+    */
+  def restoredSince(mark: Long): Boolean = restoredAt.get() > mark
+
+  /** The caches hold the store as it was at `mark` or later: true when a restore that read the
+    * store after `mark` has completed (another path's counts), else after this call's own
+    * [[tryRestore]] ran, or another path's completed while it waited. False when none did, and the
+    * restore is owed. A caller that must act on a complete cache (the leader duties) retries on
+    * false.
+    */
+  def tryRestoreSince(mark: Long): Boolean =
+    restoredSince(mark) || tryRestore() || restoredSince(mark)
+
   /** Run at the end of every [[restore]], in registration order, a failing one logged and the rest
     * still run: caches kept outside the supervisor that a peer's write can make stale, which the
     * restore a `qod_topology` / `qod_rbac` NOTIFY or the periodic snapshot refresh runs must drop
@@ -1052,6 +1142,8 @@ final class PoolSupervisor(
   def onRestore(hook: () => Unit): Unit = restoreHooks.add(hook)
 
   private def restoreUnlocked(): Unit =
+    // Taken before the first read: this restore reflects every store write completed before it.
+    val readAt = restoreClock.incrementAndGet()
     // Read before the snapshot and published once the caches are rebuilt: a version (and a
     // credential digest) must never vouch for state older than itself. A peer's commit between the
     // reads would otherwise publish its new version over the deny sets, ACL modes and grants of
@@ -1235,6 +1327,7 @@ final class PoolSupervisor(
         case scala.util.control.NonFatal(e) =>
           logger.warn(s"restore: a restore hook failed: ${e.getMessage}", e)
     }
+    restoredAt.accumulateAndGet(readAt, math.max)
 
   /** Wraps a mutator body so a failure after the store write leaves the caches consistent with the
     * store instead of half-applied. All caches (`tenants`, `tenantDbs`, `poolRows`, `pools`,

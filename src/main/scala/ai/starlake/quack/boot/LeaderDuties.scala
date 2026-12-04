@@ -26,13 +26,18 @@ final case class LeaderDuties(prerequisites: IO[Unit], afterPrerequisites: IO[Un
 
 object LeaderDuties:
 
-  /** A restore that could not run now (`restore` answers false) fails the prerequisites: the steps
-    * after it would act on a stale cache. A failing step fails as a [[LeaderDutyFailed]] that names
-    * it.
+  /** `restoreMark` is taken once `bootstrap` completed (`PoolSupervisor.restoreMark`) and handed to
+    * `restore`, which answers whether the caches now hold the store as it was at that mark or later
+    * (`PoolSupervisor.tryRestoreSince`): a restore another path completed counts when it read the
+    * store after the mark, never one that read it before, as bootstrap writes the store outside the
+    * versions lock. A restore that did not (`restore` answers false) fails the prerequisites: the
+    * steps after it would act on a stale cache. A failing step fails as a [[LeaderDutyFailed]] that
+    * names it.
     */
   def inOrder(
       bootstrap: IO[Unit],
-      restore: IO[Boolean],
+      restoreMark: IO[Long],
+      restore: Long => IO[Boolean],
       provision: IO[Unit],
       planDuckLakeInit: IO[Unit],
       initDuckLake: IO[Unit],
@@ -40,8 +45,10 @@ object LeaderDuties:
       reconcile: IO[Unit],
       seedRevoked: IO[Unit]
   ): LeaderDuties =
-    val completeRestore = restore.flatMap(complete =>
-      IO.raiseUnless(complete)(new IllegalStateException("deferred by a local mutation"))
+    val completeRestore = restoreMark.flatMap(mark =>
+      restore(mark).flatMap(complete =>
+        IO.raiseUnless(complete)(new IllegalStateException("deferred by a local mutation"))
+      )
     )
     LeaderDuties(
       prerequisites = named("bootstrap", bootstrap) *> named("restore", completeRestore) *>

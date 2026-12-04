@@ -2459,7 +2459,8 @@ object Main extends IOApp with LazyLogging:
         )
         LeaderDuties.inOrder(
           bootstrap = bootstrap,
-          restore = IO.blocking(sup.tryRestore()),
+          restoreMark = IO.delay(sup.restoreMark()),
+          restore = mark => IO.blocking(sup.tryRestoreSince(mark)),
           provision = ServeProvisionHook.run(
             env = k => sys.env.get(k).orElse(sys.props.get(k)),
             sup = sup,
