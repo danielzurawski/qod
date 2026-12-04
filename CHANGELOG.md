@@ -49,6 +49,12 @@
 
 ### Fixed
 
+- **A kill no longer commits the write it stops.** A client's write (stamped by default,
+  `QOD_STAMP_WRITES`), a table restore and an undrop commit when their result is read. A kill that
+  landed after the node had answered, while that result was still open (`POST
+  /api/statement/kill`, or the kill that revoking a personal access token runs), closed the result,
+  and the close sent the COMMIT: the statement was reported killed while the write landed. The
+  kill now drops the COMMIT, so the write rolls back with its connection.
 - **A stopping manager waits for its running statements again** (#413). The drain's deadline was
   set when the manager booted, so a manager up longer than `QOD_DRAIN_TIMEOUT_SEC` (60 s), the
   usual case at a rolling update, cut its running FlightSQL statements off at once on SIGTERM. It

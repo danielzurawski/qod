@@ -1067,7 +1067,11 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
   // ---- preferredNode (soft pin) tests ----
 
   /** Spin up a pool with N dual-role nodes so we have routing choices to make. */
-  private def setupMultiNode(replicas: Int, maxConcurrent: Int = 0) =
+  private def setupMultiNode(
+      replicas: Int,
+      maxConcurrent: Int = 0,
+      stub: () => QuackResponse = () => TestArrow.okResponse()
+  ) =
     val backend = new QuackBackend:
       def allowsLocalFiles = true
 
@@ -1117,7 +1121,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           session: Option[String],
           authorize: () => String
       ) =
-        IO.pure(TestArrow.okResponse())
+        IO(stub())
     val adapter =
       new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
     val sessions = new SessionRegistry
@@ -2076,6 +2080,69 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     result.toOption.get.close()
     // After close the entry must be gone.
     registry2.list() shouldBe Nil
+
+  /** A stamped write's answer as `QuackHttpClient.queryStamped` builds it: its close COMMITs,
+    * counted in `commits`, unless it was disarmed first.
+    */
+  private def stampedAnswer(commits: java.util.concurrent.atomic.AtomicInteger): QuackResponse =
+    val armed  = new java.util.concurrent.atomic.AtomicBoolean(true)
+    val reader =
+      new org.apache.arrow.vector.ipc.ArrowReader(TestArrow.sharedAllocator) with CommitOnClose:
+        def disarm(): Unit                             = armed.set(false)
+        override def loadNextBatch(): Boolean          = false
+        override def bytesRead(): Long                 = 0L
+        override protected def closeReadSource(): Unit =
+          if armed.getAndSet(false) then commits.incrementAndGet()
+          ()
+        override protected def readSchema(): org.apache.arrow.vector.types.pojo.Schema =
+          new org.apache.arrow.vector.types.pojo.Schema(java.util.List.of())
+    QuackResponse.Ok(reader, 5L, () => reader.close())
+
+  /** Kills the one statement `router` lists, as `POST /api/statement/kill` does. */
+  private def killTheStatement(router: FlightSqlRouter): Unit =
+    router.registry.list().map(_.id) match
+      case List(id) => router.registry.kill(id) shouldBe defined
+      case other    => fail(s"expected one active statement, got $other")
+
+  it should "send no COMMIT for a stamped write an admin kills after the node answered" in:
+    val commits        = new java.util.concurrent.atomic.AtomicInteger(0)
+    val (router, _, _) = setup(stub = () => stampedAnswer(commits))
+    val killed         = router
+      .execute("kill-stamped", "alice", poolKey, "INSERT INTO t VALUES (1)")
+      .unsafeRunSync()
+      .toOption
+      .get
+    killTheStatement(router)
+    killed.close() // the Flight producer's close once the killed stream ends
+    commits.get() shouldBe 0
+    // The same answer, closed by its caller, COMMITs: the reader above was armed.
+    router
+      .execute("kept-stamped", "alice", poolKey, "INSERT INTO t VALUES (2)")
+      .unsafeRunSync()
+      .toOption
+      .get
+      .close()
+    commits.get() shouldBe 1
+
+  it should "send no COMMIT for a stamped write an admin kills after the retry node answered" in:
+    val commits             = new java.util.concurrent.atomic.AtomicInteger(0)
+    val calls               = new java.util.concurrent.atomic.AtomicInteger(0)
+    val (router, _, _, key) = setupMultiNode(
+      2,
+      stub = () =>
+        if calls.getAndIncrement() == 0 then
+          QuackResponse.Failed(QuackError.Transient("no connection", notSent = true), 1L)
+        else stampedAnswer(commits)
+    )
+    val killed = router
+      .execute("kill-stamped-retry", "alice", key, "INSERT INTO t VALUES (1)")
+      .unsafeRunSync()
+      .toOption
+      .get
+    calls.get() shouldBe 2
+    killTheStatement(router)
+    killed.close()
+    commits.get() shouldBe 0
 
   it should "keep the retry node's authorization-unavailable answer retryable" in:
     // The first node fails transiently; the fallback answers that it could get no verdict, which
