@@ -16,6 +16,8 @@ import ai.starlake.quack.ondemand.ha.StateChangePublisher
 import ai.starlake.quack.ondemand.runtime.QuackBackend
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
 import ai.starlake.quack.ondemand.state.{ControlPlaneStore, InMemoryControlPlaneStore}
+import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
+import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
@@ -153,7 +155,14 @@ class NodeHandlersSpec extends AnyFlatSpec with Matchers:
     sup
       .createPool(PoolKey("acme", "acme_default", "sales"), RoleDistribution(0, 0, 1))
       .unsafeRunSync()
-    val h      = new NodeHandlers(sup, tracker, store, StateChangePublisher.noop)
+    val telemetry = new RecordingTelemetryStore
+    val h         = new NodeHandlers(
+      sup,
+      tracker,
+      store,
+      StateChangePublisher.noop,
+      audit = new AuditRecorder(telemetry, _ => None)
+    )
     val nodeId = sup.list().head.nodes.head.nodeId
     store.refuse = true
     val out = h
@@ -164,6 +173,10 @@ class NodeHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._1) shouldBe Some(StatusCode.ServiceUnavailable)
     out.left.toOption.map(_._2.error) shouldBe Some("claim_lost")
     out.left.toOption.flatMap(_._2.retryable) shouldBe Some(true)
+    // The node was stopped, so the restart is audited, as an error.
+    telemetry.events.toList.map(e => (e.action, e.target, e.outcome, e.detail)) shouldBe List(
+      (AuditActions.NodeRestart, Some(nodeId), "error", Map("reason" -> "claim_lost"))
+    )
 
   "quarantineNode" should "map a raised store error to 502, not a bodyless 500" in:
     val backend = new StubQuackBackend()

@@ -4834,8 +4834,8 @@ final class PoolSupervisor(
                         Left(
                           SupervisorError.ClaimLost(
                             s"restart of $nodeId in $key: its replacement lost its fleet claim " +
-                              "before it was recorded; the node is stopped and reconcile starts " +
-                              "it again (a quarantine stays); retry the restart"
+                              "before it was recorded; the node is stopped, any quarantine is " +
+                              "kept for now, and reconcile starts it again; retry the restart"
                           )
                         )
                       )
