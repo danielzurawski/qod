@@ -333,10 +333,10 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
     private val nodes = TrieMap.empty[String, RunningNode]
     val specs     = scala.collection.mutable.ListBuffer.empty[NodeSpec]
+    val stopped   = scala.collection.mutable.Set.empty[String]
     /** Completed starts per pool, safe to read while another thread starts nodes. */
     val startsByPool = TrieMap.empty[PoolKey, java.util.concurrent.atomic.AtomicInteger]
     def startsOf(key: PoolKey): Int = startsByPool.get(key).map(_.get).getOrElse(0)
-    val stopped   = scala.collection.mutable.Set.empty[String]
     /** Node ids whose stop raises (simulated apiserver failure). */
     val failStops = scala.collection.mutable.Set.empty[String]
     /** Node ids whose start raises (a non-NoFreeServer start failure). */
@@ -2473,6 +2473,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     f.lake("a")
     val b = f.lake("b")
     f.lake("c")
+    val d = f.lake("d")
+    val e = f.lake("e")
     f.failing.put("acme_c", new java.sql.SQLException("connection refused"))
     f.calls.clear()
     val term   = new java.util.concurrent.atomic.AtomicReference[Option[Long]](Some(1L))
@@ -2484,15 +2486,18 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       .use(_ =>
         IO.blocking {
           awaitThat("term 1's duties")(f.dutiesRan.get == 1)
-          f.calls.toArray.toList shouldBe List("acme_a", "acme_b", "acme_c")
+          f.calls.toArray.toList shouldBe List("acme_a", "acme_b", "acme_c", "acme_d", "acme_e")
           f.calls.clear()
-          // A peer changes b's row, which a restore reads; c's init failed in term 1.
+          // A peer changes b's metastore, d's data path and e's encryption flag, which a restore
+          // reads; c's init failed in term 1.
           f.store.upsertTenantDb(b.copy(metastore = b.metastore.updated("catalogAlias", "lake_b")))
+          f.store.upsertTenantDb(d.copy(dataPath = "/data/acme_d_moved"))
+          f.store.upsertTenantDb(e.copy(encrypted = !e.encrypted))
           f.sup.restore()
           term.set(Some(2L))
           awaitThat("term 2's duties")(f.dutiesRan.get == 2)
-          f.calls.toArray.toList shouldBe List("acme_b", "acme_c")
-          // Term 3: b is now current too; only the still failing c runs again.
+          f.calls.toArray.toList shouldBe List("acme_b", "acme_c", "acme_d", "acme_e")
+          // Term 3: b, d and e are now current too; only the still failing c runs again.
           f.calls.clear()
           term.set(Some(3L))
           awaitThat("term 3's duties")(f.dutiesRan.get == 3)
@@ -2500,6 +2505,67 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
         }
       )
       .unsafeRunSync()
+  }
+
+  it should "release a database's pools in the same term once its init failed or timed out" in {
+    val f    = new InitPassFixture
+    val keyA = PoolKey("acme", "acme_a", "pa")
+    val keyB = PoolKey("acme", "acme_b", "pb")
+    val a    = f.lake("a")
+    val b    = f.lake("b")
+    f.sup.createPool(keyA, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    f.sup.createPool(keyB, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    f.failing.put("acme_a", new java.sql.SQLException("connection refused"))
+    f.failing.put("acme_b", lockTimeout("acme_b"))
+    val aBefore = f.backend.startsOf(keyA)
+    val bBefore = f.backend.startsOf(keyB)
+    val runner  = ai.starlake.quack.boot.LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+
+    runner
+      .refreshLoop(duties = f.duties, refresh = IO.unit, period = 1.hour)
+      .background
+      .use(_ =>
+        IO.blocking {
+          awaitThat("term 1's duties")(f.dutiesRan.get == 1)
+          f.sup.initFailureForTest(a.id).isDefined shouldBe true
+          f.sup.isDuckLakeInitPendingForTest(b.id) shouldBe true
+          f.sup.plannedDuckLakeInitForTest shouldBe Nil
+          // The term's own reconcile, after the pass, started both pools again.
+          f.backend.startsOf(keyA) should be > aBefore
+          f.backend.startsOf(keyB) should be > bBefore
+        }
+      )
+      .unsafeRunSync()
+  }
+
+  it should "never start the pools of a planned database that its own init blocks meanwhile" in {
+    val f    = new InitPassFixture
+    val keyX = PoolKey("acme", "acme_x", "px")
+    val x    = f.lake("x")
+    f.sup.createPool(keyX, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    f.failing.put(
+      "acme_x",
+      DuckLakeInitializer.EncryptionMismatchException("acme_x: catalog encrypted, row not")
+    )
+    f.sup.planDuckLakeInit().unsafeRunSync()
+    f.sup.plannedDuckLakeInitForTest shouldBe List(x.id)
+
+    // The interleaving, made deterministic: the pass reads x's block (none yet), then x's whole
+    // init runs (it writes the block, then x leaves the plan), then the pass carries on.
+    val partition = f.sup.reconcilePartition { key =>
+      val blockedThen = f.sup.isDataPathBlockedForTest(x.id)
+      if key == keyX then f.sup.runPlannedDuckLakeInit().unsafeRunSync()
+      blockedThen
+    }
+
+    f.sup.isDataPathBlockedForTest(x.id) shouldBe true
+    f.sup.plannedDuckLakeInitForTest shouldBe Nil
+    partition.runnable.map(_._1) should not contain keyX
+    partition.waiting.map(_._1) shouldBe List(keyX)
+    // The next pass reads it blocked.
+    val before = f.backend.startsOf(keyX)
+    f.sup.reconcile().unsafeRunSync()
+    f.backend.startsOf(keyX) shouldBe before
   }
 
   "metastoreDefaults" should "expose the raw configured defaults" in {

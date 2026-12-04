@@ -1283,9 +1283,10 @@ final class PoolSupervisor(
   /** Initialize the DuckLake catalog for every `kind=ducklake` tenant-db that needs it, one
     * controlled session per tenant-db so concurrent node ATTACHes don't race on the
     * `ducklake_metadata` CREATE TABLE: [[planDuckLakeInit]], then [[runPlannedDuckLakeInit]].
-    * Idempotent. Runs after [[restore]] (tenant-dbs cache populated) and BEFORE [[reconcile]]
-    * (nodes find a ready catalog); the YAML import path persists tenant-dbs without per-row
-    * bootstrap.
+    * Idempotent. Runs after [[restore]] (tenant-dbs cache populated). [[reconcile]] holds back the
+    * pools of each planned database until its own init was attempted, so nodes find a ready catalog
+    * while other databases are reconciled meanwhile; the YAML import path persists tenant-dbs
+    * without per-row bootstrap.
     */
   def ensureDuckLakeInitialized(): IO[Unit] = planDuckLakeInit() *> runPlannedDuckLakeInit()
 
@@ -1440,18 +1441,36 @@ final class PoolSupervisor(
         // level hides.
         recordInitFailure(td, ctx, t, nowMs)
 
+  /** One reconcile pass's pools: `blocked` (their database is blocked, [[isDataPathBlocked]] as
+    * `blockedNow` reads it), `waiting` (their database's DuckLake init is still owed by the current
+    * pass, [[plannedDuckLakeInit]]) and `runnable` (the rest).
+    *
+    * The plan is read FIRST, before any block. An init writes its block ([[initDuckLake]]) before
+    * its id leaves the plan ([[initPlanned]]), so a database read as still planned is held, and one
+    * read as no longer planned has its block, if any, already written when the block is read. Read
+    * the other way round, a pass could read a database as unblocked, its init could then block it
+    * and leave the plan, and the pass would start the pools of a database refused for good (an
+    * encryption mismatch attaches silently).
+    */
+  private[ondemand] def reconcilePartition(
+      blockedNow: PoolKey => Boolean
+  ): PoolSupervisor.ReconcilePartition =
+    val owedInit             = plannedDuckLakeInit.get().toSet
+    val (blocked, unblocked) = pools.toList.partition { case (key, _) => blockedNow(key) }
+    val (waiting, runnable)  = unblocked.partition { case (key, _) =>
+      owedInit.nonEmpty && tenantDbIdOf(key).exists(owedInit)
+    }
+    PoolSupervisor.ReconcilePartition(blocked, waiting, runnable)
+
   /** Re-check every persisted node; respawn dead ones. */
   def reconcile(): IO[Unit] = IO.defer {
     // A dataPath-blocked tenant-db must not have its pools' spawns retried every pass (that
     // reproduces the per-node DATA_PATH noise this guard eliminates). Skip those pools; the guard
-    // only re-runs at boot/create/update, never per tick.
-    val (blocked, unblocked) = pools.toList.partition { case (key, _) => isDataPathBlocked(key) }
-    // The pools of a database the current DuckLake init pass has not reached yet wait for it (a
-    // dataPath or encryption refusal would block them); every other pool is reconciled now.
-    val owedInit            = plannedDuckLakeInit.get().toSet
-    val (waiting, runnable) = unblocked.partition { case (key, _) =>
-      owedInit.nonEmpty && tenantDbIdOf(key).exists(owedInit)
-    }
+    // only re-runs at boot/create/update, never per tick. The pools of a database the current
+    // DuckLake init pass has not reached yet wait for it (a dataPath or encryption refusal would
+    // block them); every other pool is reconciled now.
+    val PoolSupervisor.ReconcilePartition(blocked, waiting, runnable) =
+      reconcilePartition(isDataPathBlocked)
     val waitLog = waiting
       .groupBy { case (key, _) => key.tenantDb }
       .toList
@@ -6324,6 +6343,15 @@ object PoolSupervisor:
   object StartupProblem:
     enum Kind:
       case Blocked, Federation, InitFailed
+
+  /** The pools of one reconcile pass, by what the pass does with them
+    * ([[PoolSupervisor.reconcilePartition]]).
+    */
+  private[ondemand] final case class ReconcilePartition(
+      blocked: List[(PoolKey, PoolState)],
+      waiting: List[(PoolKey, PoolState)],
+      runnable: List[(PoolKey, PoolState)]
+  )
 
   /** What the DuckLake initializer is handed for one tenant-db: its effective metastore (which
     * holds the catalog password, so `toString` names no value), its encryption flag and whether its
