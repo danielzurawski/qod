@@ -91,47 +91,47 @@ final class ShutdownCoordinator(
     )
     Runtime.getRuntime.addShutdownHook(shutdownHook)
 
-  /** Poll until no node reports in-flight work and no FlightSQL call is still running (a statement
-    * whose node answered can still be streaming its result), or `drainTimeoutSec` elapses.
+  /** In-flight work: statements a node still runs, plus FlightSQL calls still running (a statement
+    * whose node answered can still be streaming its result).
     */
-  private def waitForDrain: IO[Unit] =
-    val deadlineNs =
-      System.nanoTime() +
-        scala.concurrent.duration.SECONDS.toNanos(drainTimeoutSec.toLong)
-    def tick: IO[Unit] = IO
-      .delay {
-        tracker.snapshotAll.values.map(_.inFlight).sum + edge.callsInProgress
-      }
-      .flatMap { inflight =>
-        if inflight <= 0 then IO.unit
-        else if System.nanoTime() >= deadlineNs then
+  private val inFlight: IO[Int] =
+    IO.delay(tracker.snapshotAll.values.map(_.inFlight).sum + edge.callsInProgress)
+
+  /** Graceful drain on cancellation, run once the duty fibers are cancelled: an HA leader releases
+    * the leader lock first, so another replica takes over the duties while this one drains (#414);
+    * then the FlightSQL edge refuses new calls while its running ones go on, the in-flight work is
+    * awaited for up to `drainTimeoutSec` from this point (#413), then the edge stops; SPI modules
+    * stop next (after the edge has drained but before the control-plane pools close, so a module's
+    * stop can still reach its qodhosted_* tables; a stop failure is logged, not fatal), then child
+    * Quack nodes get SIGTERM via `backend.cleanup()`. The native front door still stops at once,
+    * closing its sessions' node connections (#221).
+    */
+  def gracefulShutdown: IO[Unit] =
+    (ShutdownCoordinator
+      .drainPhase(
+        coordinator,
+        stopIntake =
+          IO.delay(logger.info("graceful shutdown: FlightSQL edge refusing new calls")) *>
+            IO.delay(edge.refuseNewCalls()) *>
+            IO.delay(quackFrontDoor.foreach(_.stop())) *>
+            IO.delay(
+              logger.info(
+                s"graceful shutdown: awaiting in-flight statements (up to ${drainTimeoutSec}s)"
+              )
+            ),
+        inFlight = inFlight,
+        timeout = scala.concurrent.duration.DurationInt(drainTimeoutSec).seconds
+      )
+      .flatMap {
+        case Some(left) =>
           IO.delay(
             logger.warn(
-              s"graceful shutdown: $inflight statement(s) still in-flight " +
+              s"graceful shutdown: $left statement(s) still in-flight " +
                 s"after ${drainTimeoutSec}s; proceeding"
             )
           )
-        else IO.sleep(scala.concurrent.duration.DurationInt(200).millis) *> tick
-      }
-    tick
-
-  /** Graceful drain on cancellation: the FlightSQL edge refuses new calls while its running ones go
-    * on, the in-flight work is awaited, then the edge stops; SPI modules stop next (after the edge
-    * has drained but before the control-plane pools close, so a module's stop can still reach its
-    * qodhosted_* tables; a stop failure is logged, not fatal), then child Quack nodes get SIGTERM
-    * via `backend.cleanup()`. The native front door still stops at once, closing its sessions' node
-    * connections (#221).
-    */
-  def gracefulShutdown: IO[Unit] =
-    (IO.delay(logger.info("graceful shutdown: FlightSQL edge refusing new calls")) *>
-      IO.delay(edge.refuseNewCalls()) *>
-      IO.delay(quackFrontDoor.foreach(_.stop())) *>
-      IO.delay(
-        logger.info(
-          s"graceful shutdown: awaiting in-flight statements (up to ${drainTimeoutSec}s)"
-        )
-      ) *>
-      waitForDrain *>
+        case None => IO.unit
+      } *>
       IO.delay(logger.info("graceful shutdown: stopping FlightSQL edge")) *>
       IO.delay(edge.stop()) *>
       IO.delay(logger.info("graceful shutdown: stopping modules")) *>
@@ -148,3 +148,53 @@ final class ShutdownCoordinator(
       // ends (success, error, cancellation); otherwise the hook's
       // fallback wait runs its full timeout before forcing teardown.
       .guaranteeCase(_ => IO.delay(gracefulDone.countDown()))
+
+object ShutdownCoordinator extends LazyLogging:
+
+  private val PollEvery = scala.concurrent.duration.DurationInt(200).millis
+
+  /** The drain itself: release HA leadership, stop taking new work, then await the in-flight work.
+    * Leadership goes first because nothing this replica still does needs it (its duty fibers and
+    * its LISTEN loop are cancelled by then), while a drain holding it would leave the cluster with
+    * no leader for as long as the drain lasts. Answers what was still in flight at the deadline, or
+    * None once drained.
+    */
+  private[boot] def drainPhase(
+      coordinator: Option[HaCoordinator],
+      stopIntake: IO[Unit],
+      inFlight: IO[Int],
+      timeout: scala.concurrent.duration.FiniteDuration
+  ): IO[Option[Int]] =
+    releaseLeadership(coordinator) *> stopIntake *> awaitDrain(inFlight, timeout)
+
+  private def releaseLeadership(coordinator: Option[HaCoordinator]): IO[Unit] =
+    coordinator match
+      case Some(c) =>
+        IO.delay(
+          if c.isLeader then logger.info("graceful shutdown: releasing HA leadership")
+        ) *> IO.blocking(c.close())
+      case None => IO.unit
+
+  /** Poll `inFlight` until it reads 0 or `timeout` has passed. The deadline is read when the
+    * returned IO runs, never when it is built: Main builds the shutdown chain at boot, and a
+    * deadline taken then had passed for any manager up longer than the timeout, so the drain waited
+    * for nothing (#413). Answers the count still in flight at the deadline, or None once drained.
+    */
+  private[boot] def awaitDrain(
+      inFlight: IO[Int],
+      timeout: scala.concurrent.duration.FiniteDuration,
+      pollEvery: scala.concurrent.duration.FiniteDuration = PollEvery
+  ): IO[Option[Int]] =
+    IO.monotonic.flatMap { start =>
+      val deadline              = start + timeout
+      def tick: IO[Option[Int]] =
+        inFlight.flatMap { n =>
+          if n <= 0 then IO.pure(None)
+          else
+            IO.monotonic.flatMap { now =>
+              if now >= deadline then IO.pure(Some(n))
+              else IO.sleep(pollEvery) *> tick
+            }
+        }
+      tick
+    }

@@ -49,6 +49,14 @@
 
 ### Fixed
 
+- **A stopping manager waits for its running statements again** (#413). The drain's deadline was
+  set when the manager booted, so a manager up longer than `QOD_DRAIN_TIMEOUT_SEC` (60 s), the
+  usual case at a rolling update, cut its running FlightSQL statements off at once on SIGTERM. It
+  now waits up to `QOD_DRAIN_TIMEOUT_SEC` from the signal.
+- **An HA leader that is stopping hands over leadership before it drains** (#414). It held the
+  leader lock until its whole shutdown ended, so no replica ran reconcile or the other leader
+  duties meanwhile. It now releases the lock as soon as its duties stop, and another replica takes
+  over within one HA tick (`QOD_LEADER_RETRY_SEC`, 3 s) while it finishes its own statements.
 - **The Helm chart's NetworkPolicies let the manager reach its node pods** (#419). With
   `networkPolicy.enabled`, both policies opened TCP 21900-22500, the local backend's node ports,
   while node pods listen on 8080, so no pool became ready. They now open `quackNode.port` (new,
