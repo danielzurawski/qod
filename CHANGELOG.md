@@ -241,6 +241,12 @@
   names it or a catalog lists it: `QoD: a remote path may not hold a '.' or '..' segment`. Write
   such paths without those segments.
 
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@sinacek](https://github.com/sinacek) (#366)
+
 ## 0.15.3
 
 ### Upgrading
@@ -425,6 +431,12 @@
   (a mask whose type no longer matches its column refuses every read of it). Restart every node
   after upgrading: a node started before it describes none of these changes, so it keeps allowing
   them.
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@Shindora](https://github.com/Shindora) (#263)
 
 ## 0.15.2
 
@@ -1514,6 +1526,13 @@
   `FROM (SELECT * FROM information_schema.tables) USING SAMPLE 10%`.
 - Tables without a row policy for the user, and users without row policies, are not affected.
 
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@tacchinia](https://github.com/tacchinia) (#194)
+- [@Shindora](https://github.com/Shindora) (#227)
+
 ## 0.13.1
 
 ### Upgrading
@@ -1593,6 +1612,12 @@
   database's `defaultDatabase` differed from its catalog alias. The policy rewriters now qualify
   unqualified names with the catalog and schema the node resolves them in, whatever
   `defaultDatabase` says.
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@Shindora](https://github.com/Shindora) (#218)
 
 ## 0.13.0
 
@@ -3193,6 +3218,13 @@ In-engine authorization, Phase D: the node decides every statement alone.
   still advertise `Count`, so ADBC is unchanged; only the Prepare answer has zero fields. ODBC reads
   the same two, but this was not tested against the ODBC driver or Power BI.
 
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@ItsM0rty](https://github.com/ItsM0rty) (#162)
+- [@Shindora](https://github.com/Shindora) (#156)
+
 ## 0.10.1
 
 - **Fleet errors state the facts and suggest the fix.** A refused heartbeat or fleet admin call now
@@ -4102,6 +4134,12 @@ In-engine authorization, Phase D: the node decides every statement alone.
   `killFailed` and `broadcastFailed` (`true` / `false`) so `killedStatements: 0` is
   distinguishable from nothing-to-kill. Refs #86 (items 2 and 4).
 
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@Shindora](https://github.com/Shindora) (#150)
+
 ## 0.9.10
 
 - **BREAKING: the user account field `role` is now `kind` on every surface.** The
@@ -4606,6 +4644,12 @@ In-engine authorization, Phase D: the node decides every statement alone.
 - **On Windows, an interrupted `qod serve`/`qod start` runs the stop sweep**
   before exiting, instead of leaving the shared console's Ctrl-C delivery to the
   child process as the only cleanup. (#100)
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release (#105 and #109 shipped first in 0.9.3, which has no section of its own):
+
+- [@Shindora](https://github.com/Shindora) (#105, #109)
 
 ## 0.9.2
 
