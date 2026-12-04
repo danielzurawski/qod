@@ -994,8 +994,11 @@ final class PoolSupervisor(
     * (a slow `createTenantDb`). So a restore that times out suspends it ([[preferenceSuspended]]):
     * new outermost mutations pass as before, rather than stall every local write for the whole wait
     * of each restore attempted meanwhile (the NOTIFY handlers, the snapshot refresh, the leader
-    * duties). It is re-armed once the lock was seen fully free: a mutation that gives back the last
-    * permit held, or a restore that had them all.
+    * duties). It is re-armed once every outermost mutation already admitted when the restore timed
+    * out has ended ([[suspendedThrough]]), whatever was admitted since: the one that outlasted the
+    * wait is among them, and short writes that keep overlapping after it, F3's own load, must not
+    * keep it off. A restore that had every permit, or a mutation that sees the lock fully free,
+    * re-arms it too.
     *
     * It cannot deadlock. A thread that waits here holds no permit of this supervisor (its depth is
     * 0, and the depth counts every permit the thread holds), so the queued restore, which waits for
@@ -1015,10 +1018,24 @@ final class PoolSupervisor(
   /** The restores waiting for every permit of [[versionsLock]], guarded by [[restoreQueue]]. */
   private var restoresQueued = 0
 
-  /** The writer preference is off ([[restoreQueue]]): a restore timed out, and the lock was not
-    * seen fully free since. Written under [[restoreQueue]].
+  /** The writer preference is off ([[restoreQueue]]): a restore timed out, and some outermost
+    * mutation admitted before it ([[suspendedThrough]]) is still running. Written under
+    * [[restoreQueue]].
     */
   @volatile private var preferenceSuspended = false
+
+  /** The admission number of each outermost mutation, in order, taken as it passes the gate,
+    * guarded by [[restoreQueue]].
+    */
+  private var admitSeq = 0L
+
+  /** The admission numbers of the outermost mutations running now, guarded by [[restoreQueue]]. */
+  private val admittedRunning = new java.util.TreeSet[java.lang.Long]()
+
+  /** [[admitSeq]] when a restore last timed out: the suspension ends once no outermost mutation
+    * numbered up to it runs any more. Guarded by [[restoreQueue]].
+    */
+  private var suspendedThrough = 0L
 
   /** The restore order: every [[restoreMark]] and every restore's read of the store take the next
     * value, so comparing two of them says which came first in this process (monotonic, never the
@@ -1041,7 +1058,8 @@ final class PoolSupervisor(
   private def mutation[A](body: => A): A =
     // Deliberately not atomic with the acquire: a restore that queues in between lets this one
     // mutation in first, which is harmless (the restore waits for it, as for any running one).
-    if mutationDepth.get() == 0 then awaitNoQueuedRestore()
+    // Nested mutations take no admission number: only the outermost one's end can re-arm.
+    val admitted = if mutationDepth.get() == 0 then admitOutermost() else 0L
     versionsLock.acquireUninterruptibly()
     mutationDepth.set(mutationDepth.get() + 1)
     try body
@@ -1049,7 +1067,7 @@ final class PoolSupervisor(
       mutationDepth.set(mutationDepth.get() - 1)
       versionsLock.release()
       val free = versionsLock.availablePermits() == PoolSupervisor.VersionsLockPermits
-      if free && preferenceSuspended then rearmPreference()
+      if admitted > 0L || (free && preferenceSuspended) then outermostEnded(admitted, free)
       if free && mutationDepth.get() == 0 && restoreOwed.compareAndSet(true, false) then
         try restore()
         catch
@@ -1060,17 +1078,29 @@ final class PoolSupervisor(
             )
 
   /** Waits, uninterruptibly like the permit itself, while a restore is queued ([[restoreQueue]])
-    * and the preference is not suspended.
+    * and the preference is not suspended, then takes the next admission number ([[admitSeq]]),
+    * under the same lock, so a restore timing out sees every mutation admitted before it.
     */
-  private def awaitNoQueuedRestore(): Unit =
+  private def admitOutermost(): Long =
     restoreQueue.lock()
     try
       while restoresQueued > 0 && !preferenceSuspended do restoreDequeued.awaitUninterruptibly()
+      admitSeq += 1
+      admittedRunning.add(admitSeq)
+      admitSeq
     finally restoreQueue.unlock()
 
-  private def rearmPreference(): Unit =
+  /** An outermost mutation numbered `admitted` ended (0: none, a nested one that saw the lock
+    * free): re-arms the preference once no mutation admitted by [[suspendedThrough]] runs, or the
+    * lock was `free`.
+    */
+  private def outermostEnded(admitted: Long, free: Boolean): Unit =
     restoreQueue.lock()
-    try preferenceSuspended = false
+    try
+      if admitted > 0L then admittedRunning.remove(admitted)
+      if preferenceSuspended && (free || admittedRunning.isEmpty ||
+          admittedRunning.first() > suspendedThrough)
+      then preferenceSuspended = false
     finally restoreQueue.unlock()
 
   private def queueRestore(): Unit =
@@ -1078,14 +1108,16 @@ final class PoolSupervisor(
     try restoresQueued += 1
     finally restoreQueue.unlock()
 
-  /** `held`: whether the restore had every permit; one that timed out suspends the preference and
-    * lets every mutation waiting at it go.
+  /** `held`: whether the restore had every permit; one that timed out suspends the preference
+    * through the mutations admitted so far ([[suspendedThrough]]) and lets every mutation waiting
+    * at it go.
     */
   private def dequeueRestore(held: Boolean): Unit =
     restoreQueue.lock()
     try
       restoresQueued -= 1
       preferenceSuspended = !held
+      if !held then suspendedThrough = admitSeq
       if restoresQueued == 0 || !held then restoreDequeued.signalAll()
     finally restoreQueue.unlock()
 
@@ -1106,11 +1138,11 @@ final class PoolSupervisor(
     * changing. Asked for on a thread inside a mutation of this supervisor (a failing nested
     * mutation's recovery, a NOTIFY handled on the writer's thread), it is deferred to the moment
     * the outermost one gives its permit back, which waiting here would deadlock. While it waits, no
-    * new outermost mutation starts, unless an earlier restore timed out since the lock was last
-    * free ([[restoreQueue]]). One that cannot have every permit within
-    * [[PoolSupervisor.RestoreLockWaitMs]] (a local mutation running that long) is skipped with a
-    * WARN: the next NOTIFY, snapshot refresh or local mutation runs it. A stall is bounded, never a
-    * hang.
+    * new outermost mutation starts, unless an earlier restore timed out and an outermost mutation
+    * admitted before that timeout still runs ([[restoreQueue]]). One that cannot have every permit
+    * within [[PoolSupervisor.RestoreLockWaitMs]] (a local mutation running that long) is skipped
+    * with a WARN: the next NOTIFY, snapshot refresh or local mutation runs it. A stall is bounded,
+    * never a hang.
     */
   def restore(): Unit = tryRestore(): Unit
 

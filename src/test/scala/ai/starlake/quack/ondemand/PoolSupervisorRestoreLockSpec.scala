@@ -343,7 +343,7 @@ class PoolSupervisorRestoreLockSpec extends AnyFlatSpec with Matchers:
   }
 
   "a restore that timed out behind one long mutation" should
-    "stop holding new mutations back until the lock was free again" in {
+    "stop holding new mutations back while the long one runs" in {
       val store     = new SlowSnapshotStore
       val sup       = supervisor(store)
       val held      = new CountDownLatch(1)
@@ -377,6 +377,54 @@ class PoolSupervisorRestoreLockSpec extends AnyFlatSpec with Matchers:
         go.countDown()
       Await.result(long, 10.seconds)
       Await.result(restoring, 10.seconds)
-      // The lock was free again: the preference is back for the next restore.
+      // The mutations admitted before the timeout ended: the preference is back.
       awaitThat("the preference to be re-armed")(!sup.preferenceSuspendedForTest)
     }
+
+  it should "be back once the long mutation ends, though short ones keep overlapping" in {
+    val store = new SlowSnapshotStore
+    val sup   = supervisor(store)
+    val held  = new CountDownLatch(1)
+    val go    = new CountDownLatch(1)
+    // A slow createTenantDb holds its permit past a restore's wait, which suspends the preference.
+    val long = Future(sup.mutationForTest {
+      held.countDown()
+      go.await(30, TimeUnit.SECONDS)
+      ()
+    })
+    held.await(10, TimeUnit.SECONDS) shouldBe true
+    sup.tryRestore() shouldBe false
+    sup.preferenceSuspendedForTest shouldBe true
+    // F3's load: short writes that overlap with no gap, from before the long one ends to after.
+    val relay    = new Relay(sup, store)
+    val relaying = relay.start()
+    val runner   = LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+    val duties   = LeaderDuties.inOrder(
+      bootstrap = IO.unit,
+      restoreMark = IO.delay(sup.restoreMark()),
+      restore = mark => IO.blocking(sup.tryRestoreSince(mark)),
+      provision = IO.unit,
+      planDuckLakeInit = IO.unit,
+      initDuckLake = IO.unit,
+      discover = IO.unit,
+      reconcile = IO.unit,
+      seedRevoked = IO.unit
+    )
+    try
+      relay.awaitHandOffs(4)
+      go.countDown()
+      Await.result(long, 10.seconds)
+      runner
+        .refreshLoop(duties = duties, refresh = IO.unit, period = 50.millis)
+        .background
+        .use(_ => IO.blocking(awaitThat("the reconcile gate to open")(runner.reconcileMayRun)))
+        .unsafeRunSync()
+      sup.preferenceSuspendedForTest shouldBe false
+      // The relay goes on: the lock was never seen free.
+      val after = relay.handOffs.get()
+      relay.awaitHandOffs(after + 2)
+    finally
+      go.countDown()
+      relay.stop.set(true)
+    Await.result(relaying, 10.seconds)
+  }
