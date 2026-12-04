@@ -341,3 +341,42 @@ class PoolSupervisorRestoreLockSpec extends AnyFlatSpec with Matchers:
     store.snapshots.get() should be > snaps
     sup.restoredSince(mark) shouldBe true
   }
+
+  "a restore that timed out behind one long mutation" should
+    "stop holding new mutations back until the lock was free again" in {
+      val store     = new SlowSnapshotStore
+      val sup       = supervisor(store)
+      val held      = new CountDownLatch(1)
+      val go        = new CountDownLatch(1)
+      val stop      = new AtomicBoolean(false)
+      val attempted = new AtomicInteger(0)
+      // A slow createTenantDb: one mutation holding its permit past every restore's wait.
+      val long = Future(sup.mutationForTest {
+        held.countDown()
+        go.await(30, TimeUnit.SECONDS)
+        ()
+      })
+      held.await(10, TimeUnit.SECONDS) shouldBe true
+      // Restores attempted one after another, as the NOTIFY handlers and the refresh do.
+      val restoring = Future {
+        while !stop.get do
+          sup.tryRestore()
+          attempted.incrementAndGet()
+      }
+      try
+        awaitThat("the first restore to time out")(attempted.get >= 1)
+        awaitThat("the next restore to queue")(sup.restoresQueuedForTest == 1)
+        sup.preferenceSuspendedForTest shouldBe true
+        // An unrelated write is not held back for that restore's whole wait.
+        val t0        = System.nanoTime()
+        val unrelated = Future(sup.mutationForTest("unrelated"))
+        Await.result(unrelated, 2.seconds) shouldBe "unrelated"
+        (System.nanoTime() - t0) / 1_000_000L should be < 1_000L
+      finally
+        stop.set(true)
+        go.countDown()
+      Await.result(long, 10.seconds)
+      Await.result(restoring, 10.seconds)
+      // The lock was free again: the preference is back for the next restore.
+      awaitThat("the preference to be re-armed")(!sup.preferenceSuspendedForTest)
+    }
