@@ -392,6 +392,14 @@ final class PoolSupervisor(
   // [[tenantDbRowLock]], before the plan or the retry is settled.
   @volatile private[ondemand] var afterInitRecordForTest: String => Unit = _ => ()
 
+  // Test-only seam: run by [[initPlanned]], when it leaves a database to a running retry, between
+  // placing the retry hold and removing the id from the plan, under [[tenantDbRowLock]].
+  @volatile private[ondemand] var betweenHoldAndDequeueForTest: String => Unit = _ => ()
+
+  /** Runs `body` holding [[tenantDbRowLock]], as a row change does (tests only). */
+  private[ondemand] def withTenantDbRowLockForTest[A](body: => A): A =
+    tenantDbRowLock.synchronized(body)
+
   /** Module-contributed veto hooks (quota policy). Set once by Main after moduleStart; empty in
     * zero-module boots and in every existing test, so default behavior is unchanged.
     */
@@ -1615,9 +1623,11 @@ final class PoolSupervisor(
       finally lock.unlock()
     else
       val name = tenantDbRowLock.synchronized {
-        dequeuePlanned(id)
+        // The hold first, then the plan entry goes: see reconcilePartition's order rule.
         val td = tenantDbs.get(id).filter(needsDuckLakeInit)
         td.foreach(_ => holdRetry(id))
+        betweenHoldAndDequeueForTest(id)
+        dequeuePlanned(id)
         td.map(_.name)
       }
       name.foreach(n =>
@@ -1699,10 +1709,11 @@ final class PoolSupervisor(
     * released on a configuration no init has seen. When recording an outcome throws, the hold stays
     * and the exception propagates: the reconcile loop's next pass retries it.
     *
-    * `gate` (the reconcile loop's leader gate) is read before each attempt, and again once the
-    * attempt holds the database's attempt lock (it may have waited for another attempt there): a
-    * replica that may no longer lead runs no catalog operation, and leaves what is still owed (a
-    * hold an earlier round placed, the pending mark or failure) as it is, to the next call its gate
+    * `gate` (the reconcile loop's leader gate) is read before each attempt, again once the attempt
+    * holds the database's attempt lock (it may have waited for another attempt there), and again
+    * right before the init, after the row is read under [[tenantDbRowLock]] (which it may have
+    * waited for too): a replica that may no longer lead runs no catalog operation, and leaves what
+    * is still owed (the hold, the pending mark or failure) as it is, to the next call its gate
     * opens or to the next term's planned pass. Each attempt waits for any other attempt for the
     * same database to end ([[initAttemptLocks]]).
     */
@@ -1723,9 +1734,12 @@ final class PoolSupervisor(
               else holdRetry(id)
               td
             }
-            row.exists(td =>
-              !initDuckLake(td, "retryPendingDuckLakeInit", nowMs, settled = _ => ())
-            )
+            row match
+              case None => false
+              // Read again right before the init: the row lock above may have been waited for.
+              case Some(_) if !gate() => leftOwed(id)
+              case Some(td)           =>
+                !initDuckLake(td, "retryPendingDuckLakeInit", nowMs, settled = _ => ())
         }
     if rerun then retryCurrent(id, nowMs, gate)
 
@@ -1882,6 +1896,12 @@ final class PoolSupervisor(
     * written when the block is read. Read the other way round, a pass could read a database as
     * unblocked, its init could then block it and leave the plan, and the pass would start the pools
     * of a database refused for good (an encryption mismatch attaches silently).
+    *
+    * The plan is read before the holds, and neither read takes [[tenantDbRowLock]]. So a step that
+    * moves a database from one protection to the other writes the protection it places before it
+    * removes the one it lifts: the hold before the plan entry goes ([[initPlanned]] leaving a
+    * database to a running retry), the plan entry before a hold goes. Removed first, a pass reading
+    * between the two writes would see neither and start the pools.
     */
   private[ondemand] def reconcilePartition(
       blockedNow: PoolKey => Boolean
@@ -4801,8 +4821,9 @@ final class PoolSupervisor(
   /** Persists `dist` as the pool's target, from `row`, the row [[storedPool]] read under the lock,
     * never from the cached [[poolRows]] entry: a peer's write since this replica's last restore (a
     * disable, say) is kept. Scale changes the distribution out from under any cohort plan, so
-    * cohorts are cleared; recreate with cohorts is the supported way to change placement after the
-    * fact. Nothing for a pool with no row.
+    * cohorts are cleared whenever a scale writes the target (a scale to the stored target with no
+    * node to move writes nothing and keeps them); recreate with cohorts is the supported way to
+    * change placement after the fact. Nothing for a pool with no row.
     */
   private def persistTarget(row: Option[Pool], dist: RoleDistribution): Unit =
     row.foreach { p =>
