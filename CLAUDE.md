@@ -981,9 +981,9 @@ once per term on the HA refresh loop: at once when the loop starts, and at once 
 wins the lock (`HaCoordinator`'s `onAcquired` signals a `LeaderWake` that ends the loop's wait; a
 promotion during a run gets one more run right after it); each later tick
 (`QOD_TOPOLOGY_REFRESH_SEC`) retries what the term has not completed. A run checks the term before
-each step and stops at a term change with one INFO (`ha: term N ended while its leader duties ran;
+each step and stops at a term change with an INFO (`ha: term N ended while its leader duties ran;
 the leader duty '<step>' and the ones after it did not start`), the DuckLake init pass likewise
-between databases; a step already running (a reconcile pass included) and a periodic reconcile pass
+between databases, with an INFO of its own; a step already running (a reconcile pass included) and a periodic reconcile pass
 in flight finish, and the next term runs every step again. Periodic reconcile waits for the
 prerequisites of the current term (bootstrap, a complete restore, provisioning, `planDuckLakeInit`:
 `LeaderDuties.prerequisites`); a failing later step does not stop it. The restore prerequisite is
@@ -1395,7 +1395,8 @@ for a crash, quarantine included, unless that respawn finds no free server or lo
 when the row and the quarantine go. No other path inserts a node row: `setMaxConcurrent` changes only
 a row that exists (`setNodeMaxConcurrent`) and runs under the pool lock, which a pool's create, scale,
 reconcile pass, restart, resume, suspend and delete hold, every start through its publication; so a
-set waits for a start in progress (up to the backend's startup timeout), applies to the node the pool
+set waits for whatever holds that lock (a drain or a create of several nodes has no bound of its
+own; a node start alone takes up to the backend's startup timeout), applies to the node the pool
 then holds (a restart's replacement included), and answers `404 not_found`, nothing changed, for a
 node with no row. A publication writes the max concurrency the node was started with, and a
 restart's replacement takes its row's. `scale` and `deletePool` read the pool's state once they hold

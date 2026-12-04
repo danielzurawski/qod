@@ -112,16 +112,16 @@
   for the next refresh tick (`QOD_TOPOLOGY_REFRESH_SEC`), which only retries the steps a term has
   not completed. A replica whose boot tick wins the lock logs `ha: leading at boot; leader duties
   run once REST is up` and runs them as soon as REST is up. Periodic reconcile waits for bootstrap,
-  a complete restore and provisioning; with `QOD_RECONCILE_INTERVAL_SEC=0` a term's only reconcile
+  a complete restore, provisioning and the plan of the term's DuckLake inits; with `QOD_RECONCILE_INTERVAL_SEC=0` a term's only reconcile
   is the leader duty's, which runs after the DuckLake inits and discovery and so waits for them.
   While those steps fail, the first failed tick of a term logs an ERROR naming the step and the
   term (`ha: reconcile waits in term N: ...`), each later one the same line as a WARN, every 10
   consecutive failures (about 5 minutes) an ERROR (`ha: reconcile stalled in term N: ...`), and the
   tick that completes them an INFO (`ha: reconcile open in term N after K failed ticks of the
   leader duties`). A manager that loses the lock stops reconciling and starts no further leader
-  duty, with one INFO (`ha: term N ended while its leader duties ran; ...`): a duty already
+  duty, with an INFO (`ha: term N ended while its leader duties ran; ...`): a duty already
   running, a reconcile pass included, finishes, and the DuckLake init pass stops before its next
-  database. The demo bootstrap (`QOD_BOOTSTRAP_YAML`), one of the leader duties, skips a store that
+  database, with an INFO of its own. The demo bootstrap (`QOD_BOOTSTRAP_YAML`), one of the leader duties, skips a store that
   holds a tenant without waiting for any lock, and imports into an empty one in a transaction that
   keeps other tenants from being created, so a leader that runs it on promotion never imports over
   tenants another replica creates meanwhile. It waits at most 5 seconds for tenant writes in
@@ -137,13 +137,16 @@
   initialized again at each new term; a new or changed row, or one whose init failed, timed out or
   was refused, is. A catalog changed outside QoD while its row stays the same is initialized again
   only once the manager restarts.
-- **The DuckLake init no longer waits without bound on a catalog's Postgres.** The init lock
+- **The DuckLake init no longer waits without bound on a held init lock or an unreachable catalog
+  server.** The init lock
   (`qod-ducklake-init:<db>`) had no lock timeout, so a node spawning against the catalog or another
   manager's init held the init as long as it ran. The init now waits at most 5 seconds for that
   lock, as for the catalog's table locks, and is retried later. Every connection it opens to the
   catalog's server has a 10 second connect timeout and TCP keepalive, and its JDBC connections a
   20 second login and a 60 second answer timeout, so an unreachable server, or one that stops
-  answering those connections, fails the init, which is retried, instead of holding it.
+  answering those connections, fails the init, which is retried, instead of holding it. The
+  ATTACH's own connection has no answer timeout: a server that stays reachable but never answers
+  one of its statements still holds the init.
 - **A new leader's reconcile is no longer held back by local writes.** A restore of the caches was
   skipped whenever local writes held the lock it needs for 5 seconds, and the term's reconcile
   waited for a complete restore, so a steady stream of overlapping writes on the leader kept
@@ -170,8 +173,9 @@
   node set-max-concurrent` (`POST /api/node/setMaxConcurrent`, MCP `set_node_max_concurrent`) could
   land while a restart or a respawn started the node's replacement and be overwritten, or leave the
   node row and the cap routing uses disagreeing, and it answered success for a node with no row. It
-  now takes the pool's lock, so it waits for a create, scale, restart or reconcile pass in progress
-  (up to the node startup timeout) and applies to the node the pool then holds, and it answers `404
+  now takes the pool's lock, so it waits for whatever holds that lock (a create, scale, restart,
+  reconcile pass, suspend or delete in progress; a node start alone takes up to the node startup
+  timeout) and applies to the node the pool then holds, and it answers `404
   not_found`, changing nothing, for a node with no row yet. A restart's replacement takes the max
   concurrency of the node's row, and a scale or a pool delete acts on the pool as it finds it once
   it holds the lock.
