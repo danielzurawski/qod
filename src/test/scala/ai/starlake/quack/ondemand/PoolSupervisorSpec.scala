@@ -3266,6 +3266,180 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     f.sup.reconcilePartition(_ => false).waiting shouldBe Nil
   }
 
+  "The planned DuckLake init pass" should
+    "read its term again right before the init, after waiting for the row lock" in {
+      val f    = new InitPassFixture
+      val keyX = PoolKey("acme", "acme_x", "px")
+      val x    = f.lake("x")
+      f.sup.createPool(keyX, RoleDistribution(0, 0, 1)).unsafeRunSync()
+      f.sup.planDuckLakeInit().unsafeRunSync()
+      f.sup.plannedDuckLakeInitForTest shouldBe List(x.id)
+      f.paths.clear()
+      val inTerm  = new java.util.concurrent.atomic.AtomicBoolean(true)
+      val locked  = new java.util.concurrent.CountDownLatch(1)
+      val unlock  = new java.util.concurrent.CountDownLatch(1)
+      val threads = java.lang.management.ManagementFactory.getThreadMXBean
+      // The test holds the row lock, as a row change would.
+      val holder = new Thread(() =>
+        f.sup.withTenantDbRowLockForTest {
+          locked.countDown()
+          unlock.await(30, java.util.concurrent.TimeUnit.SECONDS)
+          ()
+        }
+      )
+      holder.start()
+      locked.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+      val pass = f.sup.runPlannedDuckLakeInit(inTerm = () => inTerm.get).start.unsafeRunSync()
+      try
+        awaitThat("the pass to wait for the row lock")(
+          threads.getThreadInfo(threads.getAllThreadIds).exists(i =>
+            i != null && i.getThreadState == Thread.State.BLOCKED &&
+              i.getLockOwnerId == holder.getId
+          )
+        )
+        inTerm.set(false) // the term ends while the pass waits
+        unlock.countDown()
+        pass.joinWithNever.timeout(10.seconds).unsafeRunSync()
+      finally
+        unlock.countDown()
+        pass.cancel.timeout(10.seconds).unsafeRunSync()
+        holder.join(10000)
+
+      // No init after the term ended; the database stays planned and its pool held.
+      f.paths.toArray.toList shouldBe Nil
+      f.sup.plannedDuckLakeInitForTest shouldBe List(x.id)
+      f.sup.reconcilePartition(_ => false).waiting.map(_._1) shouldBe List(keyX)
+      // The next term's pass inits it.
+      f.sup.runPlannedDuckLakeInit(inTerm = () => true).unsafeRunSync()
+      f.paths.toArray.toList shouldBe List(x.dataPath)
+      f.sup.plannedDuckLakeInitForTest shouldBe Nil
+    }
+
+  "updateTenantDb" should
+    "keep the block an init of its own new row records once the row is written" in {
+      val f    = new InitPassFixture
+      val keyX = PoolKey("acme", "acme_x", "px")
+      val x    = f.lake("x")
+      f.sup.createPool(keyX, RoleDistribution(0, 0, 1)).unsafeRunSync()
+      f.sup.planDuckLakeInit().unsafeRunSync()
+      f.sup.plannedDuckLakeInitForTest shouldBe List(x.id)
+      // Every init of x is refused for good; the first one (the row's v1) is held.
+      val releaseV1 = new java.util.concurrent.CountDownLatch(1)
+      f.held.put("acme_x", releaseV1)
+      f.failing.put(
+        "acme_x",
+        DuckLakeInitializer.EncryptionMismatchException("acme_x: catalog encrypted, row not")
+      )
+      val atSeam       = new java.util.concurrent.CountDownLatch(1)
+      val resumeUpdate = new java.util.concurrent.CountDownLatch(1)
+      f.sup.afterUpdateRowWriteForTest = id =>
+        if id == x.id then
+          atSeam.countDown()
+          resumeUpdate.await(30, java.util.concurrent.TimeUnit.SECONDS)
+          ()
+
+      val pass = f.sup.runPlannedDuckLakeInit(inTerm = () => true).start.unsafeRunSync()
+      val upd  = new java.util.concurrent.atomic.AtomicReference[
+        cats.effect.FiberIO[Either[SupervisorError, TenantDbUpdateResult]]
+      ](null)
+      try
+        awaitThat("v1's init to be held")(f.entered.contains("acme_x"))
+        // A node-affecting update writes v2 and stops right after the row write.
+        upd.set(
+          f.sup
+            .updateTenantDb(
+              "acme",
+              "acme_x",
+              TenantDbPatch(
+                metastore = Some(x.metastore.updated("catalogAlias", "lake_x")),
+                writerTrusted = true
+              )
+            )
+            .start
+            .unsafeRunSync()
+        )
+        atSeam.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+        // v1's init ends for a row that changed (dropped); the pass inits v2, which is refused.
+        releaseV1.countDown()
+        pass.joinWithNever.timeout(10.seconds).unsafeRunSync()
+        f.sup.isDataPathBlockedForTest(x.id) shouldBe true
+        f.sup.plannedDuckLakeInitForTest shouldBe Nil
+        resumeUpdate.countDown()
+        upd.get.joinWithNever.timeout(10.seconds).unsafeRunSync().isRight shouldBe true
+      finally
+        f.sup.afterUpdateRowWriteForTest = _ => ()
+        releaseV1.countDown()
+        resumeUpdate.countDown()
+        pass.cancel.timeout(10.seconds).unsafeRunSync()
+        Option(upd.get).foreach(_.cancel.timeout(10.seconds).unsafeRunSync())
+
+      // The current row's block stands, and a reconcile pass starts none of its pool's nodes.
+      f.sup.isDataPathBlockedForTest(x.id) shouldBe true
+      f.backend.liveIds = Some(Set.empty) // every node reads dead: reconcile would respawn
+      val before = f.backend.startsOf(keyX)
+      f.sup.reconcile().unsafeRunSync()
+      f.backend.startsOf(keyX) shouldBe before
+    }
+
+  "createTenantDb" should "keep the pending mark of its lock-timed-out init from a retry" in {
+    val enteredUpsert = new java.util.concurrent.CountDownLatch(1)
+    val releaseUpsert = new java.util.concurrent.CountDownLatch(1)
+    val armed         = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val store = new InMemoryControlPlaneStore():
+      override def upsertTenantDb(td: TenantDb): Unit =
+        if armed.get && td.name == "acme_y" then
+          enteredUpsert.countDown()
+          releaseUpsert.await(30, java.util.concurrent.TimeUnit.SECONDS)
+        super.upsertTenantDb(td)
+    val timingOut = new java.util.concurrent.atomic.AtomicBoolean(true)
+    val calls     = new Calls()
+    val sup       = new PoolSupervisor(
+      new CapturingBackend,
+      new NodeLoadTracker,
+      store,
+      defaultMetastore = sparseDefaults,
+      duckLakeInitializer = (m, _, _) =>
+        val db = m.getOrElse("dbName", "")
+        calls.add(db)
+        if db == "acme_y" && timingOut.get then throw lockTimeout("acme_y")
+    )
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    armed.set(true)
+    val create = IO
+      .blocking(
+        sup
+          .createTenantDb(
+            "acme",
+            "y",
+            TenantDbKind.DuckLake,
+            Map.empty,
+            "/data/acme_y",
+            writerTrusted = true
+          )
+          .unsafeRunSync()
+      )
+      .start
+      .unsafeRunSync()
+    val y =
+      try
+        enteredUpsert.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+        // A retry while the create writes its row to the store.
+        sup.retryPendingDuckLakeInitAt(System.currentTimeMillis(), () => true)
+        releaseUpsert.countDown()
+        create.joinWithNever.timeout(10.seconds).unsafeRunSync().toOption.get
+      finally
+        releaseUpsert.countDown()
+        create.cancel.timeout(10.seconds).unsafeRunSync()
+
+    sup.isDuckLakeInitPendingForTest(y.id) shouldBe true
+    // The next retry runs the init of the created row.
+    timingOut.set(false)
+    calls.clear()
+    sup.retryPendingDuckLakeInitAt(System.currentTimeMillis(), () => true)
+    calls.toArray.toList shouldBe List("acme_y")
+    sup.isDuckLakeInitPendingForTest(y.id) shouldBe false
+  }
+
   "metastoreDefaults" should "expose the raw configured defaults" in {
     sparseFixture().metastoreDefaults shouldBe sparseDefaults
   }

@@ -396,6 +396,10 @@ final class PoolSupervisor(
   // placing the retry hold and removing the id from the plan, under [[tenantDbRowLock]].
   @volatile private[ondemand] var betweenHoldAndDequeueForTest: String => Unit = _ => ()
 
+  // Test-only seam: run by [[updateTenantDb]] right after it wrote the row to the cache (and
+  // cleared the row's block), outside [[tenantDbRowLock]].
+  @volatile private[ondemand] var afterUpdateRowWriteForTest: String => Unit = _ => ()
+
   /** Runs `body` holding [[tenantDbRowLock]], as a row change does (tests only). */
   private[ondemand] def withTenantDbRowLockForTest[A](body: => A): A =
     tenantDbRowLock.synchronized(body)
@@ -1574,10 +1578,11 @@ final class PoolSupervisor(
   /** Attempts the planned DuckLake inits ([[planDuckLakeInit]]) one database at a time, each its
     * own blocking step, and releases each database's pools to [[reconcile]] once its own init was
     * attempted, whether it succeeded or not. Run again after a failure, it attempts only what the
-    * plan still owes. `inTerm` is read before each database: the leader's run hands its term check
-    * ([[ai.starlake.quack.boot.LeaderDuty]]), so a replica demoted during the pass starts no
-    * further init and leaves the rest planned (its reconcile is closed, and the next term plans
-    * again); a caller outside the leader duties hands `() => true`.
+    * plan still owes. `inTerm` is read before each database, and again right before each init
+    * ([[initPlannedLocked]], which may have waited for [[tenantDbRowLock]]): the leader's run hands
+    * its term check ([[ai.starlake.quack.boot.LeaderDuty]]), so a replica demoted during the pass
+    * starts no further init and leaves the rest planned (its reconcile is closed, and the next term
+    * plans again); a caller outside the leader duties hands `() => true`.
     *
     * The plan is read again before each database, so a database whose row changed while its init
     * ran, which [[initPlanned]] puts back at the end of the plan, is attempted again in the same
@@ -1588,7 +1593,7 @@ final class PoolSupervisor(
     IO.defer(plannedDuckLakeInit.get() match
       case Nil             => IO.unit
       case ids @ (id :: _) =>
-        if inTerm() then IO.blocking(initPlanned(id)) *> runPlannedDuckLakeInit(inTerm)
+        if inTerm() then IO.blocking(initPlanned(id, inTerm)) *> runPlannedDuckLakeInit(inTerm)
         else
           IO.delay(
             logger.info(
@@ -1615,11 +1620,15 @@ final class PoolSupervisor(
     * not that retry has placed its own yet. The retry runs until an init of the current row has
     * run, which ends the hold; a hold left after that retry's last settle is ended by the next
     * retry's init. So a planned attempt never ends a retry's hold while that retry runs.
+    *
+    * `inTerm` is read again right before the init, after the row is read under [[tenantDbRowLock]]
+    * (which it may have waited for): when the term ended, no init runs and the id stays planned,
+    * for the next term's plan.
     */
-  private def initPlanned(id: String): Unit =
+  private def initPlanned(id: String, inTerm: () => Boolean): Unit =
     val lock = initAttemptLock(id)
     if lock.tryLock() then
-      try initPlannedLocked(id)
+      try initPlannedLocked(id, inTerm)
       finally lock.unlock()
     else
       val name = tenantDbRowLock.synchronized {
@@ -1637,21 +1646,25 @@ final class PoolSupervisor(
         )
       )
 
-  private def initPlannedLocked(id: String): Unit =
+  private def initPlannedLocked(id: String, inTerm: () => Boolean): Unit =
     val row = tenantDbRowLock.synchronized {
       val td = tenantDbs.get(id).filter(needsDuckLakeInit)
       if td.isEmpty then dequeuePlanned(id)
       td
     }
-    row.foreach { td =>
-      initDuckLake(
-        td,
-        "ensureDuckLakeInitialized",
-        System.currentTimeMillis(),
-        settled = current => if current then dequeuePlanned(id) else requeuePlanned(id)
-      )
-      ()
-    }
+    row match
+      case None => ()
+      // Read again right before the init: the row lock above may have been waited for. The id
+      // stays planned; the pass reads the term again and stops.
+      case Some(_) if !inTerm() => ()
+      case Some(td)             =>
+        initDuckLake(
+          td,
+          "ensureDuckLakeInitialized",
+          System.currentTimeMillis(),
+          settled = current => if current then dequeuePlanned(id) else requeuePlanned(id)
+        )
+        ()
 
   /** A row the DuckLake init serves: a DuckLake row a node may serve (not one blocked for a local
     * path: a new catalog would record that path for good).
@@ -3807,23 +3820,27 @@ final class PoolSupervisor(
                                     )
                                     Left(SupervisorError.Internal(t.getMessage))
                                   case t: Throwable =>
-                                    t match
-                                      case _: DuckLakeInitializer.CatalogLockTimeoutException =>
-                                        logger.warn(
-                                          s"createTenantDb: DuckLake pre-init for '$full' " +
-                                            s"failed; retried later. Cause: ${t.getMessage}"
-                                        )
-                                        duckLakeInitPending.put(td.id, t.getMessage)
-                                      case _ =>
-                                        recordInitFailure(
-                                          td,
-                                          "createTenantDb",
-                                          t,
-                                          System.currentTimeMillis()
-                                        )
                                     store.upsertTenantDb(td)
                                     recordManagedPrefix()
-                                    putTenantDbRow(td)
+                                    // The row and its pending mark or failure in one step: a
+                                    // retry drops the mark of a row it does not find cached.
+                                    tenantDbRowLock.synchronized {
+                                      putTenantDbRow(td)
+                                      t match
+                                        case _: DuckLakeInitializer.CatalogLockTimeoutException =>
+                                          logger.warn(
+                                            s"createTenantDb: DuckLake pre-init for '$full' " +
+                                              s"failed; retried later. Cause: ${t.getMessage}"
+                                          )
+                                          duckLakeInitPending.put(td.id, t.getMessage)
+                                        case _ =>
+                                          recordInitFailure(
+                                            td,
+                                            "createTenantDb",
+                                            t,
+                                            System.currentTimeMillis()
+                                          )
+                                    }
                                     dataFoldersChanged()
                                     publish.topologyChanged()
                                     events.emit(ManagerEvent.TenantDbCreated(tenantName, td.name))
@@ -4119,14 +4136,19 @@ final class PoolSupervisor(
               val refresh = withCacheRecoveryIO("updateTenantDb") {
                 IO.blocking(mutation {
                   store.upsertTenantDb(merged)
-                  putTenantDbRow(merged)
-                  if merged.metastore != td.metastore || merged.dataPath != td.dataPath ||
-                    merged.objectStore != td.objectStore
-                  then dataFoldersChanged()
                   // Node-affecting edit is the documented remediation for a boot-time
                   // DataPathMismatchException, so clear any block rather than skipping this
                   // tenant-db's pools forever. Optimistic: a wrong fix re-blocks on the next boot.
-                  if nodeAffecting then dataPathBlocked.remove(merged.id)
+                  // Cleared in one step with the row write, under the row lock, so the block an
+                  // init of the new row records afterwards stands.
+                  tenantDbRowLock.synchronized {
+                    putTenantDbRow(merged)
+                    if nodeAffecting then dataPathBlocked.remove(merged.id)
+                  }
+                  afterUpdateRowWriteForTest(merged.id)
+                  if merged.metastore != td.metastore || merged.dataPath != td.dataPath ||
+                    merged.objectStore != td.objectStore
+                  then dataFoldersChanged()
                   // Unlocked read-modify-write; self-heals via restore()/NOTIFY.
                   pools.foreach { case (key, state) =>
                     if key.tenant == tenantName.toLowerCase(
