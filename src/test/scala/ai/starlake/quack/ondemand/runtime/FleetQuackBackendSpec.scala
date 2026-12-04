@@ -581,7 +581,7 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers:
     final class TrackedBeforeRelease(underlying: InMemoryFleetServerStore) extends FleetServerStore:
       export underlying.{releaseOrphanClaim as _, *}
       def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long): Boolean =
-        underlying.trackNode(claim.nodeId)
+        underlying.readNodeRowsFrom(_ == claim.nodeId)
         agent.reportAs = "failed"; agent.beat()
         underlying.releaseOrphanClaim(claim, olderThanSec)
     val backend = new FleetQuackBackend(

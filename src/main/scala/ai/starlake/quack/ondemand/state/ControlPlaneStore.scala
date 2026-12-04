@@ -210,11 +210,13 @@ trait ControlPlaneStore:
   /** [[upsertNode]] for a node a start returned. A fleet node (`serverName` set) is written only
     * while its server still holds its claim (server, node id, token), judged under that server
     * row's lock in the same transaction as the write: an orphan release holding the lock is waited
-    * for, and once it has released the claim nothing is written. False when nothing was written.
+    * for, and once it has released the claim nothing is written. False when nothing was written. A
+    * node with no `serverName` (the local and Kubernetes runtimes) is written as [[upsertNode]]
+    * writes it. Abstract, like [[setNodeMaxConcurrent]], so that no store or wrapper can inherit a
+    * write that skips the claim check (Scala 3's `export` does not forward an override of a
+    * concrete member).
     */
-  def publishNode(n: RunningNode, poolId: String): Boolean =
-    upsertNode(n, poolId)
-    true
+  def publishNode(n: RunningNode, poolId: String): Boolean
 
   /** Sets the max concurrency of the node row `nodeId` and nothing else; a node with no row is left
     * to the write that publishes it. False when no row matched.

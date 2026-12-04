@@ -289,6 +289,23 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       beforeClaimReplacing(a.nodeId)
       u.claimReplacing(a, reachableWithinSec, requiredMemoryBytes, selector)
 
+  /** The in-memory control plane, fenced by the fleet store, with a hook run inside a node row's
+    * publication before the row is written (the node's start has returned by then), and the node
+    * ids whose max concurrency was written after their publication returned.
+    */
+  private final class HookedControlPlane extends InMemoryControlPlaneStore:
+    @volatile var beforePublish: RunningNode => Unit                  = _ => ()
+    private val published                                             = TrieMap.empty[String, Unit]
+    val maxConcurrentAfterPublication                                 = TrieMap.empty[String, Int]
+    override def publishNode(n: RunningNode, poolId: String): Boolean =
+      beforePublish(n)
+      val written = super.publishNode(n, poolId)
+      published.put(n.nodeId, ())
+      written
+    override def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean =
+      if published.contains(nodeId) then maxConcurrentAfterPublication.put(nodeId, max)
+      super.setNodeMaxConcurrent(nodeId, max)
+
   /** A fake `qod fleet join` process: reports the assignment it holds as running; once unassigned,
     * reports `stopped` under the epoch and node id it last ran, like the real join process.
     */
@@ -382,7 +399,11 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       10.millis,
       nodeFiles = ai.starlake.quack.NodeFilesConfig()
     )
-    val cp      = new InMemoryControlPlaneStore()
+    val cp = new HookedControlPlane
+    // As Main wires them: a fleet node's row is written only while its claim holds, and an orphan
+    // release reads the node rows.
+    cp.fenceFleetNodesWith(inner)
+    backend.nodeRowExists = cp.nodeExists
     val tracker = new NodeLoadTracker
     // What the federation blob resolver answers; tests change it between passes.
     @volatile var fedBlob: Option[String] = None
@@ -1031,5 +1052,105 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       fx.sup.get(fx.key).get.distribution.total shouldBe 0
       fx.rowIds shouldBe Nil
       fx.inner.list().flatMap(_.assignedNodeId) shouldBe Nil
+    }
+  }
+
+  /** `body`'s result and the supervisor's WARN lines saying a node lost its claim before its row.
+    */
+  private def lostClaimWarnings[A](body: => A): (A, List[String]) =
+    val (a, events) = ai.starlake.quack.ondemand.runtime.testkit.LogCapture
+      .logged(classOf[PoolSupervisor].getName)(body)
+    (
+      a,
+      events
+        .filter(e =>
+          e.getLevel == ch.qos.logback.classic.Level.WARN &&
+            e.getFormattedMessage.contains("lost its claim")
+        )
+        .map(_.getFormattedMessage)
+    )
+
+  "a fleet node whose claim goes before its row is written" should
+    "get no row, leave the pool cache and the answer, and be started again by the next pass" in {
+      val fx = new Fx
+      fx.join("a"); fx.join("b"); fx.join("c")
+      fx.run {
+        // -1's start on a has returned; inside its publication, before the row is written, a is
+        // drained (its claim released) and a max concurrency is set for -1, so the cache holds a
+        // value its publication would re-apply to a written row.
+        fx.cp.beforePublish = n =>
+          if n.nodeId == id(1) then
+            fx.cp.beforePublish = _ => ()
+            fx.inner.drainServer("a") shouldBe Some(id(1))
+            fx.sup.setMaxConcurrent(fx.key, id(1), 7).unsafeRunSync().map(_.maxConcurrent) shouldBe
+              Some(7)
+        val (answer, warnings) =
+          lostClaimWarnings(fx.sup.createPool(fx.key, RoleDistribution(0, 0, 2)).unsafeRunSync())
+        answer.map(_.nodeId) shouldBe List(id(2))
+        warnings shouldBe List(
+          s"fleet: ${id(1)} lost its claim on a before its node row was written; " +
+            "reconcile starts it again"
+        )
+        fx.rowIds shouldBe List(id(2))
+        fx.cp.maxConcurrentAfterPublication.keySet should not contain id(1)
+        fx.sup.get(fx.key).get.nodes.map(_.nodeId) shouldBe List(id(2))
+        fx.sup.pendingCount(fx.key) shouldBe 1
+        // The next pass claims the slot afresh, on the only free server.
+        fx.sup.reconcile().unsafeRunSync()
+        fx.holder(id(3)) shouldBe List("c")
+        fx.rowIds shouldBe List(id(2), id(3))
+        fx.sup.get(fx.key).get.nodes.map(_.nodeId).sorted shouldBe List(id(2), id(3))
+        fx.sup.pendingCount(fx.key) shouldBe 0
+      }
+    }
+
+  it should "stay out of the pool when it is a reconcile fill's" in {
+    val fx = new Fx
+    fx.join("a")
+    fx.run {
+      fx.sup.createPool(fx.key, RoleDistribution(0, 0, 2)).unsafeRunSync()
+      fx.rowIds shouldBe List(id(1))
+      // The fill starts -2 on b; b is drained inside -2's publication.
+      fx.join("b")
+      fx.cp.beforePublish = n =>
+        if n.nodeId == id(2) then
+          fx.cp.beforePublish = _ => ()
+          fx.inner.drainServer("b") shouldBe Some(id(2))
+      val (_, warnings) = lostClaimWarnings(fx.sup.reconcile().unsafeRunSync())
+      warnings should have size 1
+      fx.rowIds shouldBe List(id(1))
+      fx.sup.get(fx.key).get.nodes.map(_.nodeId) shouldBe List(id(1))
+      fx.sup.pendingCount(fx.key) shouldBe 1
+      fx.join("c")
+      fx.sup.reconcile().unsafeRunSync()
+      fx.holder(id(2)) shouldBe List("c")
+      fx.rowIds shouldBe List(id(1), id(2))
+      fx.sup.get(fx.key).get.nodes.map(_.nodeId) shouldBe List(id(1), id(2))
+    }
+  }
+
+  it should "drop its stale row when it is a respawn's, and the slot is started again" in {
+    val fx = new Fx
+    fx.join("a")
+    fx.run {
+      fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1)).unsafeRunSync()
+      fx.holder(id(1)) shouldBe List("a")
+      // a dies; the respawn moves -1 to b, and b is drained inside the respawn's publication.
+      fx.kill("a")
+      fx.join("b")
+      fx.cp.beforePublish = n =>
+        if n.nodeId == id(1) then
+          fx.cp.beforePublish = _ => ()
+          fx.inner.drainServer("b") shouldBe Some(id(1))
+      val (_, warnings) = lostClaimWarnings(fx.sup.reconcile().unsafeRunSync())
+      warnings should have size 1
+      fx.rowIds shouldBe Nil
+      fx.sup.get(fx.key).get.nodes shouldBe Nil
+      fx.sup.pendingCount(fx.key) shouldBe 1
+      fx.join("c")
+      fx.sup.reconcile().unsafeRunSync()
+      fx.holder(id(1)) shouldBe List("c")
+      fx.rowIds shouldBe List(id(1))
+      fx.sup.get(fx.key).get.nodes.map(_.nodeId) shouldBe List(id(1))
     }
   }

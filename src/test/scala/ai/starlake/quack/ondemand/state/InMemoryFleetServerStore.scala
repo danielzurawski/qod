@@ -54,12 +54,29 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
       )
   }
 
+  // Whether a node row exists for a node id: the control plane's node table, as Postgres's orphan
+  // release reads qodstate_node. None until a store is paired (readNodeRowsFrom), which reads as an
+  // empty node table, so this store also works on its own.
+  @volatile private var nodeRows: Option[String => Boolean] = None
+
+  /** Reads node rows through `exists` from now on (an [[InMemoryControlPlaneStore]] paired with
+    * this store by [[InMemoryControlPlaneStore.fenceFleetNodesWith]], or a test's own view).
+    */
+  def readNodeRowsFrom(exists: String => Boolean): Unit = nodeRows = Some(exists)
+
+  private def nodeRowExists(nodeId: String): Boolean = nodeRows.exists(_(nodeId))
+
+  /** Runs `write` and answers true only while server `claim.server` holds `claim`, under this
+    * store's lock, which an orphan release and a drain also hold: Postgres's publishNode, which
+    * writes the node row under a FOR SHARE lock of the claim's server row.
+    */
+  def whileClaimHeld(claim: FleetClaim)(write: => Unit): Boolean = synchronized {
+    val held = rows.get(claim.server).exists(FleetClaim.of(_).contains(claim))
+    if held then write
+    held
+  }
+
   /** Test hook: clear a server's source binding (the 0042 upgrade leaves approved rows unbound). */
-  private val trackedNodes = scala.collection.mutable.Set.empty[String]
-
-  /** Test hook: a node row now exists for `nodeId`. */
-  def trackNode(nodeId: String): Unit = synchronized(trackedNodes += nodeId)
-
   def unbind(name: String): Unit = synchronized {
     rows.get(name).foreach(r => rows.put(name, r.copy(approvedSource = None)))
   }
@@ -260,7 +277,7 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
       .map(withSilent)
       .filter(r =>
         FleetClaim.of(r).contains(claim) && r.nodeState != "running" &&
-          !trackedNodes.contains(claim.nodeId) && r.claimAgeSeconds.exists(_ > olderThanSec)
+          !nodeRowExists(claim.nodeId) && r.claimAgeSeconds.exists(_ > olderThanSec)
       )
       .exists(_ => releaseHeld(claim))
   }

@@ -35,6 +35,12 @@ trait FleetStoreHarness:
   /** Writes a node row for `nodeId`, as a supervisor does once a start returns. */
   def trackNode(nodeId: String): Unit
 
+  /** Publishes `n` through the control-plane store this fleet store fences (its publishNode). */
+  def publishNode(n: RunningNode): Boolean
+
+  /** Whether the control-plane store holds a node row for `nodeId`. */
+  def nodeRowExists(nodeId: String): Boolean
+
 trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
 
   def hb(
@@ -74,7 +80,71 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
       ""
     )
 
+  /** A started fleet node of the pool acme/db/bi, as a start returns it for `claim`. */
+  def startedNode(nodeId: String, server: Option[String], token: String): RunningNode =
+    RunningNode(
+      nodeId = nodeId,
+      poolKey = PoolKey("acme", "db", "bi"),
+      role = Role.Dual,
+      host = "10.0.0.1",
+      port = 21900,
+      token = token,
+      pid = None,
+      podName = None,
+      startedAt = Instant.parse("2026-01-01T00:00:00Z"),
+      serverName = server
+    )
+
   def storeBehaviour(withStore: (FleetStoreHarness => Unit) => Unit): Unit =
+
+    it should "publishNode write a fleet node's row only while its server holds the node's claim" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val token = s.claim(assignment("n1"), 30, None).toOption.get.assignment.get.token
+        // Another token is another start of the slot: not this node's claim.
+        h.publishNode(startedNode("n1", Some("a"), "another")) shouldBe false
+        h.nodeRowExists("n1") shouldBe false
+        h.publishNode(startedNode("n1", Some("a"), token)) shouldBe true
+        h.nodeRowExists("n1") shouldBe true
+      }
+
+    it should "publishNode write nothing for a claim a drain released before the publication" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val token = s.claim(assignment("n1"), 30, None).toOption.get.assignment.get.token
+        s.drainServer("a") shouldBe Some("n1")
+        h.publishNode(startedNode("n1", Some("a"), token)) shouldBe false
+        h.nodeRowExists("n1") shouldBe false
+      }
+
+    it should "publishNode write nothing for a claim an orphan release cleared" in withStore { h =>
+      val s = h.store
+      s.recordHeartbeat(hb("a"))
+      val row   = s.claim(assignment("n1"), 30, None).toOption.get
+      val claim = FleetClaim.of(row).get
+      h.backdateClaim("a", 120)
+      s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe true
+      h.publishNode(startedNode("n1", Some("a"), claim.token)) shouldBe false
+      h.nodeRowExists("n1") shouldBe false
+    }
+
+    it should "releaseOrphanClaim keep a claim whose node publishNode wrote" in withStore { h =>
+      val s = h.store
+      s.recordHeartbeat(hb("a"))
+      val row   = s.claim(assignment("n1"), 30, None).toOption.get
+      val claim = FleetClaim.of(row).get
+      h.publishNode(startedNode("n1", Some("a"), claim.token)) shouldBe true
+      h.backdateClaim("a", 120)
+      s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe false
+      s.get("a").get.assignedNodeId shouldBe Some("n1")
+    }
+
+    it should "publishNode write a node with no server name without any claim" in withStore { h =>
+      h.publishNode(startedNode("n1", None, "tok")) shouldBe true
+      h.nodeRowExists("n1") shouldBe true
+    }
 
     it should "insert on the first heartbeat and update afterwards, silentSeconds from the store clock" in withStore {
       h =>
@@ -888,12 +958,17 @@ class InMemoryFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
   private def withMem(test: FleetStoreHarness => Unit): Unit =
     var now = Instant.parse("2026-09-25T10:00:00Z")
     val mem = new InMemoryFleetServerStore(clock = () => now)
+    val cp  = new InMemoryControlPlaneStore()
+    cp.fenceFleetNodesWith(mem)
     test(new FleetStoreHarness:
       def store: FleetServerStore                          = mem
       def backdate(name: String, seconds: Long): Unit      = mem.backdate(name, seconds)
       def backdateClaim(name: String, seconds: Long): Unit = mem.backdateClaim(name, seconds)
       def unbind(name: String): Unit                       = mem.unbind(name)
-      def trackNode(nodeId: String): Unit                  = mem.trackNode(nodeId))
+      def trackNode(nodeId: String): Unit                  =
+        cp.upsertNode(startedNode(nodeId, None, "tok"), "acme-db-bi")
+      def publishNode(n: RunningNode): Boolean   = cp.publishNode(n, "acme-db-bi")
+      def nodeRowExists(nodeId: String): Boolean = cp.nodeExists(nodeId))
   "InMemoryFleetServerStore" should behave like storeBehaviour(withMem)
 
 class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetServerStoreBehaviour:
@@ -931,7 +1006,8 @@ class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
           dbName,
           s"UPDATE qodstate_fleet_server SET approved_source = NULL WHERE name = '$name'"
         )
-      def trackNode(nodeId: String): Unit =
+      // The pool acme/db/bi a node row hangs on (each upsert leaves an existing row as it is).
+      private def seedPool(): Unit =
         pg.upsertTenant(Tenant(id = "acme"))
         pg.upsertTenantDb(
           TenantDb(
@@ -953,20 +1029,13 @@ class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
             distribution = RoleDistribution(0, 0, 1)
           )
         )
-        pg.upsertNode(
-          RunningNode(
-            nodeId = nodeId,
-            poolKey = PoolKey("acme", "db", "bi"),
-            role = Role.Dual,
-            host = "10.0.0.1",
-            port = 21900,
-            token = "tok",
-            pid = None,
-            podName = None,
-            startedAt = Instant.parse("2026-01-01T00:00:00Z")
-          ),
-          "acme-db-bi"
-        ))
+      def trackNode(nodeId: String): Unit =
+        seedPool()
+        pg.upsertNode(startedNode(nodeId, None, "tok"), "acme-db-bi")
+      def publishNode(n: RunningNode): Boolean =
+        seedPool()
+        pg.publishNode(n, "acme-db-bi")
+      def nodeRowExists(nodeId: String): Boolean = pg.nodeExists(nodeId))
   }
 
   "PostgresControlPlaneStore as FleetServerStore" should behave like storeBehaviour(withFresh)

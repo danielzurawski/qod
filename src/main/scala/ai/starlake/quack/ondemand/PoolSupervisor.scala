@@ -2005,13 +2005,15 @@ final class PoolSupervisor(
       IO(events.emit(ManagerEvent.NodeStopped(key.tenant, key.tenantDb, key.pool, nodeId, reason)))
 
   /** Writes the node row of a node a start returned, with the max concurrency the pool cache holds
-    * for it (`setMaxConcurrent` may have changed it since the start). A fleet claim released
-    * meanwhile (an orphan release, a drain) gets no row: its server has stopped the node, and
-    * reconcile starts the slot again.
+    * for it (`setMaxConcurrent` may have changed it since the start), and answers whether it was
+    * written. A fleet claim released meanwhile (an orphan release, a drain) gets no row: its server
+    * stops the node, so the node leaves the pool cache (this very node: same id and token, never a
+    * later start of the slot) and the tracker, and reconcile starts the slot again. A caller that
+    * puts the cache after publishing leaves a refused node out itself.
     */
-  private def publishNode(n: RunningNode, poolId: String): IO[Unit] =
+  private def publishNode(n: RunningNode, poolId: String): IO[Boolean] =
     val row = cachedMaxConcurrent(n).fold(n)(max => n.copy(maxConcurrent = max))
-    IO.blocking(store.publishNode(row, poolId)).flatMap { written =>
+    IO.blocking(store.publishNode(row, poolId)).flatTap { written =>
       if written then
         // A setMaxConcurrent between the cache read above and the row's commit found no row to
         // update; its value is in the cache, so it is applied now.
@@ -2019,13 +2021,43 @@ final class PoolSupervisor(
           .filter(_ != row.maxConcurrent)
           .fold(IO.unit)(max => IO.blocking(store.setNodeMaxConcurrent(n.nodeId, max)).void)
       else
-        IO.delay(
+        IO.delay {
           logger.warn(
             s"fleet: ${n.nodeId} lost its claim on ${n.serverName.getOrElse("?")} before its node " +
               "row was written; reconcile starts it again"
           )
-        )
+          dropFromCache(n)
+        }
     }
+
+  /** [[publishNode]] of each node in turn, the next one published whatever became of the one
+    * before; the nodes whose row was written, in order.
+    */
+  private def publishAll(nodes: List[RunningNode], poolId: String): IO[List[RunningNode]] =
+    nodes.foldLeft(IO.pure(List.empty[RunningNode])) { (acc, n) =>
+      acc.flatMap(kept =>
+        publishNode(n, poolId).map(written => if written then kept :+ n else kept)
+      )
+    }
+
+  /** Removes this very node (same id and token) from its pool's cache, and its tracker entry with
+    * it; a later start of the slot, under another token, is left alone.
+    */
+  private def dropFromCache(n: RunningNode): Unit =
+    pools.get(n.poolKey).foreach { state =>
+      val left = state.nodes.filterNot(c => c.nodeId == n.nodeId && c.token == n.token)
+      if left.size != state.nodes.size then
+        pools.put(n.poolKey, state.copy(nodes = left))
+        tracker.remove(n.nodeId)
+    }
+
+  /** Reconcile's end for a node whose new claim went before its row was written (the publication of
+    * its respawn, or of its relocated row, was refused): no server holds the slot any more, so its
+    * stale row and tracker entry go and the pass leaves it out, as for a node no server holds when
+    * none is free. The pass's fill then claims the slot afresh.
+    */
+  private def forgetUnclaimed(n: RunningNode): IO[Unit] =
+    IO.blocking(store.deleteNode(n.nodeId)) *> IO.delay(tracker.remove(n.nodeId))
 
   /** The max concurrency the pool cache holds for this very node (same id and token). */
   private def cachedMaxConcurrent(n: RunningNode): Option[Int] =
@@ -2327,8 +2359,8 @@ final class PoolSupervisor(
                   backend.located(n).flatMap { at =>
                     // Live elsewhere than its row says (a fleet claim whose row write was lost):
                     // rewrite the row, and route to where the node actually runs.
-                    val rewrite =
-                      if at eq n then IO.unit
+                    val rewrite: IO[Boolean] =
+                      if at eq n then IO.pure(true)
                       else
                         IO.delay(
                           logger.warn(
@@ -2338,8 +2370,12 @@ final class PoolSupervisor(
                           )
                         ) *> poolIdByKey
                           .get(key)
-                          .fold(IO.unit)(pid => publishNode(at, pid))
-                    rewrite *> backend.adopt(at).as((kept :+ at, noFree, stranded, best))
+                          .fold(IO.pure(true))(pid => publishNode(at, pid))
+                    rewrite.ifM(
+                      backend.adopt(at).as((kept :+ at, noFree, stranded, best)),
+                      // Its claim went before the rewrite: its server stops it.
+                      forgetUnclaimed(n).as((kept, noFree, stranded, best))
+                    )
                   }
                 else
                   // A row another runtime wrote says where it came from, so the log tells a
@@ -2428,8 +2464,11 @@ final class PoolSupervisor(
                              else IO.unit)
                         poolIdByKey.get(key) match
                           case Some(pid) =>
-                            publishNode(fresh, pid) *>
-                              restore.as((kept :+ fresh, noFree, stranded, best))
+                            publishNode(fresh, pid).ifM(
+                              restore.as((kept :+ fresh, noFree, stranded, best)),
+                              // Its claim went before the publication: its server stops it.
+                              forgetUnclaimed(n).as((kept, noFree, stranded, best))
+                            )
                           case None =>
                             restore.as((kept :+ fresh, noFree, stranded, best))
                     }
@@ -2464,10 +2503,9 @@ final class PoolSupervisor(
                         fresh.maxConcurrentPerNode
                       )
                     }
-                    spawnAll(key, specs, seed = best).flatTap { added =>
-                      poolIdByKey.get(key).fold(IO.unit) { pid =>
-                        added.foldLeft(IO.unit)((acc, n) => acc *> publishNode(n, pid))
-                      }
+                    // Only the published nodes join the pool: a refused one's slot stays missing.
+                    spawnAll(key, specs, seed = best).flatMap { added =>
+                      poolIdByKey.get(key).fold(IO.pure(added))(pid => publishAll(added, pid))
                     }
                   }
               fillIO.flatMap { added =>
@@ -2523,9 +2561,9 @@ final class PoolSupervisor(
           )
           poolIdByKey.get(key) match
             case Some(pid) =>
-              running
-                .foldLeft(IO.unit)((acc, n) => acc *> publishNode(n, pid))
-                .map { _ => publish.topologyChanged(); updated }
+              publishAll(running, pid).map { published =>
+                publish.topologyChanged(); updated.copy(nodes = published)
+              }
             case None =>
               IO.delay { publish.topologyChanged(); updated }
         }
@@ -4111,13 +4149,13 @@ final class PoolSupervisor(
                   spawnIO
                     .flatMap { running =>
                       pools.put(key, preState.copy(nodes = running))
-                      running
-                        .foldLeft(IO.unit)((acc, n) => acc *> publishNode(n, poolEntity.id))
-                        .map { _ =>
-                          publish.topologyChanged()
-                          events.emit(ManagerEvent.PoolCreated(key.tenant, key.tenantDb, key.pool))
-                        }
-                        .as(running)
+                      // A refused node left the cache in its publication: the pool lists only
+                      // the published ones, and reconcile starts the missing slot.
+                      publishAll(running, poolEntity.id).map { published =>
+                        publish.topologyChanged()
+                        events.emit(ManagerEvent.PoolCreated(key.tenant, key.tenantDb, key.pool))
+                        published
+                      }
                     }
                 }
               }
@@ -4482,10 +4520,11 @@ final class PoolSupervisor(
                 pools.put(key, spawnState.copy(nodes = combined, distribution = newDist))
                 updatePoolEntityDist(key, newDist, newDist.total)
                 val added = combined.drop(survivors.size)
-                (if poolId.nonEmpty then
-                   added
-                     .foldLeft(IO.unit)((acc, n) => acc *> publishNode(n, poolId))
-                 else IO.unit).map { _ => publish.topologyChanged(); combined }
+                // A refused node left the cache in its publication, and the answer too.
+                (if poolId.nonEmpty then publishAll(added, poolId) else IO.pure(added)).map {
+                  published =>
+                    publish.topologyChanged(); survivors ++ published
+                }
               }
           }
 
@@ -4757,7 +4796,7 @@ final class PoolSupervisor(
                   spawnState <- stateWithFreshBlob(key, state)
                   fresh      <- startNodeEmitting(key, respawnSpec(key, spawnState, n))
                   _          <- poolIdByKey.get(key) match
-                    case Some(pid) => publishNode(fresh, pid)
+                    case Some(pid) => publishNode(fresh, pid).void
                     case None      => IO.unit
                   _ <- IO.blocking(store.setNodeQuarantined(nodeId, false))
                   _ <- IO.delay {

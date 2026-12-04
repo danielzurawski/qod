@@ -289,6 +289,27 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
   def upsertNode(n: RunningNode, poolId: String): Unit =
     nodes.put(n.nodeId, n)
     nodeIndex.put(n.nodeId, poolId)
+
+  // The fleet store whose claims fence a fleet node's row, as Postgres's qodstate_fleet_server does.
+  @volatile private var fleet: Option[InMemoryFleetServerStore] = None
+
+  /** Pairs this store with `f` both ways: a fleet node's row is written only while `f` holds its
+    * claim, and `f`'s orphan release reads this store's node rows.
+    */
+  def fenceFleetNodesWith(f: InMemoryFleetServerStore): Unit =
+    fleet = Some(f)
+    f.readNodeRowsFrom(nodeExists)
+
+  // Mirrors Postgres: a fleet node (serverName set) is written only while its server holds its
+  // claim, judged under the fleet store's lock. A node with no serverName is not fenced. An
+  // unpaired store has no fleet store to judge against (a spec whose backend fakes fleet nodes
+  // without one) and writes every row.
+  def publishNode(n: RunningNode, poolId: String): Boolean = (n.serverName, fleet) match
+    case (Some(server), Some(f)) =>
+      f.whileClaimHeld(FleetClaim(server, n.nodeId, n.token))(upsertNode(n, poolId))
+    case _ =>
+      upsertNode(n, poolId)
+      true
   def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean =
     nodes.get(nodeId).map(n => nodes.put(nodeId, n.copy(maxConcurrent = max))).isDefined
   def listNodes(poolId: String): List[RunningNode] =
