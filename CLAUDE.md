@@ -1416,8 +1416,14 @@ and a restart's replacement takes its row's. `scale` and `deletePool` act on the
 read from the store once they hold the lock, never on this replica's cache alone, which can lag a
 peer's write: a delete stops every node a row names (on a fleet, releasing its claim) and every
 cached one before it deletes any row, and a scale counts, numbers and removes nodes by those rows
-(the highest slot index first) and drops a cached node no row names, so a replica whose cache is
-behind neither leaves a peer's node running past the target nor starts a node over a peer's claim.
+(a scale-down selects the surplus nodes with the highest slot index) and drops a cached node no row
+names, so a replica whose cache is behind neither leaves a peer's node running past the target nor
+starts a node over a peer's claim. A scale also reads the pool's own row there
+(`PoolSupervisor.storedPool`): it compares the target asked for with the stored one, never the
+cached one, persists a changed target even when no node moves, writing over the row it just read
+(so a peer's disable written since is kept), refreshes the replica's cache with that row's target and
+the node rows, and refuses a pool the row holds suspended (`stopPool` stops such a pool as
+suspended).
 `setPoolDisabled`, `setPoolResources` and `setPoolTemplate` take no pool lock. A drain is one
 transaction under the server row's lock (`drainServer`): unschedulable, then the release of what the
 server holds, so neither a claim made after an undrain nor a node another manager moved elsewhere is

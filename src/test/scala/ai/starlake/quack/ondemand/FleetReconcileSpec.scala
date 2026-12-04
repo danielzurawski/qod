@@ -1231,6 +1231,94 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
     }
   }
 
+  /** The pool's row as the control plane holds it. */
+  private def storedPool(fx: Fx): ai.starlake.quack.model.Pool =
+    val poolId = fx.sup.poolId(fx.key).get
+    fx.cp.snapshot().pools.find(_.id == poolId).get
+
+  "a scale on a replica whose cache lags a peer's scale to pending slots" should
+    "persist its target against the stored pool, so capacity arriving later starts no extra node" in {
+      val locker = PoolLocker.inProcess()
+      val fx     = new Fx(locker)
+      fx.join("a"); fx.join("b")
+      fx.run {
+        fx.sup.createPool(fx.key, RoleDistribution(0, 0, 2)).unsafeRunSync()
+        val (peer, backend) = peerOf(fx, locker, new NodeLoadTracker)
+        // A scales to three: two nodes run, the third waits for a server.
+        fx.sup.scale(fx.key, 3, RoleDistribution(0, 0, 3), force = true).unsafeRunSync()
+        fx.rowIds shouldBe List(id(1), id(2))
+        storedPool(fx).distribution.total shouldBe 3
+        // The peer still reads a target of two, and scales the pool to two.
+        peer.get(fx.key).get.distribution.total shouldBe 2
+        peer
+          .scale(fx.key, 2, RoleDistribution(0, 0, 2), force = true)
+          .timeout(30.seconds)
+          .unsafeRunSync()
+          .map(_.nodeId)
+          .sorted shouldBe List(id(1), id(2))
+        backend.stoppedIds shouldBe Nil
+        storedPool(fx).distribution.total shouldBe 2
+        storedPool(fx).size shouldBe 2
+        peer.get(fx.key).get.distribution.total shouldBe 2
+        peer.get(fx.key).get.nodes.map(_.nodeId).sorted shouldBe List(id(1), id(2))
+        // A server joins. A's next pass, once the peer's change reached it, starts nothing.
+        fx.join("c")
+        fx.sup.restore()
+        fx.sup.reconcile().timeout(30.seconds).unsafeRunSync()
+        fx.rowIds shouldBe List(id(1), id(2))
+        assignedIds(fx) shouldBe List(id(1), id(2))
+      }
+    }
+
+  it should "keep a peer's disable when it persists its target" in {
+    val locker = PoolLocker.inProcess()
+    val fx     = new Fx(locker)
+    fx.join("a"); fx.join("b")
+    fx.run {
+      fx.sup.createPool(fx.key, RoleDistribution(0, 0, 2)).unsafeRunSync()
+      val (peer, _) = peerOf(fx, locker, new NodeLoadTracker)
+      fx.sup.setPoolDisabled(fx.key, disabled = true).unsafeRunSync().isRight shouldBe true
+      storedPool(fx).disabled shouldBe true
+      peer.get(fx.key).get.disabled shouldBe false
+      peer
+        .scale(fx.key, 1, RoleDistribution(0, 0, 1), force = true)
+        .timeout(30.seconds)
+        .unsafeRunSync()
+        .map(_.nodeId) shouldBe List(id(1))
+      storedPool(fx).disabled shouldBe true
+      storedPool(fx).distribution.total shouldBe 1
+      peer.get(fx.key).get.disabled shouldBe true
+    }
+  }
+
+  it should "start nothing for a pool a peer suspended, and stop it as a suspended pool" in {
+    val locker = PoolLocker.inProcess()
+    val fx     = new Fx(locker)
+    fx.join("a"); fx.join("b"); fx.join("c")
+    fx.run {
+      fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1)).unsafeRunSync()
+      val (peer, _) = peerOf(fx, locker, new NodeLoadTracker)
+      fx.sup.suspendPool(fx.key, "rest").unsafeRunSync().isRight shouldBe true
+      fx.rowIds shouldBe Nil
+      peer.get(fx.key).get.suspended shouldBe false
+      val refused = peer
+        .scale(fx.key, 2, RoleDistribution(0, 0, 2), force = true)
+        .timeout(30.seconds)
+        .attempt
+        .unsafeRunSync()
+      refused.left.map(_.getClass) shouldBe Left(classOf[IllegalStateException])
+      fx.rowIds shouldBe Nil
+      assignedIds(fx) shouldBe Nil
+      storedPool(fx).suspended shouldBe true
+      // A stop on that cache is the stop of a suspended pool: zeroed, and no longer suspended.
+      peer.stopPool(fx.key, force = true).timeout(30.seconds).unsafeRunSync()
+      storedPool(fx).suspended shouldBe false
+      storedPool(fx).distribution.total shouldBe 0
+      peer.get(fx.key).get.suspended shouldBe false
+      assignedIds(fx) shouldBe Nil
+    }
+  }
+
   /** `body`'s result and the supervisor's WARN lines saying a node lost its claim before its row.
     */
   private def lostClaimWarnings[A](body: => A): (A, List[String]) =

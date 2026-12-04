@@ -4481,6 +4481,19 @@ final class PoolSupervisor(
       reason: String = "manual",
       onBusy: PoolSupervisor.OnBusy = PoolSupervisor.OnBusy.Wait
   ): IO[List[RunningNode]] =
+    scaleWith(key, targetSize, newDist, force, gateBypass, reason, onBusy, stops = false)
+
+  /** [[scale]], or with `stops` [[stopPool]]'s scale to zero ([[scaleUnlocked]]). */
+  private def scaleWith(
+      key: PoolKey,
+      targetSize: Int,
+      newDist: RoleDistribution,
+      force: Boolean,
+      gateBypass: Boolean,
+      reason: String,
+      onBusy: PoolSupervisor.OnBusy,
+      stops: Boolean
+  ): IO[List[RunningNode]] =
     require(newDist.isValidFor(targetSize), "role distribution does not sum to targetSize")
     val st    = get(key)
     val from  = st.map(_.distribution.total).getOrElse(0)
@@ -4503,7 +4516,9 @@ final class PoolSupervisor(
         lockFor(key, onBusy) {
           // Deferred: the pool state is read once the lock is held, never before, so a restart or a
           // max concurrency set that held the lock first is not put back by this scale.
-          withCacheRecoveryIO("scale")(IO.defer(scaleUnlocked(key, targetSize, newDist, force)))
+          withCacheRecoveryIO("scale")(
+            IO.defer(scaleUnlocked(key, targetSize, newDist, force, stops))
+          )
         }
           .flatTap { nodes =>
             IO(
@@ -4515,53 +4530,123 @@ final class PoolSupervisor(
           }
     }
 
+  /** The scale, under the pool's lock. The pool is read from the store here, never from this
+    * replica's cache alone ([[storedPool]]): under HA the cache can lag a peer's scale, suspend or
+    * disable whose restore has not landed here. `stops` is [[stopPool]]'s: a pool the store holds
+    * suspended is then stopped as such ([[stopSuspended]]), where any other scale of one is
+    * refused.
+    */
   private def scaleUnlocked(
       key: PoolKey,
       targetSize: Int,
       newDist: RoleDistribution,
-      force: Boolean
+      force: Boolean,
+      stops: Boolean
   ): IO[List[RunningNode]] =
     pools.get(key) match
-      case None => IO.raiseError(new NoSuchElementException(s"pool not found: $key"))
-      case Some(state) if state.suspended =>
-        // Scaling a hibernated pool would spawn nodes while suspended stays true, and the next
-        // reconcile heal pass would drain them right back. The REST handler pre-checks and 409s;
-        // this raise covers non-REST callers.
-        IO.raiseError(
-          new IllegalStateException(s"pool $key is suspended; resume it before scaling")
-        )
+      case None         => IO.raiseError(new NoSuchElementException(s"pool not found: $key"))
       case Some(cached) =>
-        // The nodes to diff are the pool's node rows, read under the lock, never the cache alone:
-        // under HA this replica's cache can lag a peer's scale whose restore has not landed here.
-        // A node it missed would otherwise neither be counted nor chosen for removal (a scale-down
-        // left it running past the target, which reconcile never stops), and a scale-up would
-        // number a new node over its id. A cached node with no row is gone (a peer removed it):
-        // it is left out, and out of the cache and the tracker, as a restore would drop it.
-        IO.blocking {
-          val nodes = nodeRowsOr(key, cached.nodes)
-          val ids   = nodes.iterator.map(_.nodeId).toSet
-          val gone  = cached.nodes.filterNot(n => ids.contains(n.nodeId))
-          if gone.nonEmpty then
-            pools.put(key, cached.copy(nodes = cached.nodes.filterNot(gone.contains)))
-            gone.foreach(n => tracker.remove(n.nodeId))
-          cached.copy(nodes = nodes)
-        }.flatMap(state => scaleNodes(key, state, newDist, force))
+        IO.blocking(storedPool(key, cached)).flatMap {
+          case None =>
+            // A peer deleted the pool: its row is gone.
+            IO.raiseError(new NoSuchElementException(s"pool not found: $key"))
+          case Some(stored) if stored.state.suspended =>
+            if stops then stopSuspended(key, stored).as(Nil)
+            else
+              // Scaling a hibernated pool would spawn nodes while suspended stays true, and the
+              // next reconcile heal pass would drain them right back. The REST handler pre-checks
+              // and 409s; this raise covers non-REST callers and a cache that missed the suspend.
+              IO.raiseError(
+                new IllegalStateException(s"pool $key is suspended; resume it before scaling")
+              )
+          case Some(stored) =>
+            // A cached node with no row is gone (a peer removed it): it leaves the cache and the
+            // tracker, as a restore would drop it.
+            IO.delay {
+              val ids  = stored.state.nodes.iterator.map(_.nodeId).toSet
+              val gone = cached.nodes.filterNot(n => ids.contains(n.nodeId))
+              if gone.nonEmpty then
+                pools.put(key, cached.copy(nodes = cached.nodes.filterNot(gone.contains)))
+                gone.foreach(n => tracker.remove(n.nodeId))
+            } *> scaleNodes(key, stored, newDist, force)
+        }
 
-  /** The pool's node rows, read from the store, or `cached` for a pool this replica has no row id
-    * for. Call it under the pool's lock, in a blocking context.
+  /** A pool as [[storedPool]] reads it: its row, None for a pool this replica holds no row id for,
+    * and its state with that row's target and flags and the nodes its node rows name.
     */
-  private def nodeRowsOr(key: PoolKey, cached: List[RunningNode]): List[RunningNode] =
-    // No row is trusted as none, unlike reconcile's fallback to the cache: under HA an empty row
-    // set means a peer scaled the pool to zero, deliberately.
-    poolIdByKey.get(key).fold(cached)(store.listNodes)
+  private final case class StoredPool(row: Option[Pool], state: PoolState)
 
-  /** [[scaleUnlocked]] of a running pool, `state` holding the nodes its rows name. */
+  /** The pool as the store holds it now: its row (its distribution, size, suspended and disabled
+    * flags) and its node rows, over `cached` for the rest. Read under the pool's lock, in a
+    * blocking context, so a scale diffs and persists against what the store holds, never against
+    * this replica's cache: the nodes a peer's scale started, the target it set, a peer's suspend or
+    * disable. None when the pool's row is gone; `cached` as it is for a pool with no row id.
+    */
+  private def storedPool(key: PoolKey, cached: PoolState): Option[StoredPool] =
+    poolIdByKey.get(key) match
+      case None         => Some(StoredPool(None, cached))
+      case Some(poolId) =>
+        poolRows
+          .get(poolId)
+          .flatMap(p => store.listPools(p.tenantDbId).find(_.id == poolId))
+          .map { row =>
+            // No node row is trusted as none, unlike reconcile's fallback to the cache: under HA
+            // an empty row set means a peer scaled the pool to zero, deliberately.
+            StoredPool(
+              Some(row),
+              cached.copy(
+                nodes = store.listNodes(poolId),
+                distribution = row.distribution,
+                disabled = row.disabled,
+                suspended = row.suspended
+              )
+            )
+          }
+
+  /** [[stopPool]] of a pool the store holds suspended: no node runs, so its distribution is zeroed
+    * and the flag cleared, persisted from the row just read, so that it stays down instead of
+    * auto-waking on the next query.
+    */
+  private def stopSuspended(key: PoolKey, stored: StoredPool): IO[Unit] =
+    stored.row match
+      case None    => IO.unit
+      case Some(p) =>
+        val zero    = RoleDistribution(0, 0, 0)
+        val updated = p.copy(size = 0, distribution = zero, cohorts = Nil, suspended = false)
+        IO.blocking {
+          store.upsertPool(updated)
+          poolRows.put(updated.id, updated)
+          pools.put(
+            key,
+            stored.state.copy(nodes = Nil, distribution = zero, suspended = false)
+          )
+          publish.topologyChanged()
+        }
+
+  /** Persists `dist` as the pool's target, from `row`, the row [[storedPool]] read under the lock,
+    * never from the cached [[poolRows]] entry: a peer's write since this replica's last restore (a
+    * disable, say) is kept. Scale changes the distribution out from under any cohort plan, so
+    * cohorts are cleared; recreate with cohorts is the supported way to change placement after the
+    * fact. Nothing for a pool with no row.
+    */
+  private def persistTarget(row: Option[Pool], dist: RoleDistribution): Unit =
+    row.foreach { p =>
+      val updated = p.copy(size = dist.total, distribution = dist, cohorts = Nil)
+      store.upsertPool(updated)
+      poolRows.put(updated.id, updated)
+    }
+
+  /** [[scaleUnlocked]] of a pool that is not suspended, as [[storedPool]] read it: the nodes its
+    * rows name are diffed against `newDist`, and the target is compared with and persisted over its
+    * row.
+    */
   private def scaleNodes(
       key: PoolKey,
-      state: PoolState,
+      stored: StoredPool,
       newDist: RoleDistribution,
       force: Boolean
   ): IO[List[RunningNode]] =
+    val state  = stored.state
     val poolId = poolIdByKey.getOrElse(key, "")
 
     // Reconcile per role against the ACTUAL roles of the running nodes, never a positional slice
@@ -4593,14 +4678,17 @@ final class PoolSupervisor(
     else if azureOff.isDefined then
       IO.raiseError(new PoolSupervisor.AzureAccountRequired(azureOff.getOrElse("")))
     else if toRemove.isEmpty && rolesToAdd.isEmpty then
-      if newDist == state.distribution then IO.pure(state.nodes)
+      if newDist == state.distribution then
+        // Nothing to move or persist: the stored target is the one asked for. The cache takes the
+        // pool as the store holds it.
+        IO.delay { pools.put(key, state); state.nodes }
       else
         // No node moves, but the target changed: pending slots (fleet) were added or dropped.
         // Persist it, or a stop / scale-down of pending slots is lost and the next reconcile
         // spawns them back once a server frees up.
         IO.blocking {
           pools.put(key, state.copy(distribution = newDist))
-          updatePoolEntityDist(key, newDist, newDist.total)
+          persistTarget(stored.row, newDist)
           publish.topologyChanged()
           state.nodes
         }
@@ -4608,7 +4696,7 @@ final class PoolSupervisor(
       // Fresh ids start above the current high-water mark (highest present index, never below
       // the node count) so they never collide with survivors during a mixed add/remove, nor
       // with a live node left above a dropped mid-index row. Scaling clears authored cohorts
-      // (updatePoolEntityDist below), so new nodes spawn placement-less by design.
+      // (persistTarget below), so new nodes spawn placement-less by design.
       val baseIndex = MissingSlots.nextIndexBase(state.nodes)
       // A pure scale-DOWN adds no node, so it must not pay a federation round trip inside the
       // advisory lock; the cached state is only ever handed to specFromState when something
@@ -4646,7 +4734,7 @@ final class PoolSupervisor(
           .map(survivors ++ _)
           .flatMap { combined =>
             pools.put(key, spawnState.copy(nodes = combined, distribution = newDist))
-            updatePoolEntityDist(key, newDist, newDist.total)
+            persistTarget(stored.row, newDist)
             val added = combined.drop(survivors.size)
             // A refused node left the cache in its publication, and the answer too.
             (if poolId.nonEmpty then publishAll(added, poolId) else IO.pure(added)).map {
@@ -4664,34 +4752,29 @@ final class PoolSupervisor(
     * cleared, so it stays down instead of auto-waking on the next query.
     */
   def stopPool(key: PoolKey, force: Boolean): IO[Unit] =
+    val zero           = RoleDistribution(0, 0, 0)
     val work: IO[Unit] = pools.get(key) match
       case None                   => IO.unit
       case Some(s) if s.suspended =>
-        // A suspended pool has no nodes, so scale(0) would early-return without persisting the
-        // zeroed distribution: it stays non-zero and suspended stays true, so the next query
-        // auto-wakes a pool the operator stopped. Persist the stopPool contract directly: zero the
-        // distribution AND clear the flag. Re-checked under the lock in case a resume raced the
-        // unlocked read above (then the plain scale-to-zero path applies).
+        // A suspended pool has no nodes: its stop is persisted under the lock, as the store then
+        // holds it ([[scaleUnlocked]] with `stops`), distribution zeroed and flag cleared, so it
+        // stays down instead of auto-waking on the next query. A pool a resume woke meanwhile is
+        // scaled to zero instead.
         locks.withLock(key)(withCacheRecoveryIO("stopPool")(IO.defer {
-          pools.get(key) match
-            case None                            => IO.unit
-            case Some(state) if !state.suspended =>
-              scaleUnlocked(key, 0, RoleDistribution(0, 0, 0), force).void
-            case Some(state) =>
-              val zero = RoleDistribution(0, 0, 0)
-              poolIdByKey.get(key).flatMap(poolRows.get) match
-                case None    => IO.unit
-                case Some(p) =>
-                  val updated =
-                    p.copy(size = 0, distribution = zero, cohorts = Nil, suspended = false)
-                  IO.blocking {
-                    store.upsertPool(updated)
-                    poolRows.put(updated.id, updated)
-                    pools.put(key, state.copy(nodes = Nil, distribution = zero, suspended = false))
-                    publish.topologyChanged()
-                  }
+          if pools.contains(key) then scaleUnlocked(key, 0, zero, force, stops = true).void
+          else IO.unit
         }))
-      case Some(_) => scale(key, 0, RoleDistribution(0, 0, 0), force).void
+      case Some(_) =>
+        scaleWith(
+          key,
+          0,
+          zero,
+          force,
+          gateBypass = false,
+          reason = "manual",
+          onBusy = PoolSupervisor.OnBusy.Wait,
+          stops = true
+        ).void
     work.flatTap(_ => IO(onPoolTeardown(key)))
 
   /** Scale-to-zero: set suspended=true, then drain-stop every node while KEEPING the persisted
@@ -6678,15 +6761,6 @@ final class PoolSupervisor(
   // ---------- helpers ----------
 
   private def newId(prefix: String): String = ai.starlake.quack.model.Names.newSurrogateId(prefix)
-
-  private def updatePoolEntityDist(key: PoolKey, dist: RoleDistribution, size: Int): Unit =
-    poolIdByKey.get(key).flatMap(poolRows.get).foreach { p =>
-      // Scale changes the distribution out from under any cohort plan, so clear cohorts; recreate
-      // with cohorts is the supported way to change placement after the fact.
-      val updated = p.copy(size = size, distribution = dist, cohorts = Nil)
-      store.upsertPool(updated)
-      poolRows.put(updated.id, updated)
-    }
 
 object PoolSupervisor:
 
