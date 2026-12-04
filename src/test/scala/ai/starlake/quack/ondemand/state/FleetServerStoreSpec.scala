@@ -1500,7 +1500,7 @@ class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
         val st = claimer.createStatement()
         st.executeQuery("SELECT 1 FROM qodstate_fleet_server WHERE name = 'a' FOR UPDATE").close()
         val draining = pool.submit(() => pg.drainServer("a"))
-        awaitRowLockWaiter(url, "qodstate_fleet_server")
+        awaitRowLockWaiter(url, "SELECT assigned_node_id FROM qodstate_fleet_server")
         st.executeUpdate(
           "UPDATE qodstate_fleet_server SET assigned_node_id = 'n-late', claimed_at = now(), " +
             "assignment_epoch = assignment_epoch + 1 WHERE name = 'a'"
@@ -1544,6 +1544,11 @@ class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
         // The drain has flipped the row and waits inside its release: nothing of it is committed.
         val during = pg.get("a").get
         (during.unschedulable, during.assignedNodeId) shouldBe (false, Some("n1"))
+        // No claim lands in between: the drain holds the row, which a claim skips (SKIP LOCKED),
+        // so it answers at once, and misses.
+        pool
+          .submit(() => pg.claim(assignment("n-between"), 30, None))
+          .get(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe Left(ClaimMiss.NoneFree)
         val undraining = pool.submit(() => pg.setUnschedulable("a", false))
         awaitRowLockWaiter(url, "SET unschedulable")
         gate.createStatement().execute("SELECT pg_advisory_unlock(4242)")
