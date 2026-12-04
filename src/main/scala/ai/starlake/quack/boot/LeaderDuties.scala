@@ -16,13 +16,14 @@ import java.util.concurrent.atomic.AtomicReference
   * `prerequisites` are the steps periodic reconcile waits for in a term: on a stale cache it misses
   * pools. They end with `planDuckLakeInit`, which only lists the databases whose DuckLake init this
   * term still owes. `initDuckLake` runs those inits once the gate is open, and the supervisor holds
-  * back the pools of each listed database until its own init was attempted (before it, the pools of
-  * a database the init would block would be retried), so one slow catalog holds back only its own
-  * pools. `discover` is not a prerequisite either. Reconcile lists each pool's live nodes itself
-  * (`QuackBackend.liveNodeIds`, failing open) and takes node rows and their tokens from the store,
-  * so it adopts nothing through discovery. On Kubernetes discovery refills a token cache, removes
-  * old-named Secrets and warns about missing ones; on a fleet it releases claims a crashed manager
-  * left, and a start of the same node id replaces such a claim anyway.
+  * back the pools of each listed database until an init of its row's current configuration ran
+  * (before it, the pools of a database the init would block would be retried). The inits run one at
+  * a time, so a slow catalog holds back its own pools and those of every database planned after it
+  * until its init ends. `discover` is not a prerequisite either. Reconcile lists each pool's live
+  * nodes itself (`QuackBackend.liveNodeIds`, failing open) and takes node rows and their tokens
+  * from the store, so it adopts nothing through discovery. On Kubernetes discovery refills a token
+  * cache, removes old-named Secrets and warns about missing ones; on a fleet it releases claims a
+  * crashed manager left, and a start of the same node id replaces such a claim anyway.
   *
   * Each step is a [[LeaderDuty]] of its own, so that [[LeaderDutiesRunner]] can stop a run between
   * two of them once the term it started in has ended.

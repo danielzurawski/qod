@@ -192,8 +192,9 @@
 - **A pool delete or scale on an HA replica whose cache is behind no longer misses a peer's nodes.**
   Both acted on the nodes in the serving replica's cache. After another replica scaled the pool up,
   and before its change reached this one, a delete or a scale to zero there stopped only the nodes
-  it knew of: the other node kept running with its row (on a fleet, its server assignment too), and
-  reconcile does not stop a node over the target. A scale-up there numbered its new nodes from its
+  it knew of. A delete then removed the other node's row but left the node running (on a fleet,
+  holding its server assignment), with nothing left to find it; a scale to zero left it running with
+  its row, and reconcile does not stop a node over the target. A scale-up there numbered its new nodes from its
   own count and started a node over one already running, on a fleet taking over its server claim.
   Both now act on the pool's node rows read under the pool's lock: a delete stops every node a row
   names before it deletes the rows, and a scale counts and numbers the nodes by those rows. A

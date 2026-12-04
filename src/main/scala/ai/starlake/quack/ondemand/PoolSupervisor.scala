@@ -1653,12 +1653,14 @@ final class PoolSupervisor(
         Right(input)
       catch case t: Throwable => Left(t)
     outcome match
-      case Right(input) =>
+      case Right(_) =>
         settle {
           dataPathBlocked.remove(td.id)
           duckLakeInitPending.remove(td.id)
           duckLakeInitFailed.remove(td.id)
-          duckLakeInitializedAs.put(td.id, PoolSupervisor.initDigest(input))
+          // The digest computed before the init, never recomputed here: a record must not throw.
+          // With none, the row is not remembered as initialized and the next term plans it again.
+          ran.foreach(d => duckLakeInitializedAs.put(td.id, d))
         }
       case Left(t: DuckLakeInitializer.PreInitMismatchException) =>
         // Not transient: every future node spawn hits the same DuckDB DATA_PATH or encryption
