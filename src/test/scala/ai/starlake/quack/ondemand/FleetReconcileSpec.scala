@@ -217,6 +217,17 @@ class FleetReconcileSpec extends AnyFlatSpec with Matchers:
     storedIds(sup, st, key) shouldBe List(id(1), id(2), id(3), id(4))
   }
 
+  it should "remove the node with the highest slot index on a scale-down, not the last id as text" in {
+    val (b, sup, st, key) = fixture(); b.freeServers = 10
+    sup.createPool(key, RoleDistribution(0, 0, 10)).unsafeRunSync()
+    storedIds(sup, st, key) should have size 10
+    sup.scale(key, 9, RoleDistribution(0, 0, 9), force = true).unsafeRunSync()
+    // As text, `--10` sorts before `--9`: -10 is the one to go.
+    b.nodes.keySet should not contain id(10)
+    storedIds(sup, st, key) shouldBe (1 to 9).map(id).toList.sorted
+    sup.get(key).get.nodes.map(_.nodeId).sorted shouldBe (1 to 9).map(id).toList.sorted
+  }
+
   "pendingCount" should "be 0 for a suspended pool" in {
     val (b, sup, _, key) = fixture(); b.freeServers = 2
     sup.createPool(key, RoleDistribution(0, 0, 2)).unsafeRunSync()
@@ -1098,7 +1109,11 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
     * the same control plane and fleet store, sharing `locker`. Its cache is filled once, here, and
     * never again: no NOTIFY reaches it, as when a peer's restore has not landed yet.
     */
-  private def peerOf(fx: Fx, locker: PoolLocker): (PoolSupervisor, StopRecording) =
+  private def peerOf(
+      fx: Fx,
+      locker: PoolLocker,
+      tracker: NodeLoadTracker
+  ): (PoolSupervisor, StopRecording) =
     val backend = new StopRecording(
       new FleetQuackBackend(
         fx.store,
@@ -1111,7 +1126,7 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
     val peer =
       new PoolSupervisor(
         backend,
-        new NodeLoadTracker,
+        tracker,
         fx.cp,
         locks = locker,
         federationBlobOf = _ => IO(None)
@@ -1128,7 +1143,7 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
     fx.join("a"); fx.join("b"); fx.join("c"); fx.join("d")
     fx.run {
       fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1)).unsafeRunSync()
-      val (peer, peerBackend) = peerOf(fx, locker)
+      val (peer, peerBackend) = peerOf(fx, locker, new NodeLoadTracker)
       peer.get(fx.key).get.nodes.map(_.nodeId) shouldBe List(id(1))
       fx.sup.scale(fx.key, 2, RoleDistribution(0, 0, 2), force = true).unsafeRunSync()
       fx.rowIds shouldBe List(id(1), id(2))
@@ -1191,6 +1206,30 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       fx.rowIds shouldBe List(id(1), id(2), id(3))
       peer.get(fx.key).get.nodes.map(_.nodeId).sorted shouldBe List(id(1), id(2), id(3))
     }
+
+  it should "drop a cached node a peer removed from its cache and its tracker" in {
+    val locker = PoolLocker.inProcess()
+    val fx     = new Fx(locker)
+    fx.join("a"); fx.join("b")
+    fx.run {
+      fx.sup.createPool(fx.key, RoleDistribution(0, 0, 2)).unsafeRunSync()
+      val tracker   = new NodeLoadTracker
+      val (peer, _) = peerOf(fx, locker, tracker)
+      tracker.snapshotAll.keySet should contain(id(2))
+      // A scales to one node; the peer's cache still holds -2.
+      fx.sup.scale(fx.key, 1, RoleDistribution(0, 0, 1), force = true).unsafeRunSync()
+      fx.rowIds shouldBe List(id(1))
+      peer.get(fx.key).get.nodes.map(_.nodeId).sorted shouldBe List(id(1), id(2))
+      // The peer's scale to one moves no node, and still forgets -2.
+      peer
+        .scale(fx.key, 1, RoleDistribution(0, 0, 1), force = true)
+        .timeout(30.seconds)
+        .unsafeRunSync()
+        .map(_.nodeId) shouldBe List(id(1))
+      peer.get(fx.key).get.nodes.map(_.nodeId) shouldBe List(id(1))
+      tracker.snapshotAll.keySet should not contain id(2)
+    }
+  }
 
   /** `body`'s result and the supervisor's WARN lines saying a node lost its claim before its row.
     */

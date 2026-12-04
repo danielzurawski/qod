@@ -4458,14 +4458,23 @@ final class PoolSupervisor(
         // A node it missed would otherwise neither be counted nor chosen for removal (a scale-down
         // left it running past the target, which reconcile never stops), and a scale-up would
         // number a new node over its id. A cached node with no row is gone (a peer removed it):
-        // it is left out, and out of the cache, as a restore would drop it.
-        IO.blocking(cached.copy(nodes = nodeRowsOr(key, cached.nodes)))
-          .flatMap(state => scaleNodes(key, state, newDist, force))
+        // it is left out, and out of the cache and the tracker, as a restore would drop it.
+        IO.blocking {
+          val nodes = nodeRowsOr(key, cached.nodes)
+          val ids   = nodes.iterator.map(_.nodeId).toSet
+          val gone  = cached.nodes.filterNot(n => ids.contains(n.nodeId))
+          if gone.nonEmpty then
+            pools.put(key, cached.copy(nodes = cached.nodes.filterNot(gone.contains)))
+            gone.foreach(n => tracker.remove(n.nodeId))
+          cached.copy(nodes = nodes)
+        }.flatMap(state => scaleNodes(key, state, newDist, force))
 
   /** The pool's node rows, read from the store, or `cached` for a pool this replica has no row id
     * for. Call it under the pool's lock, in a blocking context.
     */
   private def nodeRowsOr(key: PoolKey, cached: List[RunningNode]): List[RunningNode] =
+    // No row is trusted as none, unlike reconcile's fallback to the cache: under HA an empty row
+    // set means a peer scaled the pool to zero, deliberately.
     poolIdByKey.get(key).fold(cached)(store.listNodes)
 
   /** [[scaleUnlocked]] of a running pool, `state` holding the nodes its rows name. */
@@ -4483,9 +4492,13 @@ final class PoolSupervisor(
     // (e.g. swap a ReadOnly for a WriteOnly at constant size). Counts read by name via
     // `newDist.countFor`.
 
-    // Surplus nodes of each over-provisioned role (newest first), and the deficit roles to spawn.
+    // Surplus nodes of each over-provisioned role (highest slot index first), and the deficit
+    // roles to spawn. Ordered by the index the id ends with, never by the id as text, where `--10`
+    // sorts before `--9`.
     val toRemove: List[RunningNode] = RoleDistribution.spawnOrder.flatMap { role =>
-      val have   = state.nodes.filter(_.role == role)
+      val have = state.nodes
+        .filter(_.role == role)
+        .sortBy(n => MissingSlots.indexOf(n.nodeId).getOrElse(0))
       val excess = have.size - newDist.countFor(role)
       if excess > 0 then have.takeRight(excess) else Nil
     }
