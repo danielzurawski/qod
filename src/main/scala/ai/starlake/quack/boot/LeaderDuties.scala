@@ -2,6 +2,8 @@ package ai.starlake.quack.boot
 
 import cats.effect.IO
 
+import java.util.concurrent.atomic.AtomicReference
+
 /** The leader's duties (a single manager's at boot, the HA leader's once per leadership term), in
   * their one order:
   *   1. `bootstrap` (DemoBootstrapHook) writes the store directly, so it precedes `restore`;
@@ -47,13 +49,17 @@ object LeaderDuty:
 
 object LeaderDuties:
 
-  /** `restoreMark` is taken once `bootstrap` completed (`PoolSupervisor.restoreMark`) and handed to
-    * `restore`, which answers whether the caches now hold the store as it was at that mark or later
-    * (`PoolSupervisor.tryRestoreSince`): a restore another path completed counts when it read the
-    * store after the mark, never one that read it before, as bootstrap writes the store outside the
-    * versions lock. A restore that did not (`restore` answers false) fails the prerequisites: the
-    * steps after it would act on a stale cache. A failing step fails as a [[LeaderDutyFailed]] that
-    * names it. `initDuckLake` is handed the run's term check ([[LeaderDuty]]).
+  /** The `bootstrap` step takes `restoreMark` once `bootstrap` completed
+    * (`PoolSupervisor.restoreMark`) and keeps it for the `restore` step, which answers whether the
+    * caches now hold the store as it was at that mark or later (`PoolSupervisor.tryRestoreSince`):
+    * a restore another path completed counts when it read the store after the mark, never one that
+    * read it before, as bootstrap writes the store outside the versions lock. A restore that did
+    * not (`restore` answers false) fails the prerequisites: the steps after it would act on a stale
+    * cache. The runner records each prerequisite that completed in a term and resumes a retry tick
+    * at the first one that did not ([[LeaderDutiesRunner]]), so a retried `restore` reuses the
+    * term's mark and is met by a restore the snapshot refresh completed after it; only a new term
+    * runs `bootstrap` again, which takes a new mark. A failing step fails as a [[LeaderDutyFailed]]
+    * that names it. `initDuckLake` is handed the run's term check ([[LeaderDuty]]).
     */
   def inOrder(
       bootstrap: IO[Unit],
@@ -66,14 +72,22 @@ object LeaderDuties:
       reconcile: IO[Unit],
       seedRevoked: IO[Unit]
   ): LeaderDuties =
-    val completeRestore = restoreMark.flatMap(mark =>
-      restore(mark).flatMap(complete =>
-        IO.raiseUnless(complete)(new IllegalStateException("deferred by a local mutation"))
-      )
-    )
+    // The mark of the last bootstrap step that completed. The runner runs `restore` only after
+    // a `bootstrap` that completed in the same term, and each `bootstrap` clears the mark before
+    // it starts, so `restore` always reads its own term's mark.
+    val mark             = new AtomicReference[Option[Long]](None)
+    val bootstrapAndMark =
+      IO.delay(mark.set(None)) *> bootstrap *> restoreMark.flatMap(m => IO.delay(mark.set(Some(m))))
+    val completeRestore = IO.delay(mark.get()).flatMap {
+      case None    => IO.raiseError(new IllegalStateException("bootstrap took no restore mark"))
+      case Some(m) =>
+        restore(m).flatMap(complete =>
+          IO.raiseUnless(complete)(new IllegalStateException("deferred by a local mutation"))
+        )
+    }
     LeaderDuties(
       prerequisites = List(
-        LeaderDuty.of("bootstrap", bootstrap),
+        LeaderDuty.of("bootstrap", bootstrapAndMark),
         LeaderDuty.of("restore", completeRestore),
         LeaderDuty.of("provision", provision),
         LeaderDuty.of("planDuckLakeInit", planDuckLakeInit)

@@ -18,8 +18,13 @@ final class LeaderDutiesRunner private (
 ) extends LazyLogging:
 
   private val prerequisitesDoneFor = new AtomicLong(0L)
-  private val dutiesDoneFor        = new AtomicLong(0L)
-  private val failedTicks          = new AtomicReference(FailedTicks(term = 0L, count = 0))
+  // How many of the prerequisites, from the first, completed in a term: a retry tick of that term
+  // resumes after them. A step that completed is not run again in its term: `bootstrap` would take
+  // a newer restore mark, and a restore the snapshot refresh completed since the first mark would
+  // no longer count (see LeaderDuties.inOrder).
+  private val prerequisiteSteps = new AtomicReference(StepsDone(term = 0L, count = 0))
+  private val dutiesDoneFor     = new AtomicLong(0L)
+  private val failedTicks       = new AtomicReference(FailedTicks(term = 0L, count = 0))
 
   /** The reconcile gate: this replica leads and the [[LeaderDuties.prerequisites]] completed for
     * its current term. It does not wait for the rest of the duties, so a failing later step does
@@ -73,10 +78,12 @@ final class LeaderDutiesRunner private (
     * that leads runs the duties at once. A tick comes every `period`, and at once when the replica
     * wins the lock (`wake`), so a promoted replica runs its new term's duties without waiting for
     * the period; a promotion while a run is in progress gets one more tick right after it. A
-    * failure is logged and the next tick retries the steps the term has not completed. While the
-    * prerequisites fail, reconcile waits: the first failed tick of a term logs an ERROR, as the
-    * default log level shows nothing below it, each later one a WARN, and every
-    * [[LeaderDutiesRunner.StalledAfterTicks]] consecutive ones in the same term an ERROR.
+    * failure is logged and the next tick retries the steps the term has not completed: a failed
+    * prerequisite and the ones after it (never one that completed in the term), or, once the
+    * prerequisites completed, every later step. While the prerequisites fail, reconcile waits: the
+    * first failed tick of a term logs an ERROR, as the default log level shows nothing below it,
+    * each later one a WARN, and every [[LeaderDutiesRunner.StalledAfterTicks]] consecutive ones in
+    * the same term an ERROR.
     */
   def refreshLoop(duties: LeaderDuties, refresh: IO[Unit], period: FiniteDuration): IO[Unit] =
     (IO.delay(wake.take()) *> forCurrentTerm(duties).handleError(_ => ()) *> refresh *>
@@ -87,6 +94,8 @@ final class LeaderDutiesRunner private (
     * and stops the run there when it is not, with one INFO naming the term and the step it did not
     * start, so a replica demoted while a long step runs (a DuckLake init) starts no later step for
     * the term it lost; the next term runs them all again. A single manager's term never changes.
+    * The prerequisites resume at the first one that has not completed in `t`
+    * ([[prerequisiteSteps]]).
     */
   private def forCurrentTerm(duties: LeaderDuties): IO[Unit] =
     IO.defer(term() match
@@ -95,13 +104,24 @@ final class LeaderDutiesRunner private (
         val prerequisites         =
           if prerequisitesDoneFor.get() == t then IO.pure(true)
           else
-            inOrder(t, inTerm, duties.prerequisites)
-              .onError(e => IO.delay(prerequisitesFailed(t, e)))
-              .flatTap(ran => IO.delay(if ran then prerequisitesCompleted(t)))
+            val done = prerequisiteSteps.get() match
+              case StepsDone(`t`, count) => count
+              case _                     => 0
+            IO.delay(prerequisiteSteps.set(StepsDone(t, done))) *>
+              inOrder(
+                t,
+                inTerm,
+                duties.prerequisites.drop(done),
+                completed = () =>
+                  prerequisiteSteps.updateAndGet(s => s.copy(count = s.count + 1))
+                  ()
+              )
+                .onError(e => IO.delay(prerequisitesFailed(t, e)))
+                .flatTap(ran => IO.delay(if ran then prerequisitesCompleted(t)))
         prerequisites.flatMap(ran =>
           if !ran then IO.unit
           else
-            inOrder(t, inTerm, duties.afterPrerequisites)
+            inOrder(t, inTerm, duties.afterPrerequisites, completed = () => ())
               .onError(e =>
                 IO.delay(
                   logger.warn(
@@ -113,15 +133,22 @@ final class LeaderDutiesRunner private (
         )
       case _ => IO.unit)
 
-  /** Runs `steps` one after the other while term `t` lasts: true when every step ran, false when
-    * the run stopped before one because the term ended.
+  /** Runs `steps` one after the other while term `t` lasts, calling `completed` after each step
+    * that completed: true when every step ran, false when the run stopped before one because the
+    * term ended.
     */
-  private def inOrder(t: Long, inTerm: () => Boolean, steps: List[LeaderDuty]): IO[Boolean] =
+  private def inOrder(
+      t: Long,
+      inTerm: () => Boolean,
+      steps: List[LeaderDuty],
+      completed: () => Unit
+  ): IO[Boolean] =
     steps match
       case Nil          => IO.pure(true)
       case step :: rest =>
         IO.defer(
-          if inTerm() then step.run(inTerm) *> inOrder(t, inTerm, rest)
+          if inTerm() then
+            step.run(inTerm) *> IO.delay(completed()) *> inOrder(t, inTerm, rest, completed)
           else
             IO.delay(
               logger.info(
@@ -161,6 +188,9 @@ final class LeaderDutiesRunner private (
 
 /** The consecutive failed ticks of the prerequisites in one term. */
 private final case class FailedTicks(term: Long, count: Int)
+
+/** How many prerequisites, from the first, completed in one term. */
+private final case class StepsDone(term: Long, count: Int)
 
 object LeaderDutiesRunner:
 

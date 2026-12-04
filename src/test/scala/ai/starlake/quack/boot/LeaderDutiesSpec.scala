@@ -341,6 +341,97 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
   }
 
+  it should "resume a retry tick at the restore with the term's mark, met by a refresh restore" in {
+    val runner     = LeaderDutiesRunner.highlyAvailable(() => Some(1L), new LeaderWake)
+    val restores   = new RestoreClock
+    val bootstraps = new AtomicInteger
+    val provisions = new AtomicInteger
+    val duties     = LeaderDuties.inOrder(
+      bootstrap = IO(bootstraps.incrementAndGet()).void,
+      restoreMark = restores.restoreMark,
+      restore = restores.dutyRestore,
+      provision = IO(provisions.incrementAndGet()).void,
+      planDuckLakeInit = IO.unit,
+      initDuckLake = _ => IO.unit,
+      discover = IO.unit,
+      reconcile = IO.unit,
+      seedRevoked = IO.unit
+    )
+    // Each tick's refresh completes a restore after the duties: what can succeed between ticks.
+    val stepped = new SteppedRefresh(beforePark = () => restores.refreshRestore())
+    stepped.run(runner, duties) {
+      stepped.awaitTicks(1)
+      // Tick 1: bootstrap took mark 1, the duty's restore timed out; the refresh then restored.
+      (bootstraps.get, restores.marks, runner.reconcileMayRun) shouldBe (1, List(1L), false)
+      stepped.release(1)
+      stepped.awaitTicks(2)
+      // Tick 2 resumed at the restore with mark 1, which the refresh's restore met.
+      (bootstraps.get, restores.marks, provisions.get, runner.reconcileMayRun) shouldBe
+        (1, List(1L, 1L), 1, true)
+    }
+  }
+
+  it should "start a new term's prerequisites over from bootstrap, with a new mark" in {
+    val term       = new AtomicReference[Option[Long]](Some(1L))
+    val runner     = LeaderDutiesRunner.highlyAvailable(() => term.get, new LeaderWake)
+    val restores   = new RestoreClock
+    val bootstraps = new AtomicInteger
+    val duties     = LeaderDuties.inOrder(
+      bootstrap = IO(bootstraps.incrementAndGet()).void,
+      restoreMark = restores.restoreMark,
+      restore = restores.dutyRestore,
+      provision = IO.unit,
+      planDuckLakeInit = IO.unit,
+      initDuckLake = _ => IO.unit,
+      discover = IO.unit,
+      reconcile = IO.unit,
+      seedRevoked = IO.unit
+    )
+    val stepped = new SteppedRefresh(beforePark = () => restores.refreshRestore())
+    stepped.run(runner, duties) {
+      stepped.awaitTicks(1) // term 1: mark 1, restore timed out; the refresh restored (2)
+      term.set(Some(2L))
+      stepped.release(1)
+      stepped.awaitTicks(2) // term 2: bootstrap again, mark 3; the refresh's restore was before it
+      (bootstraps.get, restores.marks, runner.reconcileMayRun) shouldBe (2, List(1L, 3L), false)
+      stepped.release(1)
+      stepped.awaitTicks(3) // term 2 resumes at the restore with mark 3, met by the refresh's (4)
+      (bootstraps.get, restores.marks, runner.reconcileMayRun) shouldBe
+        (2, List(1L, 3L, 3L), true)
+    }
+  }
+
+  it should "resume after the prerequisites that completed when a later one fails" in {
+    val runner = LeaderDutiesRunner.highlyAvailable(() => Some(1L), new LeaderWake)
+    val ran    = new java.util.concurrent.ConcurrentHashMap[String, AtomicInteger]
+    def count(step: String): Int =
+      ran.computeIfAbsent(step, _ => new AtomicInteger).incrementAndGet()
+    def counted(step: String): Int = Option(ran.get(step)).fold(0)(_.get)
+    val duties                     = LeaderDuties.inOrder(
+      bootstrap = IO(count("bootstrap")).void,
+      restoreMark = IO(count("restoreMark")).map(_.toLong),
+      restore = _ => IO(count("restore")).as(true),
+      provision = IO(count("provision")).void,
+      planDuckLakeInit = IO(count("planDuckLakeInit")).flatMap(n =>
+        IO.raiseWhen(n == 1)(new RuntimeException("cache read failed"))
+      ),
+      initDuckLake = _ => IO(count("initDuckLake")).void,
+      discover = IO.unit,
+      reconcile = IO.unit,
+      seedRevoked = IO.unit
+    )
+    val stepped = new SteppedRefresh
+    stepped.run(runner, duties) {
+      stepped.awaitTicks(1)
+      runner.reconcileMayRun shouldBe false
+      stepped.release(1)
+      stepped.awaitTicks(2)
+      runner.reconcileMayRun shouldBe true
+      List("bootstrap", "restoreMark", "restore", "provision", "planDuckLakeInit", "initDuckLake")
+        .map(counted) shouldBe List(1, 1, 1, 1, 2, 1)
+    }
+  }
+
   "LeaderDutiesRunner.refreshLoop with a wake" should
     "run a promoted replica's duties at once, without waiting for the refresh period" in {
       val term   = new AtomicReference[Option[Long]](None)
@@ -535,6 +626,28 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
     lines.head._2 should (include("'discover'") and include("term 2"))
   }
 
+  /** The supervisor's restore order, controlled: the duty's own restore always times out (a local
+    * mutation holds the versions lock), so it is met only by a restore the snapshot refresh
+    * completed after the duty's mark, as `PoolSupervisor.tryRestoreSince` decides.
+    */
+  private final class RestoreClock:
+    private val clock      = new java.util.concurrent.atomic.AtomicLong
+    private val restoredAt = new java.util.concurrent.atomic.AtomicLong
+    private val seen       = new java.util.concurrent.ConcurrentLinkedQueue[Long]
+
+    /** The marks the duty's restore was handed, in order. */
+    def marks: List[Long] = seen.toArray.toList.map(_.asInstanceOf[Long])
+
+    def restoreMark: IO[Long] = IO(clock.incrementAndGet())
+
+    def dutyRestore(mark: Long): IO[Boolean] = IO {
+      seen.add(mark)
+      restoredAt.get() > mark
+    }
+
+    /** A restore that reads the store now and completes, as the snapshot refresh runs. */
+    def refreshRestore(): Unit = restoredAt.set(clock.incrementAndGet())
+
   /** Duties of one prerequisite step and one later step. */
   private def twoSteps(prerequisites: IO[Unit], afterPrerequisites: IO[Unit]): LeaderDuties =
     LeaderDuties(
@@ -566,7 +679,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
   /** A refresh that parks the loop after each tick until the test releases it: `parked` counts the
     * ticks whose duties are done and logged, so the test knows how many ran.
     */
-  private final class SteppedRefresh:
+  private final class SteppedRefresh(beforePark: () => Unit = () => ()):
     private val permits = new java.util.concurrent.Semaphore(0)
     private val parked  = new AtomicInteger
 
@@ -575,6 +688,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
         .refreshLoop(
           duties = duties,
           refresh = IO.defer {
+            beforePark()
             parked.incrementAndGet()
             IO.interruptible(permits.acquire())
           },
