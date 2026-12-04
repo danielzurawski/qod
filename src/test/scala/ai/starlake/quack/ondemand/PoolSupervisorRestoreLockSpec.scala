@@ -1,6 +1,6 @@
 package ai.starlake.quack.ondemand
 
-import ai.starlake.quack.boot.{LeaderDuties, LeaderDutiesRunner}
+import ai.starlake.quack.boot.{LeaderDuties, LeaderDutiesRunner, LeaderWake}
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.model.{Tenant, TenantAcl, TenantAclPatch}
 import ai.starlake.quack.ondemand.runtime.testkit.{LogCapture, StubQuackBackend}
@@ -246,7 +246,7 @@ class PoolSupervisorRestoreLockSpec extends AnyFlatSpec with Matchers:
       val store  = new SlowSnapshotStore
       val sup    = supervisor(store)
       val relay  = new Relay(sup, store)
-      val runner = LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+      val runner = LeaderDutiesRunner.highlyAvailable(() => Some(1L), new LeaderWake)
       val duties = LeaderDuties.inOrder(
         bootstrap = IO.unit,
         restoreMark = IO.delay(sup.restoreMark()),
@@ -398,7 +398,7 @@ class PoolSupervisorRestoreLockSpec extends AnyFlatSpec with Matchers:
     // F3's load: short writes that overlap with no gap, from before the long one ends to after.
     val relay    = new Relay(sup, store)
     val relaying = relay.start()
-    val runner   = LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+    val runner   = LeaderDutiesRunner.highlyAvailable(() => Some(1L), new LeaderWake)
     val duties   = LeaderDuties.inOrder(
       bootstrap = IO.unit,
       restoreMark = IO.delay(sup.restoreMark()),

@@ -16,14 +16,16 @@ import scala.concurrent.duration.FiniteDuration
   * Handlers receive at most one dispatch per channel per tick (notifications coalesce; payload =
   * latest). Every failure path demotes first, then drops the connection; the next tick reconnects.
   * Never pool this connection: HikariCP would recycle it and silently drop both the lock and the
-  * subscriptions.
+  * subscriptions. `onAcquired` runs on the tick that wins the lock, once per term: it wakes the
+  * refresh loop so the new term's leader duties start at once (`LeaderWake`); it must not block.
   */
 final class HaCoordinator(
     jdbcUrl: String,
     user: String,
     password: String,
     retry: FiniteDuration,
-    handlers: Map[String, String => Unit]
+    handlers: Map[String, String => Unit],
+    onAcquired: () => Unit
 ) extends LazyLogging:
 
   Class.forName("org.postgresql.Driver")
@@ -89,6 +91,11 @@ final class HaCoordinator(
       if rs.next() && rs.getBoolean(1) then
         heldTerm.set(acquisitions.incrementAndGet())
         logger.info("ha: acquired leadership")
+        // The lock is held whatever the listener does: a failure here must not demote.
+        try onAcquired()
+        catch
+          case scala.util.control.NonFatal(t) =>
+            logger.error(s"ha: the leadership listener failed: ${t.getMessage}", t)
     finally st.close()
 
   private def drainNotifications(c: Connection): Unit =

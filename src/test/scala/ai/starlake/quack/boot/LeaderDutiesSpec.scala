@@ -8,6 +8,7 @@ import org.scalatest.matchers.should.Matchers
 import ai.starlake.quack.ondemand.runtime.testkit.LogCapture
 import ch.qos.logback.classic.Level
 import ch.qos.logback.classic.spi.ILoggingEvent
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
@@ -79,7 +80,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "only sync an HA replica that leads, whose duties run on the first refresh tick" in {
-    val runner = LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+    val runner = LeaderDutiesRunner.highlyAvailable(() => Some(1L), new LeaderWake)
     val ran    = new Steps
     val sync   = new AtomicInteger
     runner
@@ -109,7 +110,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
 
   "LeaderDutiesRunner.refreshLoop" should "run the duties once, after a follower is promoted" in {
     val term   = new AtomicReference[Option[Long]](None)
-    val runner = LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val runner = LeaderDutiesRunner.highlyAvailable(() => term.get, new LeaderWake)
     val ran    = new Steps
     val ticks  = new AtomicInteger
     refreshing(runner, ran.duties, ticks) {
@@ -125,7 +126,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
 
   it should "run the duties again when the replica leads again after a demotion" in {
     val term   = new AtomicReference[Option[Long]](Some(1L))
-    val runner = LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val runner = LeaderDutiesRunner.highlyAvailable(() => term.get, new LeaderWake)
     val ran    = new Steps
     val ticks  = new AtomicInteger
     refreshing(runner, ran.duties, ticks) {
@@ -141,7 +142,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
 
   it should "run the duties again when the lock is lost and won back between two ticks" in {
     val term   = new AtomicReference[Option[Long]](Some(1L))
-    val runner = LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val runner = LeaderDutiesRunner.highlyAvailable(() => term.get, new LeaderWake)
     val ran    = new Steps
     val ticks  = new AtomicInteger
     refreshing(runner, ran.duties, ticks) {
@@ -154,7 +155,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
 
   it should "start no later duty once the replica is demoted during the DuckLake init" in {
     val term        = new AtomicReference[Option[Long]](Some(1L))
-    val runner      = LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val runner      = LeaderDutiesRunner.highlyAvailable(() => term.get, new LeaderWake)
     val steps       = new CountedSteps(holdAt = "initDuckLake")
     val ticks       = new AtomicInteger
     val (_, events) = LogCapture.logged(classOf[LeaderDutiesRunner].getName)(
@@ -199,7 +200,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
 
   it should "start no later duty of a term lost and won back during a prerequisite" in {
     val term        = new AtomicReference[Option[Long]](Some(1L))
-    val runner      = LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val runner      = LeaderDutiesRunner.highlyAvailable(() => term.get, new LeaderWake)
     val steps       = new CountedSteps(holdAt = "provision")
     val ticks       = new AtomicInteger
     val (_, events) = LogCapture.logged(classOf[LeaderDutiesRunner].getName)(
@@ -232,7 +233,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
 
   it should "hand the DuckLake init the run's term check" in {
     val term   = new AtomicReference[Option[Long]](Some(1L))
-    val runner = LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val runner = LeaderDutiesRunner.highlyAvailable(() => term.get, new LeaderWake)
     val seen   = new java.util.concurrent.ConcurrentLinkedQueue[Boolean]
     val ticks  = new AtomicInteger
     val duties = LeaderDuties.inOrder(
@@ -258,10 +259,10 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "open the reconcile gate once the prerequisites completed, not before" in {
-    val term                          = new AtomicReference[Option[Long]](Some(1L))
-    val runner                        = LeaderDutiesRunner.highlyAvailable(() => term.get)
-    val started                       = new AtomicInteger
-    val releases                      = Vector.fill(2)(new CountDownLatch(1))
+    val term     = new AtomicReference[Option[Long]](Some(1L))
+    val runner   = LeaderDutiesRunner.highlyAvailable(() => term.get, new LeaderWake)
+    val started  = new AtomicInteger
+    val releases = Vector.fill(2)(new CountDownLatch(1))
     def blocking(step: Int): IO[Unit] = IO.defer {
       started.incrementAndGet()
       IO.interruptible(releases(step).await())
@@ -281,7 +282,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "keep the reconcile gate open and retry only the later steps when they fail" in {
-    val runner   = LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+    val runner   = LeaderDutiesRunner.highlyAvailable(() => Some(1L), new LeaderWake)
     val prereqs  = new AtomicInteger
     val attempts = new AtomicInteger
     val duties   = twoSteps(
@@ -310,7 +311,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "keep the reconcile gate closed while the prerequisites fail, and retry them" in {
-    val runner   = LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+    val runner   = LeaderDutiesRunner.highlyAvailable(() => Some(1L), new LeaderWake)
     val failing  = new java.util.concurrent.atomic.AtomicBoolean(true)
     val attempts = new AtomicInteger
     val duties   = twoSteps(
@@ -340,10 +341,108 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
   }
 
+  "LeaderDutiesRunner.refreshLoop with a wake" should
+    "run a promoted replica's duties at once, without waiting for the refresh period" in {
+      val term   = new AtomicReference[Option[Long]](None)
+      val wake   = new LeaderWake
+      val runner = LeaderDutiesRunner.highlyAvailable(() => term.get, wake)
+      val ran    = new Steps
+      val ticks  = new AtomicInteger
+      runner
+        .refreshLoop(duties = ran.duties, refresh = tick(ticks), period = 1.hour)
+        .background
+        .use(_ =>
+          IO.blocking {
+            awaitTicks(ticks, 1) // the follower's first tick ran nothing; the next is an hour away
+            ran.prerequisites.get shouldBe 0
+            term.set(Some(1L)) // the coordinator's tick won the lock ...
+            wake.signal()      // ... and signals the wake
+            await("the new term's duties")(ran.afterPrerequisites.get == 1)
+            (ran.prerequisites.get, runner.reconcileMayRun) shouldBe (1, true)
+          }
+        )
+        .unsafeRunSync()
+    }
+
+  it should "run once more after a run during which the lock was won, however many wakes came" in {
+    val term   = new AtomicReference[Option[Long]](Some(1L))
+    val wake   = new LeaderWake
+    val runner = LeaderDutiesRunner.highlyAvailable(() => term.get, wake)
+    val steps  = new CountedSteps(holdAt = "provision")
+    val ticks  = new AtomicInteger
+    try
+      runner
+        .refreshLoop(duties = steps.duties, refresh = tick(ticks), period = 1.hour)
+        .background
+        .use(_ =>
+          IO.blocking {
+            await("provisioning to be held")(steps.entered.getCount == 0)
+            term.set(Some(2L)) // lost and won back while term 1's run is held
+            (1 to 3).foreach(_ => wake.signal())
+            steps.release.countDown()
+            await("term 2's duties")(steps.count("seedRevoked") == 1)
+            awaitTicks(ticks, 2)
+            // The three wakes coalesced into one more tick: a fourth would mean they stacked.
+            // Nothing signals that no tick comes, so this one check waits a fixed 300 ms.
+            Thread.sleep(300)
+            (ticks.get, steps.count("bootstrap")) shouldBe (2, 2)
+          }
+        )
+        .unsafeRunSync()
+    finally steps.release.countDown()
+  }
+
+  "LeaderDutiesRunner.bindMetrics" should
+    "read reconcile waiting while a prerequisite of the term runs, and not once it completed" in {
+      val term     = new AtomicReference[Option[Long]](Some(4L))
+      val runner   = LeaderDutiesRunner.highlyAvailable(() => term.get, new LeaderWake)
+      val registry = new SimpleMeterRegistry
+      runner.bindMetrics(registry)
+      def waiting  = registry.get(LeaderDutiesRunner.ReconcileWaitingMetric).gauge().value()
+      def termRead = registry.get(LeaderDutiesRunner.LeaderTermMetric).gauge().value()
+      val steps    = new CountedSteps(holdAt = "provision")
+      val ticks    = new AtomicInteger
+      try
+        runner
+          .refreshLoop(duties = steps.duties, refresh = tick(ticks), period = 1.hour)
+          .background
+          .use(_ =>
+            IO.blocking {
+              await("provisioning to be held")(steps.entered.getCount == 0)
+              (waiting, termRead) shouldBe (1.0, 4.0)
+              steps.release.countDown()
+              await("the reconcile gate to open")(runner.reconcileMayRun)
+              (waiting, termRead) shouldBe (0.0, 4.0)
+              term.set(None) // demoted: a follower waits for nothing and holds no term
+              (waiting, termRead) shouldBe (0.0, 0.0)
+            }
+          )
+          .unsafeRunSync()
+      finally steps.release.countDown()
+    }
+
+  it should "read 0 on a follower, and on a single manager once its duties ran" in {
+    val follower = LeaderDutiesRunner.highlyAvailable(() => None, new LeaderWake)
+    val single   = LeaderDutiesRunner.singleManager
+    val regF     = new SimpleMeterRegistry
+    val regS     = new SimpleMeterRegistry
+    follower.bindMetrics(regF)
+    single.bindMetrics(regS)
+    def read(r: SimpleMeterRegistry) =
+      (
+        r.get(LeaderDutiesRunner.ReconcileWaitingMetric).gauge().value(),
+        r.get(LeaderDutiesRunner.LeaderTermMetric).gauge().value()
+      )
+    read(regF) shouldBe (0.0, 0.0)
+    read(regS) shouldBe (1.0, 1.0)
+    single.beforeServe(duties = new Steps().duties, replicaSync = IO.unit).unsafeRunSync()
+    read(regS) shouldBe (0.0, 1.0)
+  }
+
   "LeaderDutiesRunner logging" should
     "log the first failed tick as an error, then warn, and an error every tenth tick" in {
       val n       = LeaderDutiesRunner.StalledAfterTicks
-      val runner  = LeaderDutiesRunner.highlyAvailable(() => Some(3L))
+      val runner  = LeaderDutiesRunner.highlyAvailable(() => Some(3L), new LeaderWake)
       val stepped = new SteppedRefresh
       val duties  =
         failingAt(planDuckLakeInit = IO.raiseError(new RuntimeException("cache read failed")))
@@ -370,7 +469,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
     }
 
   it should "log once at info when the prerequisites complete after failed ticks" in {
-    val runner  = LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+    val runner  = LeaderDutiesRunner.highlyAvailable(() => Some(1L), new LeaderWake)
     val failing = new java.util.concurrent.atomic.AtomicBoolean(true)
     val stepped = new SteppedRefresh
 
@@ -395,7 +494,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
   it should "count the failed ticks of each term on their own" in {
     val n       = LeaderDutiesRunner.StalledAfterTicks
     val term    = new AtomicReference[Option[Long]](Some(1L))
-    val runner  = LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val runner  = LeaderDutiesRunner.highlyAvailable(() => term.get, new LeaderWake)
     val stepped = new SteppedRefresh
     val duties  =
       failingAt(planDuckLakeInit = IO.raiseError(new RuntimeException("cache read failed")))
@@ -418,7 +517,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
 
   it should "keep reconcile open while discovery fails on every tick, and warn without a stall" in {
     val n       = LeaderDutiesRunner.StalledAfterTicks
-    val runner  = LeaderDutiesRunner.highlyAvailable(() => Some(2L))
+    val runner  = LeaderDutiesRunner.highlyAvailable(() => Some(2L), new LeaderWake)
     val stepped = new SteppedRefresh
     val duties  = failingAt(discover = IO.raiseError(new RuntimeException("pod list timed out")))
 

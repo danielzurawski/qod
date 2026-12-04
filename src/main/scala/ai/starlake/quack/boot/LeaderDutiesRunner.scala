@@ -2,16 +2,20 @@ package ai.starlake.quack.boot
 
 import cats.effect.IO
 import com.typesafe.scalalogging.LazyLogging
+import io.micrometer.core.instrument.{Gauge, MeterRegistry}
 
 import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 import scala.concurrent.duration.FiniteDuration
 
 /** Runs the [[LeaderDuties]] once per leadership term. `term` is the replica's current term, None
   * while it follows. A replica that is demoted and wins the lock again is in a new term, so it runs
-  * the duties again.
+  * the duties again. `wake` ends the HA refresh loop's wait when the replica wins the lock.
   */
-final class LeaderDutiesRunner private (term: () => Option[Long], highlyAvailable: Boolean)
-    extends LazyLogging:
+final class LeaderDutiesRunner private (
+    term: () => Option[Long],
+    highlyAvailable: Boolean,
+    wake: LeaderWake
+) extends LazyLogging:
 
   private val prerequisitesDoneFor = new AtomicLong(0L)
   private val dutiesDoneFor        = new AtomicLong(0L)
@@ -24,6 +28,34 @@ final class LeaderDutiesRunner private (term: () => Option[Long], highlyAvailabl
     */
   def reconcileMayRun: Boolean = term().contains(prerequisitesDoneFor.get())
 
+  /** This replica leads and the [[LeaderDuties.prerequisites]] of its current term have not
+    * completed, so periodic reconcile waits.
+    */
+  def reconcileWaiting: Boolean = term().exists(_ != prerequisitesDoneFor.get())
+
+  /** Registers `qod_ha_reconcile_waiting` (1 while [[reconcileWaiting]], else 0) and
+    * `qod_ha_leader_term` (this replica's current term, 0 while it follows; a single manager's is
+    * 1), both read on each scrape.
+    */
+  def bindMetrics(registry: MeterRegistry): Unit =
+    Gauge
+      .builder(
+        LeaderDutiesRunner.ReconcileWaitingMetric,
+        () => java.lang.Double.valueOf(if reconcileWaiting then 1.0 else 0.0): Number
+      )
+      .description(
+        "1 while this replica leads and the leader duties periodic reconcile waits for have not " +
+          "completed in its current term, else 0"
+      )
+      .register(registry)
+    Gauge
+      .builder(
+        LeaderDutiesRunner.LeaderTermMetric,
+        () => java.lang.Long.valueOf(term().getOrElse(0L)): Number
+      )
+      .description("This replica's current leadership term, 0 while it follows")
+      .register(registry)
+
   /** A single manager runs the duties before its listeners are up, so dead nodes are respawned
     * before the edge serves. An HA replica only runs `replicaSync`: a fleet claim waits for the
     * server's heartbeat, which reaches a manager only through the REST listener, so its duties run
@@ -33,14 +65,17 @@ final class LeaderDutiesRunner private (term: () => Option[Long], highlyAvailabl
     if highlyAvailable then replicaSync else forCurrentTerm(duties)
 
   /** The leadership is read on every tick, the first one as soon as the loop starts, so a replica
-    * that leads runs the duties at once and one promoted between two ticks runs them on the next. A
+    * that leads runs the duties at once. A tick comes every `period`, and at once when the replica
+    * wins the lock (`wake`), so a promoted replica runs its new term's duties without waiting for
+    * the period; a promotion while a run is in progress gets one more tick right after it. A
     * failure is logged and the next tick retries the steps the term has not completed. While the
     * prerequisites fail, reconcile waits: the first failed tick of a term logs an ERROR, as the
     * default log level shows nothing below it, each later one a WARN, and every
     * [[LeaderDutiesRunner.StalledAfterTicks]] consecutive ones in the same term an ERROR.
     */
   def refreshLoop(duties: LeaderDuties, refresh: IO[Unit], period: FiniteDuration): IO[Unit] =
-    (forCurrentTerm(duties).handleError(_ => ()) *> refresh *> IO.sleep(period)).foreverM.void
+    (IO.delay(wake.take()) *> forCurrentTerm(duties).handleError(_ => ()) *> refresh *>
+      wake.await(period)).foreverM.void
 
   /** One run of the duties for the current term `t`. Before each step it checks that `t` is still
     * the current term (a demoted replica's is None, one that won the lock again is in a later term)
@@ -129,8 +164,15 @@ object LeaderDutiesRunner:
     */
   val StalledAfterTicks: Int = 10
 
-  /** A single manager leads in one term for its whole life. */
-  def singleManager: LeaderDutiesRunner = new LeaderDutiesRunner(() => Some(1L), false)
+  val ReconcileWaitingMetric: String = "qod_ha_reconcile_waiting"
+  val LeaderTermMetric: String       = "qod_ha_leader_term"
 
-  def highlyAvailable(term: () => Option[Long]): LeaderDutiesRunner =
-    new LeaderDutiesRunner(term, true)
+  /** A single manager leads in one term for its whole life and runs no refresh loop, so nothing
+    * wakes it.
+    */
+  def singleManager: LeaderDutiesRunner =
+    new LeaderDutiesRunner(() => Some(1L), false, new LeaderWake)
+
+  /** `wake` is the one the coordinator signals when it wins the lock. */
+  def highlyAvailable(term: () => Option[Long], wake: LeaderWake): LeaderDutiesRunner =
+    new LeaderDutiesRunner(term, true, wake)

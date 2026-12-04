@@ -468,7 +468,8 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       fx.holder(id(1)) shouldBe List("a")
 
       val term   = new java.util.concurrent.atomic.AtomicReference[Option[Long]](None)
-      val runner = ai.starlake.quack.boot.LeaderDutiesRunner.highlyAvailable(() => term.get)
+      val runner = ai.starlake.quack.boot.LeaderDutiesRunner
+        .highlyAvailable(() => term.get, new ai.starlake.quack.boot.LeaderWake)
       val duties = ai.starlake.quack.boot.LeaderDuties.inOrder(
         bootstrap = IO.unit,
         restoreMark = IO.pure(0L),

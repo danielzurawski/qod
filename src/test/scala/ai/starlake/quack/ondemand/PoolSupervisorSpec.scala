@@ -968,7 +968,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
     sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
     val before = b.specs.size
-    val runner = ai.starlake.quack.boot.LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+    val runner = ai.starlake.quack.boot.LeaderDutiesRunner
+      .highlyAvailable(() => Some(1L), new ai.starlake.quack.boot.LeaderWake)
     val duties = ai.starlake.quack.boot.LeaderDuties.inOrder(
       bootstrap = IO.unit,
       restoreMark = IO.pure(0L),
@@ -2435,7 +2436,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       val release = new java.util.concurrent.CountDownLatch(1)
       f.held.put("acme_z", release)
       f.calls.clear() // the creates' own inits
-      val runner = ai.starlake.quack.boot.LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+      val runner = ai.starlake.quack.boot.LeaderDutiesRunner
+        .highlyAvailable(() => Some(1L), new ai.starlake.quack.boot.LeaderWake)
       val gate   = () => runner.reconcileMayRun
 
       try
@@ -2481,7 +2483,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     f.held.put("acme_b", release)
     f.calls.clear() // the creates' own inits
     val term   = new java.util.concurrent.atomic.AtomicReference[Option[Long]](Some(1L))
-    val runner = ai.starlake.quack.boot.LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val runner = ai.starlake.quack.boot.LeaderDutiesRunner
+      .highlyAvailable(() => term.get, new ai.starlake.quack.boot.LeaderWake)
     val ticks  = new java.util.concurrent.atomic.AtomicInteger
     val cStart = f.backend.startsOf(keyC)
 
@@ -2529,7 +2532,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     f.failing.put("acme_c", new java.sql.SQLException("connection refused"))
     f.calls.clear()
     val term   = new java.util.concurrent.atomic.AtomicReference[Option[Long]](Some(1L))
-    val runner = ai.starlake.quack.boot.LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val runner = ai.starlake.quack.boot.LeaderDutiesRunner
+      .highlyAvailable(() => term.get, new ai.starlake.quack.boot.LeaderWake)
 
     runner
       .refreshLoop(duties = f.duties, refresh = IO.unit, period = 5.millis)
@@ -2570,7 +2574,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     f.failing.put("acme_b", lockTimeout("acme_b"))
     val aBefore = f.backend.startsOf(keyA)
     val bBefore = f.backend.startsOf(keyB)
-    val runner  = ai.starlake.quack.boot.LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+    val runner  = ai.starlake.quack.boot.LeaderDutiesRunner
+      .highlyAvailable(() => Some(1L), new ai.starlake.quack.boot.LeaderWake)
 
     runner
       .refreshLoop(duties = f.duties, refresh = IO.unit, period = 1.hour)

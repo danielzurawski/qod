@@ -1096,6 +1096,9 @@ object Main extends IOApp with LazyLogging:
       audit = auditRecorder
     )
 
+    // Wakes the HA refresh loop when the coordinator wins the leader lock, so a promoted
+    // replica runs its new term's leader duties at once, not at the loop's next tick.
+    val leaderWake = new ai.starlake.quack.boot.LeaderWake
     // Leader elector + LISTEN dispatcher, present only under HA. Topology/RBAC
     // NOTIFYs re-restore the supervisor cache and reseed the revocation denylist.
     val coordinator = Option.when(haOn) {
@@ -1122,7 +1125,8 @@ object Main extends IOApp with LazyLogging:
           ai.starlake.quack.ondemand.api.PatKillBroadcast.Channel -> (payload =>
             activeStmtHandlers.onPatKillBroadcast(payload)
           )
-        )
+        ),
+        onAcquired = () => leaderWake.signal()
       )
     }
     // Starlake SSO integration: SL_ENABLED alone does nothing without SL_URL to hand the
@@ -1399,6 +1403,12 @@ object Main extends IOApp with LazyLogging:
       dryRunResults.bindMetrics(metricsReg.composite)
       sup.bindEffectiveSetCacheMetrics(metricsReg.composite)
       opaDecisions.bindMetrics(metricsReg.composite)
+      // The leader duties, once per leadership term (see leaderDuties below), and their gauges:
+      // qod_ha_reconcile_waiting and qod_ha_leader_term, this replica's own.
+      val leaderDutiesRunner = coordinator.fold(LeaderDutiesRunner.singleManager)(c =>
+        LeaderDutiesRunner.highlyAvailable(() => c.leaderTerm, leaderWake)
+      )
+      leaderDutiesRunner.bindMetrics(metricsReg.composite)
       val opaAuthorizer = new ai.starlake.quack.edge.opa.OpaAuthorizer(
         opaCfg,
         new ai.starlake.quack.edge.opa.OpaClient(
@@ -2428,9 +2438,6 @@ object Main extends IOApp with LazyLogging:
       // provisioning creates through the supervisor AFTER it, before DuckLake init and reconcile.
       // Extracted so they run either at boot (a single manager) or on the HA refresh loop
       // (haRefreshFiber); leaderDutiesRunner runs them once per leadership term.
-      val leaderDutiesRunner = coordinator.fold(LeaderDutiesRunner.singleManager)(c =>
-        LeaderDutiesRunner.highlyAvailable(() => c.leaderTerm)
-      )
       def leaderDuties: LeaderDuties =
         val bootstrap = DemoBootstrapHook.run(
           env = k => sys.env.get(k).orElse(sys.props.get(k)),
