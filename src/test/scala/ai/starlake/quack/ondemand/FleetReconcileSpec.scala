@@ -1306,7 +1306,7 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
         .timeout(30.seconds)
         .attempt
         .unsafeRunSync()
-      refused.left.map(_.getClass) shouldBe Left(classOf[IllegalStateException])
+      refused.left.map(_.getClass) shouldBe Left(classOf[PoolSupervisor.PoolSuspended])
       fx.rowIds shouldBe Nil
       assignedIds(fx) shouldBe Nil
       storedPool(fx).suspended shouldBe true

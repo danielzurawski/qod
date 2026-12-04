@@ -144,7 +144,8 @@
   row changed runs again at once with the current configuration, so the pools are released only once
   an init of it has run; a database deleted, or blocked for a local data path, is no longer retried.
   A row changed while no init of it runs (`database/update` runs none) is still initialized only at
-  the next term. A catalog this manager process already initialized,
+  the next term, unless it holds a pending mark or a failure whose delay has passed: the next retry,
+  before a reconcile pass, runs it with its current configuration. A catalog this manager process already initialized,
   whose row has not changed and whose last init succeeded, is not initialized again at each new
   term; a new or changed row, or one whose init failed, timed out or was refused, is. A catalog
   changed outside QoD while its row stays the same is initialized again only once the manager
@@ -205,15 +206,16 @@
   names before it deletes the rows, and a scale counts and numbers the nodes by those rows. A
   scale-down selects the nodes with the highest numbers for removal (it selected the last name in
   text order, so a pool of ten nodes scaled to nine lost `-9` and kept `-10`).
-- **A scale on an HA replica whose cache is behind keeps the target and flags another replica
-  wrote.** A scale compared the target asked for with the serving replica's cached one and wrote
+- **A scale on an HA replica whose cache is behind keeps the target it is asked for and the flags
+  another replica wrote.** A scale compared the target asked for with the serving replica's cached one and wrote
   the target over its cached pool row. After another replica scaled a fleet pool up to slots still
   waiting for a server, a scale back to the old target there answered success and wrote nothing, so
   the extra node started once a server joined; a scale there also wrote back a pool disable it had
   not seen, and started nodes for a pool another replica had suspended. A scale now reads the pool's
   stored row under the pool's lock, compares and persists the target against it (also when no node
-  moves) and keeps every other field of it, and refuses a pool stored as suspended; a stop of such a
-  pool stops it as a suspended pool.
+  moves) and keeps every other field of it, and refuses a pool stored as suspended (`409
+  pool_suspended`, as for a pool the replica already knows is suspended); a stop of such a pool stops
+  it as a suspended pool.
 - **The macOS natives run on macOS 11.0 and later.** qod-node and libquackwire took the macOS of
   the machine that built them: on Apple Silicon 0.15.0 to 0.16.1 required macOS 26 (most earlier
   releases 15 or 26), on Intel macOS 15, so on an earlier macOS libquackwire could not load and the

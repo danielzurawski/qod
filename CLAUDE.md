@@ -1014,7 +1014,8 @@ while it ran runs again at once with the current row, so its pools are released 
 of the current configuration has run; a row the init no longer serves (deleted, or blocked for a
 local path) is not retried and its pending mark and failure go. A row whose configuration changes
 when no init of it runs (`updateTenantDb` runs none) is not initialized until the next term plans
-it. A catalog this process already initialized with the same input (`duckLakeInitializedAs`: the
+it, unless it holds a pending mark or a failure whose delay has passed, which the next retry before a
+reconcile pass runs with its current row. A catalog this process already initialized with the same input (`duckLakeInitializedAs`: the
 effective metastore, the encryption flag, the server) and whose last init succeeded is not
 initialized again in a later term; a new, changed, failed, timed-out or refused row is. That memory
 is the process's: a catalog changed outside QoD while its row stays the same is initialized again

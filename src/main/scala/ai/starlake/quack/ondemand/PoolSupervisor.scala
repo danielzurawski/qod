@@ -1691,18 +1691,28 @@ final class PoolSupervisor(
         if ranOnCurrent then
           record
           afterInitRecordForTest(td.id)
-        // Read again: the step goes by the row as it stands at its end.
+        // Read again, by the row as it stands at the step's end. No record writes a cached row,
+        // so this differs from `ranOnCurrent` only if a record changed the row (as the test
+        // seam can); the outcome is then recorded and the database stays owed its current row.
         val stillCurrent = ranOnCurrent && isCurrent
         if stillCurrent then retryingDuckLakeInit.remove(td.id)
         settled(stillCurrent)
-        stillCurrent
+        (ranOnCurrent, stillCurrent)
       }
-      if !current then
-        logger.info(
-          s"$ctx: tenant-db '${td.name}' changed while its DuckLake init ran; that init's " +
-            "outcome is dropped and the database stays owed an init of its current configuration"
-        )
-      current
+      current match
+        case (_, true)     => ()
+        case (true, false) =>
+          logger.info(
+            s"$ctx: tenant-db '${td.name}' changed as its DuckLake init's outcome was recorded; " +
+              "that outcome stays recorded and the database stays owed an init of its current " +
+              "configuration"
+          )
+        case (false, _) =>
+          logger.info(
+            s"$ctx: tenant-db '${td.name}' changed while its DuckLake init ran; that init's " +
+              "outcome is dropped and the database stays owed an init of its current configuration"
+          )
+      current._2
     // The init alone is guarded, so that nothing a record does is ever read as the init's failure.
     val outcome: Either[Throwable, PoolSupervisor.InitInput] =
       try
@@ -4615,9 +4625,10 @@ final class PoolSupervisor(
             else
               // Scaling a hibernated pool would spawn nodes while suspended stays true, and the
               // next reconcile heal pass would drain them right back. The REST handler pre-checks
-              // and 409s; this raise covers non-REST callers and a cache that missed the suspend.
+              // the cache; this raise covers other callers and a cache that missed the suspend,
+              // which the handler answers with the same 409.
               IO.raiseError(
-                new IllegalStateException(s"pool $key is suspended; resume it before scaling")
+                new PoolSupervisor.PoolSuspended(PoolSupervisor.poolSuspendedMessage(key))
               )
           case Some(stored) =>
             // A cached node with no row is gone (a peer removed it): it leaves the cache and the
@@ -6843,6 +6854,17 @@ object PoolSupervisor:
     * started. `reason` is the block's sentence.
     */
   final class AzureAccountRequired(reason: String) extends RuntimeException(reason)
+
+  val PoolSuspendedCode: String = "pool_suspended"
+
+  def poolSuspendedMessage(key: PoolKey): String =
+    s"pool $key is suspended; resume it before scaling"
+
+  /** A scale of a pool whose stored row is suspended, a peer's suspend included that this replica's
+    * cache has not seen yet: nothing was started or persisted. REST answers it `409
+    * pool_suspended`, as for a cache that shows the suspend.
+    */
+  final class PoolSuspended(reason: String) extends RuntimeException(reason)
 
   val TenantDisabledCode: String = "tenant_disabled"
 

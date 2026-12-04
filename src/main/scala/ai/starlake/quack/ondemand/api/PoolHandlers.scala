@@ -456,8 +456,8 @@ final class PoolHandlers(
                 (
                   StatusCode.Conflict,
                   ErrorResponse(
-                    "pool_suspended",
-                    s"pool $key is suspended; resume it before scaling"
+                    PoolSupervisor.PoolSuspendedCode,
+                    PoolSupervisor.poolSuspendedMessage(key)
                   )
                 )
               )
@@ -534,6 +534,17 @@ final class PoolHandlers(
                             (
                               StatusCode.Conflict,
                               ErrorResponse(PoolSupervisor.TenantDisabledCode, off.getMessage)
+                            )
+                          )
+                        )
+                      // The stored row is suspended though the cache was not (a peer's suspend
+                      // this replica has not restored yet): the pre-check's answer.
+                      case Left(off: PoolSupervisor.PoolSuspended) =>
+                        IO.pure(
+                          Left(
+                            (
+                              StatusCode.Conflict,
+                              ErrorResponse(PoolSupervisor.PoolSuspendedCode, off.getMessage)
                             )
                           )
                         )
