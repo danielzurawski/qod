@@ -536,7 +536,7 @@ final class FlightProducerImpl(
           ) match
             case scala.util.Success(Right(result)) =>
               val schema =
-                try result.rows.getVectorSchemaRoot.getSchema
+                try FlightProducerImpl.shownSchema(result.rows)
                 finally result.close()
               prepared(Some(schema), Some(result.nodeId), Some(result.durationMs))
             case scala.util.Success(Left(f)) =>
@@ -622,7 +622,7 @@ final class FlightProducerImpl(
           ) match
             case scala.util.Success(Right(result)) =>
               val schema =
-                try result.rows.getVectorSchemaRoot.getSchema
+                try FlightProducerImpl.shownSchema(result.rows)
                 finally result.close()
               preparedStatements.replace(
                 handle,
@@ -921,7 +921,7 @@ final class FlightProducerImpl(
         try
           // Drain one batch so the IPC schema message is fully parsed.
           qr.rows.loadNextBatch()
-          serializeSchema(qr.rows.getVectorSchemaRoot.getSchema).toByteArray
+          serializeSchema(FlightProducerImpl.shownSchema(qr.rows)).toByteArray
         catch
           case t: Throwable =>
             logger.warn(s"probe schema for $ident failed: ${t.getMessage}")
@@ -1716,7 +1716,7 @@ final class FlightProducerImpl(
               .unsafeRunSync()
           ) match
             case scala.util.Success(Right(result)) =>
-              try result.rows.getVectorSchemaRoot.getSchema
+              try FlightProducerImpl.shownSchema(result.rows)
               finally result.close()
             case scala.util.Success(Left(f)) =>
               // No DoGet follows a refused probe: its refusal is recorded here (issue #202).
@@ -1819,20 +1819,26 @@ final class FlightProducerImpl(
     if advertisedWasCount then streamAfterExhaustion(reader, listener)
     else
       val root: VectorSchemaRoot = reader.getVectorSchemaRoot
-      val sent                   = announced.fold(root)(FlightProducerImpl.underAnnounced(root, _))
       var hasMore                = reader.loadNextBatch()
-      listener.start(sent)
-      if !hasMore then
-        // Empty result set: emit a zero-row batch so the client receives the
-        // schema even if there's no data.
-        sent.setRowCount(0)
-        listener.putNext()
-      while hasMore && !listener.isCancelled() do
-        // A root of the same vectors keeps its own row count, which the reader does not set.
-        if sent ne root then sent.setRowCount(root.getRowCount)
-        listener.putNext()
-        hasMore = reader.loadNextBatch()
-      listener.completed()
+      // Dictionary-encoded columns (DuckDB's ENUMs) go out as their values (#420).
+      val plain = FlightProducerImpl.plainRootFor(reader, allocator)
+      try
+        val shown = plain.getOrElse(root)
+        val sent  = announced.fold(shown)(FlightProducerImpl.underAnnounced(shown, _))
+        listener.start(sent)
+        if !hasMore then
+          // Empty result set: emit a zero-row batch so the client receives the
+          // schema even if there's no data.
+          sent.setRowCount(0)
+          listener.putNext()
+        while hasMore && !listener.isCancelled() do
+          plain.foreach(DictionaryDecoding.decodeInto(root, _, reader))
+          // A root of the same vectors keeps its own row count, which the reader does not set.
+          if sent ne shown then sent.setRowCount(shown.getRowCount)
+          listener.putNext()
+          hasMore = reader.loadNextBatch()
+        listener.completed()
+      finally plain.foreach(_.close())
 
   /** Answer a statement advertised as [[countSchema]] only once its stream is exhausted, which is
     * what fires a stamped write's deferred COMMIT (`adapter.StampedCommitArrowReader`). The Arrow
@@ -1852,8 +1858,14 @@ final class FlightProducerImpl(
   ): Unit =
     val root    = reader.getVectorSchemaRoot
     val batches = scala.collection.mutable.ListBuffer.empty[ArrowRecordBatch]
+    // Dictionary-encoded columns (DuckDB's ENUMs) are held as their values (#420), decoded under
+    // the dictionary of their own batch.
+    val plain = FlightProducerImpl.plainRootFor(reader, allocator)
+    val held  = plain.getOrElse(root)
     try
-      while reader.loadNextBatch() do batches += new VectorUnloader(root).getRecordBatch
+      while reader.loadNextBatch() do
+        plain.foreach(DictionaryDecoding.decodeInto(root, _, reader))
+        batches += new VectorUnloader(held).getRecordBatch
       val coerced = coerceSuccessToCount(root)
       if coerced ne root then
         try
@@ -1871,8 +1883,8 @@ final class FlightProducerImpl(
       else
         // The held batches share the reader's buffers, which Arrow only lets vectors of an allocator
         // with the same root take over.
-        val owner = root.getFieldVectors.asScala.headOption.fold(allocator)(_.getAllocator)
-        val out   = VectorSchemaRoot.create(root.getSchema, owner)
+        val owner = held.getFieldVectors.asScala.headOption.fold(allocator)(_.getAllocator)
+        val out   = VectorSchemaRoot.create(held.getSchema, owner)
         try
           listener.start(out)
           if batches.isEmpty then
@@ -1884,9 +1896,31 @@ final class FlightProducerImpl(
             listener.putNext()
           listener.completed()
         finally out.close()
-    finally batches.foreach(_.close())
+    finally
+      batches.foreach(_.close())
+      plain.foreach(_.close())
 
 object FlightProducerImpl:
+
+  /** The schema a client is shown for `reader`'s result: dictionary-encoded columns (DuckDB's
+    * ENUMs) as their values, as the stream sends them (#420).
+    */
+  private[edge] def shownSchema(reader: org.apache.arrow.vector.ipc.ArrowReader): Schema =
+    DictionaryDecoding.plainSchema(reader.getVectorSchemaRoot.getSchema, reader)
+
+  /** A root of [[shownSchema]] for a result holding dictionary-encoded columns, else None. Its
+    * vectors take the reader's allocator, as theirs share the reader's buffers.
+    */
+  private[edge] def plainRootFor(
+      reader: org.apache.arrow.vector.ipc.ArrowReader,
+      fallback: org.apache.arrow.memory.BufferAllocator
+  ): Option[VectorSchemaRoot] =
+    val root  = reader.getVectorSchemaRoot
+    val shown = shownSchema(reader)
+    if shown eq root.getSchema then None
+    else
+      val owner = root.getFieldVectors.asScala.headOption.fold(fallback)(_.getAllocator)
+      Some(VectorSchemaRoot.create(shown, owner))
 
   /** `root`'s own vectors under `announced`. A metadata call's FlightInfo gives Arrow's standard
     * schema, some of whose columns are not null, and its rows come from SQL, whose columns are all

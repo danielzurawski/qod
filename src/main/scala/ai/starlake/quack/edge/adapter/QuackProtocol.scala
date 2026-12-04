@@ -547,6 +547,13 @@ private[adapter] final class ChainedQuackArrowReader(
   override def getDictionaryVectors(): java.util.Map[java.lang.Long, Dictionary] =
     currentRef.get().getDictionaryVectors
 
+  // The base class answers these only once it initialized itself, which this reader never does.
+  // Each child imports the same schema, so its dictionary ids are the initial child's.
+  override def lookup(id: Long): Dictionary = currentRef.get().lookup(id)
+
+  override def getDictionaryIds(): java.util.Set[java.lang.Long] =
+    currentRef.get().getDictionaryIds
+
   override def bytesRead(): Long =
     // Best-effort: only the current reader's bytesRead is visible --
     // exhausted children have been closed. The Arrow C-data reader

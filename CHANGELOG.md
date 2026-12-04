@@ -56,6 +56,16 @@
   `networkPolicy.nodePortRange` is removed and refused at render, as is `env.QOD_K8S_QUACK_PORT`:
   drop the range from your values, and set `quackNode.port` instead of the env.
   `scripts/ci/chart-checks.sh` (workflow `helm chart`) checks the rendered ports.
+- **FlightSQL answers ENUM columns** (#420). DuckDB exports an ENUM as a dictionary-encoded Arrow
+  column, and the edge started its stream without the dictionaries, so any FlightSQL query
+  returning one failed with an internal error (a `NullPointerException` in the manager log). The
+  edge now sends ENUM values as text, at any depth (inside a LIST or a STRUCT too), and announces
+  them as `VARCHAR` in the statement's schema, since the Arrow Flight SQL JDBC driver reads no
+  dictionary and would show the indexes (`2` for `'happy'`). Such a column carries the Flight SQL
+  type name `ENUM`, which the JDBC driver shows as `TYPE_NAME` in `DatabaseMetaData.getColumns`
+  (its result-set metadata says `VARCHAR`, from the Arrow type alone). The readers that wrap a
+  node's result also answer dictionary lookups now, which the REST data edge's encoder of an ENUM
+  needed too.
 - **The macOS natives run on macOS 11.0 and later.** qod-node and libquackwire took the macOS of
   the machine that built them: on Apple Silicon 0.15.0 to 0.16.1 required macOS 26 (most earlier
   releases 15 or 26), on Intel macOS 15, so on an earlier macOS libquackwire could not load and the
