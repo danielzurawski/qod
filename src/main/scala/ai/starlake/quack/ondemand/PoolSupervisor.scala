@@ -4452,96 +4452,118 @@ final class PoolSupervisor(
         IO.raiseError(
           new IllegalStateException(s"pool $key is suspended; resume it before scaling")
         )
-      case Some(state) =>
-        val poolId = poolIdByKey.getOrElse(key, "")
+      case Some(cached) =>
+        // The nodes to diff are the pool's node rows, read under the lock, never the cache alone:
+        // under HA this replica's cache can lag a peer's scale whose restore has not landed here.
+        // A node it missed would otherwise neither be counted nor chosen for removal (a scale-down
+        // left it running past the target, which reconcile never stops), and a scale-up would
+        // number a new node over its id. A cached node with no row is gone (a peer removed it):
+        // it is left out, and out of the cache, as a restore would drop it.
+        IO.blocking(cached.copy(nodes = nodeRowsOr(key, cached.nodes)))
+          .flatMap(state => scaleNodes(key, state, newDist, force))
 
-        // Reconcile per role against the ACTUAL roles of the running nodes, never a positional slice
-        // of `newDist.asRoleList` (which is ordered [WriteOnly, ReadOnly, Dual], so a positional
-        // diff mis-assigns roles). Per-role diffing also lets one operation both add and remove
-        // (e.g. swap a ReadOnly for a WriteOnly at constant size). Counts read by name via
-        // `newDist.countFor`.
+  /** The pool's node rows, read from the store, or `cached` for a pool this replica has no row id
+    * for. Call it under the pool's lock, in a blocking context.
+    */
+  private def nodeRowsOr(key: PoolKey, cached: List[RunningNode]): List[RunningNode] =
+    poolIdByKey.get(key).fold(cached)(store.listNodes)
 
-        // Surplus nodes of each over-provisioned role (newest first), and the deficit roles to spawn.
-        val toRemove: List[RunningNode] = RoleDistribution.spawnOrder.flatMap { role =>
-          val have   = state.nodes.filter(_.role == role)
-          val excess = have.size - newDist.countFor(role)
-          if excess > 0 then have.takeRight(excess) else Nil
+  /** [[scaleUnlocked]] of a running pool, `state` holding the nodes its rows name. */
+  private def scaleNodes(
+      key: PoolKey,
+      state: PoolState,
+      newDist: RoleDistribution,
+      force: Boolean
+  ): IO[List[RunningNode]] =
+    val poolId = poolIdByKey.getOrElse(key, "")
+
+    // Reconcile per role against the ACTUAL roles of the running nodes, never a positional slice
+    // of `newDist.asRoleList` (which is ordered [WriteOnly, ReadOnly, Dual], so a positional
+    // diff mis-assigns roles). Per-role diffing also lets one operation both add and remove
+    // (e.g. swap a ReadOnly for a WriteOnly at constant size). Counts read by name via
+    // `newDist.countFor`.
+
+    // Surplus nodes of each over-provisioned role (newest first), and the deficit roles to spawn.
+    val toRemove: List[RunningNode] = RoleDistribution.spawnOrder.flatMap { role =>
+      val have   = state.nodes.filter(_.role == role)
+      val excess = have.size - newDist.countFor(role)
+      if excess > 0 then have.takeRight(excess) else Nil
+    }
+    val rolesToAdd: List[Role] = RoleDistribution.spawnOrder.flatMap { role =>
+      List.fill((newDist.countFor(role) - state.nodes.count(_.role == role)).max(0))(role)
+    }
+    // A new node could only start and fail: refused before any node stops, nothing written. A
+    // scale that starts none still goes through.
+    val localFilesOff = if rolesToAdd.isEmpty then None else localFilesRefusal(key)
+    val azureOff      = if rolesToAdd.isEmpty then None else azureAccountRefusal(key)
+
+    if localFilesOff.isDefined then
+      IO.raiseError(new PoolSupervisor.LocalFilesOff(localFilesOff.getOrElse("")))
+    else if azureOff.isDefined then
+      IO.raiseError(new PoolSupervisor.AzureAccountRequired(azureOff.getOrElse("")))
+    else if toRemove.isEmpty && rolesToAdd.isEmpty then
+      if newDist == state.distribution then IO.pure(state.nodes)
+      else
+        // No node moves, but the target changed: pending slots (fleet) were added or dropped.
+        // Persist it, or a stop / scale-down of pending slots is lost and the next reconcile
+        // spawns them back once a server frees up.
+        IO.blocking {
+          pools.put(key, state.copy(distribution = newDist))
+          updatePoolEntityDist(key, newDist, newDist.total)
+          publish.topologyChanged()
+          state.nodes
         }
-        val rolesToAdd: List[Role] = RoleDistribution.spawnOrder.flatMap { role =>
-          List.fill((newDist.countFor(role) - state.nodes.count(_.role == role)).max(0))(role)
+    else
+      // Fresh ids start above the current high-water mark (highest present index, never below
+      // the node count) so they never collide with survivors during a mixed add/remove, nor
+      // with a live node left above a dropped mid-index row. Scaling clears authored cohorts
+      // (updatePoolEntityDist below), so new nodes spawn placement-less by design.
+      val baseIndex = MissingSlots.nextIndexBase(state.nodes)
+      // A pure scale-DOWN adds no node, so it must not pay a federation round trip inside the
+      // advisory lock; the cached state is only ever handed to specFromState when something
+      // actually spawns.
+      val spawnStateIO: IO[PoolState] =
+        if rolesToAdd.isEmpty then IO.pure(state) else stateWithFreshBlob(key, state)
+      val survivors = state.nodes.filterNot(n => toRemove.exists(_.nodeId == n.nodeId))
+
+      val stopRemoved =
+        if force then
+          toRemove.foldLeft(IO.unit)((acc, n) =>
+            acc *> stopNodeBestEffort(key, n.nodeId, "scale-down")
+          )
+        else drainAndStop(key, toRemove, waitForHolds = true)
+      val deleteRemoved =
+        // Drop both the store row and the tracker entry now the node is stopped. setDraining
+        // (force=false above) created the entry; without this remove it lingers in snapshotAll
+        // with draining=true forever.
+        toRemove.foldLeft(IO.unit) { (acc, n) =>
+          acc *> IO.blocking(store.deleteNode(n.nodeId)) *> IO.delay(tracker.remove(n.nodeId))
         }
-        // A new node could only start and fail: refused before any node stops, nothing written. A
-        // scale that starts none still goes through.
-        val localFilesOff = if rolesToAdd.isEmpty then None else localFilesRefusal(key)
-        val azureOff      = if rolesToAdd.isEmpty then None else azureAccountRefusal(key)
 
-        if localFilesOff.isDefined then
-          IO.raiseError(new PoolSupervisor.LocalFilesOff(localFilesOff.getOrElse("")))
-        else if azureOff.isDefined then
-          IO.raiseError(new PoolSupervisor.AzureAccountRequired(azureOff.getOrElse("")))
-        else if toRemove.isEmpty && rolesToAdd.isEmpty then
-          if newDist == state.distribution then IO.pure(state.nodes)
-          else
-            // No node moves, but the target changed: pending slots (fleet) were added or dropped.
-            // Persist it, or a stop / scale-down of pending slots is lost and the next reconcile
-            // spawns them back once a server frees up.
-            IO.blocking {
-              pools.put(key, state.copy(distribution = newDist))
-              updatePoolEntityDist(key, newDist, newDist.total)
-              publish.topologyChanged()
-              state.nodes
+      stopRemoved *> deleteRemoved *> spawnStateIO.flatMap { spawnState =>
+        val specs = rolesToAdd.zipWithIndex.map { case (role, i) =>
+          specFromState(
+            key,
+            spawnState,
+            PoolSupervisor.nodeId(key, baseIndex + i + 1),
+            role,
+            NodePlacement.empty,
+            spawnState.maxConcurrentPerNode
+          )
+        }
+        spawnAll(key, specs)
+          .map(survivors ++ _)
+          .flatMap { combined =>
+            pools.put(key, spawnState.copy(nodes = combined, distribution = newDist))
+            updatePoolEntityDist(key, newDist, newDist.total)
+            val added = combined.drop(survivors.size)
+            // A refused node left the cache in its publication, and the answer too.
+            (if poolId.nonEmpty then publishAll(added, poolId) else IO.pure(added)).map {
+              published =>
+                publish.topologyChanged(); survivors ++ published
             }
-        else
-          // Fresh ids start above the current high-water mark (highest present index, never below
-          // the node count) so they never collide with survivors during a mixed add/remove, nor
-          // with a live node left above a dropped mid-index row. Scaling clears authored cohorts
-          // (updatePoolEntityDist below), so new nodes spawn placement-less by design.
-          val baseIndex = MissingSlots.nextIndexBase(state.nodes)
-          // A pure scale-DOWN adds no node, so it must not pay a federation round trip inside the
-          // advisory lock; the cached state is only ever handed to specFromState when something
-          // actually spawns.
-          val spawnStateIO: IO[PoolState] =
-            if rolesToAdd.isEmpty then IO.pure(state) else stateWithFreshBlob(key, state)
-          val survivors = state.nodes.filterNot(n => toRemove.exists(_.nodeId == n.nodeId))
-
-          val stopRemoved =
-            if force then
-              toRemove.foldLeft(IO.unit)((acc, n) =>
-                acc *> stopNodeBestEffort(key, n.nodeId, "scale-down")
-              )
-            else drainAndStop(key, toRemove, waitForHolds = true)
-          val deleteRemoved =
-            // Drop both the store row and the tracker entry now the node is stopped. setDraining
-            // (force=false above) created the entry; without this remove it lingers in snapshotAll
-            // with draining=true forever.
-            toRemove.foldLeft(IO.unit) { (acc, n) =>
-              acc *> IO.blocking(store.deleteNode(n.nodeId)) *> IO.delay(tracker.remove(n.nodeId))
-            }
-
-          stopRemoved *> deleteRemoved *> spawnStateIO.flatMap { spawnState =>
-            val specs = rolesToAdd.zipWithIndex.map { case (role, i) =>
-              specFromState(
-                key,
-                spawnState,
-                PoolSupervisor.nodeId(key, baseIndex + i + 1),
-                role,
-                NodePlacement.empty,
-                spawnState.maxConcurrentPerNode
-              )
-            }
-            spawnAll(key, specs)
-              .map(survivors ++ _)
-              .flatMap { combined =>
-                pools.put(key, spawnState.copy(nodes = combined, distribution = newDist))
-                updatePoolEntityDist(key, newDist, newDist.total)
-                val added = combined.drop(survivors.size)
-                // A refused node left the cache in its publication, and the answer too.
-                (if poolId.nonEmpty then publishAll(added, poolId) else IO.pure(added)).map {
-                  published =>
-                    publish.topologyChanged(); survivors ++ published
-                }
-              }
           }
+      }
 
   /** Stop every node but KEEP the pool registered: the row survives and in-memory state stays with
     * empty nodes + zero distribution, so the pool is scaled to 0 and stays drained across a restart
@@ -4688,35 +4710,57 @@ final class PoolSupervisor(
     pools.get(key) match
       case None        => IO.unit
       case Some(state) =>
-        val stopAll =
-          if force then
-            state.nodes.foldLeft(IO.unit)((acc, n) =>
-              acc *> stopNodeBestEffort(key, n.nodeId, "pool-delete")
-            )
-          else drainAndStop(key, state.nodes, waitForHolds = true)
-        stopAll *>
-          state.nodes.foldLeft(IO.unit)((acc, n) =>
-            // Store row and tracker entry both go now the node is stopped, so a drained-then-deleted
-            // node leaves nothing behind in snapshotAll.
-            acc *> IO.blocking(store.deleteNode(n.nodeId)) *> IO.delay(tracker.remove(n.nodeId))
-          ) *>
-          IO.blocking {
-            poolIdByKey.get(key).foreach { pid =>
-              // Sweep DB-side rows the in-memory state never saw (crash orphans from a
-              // failed teardown) so the pool-row delete can't hit the FK RESTRICT. A
-              // stray row backed by a live pod loses its row without a stop; reconcile
-              // or a manual sweep reaps the pod.
-              store.deleteNodesForPool(pid)
-              store.deletePool(pid)
-              poolRows.remove(pid)
-            }
-            pools.remove(key)
-            pendingReasons.remove(key)
-            poolIdByKey.remove(key)
-            leaderSkips.keys.filter(_._2 == key).foreach(leaderSkips.remove)
-            publish.topologyChanged()
-            events.emit(ManagerEvent.PoolDeleted(key.tenant, key.tenantDb, key.pool))
-          }
+        // Every node a row of the pool names, read under the lock, and every cached node no row
+        // names: under HA this replica's cache can miss a node a peer started (a scale whose
+        // restore has not landed here), and deleting that node's row without a stop would leave
+        // it running, holding its fleet assignment, with nothing left to find it.
+        IO.blocking(rowsAndCached(key, state.nodes)).flatMap { nodes =>
+          // A node only a row names has no load in this replica's tracker, so the drain reads it
+          // as idle and stops it at once: like every drain, it waits for this replica's statements
+          // only.
+          val stopAll =
+            if force then
+              nodes.foldLeft(IO.unit)((acc, n) =>
+                acc *> stopNodeBestEffort(key, n.nodeId, "pool-delete")
+              )
+            else drainAndStop(key, nodes, waitForHolds = true)
+          stopAll *> deletePoolRows(key, nodes)
+        }
+
+  /** The pool's node rows (the authoritative list) followed by each node of `cached` that no row
+    * names, by node id. Reads the store: call it under the pool's lock, in a blocking context.
+    */
+  private def rowsAndCached(key: PoolKey, cached: List[RunningNode]): List[RunningNode] =
+    val rows = poolIdByKey.get(key).map(store.listNodes).getOrElse(Nil)
+    val ids  = rows.iterator.map(_.nodeId).toSet
+    rows ++ cached.filterNot(n => ids.contains(n.nodeId))
+
+  /** [[deletePool]]'s end, once every node is stopped: the node rows, the pool row and every cache
+    * entry of the pool.
+    */
+  private def deletePoolRows(key: PoolKey, nodes: List[RunningNode]): IO[Unit] =
+    nodes.foldLeft(IO.unit)((acc, n) =>
+      // Store row and tracker entry both go now the node is stopped, so a drained-then-deleted
+      // node leaves nothing behind in snapshotAll.
+      acc *> IO.blocking(store.deleteNode(n.nodeId)) *> IO.delay(tracker.remove(n.nodeId))
+    ) *>
+      IO.blocking {
+        poolIdByKey.get(key).foreach { pid =>
+          // Sweep any row the read under the lock did not return, so the pool-row delete can't
+          // hit the FK RESTRICT. Every node row is written under the pool's lock, so none is
+          // expected; one that is loses its row without a stop, and reconcile or a manual sweep
+          // reaps its node.
+          store.deleteNodesForPool(pid)
+          store.deletePool(pid)
+          poolRows.remove(pid)
+        }
+        pools.remove(key)
+        pendingReasons.remove(key)
+        poolIdByKey.remove(key)
+        leaderSkips.keys.filter(_._2 == key).foreach(leaderSkips.remove)
+        publish.topologyChanged()
+        events.emit(ManagerEvent.PoolDeleted(key.tenant, key.tenantDb, key.pool))
+      }
 
   /** Drain `nodes`, then stop them: mark them all draining at once, wait until none has work left,
     * then stop each. A scale-down passes only the nodes it removes, so the others keep serving; a

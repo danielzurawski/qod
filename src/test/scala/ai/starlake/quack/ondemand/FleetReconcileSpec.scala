@@ -1072,6 +1072,126 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
     }
   }
 
+  /** Forwards every call to `u` and records the node ids `stop` is called with. */
+  private final class StopRecording(u: QuackBackend) extends QuackBackend:
+    val stopped = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+    def start(spec: NodeSpec): IO[RunningNode]       = u.start(spec)
+    def stop(key: PoolKey, nodeId: String): IO[Unit] =
+      IO(stopped.add(nodeId)) *> u.stop(key, nodeId)
+    def isAlive(nodeId: String): Boolean                            = u.isAlive(nodeId)
+    def discoverExisting(): IO[List[RunningNode]]                   = u.discoverExisting()
+    def cleanup(): IO[Unit]                                         = u.cleanup()
+    def allowsLocalFiles: Boolean                                   = u.allowsLocalFiles
+    override def supportsPlacement: Boolean                         = u.supportsPlacement
+    override def isFleet: Boolean                                   = u.isFleet
+    override def recordsPids: Boolean                               = u.recordsPids
+    override def adopt(node: RunningNode): IO[Unit]                 = u.adopt(node)
+    override def stopStray(node: RunningNode): IO[Unit]             = u.stopStray(node)
+    override def reservePorts(nodes: List[RunningNode]): IO[Unit]   = u.reservePorts(nodes)
+    override def located(node: RunningNode): IO[RunningNode]        = u.located(node)
+    override def liveNodeIds(key: PoolKey): IO[Option[Set[String]]] = u.liveNodeIds(key)
+    def stoppedIds: List[String]                                    =
+      import scala.jdk.CollectionConverters.*
+      stopped.asScala.toList.sorted
+
+  /** A second replica of `fx`'s manager: its own fleet backend (stops recorded) and tracker over
+    * the same control plane and fleet store, sharing `locker`. Its cache is filled once, here, and
+    * never again: no NOTIFY reaches it, as when a peer's restore has not landed yet.
+    */
+  private def peerOf(fx: Fx, locker: PoolLocker): (PoolSupervisor, StopRecording) =
+    val backend = new StopRecording(
+      new FleetQuackBackend(
+        fx.store,
+        cfg,
+        clock = () => clockNow,
+        10.millis,
+        nodeFiles = ai.starlake.quack.NodeFilesConfig()
+      )
+    )
+    val peer =
+      new PoolSupervisor(
+        backend,
+        new NodeLoadTracker,
+        fx.cp,
+        locks = locker,
+        federationBlobOf = _ => IO(None)
+      )
+    peer.restore()
+    (peer, backend)
+
+  /** The pool of `fx` at one node, then a peer replica whose cache holds that node, then a scale to
+    * two nodes on `fx`'s supervisor, which the peer's cache does not see; `body` gets the peer.
+    */
+  private def peerWithStaleCache(body: (Fx, PoolSupervisor, StopRecording) => Unit): Unit =
+    val locker = PoolLocker.inProcess()
+    val fx     = new Fx(locker)
+    fx.join("a"); fx.join("b"); fx.join("c"); fx.join("d")
+    fx.run {
+      fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1)).unsafeRunSync()
+      val (peer, peerBackend) = peerOf(fx, locker)
+      peer.get(fx.key).get.nodes.map(_.nodeId) shouldBe List(id(1))
+      fx.sup.scale(fx.key, 2, RoleDistribution(0, 0, 2), force = true).unsafeRunSync()
+      fx.rowIds shouldBe List(id(1), id(2))
+      fx.holder(id(2)) should have size 1
+      // The peer still reads one node: the scale's restore has not landed there.
+      peer.get(fx.key).get.nodes.map(_.nodeId) shouldBe List(id(1))
+      body(fx, peer, peerBackend)
+    }
+
+  private def assignedIds(fx: Fx): List[String] = fx.inner.list().flatMap(_.assignedNodeId).sorted
+
+  "a pool delete on a replica whose cache lags a peer's scale" should
+    "stop every node the pool's rows name, forced, and leave no assignment" in
+    peerWithStaleCache { (fx, peer, backend) =>
+      peer.deletePool(fx.key, force = true).timeout(30.seconds).unsafeRunSync()
+      backend.stoppedIds shouldBe List(id(1), id(2))
+      assignedIds(fx) shouldBe Nil
+      fx.cp.nodeExists(id(1)) shouldBe false
+      fx.cp.nodeExists(id(2)) shouldBe false
+      peer.get(fx.key) shouldBe None
+    }
+
+  it should "drain and stop the node only a row names, not forced, and leave no assignment" in
+    peerWithStaleCache { (fx, peer, backend) =>
+      peer.deletePool(fx.key, force = false).timeout(30.seconds).unsafeRunSync()
+      backend.stoppedIds shouldBe List(id(1), id(2))
+      assignedIds(fx) shouldBe Nil
+      fx.cp.nodeExists(id(1)) shouldBe false
+      fx.cp.nodeExists(id(2)) shouldBe false
+    }
+
+  "a scale on a replica whose cache lags a peer's scale" should
+    "stop and forget every node the rows name when it scales to zero" in
+    peerWithStaleCache { (fx, peer, backend) =>
+      peer
+        .scale(fx.key, 0, RoleDistribution(0, 0, 0), force = true)
+        .timeout(30.seconds)
+        .unsafeRunSync() shouldBe Nil
+      backend.stoppedIds shouldBe List(id(1), id(2))
+      assignedIds(fx) shouldBe Nil
+      fx.rowIds shouldBe Nil
+      peer.get(fx.key).get.nodes shouldBe Nil
+    }
+
+  it should "count the node only a row names and start new nodes above it when it scales up" in
+    peerWithStaleCache { (fx, peer, backend) =>
+      val holder2 = fx.holder(id(2)).head
+      val token2  = fx.inner.get(holder2).flatMap(_.assignment).map(_.token)
+      peer
+        .scale(fx.key, 3, RoleDistribution(0, 0, 3), force = true)
+        .timeout(30.seconds)
+        .unsafeRunSync()
+        .map(_.nodeId)
+        .sorted shouldBe List(id(1), id(2), id(3))
+      backend.stoppedIds shouldBe Nil
+      // The peer's node -2 runs on as it was: one holder, the same claim.
+      fx.holder(id(2)) shouldBe List(holder2)
+      fx.inner.get(holder2).flatMap(_.assignment).map(_.token) shouldBe token2
+      assignedIds(fx) shouldBe List(id(1), id(2), id(3))
+      fx.rowIds shouldBe List(id(1), id(2), id(3))
+      peer.get(fx.key).get.nodes.map(_.nodeId).sorted shouldBe List(id(1), id(2), id(3))
+    }
+
   /** `body`'s result and the supervisor's WARN lines saying a node lost its claim before its row.
     */
   private def lostClaimWarnings[A](body: => A): (A, List[String]) =
