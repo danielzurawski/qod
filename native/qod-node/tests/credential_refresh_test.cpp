@@ -13,13 +13,17 @@
 
 #include "credential_refresh.hpp"
 #include "duckdb.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_set.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/main/secret/secret_storage.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -52,14 +56,16 @@ constexpr int64_t kMinuteMs = 60 * kSecondMs;
 constexpr int64_t kHourMs = 60 * kMinuteMs;
 constexpr int64_t kExpiry = 1764750000000;
 
-//! A copy of the secret `name` in temporary storage, or nullptr.
-duckdb::unique_ptr<duckdb::KeyValueSecret> Read(duckdb::DatabaseInstance &db, const std::string &name) {
+//! A copy of the secret `name` in `storage`, or nullptr.
+duckdb::unique_ptr<duckdb::KeyValueSecret>
+Read(duckdb::DatabaseInstance &db, const std::string &name,
+     const std::string &storage = duckdb::SecretManager::TEMPORARY_STORAGE_NAME) {
 	duckdb::Connection con(db);
 	duckdb::unique_ptr<duckdb::KeyValueSecret> copy;
 	con.context->RunFunctionInTransaction([&] {
 		auto entry = duckdb::SecretManager::Get(*con.context)
 		                 .GetSecretByName(duckdb::CatalogTransaction::GetSystemCatalogTransaction(*con.context), name,
-		                                  duckdb::SecretManager::TEMPORARY_STORAGE_NAME);
+		                                  storage);
 		if (entry) {
 			copy = duckdb::make_uniq<duckdb::KeyValueSecret>(entry->secret->Cast<duckdb::KeyValueSecret>());
 		}
@@ -73,8 +79,9 @@ std::string Key(const duckdb::KeyValueSecret &secret, const std::string &key) {
 	return secret.TryGetValue(duckdb::Identifier(key), value) ? value.ToString() : "<missing>";
 }
 
-std::string KeyOf(duckdb::DatabaseInstance &db, const std::string &name, const std::string &key) {
-	auto secret = Read(db, name);
+std::string KeyOf(duckdb::DatabaseInstance &db, const std::string &name, const std::string &key,
+                  const std::string &storage = duckdb::SecretManager::TEMPORARY_STORAGE_NAME) {
+	auto secret = Read(db, name, storage);
 	return secret ? Key(*secret, key) : "<no secret>";
 }
 
@@ -127,17 +134,25 @@ duckdb::unique_ptr<duckdb::KeyValueSecret> ChainSecretWith(const std::string &na
 	return secret;
 }
 
-//! Installs a credential_chain secret as the init SQL leaves it, or, over an existing one, as a
+//! Installs a credential_chain secret in `storage` as the init SQL leaves it, or, over an existing one, as a
 //! superuser's CREATE OR REPLACE would.
-void Register(duckdb::DatabaseInstance &db, const std::string &name, const std::string &key_id,
-              int64_t expiration_ms) {
+void RegisterIn(duckdb::DatabaseInstance &db, const std::string &storage, duckdb::SecretPersistType persist_type,
+                const std::string &name, const std::string &key_id, int64_t expiration_ms) {
 	duckdb::Connection con(db);
 	con.context->RunFunctionInTransaction([&] {
 		duckdb::SecretManager::Get(*con.context)
 		    .RegisterSecret(duckdb::CatalogTransaction::GetSystemCatalogTransaction(*con.context),
 		                    ChainSecretWith(name, key_id, expiration_ms), duckdb::OnCreateConflict::REPLACE_ON_CONFLICT,
-		                    duckdb::SecretPersistType::TEMPORARY, duckdb::SecretManager::TEMPORARY_STORAGE_NAME);
+		                    persist_type, storage);
 	});
+}
+
+//! Installs a TEMPORARY credential_chain secret as the init SQL leaves it, or, over an existing one, as a
+//! superuser's CREATE OR REPLACE would.
+void Register(duckdb::DatabaseInstance &db, const std::string &name, const std::string &key_id,
+              int64_t expiration_ms) {
+	RegisterIn(db, duckdb::SecretManager::TEMPORARY_STORAGE_NAME, duckdb::SecretPersistType::TEMPORARY, name, key_id,
+	           expiration_ms);
 }
 
 void Drop(duckdb::DatabaseInstance &db, const std::string &name) {
@@ -149,6 +164,38 @@ void Drop(duckdb::DatabaseInstance &db, const std::string &name) {
 		                      duckdb::SecretPersistType::TEMPORARY,
 		                      duckdb::Identifier(duckdb::SecretManager::TEMPORARY_STORAGE_NAME));
 	});
+}
+
+//! A secret storage of the test's own, temporary or persistent, that keeps its secrets in memory. Its next read
+//! of a secret by name fails once the test sets `fail_next_read`, as a failed read transaction would.
+class TestSecretStorage : public duckdb::CatalogSetSecretStorage {
+public:
+	TestSecretStorage(duckdb::DatabaseInstance &db, const std::string &name, int64_t tie_break_offset,
+	                  bool persistent_storage)
+	    : CatalogSetSecretStorage(db, name, tie_break_offset) {
+		secrets = duckdb::make_uniq<duckdb::CatalogSet>(duckdb::Catalog::GetSystemCatalog(db));
+		persistent = persistent_storage;
+	}
+
+	duckdb::unique_ptr<duckdb::SecretEntry>
+	GetSecretByName(const std::string &name,
+	                duckdb::optional_ptr<duckdb::CatalogTransaction> transaction = nullptr) override {
+		if (fail_next_read.exchange(false)) {
+			throw duckdb::IOException("the secret storage failed a read");
+		}
+		return CatalogSetSecretStorage::GetSecretByName(name, transaction);
+	}
+
+	std::atomic<bool> fail_next_read {false};
+};
+
+//! Adds a TestSecretStorage to `db`'s secret manager, which owns it from then on.
+TestSecretStorage &LoadTestStorage(duckdb::DatabaseInstance &db, const std::string &name, int64_t tie_break_offset,
+                                   bool persistent_storage) {
+	auto storage = duckdb::make_uniq<TestSecretStorage>(db, name, tie_break_offset, persistent_storage);
+	auto &loaded = *storage;
+	duckdb::SecretManager::Get(db).LoadSecretStorage(std::move(storage));
+	return loaded;
 }
 
 //! A wall clock and a steady clock that move only when the test moves them.
@@ -251,6 +298,23 @@ void TestFindChainSecrets() {
 		Expect(secret.storage == duckdb::SecretManager::TEMPORARY_STORAGE_NAME, "a found secret names its storage");
 		Expect(secret.scope == duckdb::vector<std::string> {"s3://qod-fake/"}, "a found secret carries its scope");
 	}
+}
+
+void TestPersistentChainSecret() {
+	duckdb::DuckDB db(nullptr);
+	LoadTestStorage(*db.instance, "qod_persistent", 30, true);
+	Register(*db.instance, "qod_fake", "K1", kExpiry);
+	RegisterIn(*db.instance, "qod_persistent", duckdb::SecretPersistType::PERSISTENT, "qod_fake_persistent", "P1",
+	           kExpiry);
+	std::string error;
+	try {
+		qod::FindChainSecrets(*db.instance);
+	} catch (std::exception &failure) {
+		error = failure.what();
+	}
+	Expect(error.find("secret 'qod_fake_persistent' is persistent") != std::string::npos,
+	       "a persistent credential_chain secret with refresh_info fails the search, so the node does not start: " +
+	           error);
 }
 
 //! The refresher's schedule: before the expiry, after failures, with unchanged and rotated keys.
@@ -440,6 +504,43 @@ void TestOwnership() {
 
 	clocks.Advance(kHourMs);
 	Expect(refresher.RefreshDue() == 0 && chain.calls == 2, "a released secret is not tried again");
+}
+
+//! A step of one secret's refresh that throws (here the read of the secret before the chain is asked) keeps its
+//! keys and is tried again after a minute. It does not leave the refresh run, so the refresher's thread goes on,
+//! and the other secrets are refreshed as before.
+void TestFailedStep() {
+	duckdb::DuckDB db(nullptr);
+	auto &flaky = LoadTestStorage(*db.instance, "qod_flaky", 15, false);
+	RegisterIn(*db.instance, "qod_flaky", duckdb::SecretPersistType::TEMPORARY, "qod_fake_flaky", "F1", kExpiry);
+	Register(*db.instance, "qod_fake", "K1", kExpiry);
+	FakeClocks clocks;
+	FakeChain chain;
+	chain.keys["qod_fake_flaky"] = {"F2", kExpiry + kHourMs};
+	chain.keys["qod_fake"] = {"K2", kExpiry + kHourMs};
+	qod::CredentialRefresher refresher(*db.instance, qod::FindChainSecrets(*db.instance), chain.Resolver(),
+	                                   clocks.Clocks());
+	Expect(refresher.Tracking() == 2, "the refresher tracks the secrets of both storages");
+
+	flaky.fail_next_read = true;
+	size_t replaced = 0;
+	std::string escaped;
+	try {
+		replaced = refresher.RefreshDue();
+	} catch (std::exception &error) {
+		escaped = error.what();
+	}
+	Expect(escaped.empty(), "a failed read of a secret does not leave the refresh run: " + escaped);
+	Expect(replaced == 1 && chain.calls == 1, "the other secret is refreshed in the same run");
+	Expect(KeyOf(*db.instance, "qod_fake_flaky", "key_id", "qod_flaky") == "F1",
+	       "the secret whose read failed keeps its keys");
+	Expect(KeyOf(*db.instance, "qod_fake", "key_id") == "K2", "the other secret carries the new keys");
+
+	clocks.Advance(30 * kSecondMs);
+	Expect(refresher.RefreshDue() == 0 && chain.calls == 1, "a failed step is not tried again within a minute");
+	clocks.Advance(31 * kSecondMs);
+	Expect(refresher.RefreshDue() == 1 && chain.calls == 2, "a failed step is tried again after a minute");
+	Expect(KeyOf(*db.instance, "qod_fake_flaky", "key_id", "qod_flaky") == "F2", "the retry installs the new keys");
 }
 
 //! A credential chain that answers only when the test opens the gate.
@@ -693,6 +794,7 @@ int RunRefresherChecks() {
 	TestSchedule();
 	TestStaticCopy();
 	TestFindChainSecrets();
+	TestPersistentChainSecret();
 	TestRefreshSchedule();
 	TestNoCredentialsForSecretWithKeys();
 	TestNoCredentialsForSecretWithoutKeys();
@@ -700,6 +802,7 @@ int RunRefresherChecks() {
 	TestShortLived();
 	TestClockSteps();
 	TestOwnership();
+	TestFailedStep();
 	TestHungChain();
 	TestStopDuringResolve();
 	if (failures == 0) {

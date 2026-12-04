@@ -29,7 +29,8 @@ struct ChainSecret {
 	std::string storage;
 };
 
-//! Every credential_chain secret of `db` that carries refresh_info, in temporary storage.
+//! Every credential_chain secret of `db` that carries refresh_info, in temporary storage. Throws when such a
+//! secret is persistent: the refresher installs temporary secrets only, so its credentials would expire.
 std::vector<ChainSecret> FindChainSecrets(duckdb::DatabaseInstance &db);
 
 //! Whether `db` may reach files and the network itself (enable_external_access). Only then do httpfs

@@ -466,20 +466,22 @@ log that only at DEBUG and keep the old keys, so every read fails once the sessi
 On such a node only, qod-node renews these secrets itself (`credential_refresh.cpp`): after the init
 SQL it records every such TEMPORARY secret and checks that a private in-memory DuckDB loads the aws
 and httpfs extensions (the node's extension policy and `extension_directory`, no install; when it
-cannot, one line at start says the credentials will expire). 15 min before a secret's credentials
-expire (every 15 min when they name no expiry; when they expire sooner, every minute, or after half
-their remaining life when that is shorter) it creates the secret again with the recorded options in
-such a database, which keeps external access and is closed after each refresh, and installs the
-result as a static secret of the same name, type, scope and storage, without `refresh_info`. The
-install checks, in its own transaction, that the secret still holds the keys the refresher last saw:
-a secret a superuser dropped or replaced after start is left as it is and no longer renewed
-(logged). A failure keeps the current keys, logs `cannot refresh the credentials of secret`, and is
-retried after a minute. So is a chain that hands out no keys for a secret that has some (with
-`VALIDATION 'none'`, as `qod_data_s3` has, a credential source that is down hands out none instead
-of failing); for a secret without keys (a node without credentials) it is asked again after 15 min.
-A chain that has not answered within a minute is logged once and its answer used when it comes;
-stopping the node does not wait for it. Retries run on the steady clock, refreshes before an expiry
-on both clocks. A PERSISTENT chain secret is not renewed (logged at start).
+cannot, the node does not start, so the launcher sees the failure at once and not hours later as
+failed reads). 15 min before a secret's credentials expire (every 15 min when they name no expiry;
+when they expire sooner, every minute, or after half their remaining life when that is shorter) it
+creates the secret again with the recorded options in such a database, which keeps external access
+and is closed after each refresh, and installs the result as a static secret of the same name, type,
+scope and storage, without `refresh_info`. The install checks, in its own transaction, that the
+secret still holds the keys the refresher last saw: a secret a superuser dropped or replaced after
+start is left as it is and no longer renewed (logged). A failure keeps the current keys, logs
+`cannot refresh the credentials of secret`, and is retried after a minute. So is a chain that hands
+out no keys for a secret that has some (with `VALIDATION 'none'`, as `qod_data_s3` has, a credential
+source that is down hands out none instead of failing); for a secret without keys (a node without
+credentials) it is asked again after 15 min. An error in one secret's refresh never ends the node
+or stops the other secrets' refresh. A chain that has not answered within a minute is logged once
+and its answer used when it comes; stopping the node does not wait for it. Retries run on the steady
+clock, refreshes before an expiry on both clocks. A node with such a secret in PERSISTENT storage
+does not start: the refresher installs only temporary secrets.
 
 **Node S3 hardening (decision 23).** Every node opens with `enable_external_file_cache` and
 `enable_http_metadata_cache` false (both are node-wide and keyed by path, so a session could read
