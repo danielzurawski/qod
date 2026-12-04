@@ -136,6 +136,35 @@ class NodeHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._1) shouldBe Some(StatusCode.NotFound)
     out.left.toOption.map(_._2.error) shouldBe Some("not_found")
 
+  it should "answer 503 claim_lost, retryable, when the replacement's row is refused" in:
+    // A store that refuses every publication once armed: the replacement's fleet claim went
+    // before its row was written.
+    final class RefusingStore extends InMemoryControlPlaneStore:
+      @volatile var refuse: Boolean                                     = false
+      override def publishNode(n: RunningNode, poolId: String): Boolean =
+        !refuse && super.publishNode(n, poolId)
+    val store   = new RefusingStore
+    val tracker = new NodeLoadTracker
+    val sup     = new PoolSupervisor(new StubQuackBackend(), tracker, store)
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    sup
+      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+      .unsafeRunSync()
+    sup
+      .createPool(PoolKey("acme", "acme_default", "sales"), RoleDistribution(0, 0, 1))
+      .unsafeRunSync()
+    val h      = new NodeHandlers(sup, tracker, store, StateChangePublisher.noop)
+    val nodeId = sup.list().head.nodes.head.nodeId
+    store.refuse = true
+    val out = h
+      .restartNode(NodeOpRequest("acme", "acme_default", "sales", nodeId), None)(_ =>
+        SessionScope.Superuser
+      )
+      .unsafeRunSync()
+    out.left.toOption.map(_._1) shouldBe Some(StatusCode.ServiceUnavailable)
+    out.left.toOption.map(_._2.error) shouldBe Some("claim_lost")
+    out.left.toOption.flatMap(_._2.retryable) shouldBe Some(true)
+
   "quarantineNode" should "map a raised store error to 502, not a bodyless 500" in:
     val backend = new StubQuackBackend()
     val tracker = new NodeLoadTracker

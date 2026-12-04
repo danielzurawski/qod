@@ -1154,3 +1154,52 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       fx.sup.get(fx.key).get.nodes.map(_.nodeId) shouldBe List(id(1))
     }
   }
+
+  "a node restart whose replacement loses its claim before its row is written" should
+    "answer claim_lost, keep the quarantine and the cache, and be respawned by the next pass" in {
+      val fx = new Fx
+      fx.join("a"); fx.join("b")
+      fx.run {
+        fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1)).unsafeRunSync()
+        fx.holder(id(1)) shouldBe List("a")
+        val old = fx.sup.get(fx.key).get.nodes.head
+        // An operator quarantine, as NodeHandlers writes it.
+        fx.cp.setNodeQuarantined(id(1), true)
+        fx.tracker.setQuarantined(id(1), true)
+        // The restart stops -1 and starts its replacement; the replacement's server is drained
+        // inside its publication, before the row is written.
+        @volatile var replacement: Option[RunningNode] = None
+        fx.cp.beforePublish = n =>
+          if n.nodeId == id(1) then
+            fx.cp.beforePublish = _ => ()
+            replacement = Some(n)
+            fx.inner.drainServer(n.serverName.get) shouldBe Some(id(1))
+        val (answer, warnings) =
+          lostClaimWarnings(fx.sup.restartNode(fx.key, id(1)).unsafeRunSync())
+        answer match
+          case Left(SupervisorError.ClaimLost(m)) => m should include("retry the restart")
+          case other                              => fail(s"expected ClaimLost, got $other")
+        warnings should have size 1
+        val drained = replacement.flatMap(_.serverName).get
+        replacement.get.token should not be old.token
+        // Quarantine stays, in the store and the tracker; the stopped node is not routed to.
+        fx.cp.listQuarantinedNodeIds() should contain(id(1))
+        fx.tracker.snapshot(id(1)).quarantined shouldBe true
+        fx.tracker.snapshot(id(1)).healthy shouldBe false
+        fx.tracker.snapshot(id(1)).unhealthy.map(_.code) shouldBe Some("unreachable")
+        // The cache and the row still name the stopped node, never the replacement.
+        fx.sup.get(fx.key).get.nodes.map(_.token) shouldBe List(old.token)
+        fx.cp.listNodes(fx.sup.poolId(fx.key).get).map(_.token) shouldBe List(old.token)
+        fx.holder(id(1)) shouldBe Nil
+        // The next pass finds it dead and respawns it on the server left, quarantine kept.
+        fx.sup.reconcile().unsafeRunSync()
+        val other = List("a", "b").filterNot(_ == drained)
+        fx.holder(id(1)) shouldBe other
+        fx.rowServer(id(1)) shouldBe other.headOption
+        val respawned = fx.sup.get(fx.key).get.nodes
+        respawned.map(_.nodeId) shouldBe List(id(1))
+        respawned.map(_.token) should not contain old.token
+        fx.cp.listQuarantinedNodeIds() should contain(id(1))
+        fx.tracker.snapshot(id(1)).quarantined shouldBe true
+      }
+    }

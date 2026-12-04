@@ -4772,6 +4772,13 @@ final class PoolSupervisor(
   /** Operator restart of a single node: stop it (in-flight statements fail to their clients),
     * respawn through reconcile's NodeSpec path, clear any quarantine so the fresh node is routable,
     * broadcast. Left(message) when pool or node is unknown.
+    *
+    * A fleet replacement whose claim went before its row was written (the publication was refused,
+    * see [[publishNode]], which logs the one WARN) is [[SupervisorError.ClaimLost]]: the pool
+    * cache, the row and its quarantine flag stay as they were, the stopped node's tracker entry
+    * keeps the quarantine and reads unhealthy (nothing answers at its address any more), and no
+    * topology change is published. Reconcile then finds the node dead and respawns it as for any
+    * lost claim, re-applying the quarantine as it does for a crash.
     */
   def restartNode(key: PoolKey, nodeId: String): IO[Either[SupervisorError, Unit]] =
     locks.withLock(key) {
@@ -4790,24 +4797,49 @@ final class PoolSupervisor(
               case None =>
                 IO.pure(Left(SupervisorError.NotFound(s"node $nodeId not found in $key")))
               case Some(n) =>
+                // Read before the stop clears the entry: a refused publication puts it back.
+                val wasQuarantined = tracker.snapshot(n.nodeId).quarantined
                 for
                   _          <- stopNodeEmitting(key, n.nodeId, "respawn")
                   _          <- IO.delay(tracker.remove(n.nodeId))
                   spawnState <- stateWithFreshBlob(key, state)
                   fresh      <- startNodeEmitting(key, respawnSpec(key, spawnState, n))
-                  _          <- poolIdByKey.get(key) match
-                    case Some(pid) => publishNode(fresh, pid).void
-                    case None      => IO.unit
-                  _ <- IO.blocking(store.setNodeQuarantined(nodeId, false))
-                  _ <- IO.delay {
-                    tracker.setQuarantined(nodeId, false)
-                    val updated = spawnState.copy(
-                      nodes = spawnState.nodes.map(x => if x.nodeId == nodeId then fresh else x)
-                    )
-                    pools.put(key, updated)
-                    publish.topologyChanged()
-                  }
-                yield Right(())
+                  published  <- poolIdByKey.get(key) match
+                    case Some(pid) => publishNode(fresh, pid)
+                    case None      => IO.pure(true)
+                  result <-
+                    if published then
+                      IO.blocking(store.setNodeQuarantined(nodeId, false)) *>
+                        IO.delay {
+                          tracker.setQuarantined(nodeId, false)
+                          val updated = spawnState.copy(
+                            nodes =
+                              spawnState.nodes.map(x => if x.nodeId == nodeId then fresh else x)
+                          )
+                          pools.put(key, updated)
+                          publish.topologyChanged()
+                        }.as[Either[SupervisorError, Unit]](Right(()))
+                    else
+                      // The cache and the row still name the stopped node; reconcile respawns
+                      // it. Its tracker entry says what holds now: the quarantine it had, and
+                      // nothing answering where it ran, so it is not routed to meanwhile.
+                      IO.delay {
+                        tracker.setQuarantined(nodeId, wasQuarantined)
+                        tracker.setUnhealthy(
+                          nodeId,
+                          NodeUnhealthy.unreachable(n.host, n.port),
+                          System.currentTimeMillis()
+                        )
+                      }.as[Either[SupervisorError, Unit]](
+                        Left(
+                          SupervisorError.ClaimLost(
+                            s"restart of $nodeId in $key: its replacement lost its fleet claim " +
+                              "before it was recorded; the node is stopped and reconcile starts " +
+                              "it again (a quarantine stays); retry the restart"
+                          )
+                        )
+                      )
+                yield result
         }
       }
     }

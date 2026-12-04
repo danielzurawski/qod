@@ -67,6 +67,10 @@ package ai.starlake.quack.ondemand
   *   - [[ai.starlake.quack.ondemand.SupervisorError.PolicyExists PolicyExists]]: the role already
   *     holds a row or column policy whose names DuckDB reads as the new one's (ASCII letters
   *     folded), which the node would apply beside it; REST 409 `policy_exists`, naming its id.
+  *   - [[ai.starlake.quack.ondemand.SupervisorError.ClaimLost ClaimLost]]: a node restart's fleet
+  *     replacement lost its claim before its row was written (a drain or an orphan release in
+  *     between); nothing was recorded for it and reconcile starts the node again; REST 503
+  *     `claim_lost`, retryable.
   */
 enum SupervisorError(val message: String):
   case NotFound(msg: String)                        extends SupervisorError(msg)
@@ -91,3 +95,4 @@ enum SupervisorError(val message: String):
   case DefaultDatabaseMismatch(msg: String)         extends SupervisorError(msg)
   case NameTaken(msg: String)                       extends SupervisorError(msg)
   case PolicyExists(msg: String)                    extends SupervisorError(msg)
+  case ClaimLost(msg: String)                       extends SupervisorError(msg)
