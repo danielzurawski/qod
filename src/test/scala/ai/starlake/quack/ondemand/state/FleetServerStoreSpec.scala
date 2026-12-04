@@ -438,6 +438,82 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
         s.get("a").get.assignedNodeId shouldBe Some("n1")
       }
 
+    // A maintenance or merge node has no node row: only the report about its own claim protects
+    // it. A late `stopped` about the previous claim on the server must not read as this one's.
+    it should "releaseOrphanClaim keep a claim whose stored report names an earlier claim" in
+      withStore { h =>
+        val s                 = h.store
+        def digest(t: String) = Some(FleetClaim.tokenSha256(t))
+        s.recordHeartbeat(hb("a"))
+        val rowA   = s.claim(assignment("n1").copy(token = "tok-a"), 30, None).toOption.get
+        val claimA = FleetClaim.of(rowA).get
+        val epochA = rowA.assignmentEpoch
+        def reportA(state: String) =
+          NodeReport(epochA, Some("n1"), state, None, None, None, tokenSha256 = digest("tok-a"))
+        s.recordHeartbeat(hb("a", node = reportA("running")))
+        s.recordHeartbeat(hb("a", node = reportA("stopped")))
+        s.releaseClaim(claimA) shouldBe true
+        val rowB   = s.claim(assignment("n2").copy(token = "tok-b"), 30, None).toOption.get
+        val claimB = FleetClaim.of(rowB).get
+        def reportB(state: String) = NodeReport(
+          rowB.assignmentEpoch,
+          Some("n2"),
+          state,
+          Some(7L),
+          None,
+          None,
+          tokenSha256 = digest("tok-b")
+        )
+        s.recordHeartbeat(hb("a", node = reportB("running")))
+        // A's stop confirmation, sent before B's report and recorded after it.
+        s.recordHeartbeat(hb("a", node = reportA("stopped")))
+        s.get("a").get.nodeState shouldBe "stopped"
+        h.backdateClaim("a", 120)
+        s.releaseOrphanClaim(claimB, olderThanSec = 60) shouldBe false
+        s.get("a").get.assignedNodeId shouldBe Some("n2")
+        // B's own failure is about B: the claim goes.
+        s.recordHeartbeat(hb("a", node = reportB("failed")))
+        s.releaseOrphanClaim(claimB, olderThanSec = 60) shouldBe true
+        s.get("a").get.assignedNodeId shouldBe None
+      }
+
+    // A server reports `none` until its join process has run a node. A `none` recorded before the
+    // claim (a heartbeat whose transaction began before it) says nothing about the claim; one
+    // recorded after it, once the claim is past its startup window, says the server runs nothing.
+    it should "releaseOrphanClaim judge a `none` report only when recorded after the claim" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val claim = FleetClaim.of(s.claim(assignment("n1"), 30, None).toOption.get).get
+        h.backdateClaim("a", 120)
+        h.backdate("a", 200)
+        s.get("a").get.nodeState shouldBe "none"
+        s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe false
+        s.get("a").get.assignedNodeId shouldBe Some("n1")
+        s.recordHeartbeat(hb("a"))
+        s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe true
+        s.get("a").get.assignedNodeId shouldBe None
+      }
+
+    // A join process of an earlier release sends no digest: its report is judged as before, by
+    // its state alone.
+    it should "releaseOrphanClaim judge a report without a digest by its state alone" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val row   = s.claim(assignment("n1"), 30, None).toOption.get
+        val claim = FleetClaim.of(row).get
+        h.backdateClaim("a", 120)
+        s.recordHeartbeat(
+          hb(
+            "a",
+            node = NodeReport(row.assignmentEpoch - 1, Some("n0"), "stopped", None, None, None)
+          )
+        )
+        s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe true
+        s.get("a").get.assignedNodeId shouldBe None
+      }
+
     it should "drainServer mark the server unschedulable and release what it holds" in
       withStore { h =>
         val s = h.store
@@ -1137,6 +1213,63 @@ class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
       finally release.close()
       pg.nodeExists("n1") shouldBe false
   }
+
+  // The stale-`none` window on the database itself: a heartbeat whose transaction begins before a
+  // claim and commits after it stores a `none` the server sent before it could know the claim.
+  // Ordered on Postgres's own lock wait: the heartbeat waits for the heartbeat row a second
+  // connection holds, the claim lands, then the holder lets the heartbeat commit.
+  it should "keep a claim whose stored `none` comes from a heartbeat begun before the claim" in
+    withDb { (pg, url, _) =>
+      pg.recordHeartbeat(hb("a"))
+      val holder =
+        java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      val pool = Executors.newSingleThreadExecutor()
+      try
+        holder.setAutoCommit(false)
+        val st = holder.createStatement()
+        st.executeQuery("SELECT 1 FROM qodstate_fleet_heartbeat WHERE name = 'a' FOR UPDATE")
+          .close()
+        val late = pool.submit(() => pg.recordHeartbeat(hb("a")))
+        awaitRowLockWaiter(url, "qodstate_fleet_heartbeat")
+        val claim = FleetClaim.of(pg.claim(assignment("n1"), 30, None).toOption.get).get
+        holder.commit()
+        late.get(30, java.util.concurrent.TimeUnit.SECONDS) shouldBe HeartbeatOutcome.Updated
+        pg.get("a").get.nodeState shouldBe "none"
+        pg.releaseOrphanClaim(claim, olderThanSec = 0) shouldBe false
+        pg.get("a").get.assignedNodeId shouldBe Some("n1")
+        // A `none` begun after the claim says the server runs nothing.
+        pg.recordHeartbeat(hb("a"))
+        pg.releaseOrphanClaim(claim, olderThanSec = 0) shouldBe true
+      finally
+        holder.close()
+        pool.shutdownNow()
+    }
+
+  /** Waits until a session of the database at `url` waits for a row lock of `table` (a
+    * `transactionid` or `tuple` lock not granted, held by a session that reads `table`); fails the
+    * calling test after `timeoutMs`.
+    */
+  private def awaitRowLockWaiter(url: String, table: String, timeoutMs: Long = 10000): Unit =
+    val deadline = System.nanoTime() + timeoutMs * 1000000L
+    val c = java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
+    try
+      def waiting(): Boolean =
+        val ps = c.prepareStatement(
+          "SELECT count(*) FROM pg_locks w JOIN pg_stat_activity a ON a.pid = w.pid " +
+            "WHERE NOT w.granted AND w.locktype IN ('transactionid', 'tuple') " +
+            "AND a.datname = current_database() AND a.query ILIKE ?"
+        )
+        try
+          ps.setString(1, s"%$table%")
+          val rs = ps.executeQuery()
+          try { rs.next(); rs.getInt(1) > 0 }
+          finally rs.close()
+        finally ps.close()
+      while !waiting() do
+        if System.nanoTime() > deadline then
+          fail(s"no session waited for a row lock of $table in $timeoutMs ms")
+        Thread.sleep(20)
+    finally c.close()
 
   it should "write the node row of a claim its server still holds" in withDb { (pg, _, _) =>
     pg.upsertTenant(Tenant(id = "acme"))

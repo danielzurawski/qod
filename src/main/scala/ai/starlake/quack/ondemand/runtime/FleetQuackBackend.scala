@@ -306,11 +306,16 @@ final class FleetQuackBackend(
   /** Leader duty at boot / promotion. Nothing to adopt (node rows live in the store already); the
     * useful work is releasing claims a crashed manager left behind before the node row was written.
     *
-    * Only claims that never reached `running` are released here. A `running` claim with no node row
-    * is deliberately left alone, for two reasons:
+    * Only claims whose server's stored report says their node does not run are released here,
+    * judged by the store at the release (`FleetServerStore.orphanReportReleases`): a report about
+    * another claim of the server (a late `stopped` of the previous one, a `none` recorded before
+    * the claim) keeps the claim. A `running` claim with no node row is deliberately left alone, for
+    * two reasons:
     *   - ephemeral maintenance and merge nodes are claimed, run and released without ever getting a
-    *     node row; releasing them here would kill a job in flight. They are safe only because of
-    *     this `running` exemption.
+    *     node row; releasing them here would kill a job in flight. They are safe only because the
+    *     release reads `running`, or a report about their own claim, and nothing else, as theirs (a
+    *     join process older than the token digest is judged by its state alone, so a late report of
+    *     its previous claim can still release one).
     *   - a `running` crash orphan is owned by the reconcile's missing-slot fill: the supervisor
     *     starts the slot's node id again and `start` (through `claimReplacing`) releases the holder
     *     and claims in one transaction: a reachable orphan is re-claimed in place under a new epoch
@@ -319,10 +324,11 @@ final class FleetQuackBackend(
   def discoverExisting(): IO[List[RunningNode]] = IO.blocking {
     store.list().foreach { r =>
       FleetClaim.of(r).foreach { claim =>
-        // Claim age comes from the store's clock, never this JVM's: a newly promoted manager
-        // whose clock runs ahead would otherwise release a fresh claim another replica is still
-        // starting. The store judges it again at the release, with the node state, so a claim
-        // replaced or reported running since this read is kept.
+        // A cheap filter only: the store's judgment at the release is the decision. Claim age
+        // comes from the store's clock, never this JVM's: a newly promoted manager whose clock
+        // runs ahead would otherwise release a fresh claim another replica is still starting. The
+        // store judges it again at the release, with the stored report and whether that report is
+        // about this claim, so a claim replaced or reported running since this read is kept.
         val orphan =
           r.nodeState != "running" && r.claimAgeSeconds.exists(_ > cfg.startupTimeoutSec.toLong)
         if orphan && !nodeRowExists(claim.nodeId) &&

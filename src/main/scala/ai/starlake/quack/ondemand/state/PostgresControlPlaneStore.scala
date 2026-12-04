@@ -2666,9 +2666,9 @@ final class PostgresControlPlaneStore(
 
   override def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long): Boolean = inFleetTx { c =>
     // The server row, then its heartbeat row: the order a heartbeat writes them, so the two never
-    // wait on each other. Holding both, no report of `running` can land between this check and
-    // the release. The node row is written under a FOR SHARE lock of the server row (publishNode),
-    // so it is either committed before this lock is granted, and read below, or written after this
+    // wait on each other. Holding both, no report can land between this check and the release.
+    // The node row is written under a FOR SHARE lock of the server row (publishNode), so it is
+    // either committed before this lock is granted, and read below, or written after this
     // release, which then leaves it nothing to write.
     val expired = queryOne(
       c,
@@ -2677,16 +2677,30 @@ final class PostgresControlPlaneStore(
     ) { ps =>
       ps.setLong(1, olderThanSec); setClaim(ps, 2, claim)
     }(_.getBoolean(1)).contains(true)
-    val running =
-      queryOne(
-        c,
-        "SELECT node_state FROM qodstate_fleet_heartbeat WHERE name = ? FOR UPDATE"
-      )(_.setString(1, claim.server))(_.getString(1)).contains("running")
+    // The stored report, judged by FleetServerStore.orphanReportReleases: its state, its digest
+    // (valid only when written by this very report, as rowFrom reads it) and whether it was
+    // recorded after the claim. The join reads the server row this transaction already holds.
+    // No heartbeat row (none is ever written without its server row) keeps the claim.
+    val reportReleases = queryOne(
+      c,
+      """SELECT h.node_state,
+        |  CASE WHEN h.node_token_sha256_at = h.last_heartbeat_at THEN h.node_token_sha256 END,
+        |  COALESCE(h.last_heartbeat_at > s.claimed_at, false)
+        |FROM qodstate_fleet_heartbeat h JOIN qodstate_fleet_server s ON s.name = h.name
+        |WHERE h.name = ? FOR UPDATE OF h""".stripMargin
+    )(_.setString(1, claim.server)) { rs =>
+      FleetServerStore.orphanReportReleases(
+        claim,
+        rs.getString(1),
+        Option(rs.getString(2)),
+        rs.getBoolean(3)
+      )
+    }.contains(true)
     val tracked =
       queryOne(c, "SELECT 1 FROM qodstate_node WHERE node_id = ?")(_.setString(1, claim.nodeId))(
         _ => ()
       ).isDefined
-    val released = expired && !running && !tracked && releaseClaimIn(c, claim)
+    val released = expired && reportReleases && !tracked && releaseClaimIn(c, claim)
     c.commit()
     released
   }

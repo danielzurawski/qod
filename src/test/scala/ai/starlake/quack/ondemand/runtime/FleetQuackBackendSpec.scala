@@ -618,7 +618,9 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers:
     ahead.discoverExisting().unsafeRunSync() shouldBe Nil
     store.get("srv-1").get.assignedNodeId shouldBe Some("fresh")
     // Past the startup timeout on the store clock it is an orphan, whatever the JVM clock says.
-    setNow(now().plusSeconds(10))
+    // The server has reported on the claim since (a report older than the claim says nothing
+    // about it, see FleetServerStore.orphanReportReleases).
+    setNow(now().plusSeconds(10)); agent.beat()
     ahead.discoverExisting().unsafeRunSync() shouldBe Nil
     store.get("srv-1").get.assignedNodeId shouldBe None
   }

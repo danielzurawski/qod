@@ -245,8 +245,9 @@ trait FleetServerStore:
     */
   def releaseClaim(claim: FleetClaim): Boolean
 
-  /** [[releaseClaim]] of a claim left behind by a start that never finished: only while its node
-    * has not reported `running`, no node row tracks its node and the claim is older than
+  /** [[releaseClaim]] of a claim left behind by a start that never finished: only while the stored
+    * report says its node does not run (`FleetServerStore.orphanReportReleases`: a report about
+    * another claim keeps it), no node row tracks its node and the claim is older than
     * `olderThanSec` on the store clock, all judged at the write. True when it was released.
     */
   def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long): Boolean
@@ -283,9 +284,44 @@ object FleetServerStore:
     * id: judged stale, a stop confirmation could never be seen and every manager-driven stop would
     * run out `stopTimeoutSec`. It is safe: nothing waiting on a claim accepts `stopped` (only
     * `running` and `failed` answer a claim), so a late stop confirmation can never satisfy a newer
-    * assignment.
+    * assignment, and the orphan release reads a stored `none` or `stopped` as a claim's own only
+    * when it is about that claim ([[orphanReportReleases]]).
     */
   def effectiveState(node: NodeReport, rowEpoch: Long, assignedNodeId: Option[String]): String =
     if node.state == "none" || node.state == "stopped" then node.state
     else if node.assignmentEpoch == rowEpoch && node.nodeId == assignedNodeId then node.state
     else "stale"
+
+  /** The one judgment of [[FleetServerStore.releaseOrphanClaim]] on the stored report, shared by
+    * both implementations: true when the report says that `claim`'s node does not run. Because
+    * `none` and `stopped` are stored whatever claim they are about (see [[effectiveState]]), a late
+    * report about the server's previous claim can overwrite this claim's `running`; a maintenance
+    * or merge node has no node row, so reading that report as this claim's would kill a job in
+    * flight.
+    *
+    *   - `none`: the join process has run no node since it started. It is about this claim only
+    *     when recorded after the claim (`reportedAfterClaim`: the heartbeat's stamp, the start of
+    *     its transaction, strictly after `claimed_at`, both on the store's clock). A heartbeat
+    *     whose transaction began before the claim and committed after it says nothing about the
+    *     claim. The first heartbeat after the claim still reports `none` (its server learns the
+    *     claim from that heartbeat's reply); that window is closed by the claim age the caller also
+    *     requires (older than the startup timeout, many heartbeat intervals), since the next
+    *     heartbeat names the claim's token.
+    *   - a digest (`digest`, the SHA-256 of the reported assignment's token, valid for this very
+    *     report): about this claim only when it is the claim token's, and then any state but
+    *     `running` releases. A digest of another token keeps the claim.
+    *   - no digest (a join process older than the digest, or a heartbeat written by a manager older
+    *     than it): judged by the state alone, as before the digest existed: any state but `running`
+    *     releases, a late report about the previous claim included.
+    */
+  def orphanReportReleases(
+      claim: FleetClaim,
+      state: String,
+      digest: Option[String],
+      reportedAfterClaim: Boolean
+  ): Boolean =
+    if state == "none" then reportedAfterClaim
+    else
+      digest match
+        case Some(d) => d == FleetClaim.tokenSha256(claim.token) && state != "running"
+        case None    => state != "running"

@@ -276,7 +276,13 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
       .get(claim.server)
       .map(withSilent)
       .filter(r =>
-        FleetClaim.of(r).contains(claim) && r.nodeState != "running" &&
+        FleetClaim.of(r).contains(claim) &&
+          FleetServerStore.orphanReportReleases(
+            claim,
+            r.nodeState,
+            r.nodeTokenSha256,
+            r.claimedAt.exists(c => r.lastHeartbeatAt.isAfter(c))
+          ) &&
           !nodeRowExists(claim.nodeId) && r.claimAgeSeconds.exists(_ > olderThanSec)
       )
       .exists(_ => releaseHeld(claim))
