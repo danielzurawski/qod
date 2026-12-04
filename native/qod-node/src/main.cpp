@@ -15,6 +15,7 @@
 #include "build_info.hpp"
 #include "credential_refresh.hpp"
 #include "duckdb.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "extra_extensions.hpp"
 #include "functions_list.hpp"
 #include "init_policy.hpp"
@@ -227,7 +228,8 @@ int Serve(const NodeOptions &options) {
 
 	// httpfs and iceberg renew a REFRESH 'auto' secret through the credential_chain provider, which
 	// refuses to run once the lock-down at the end of the init SQL turned external access off: qod-node
-	// then renews those secrets itself, through a private database (credential_refresh.hpp).
+	// then renews those secrets itself, through a private database (credential_refresh.hpp). A node that
+	// cannot do so does not start: it would serve until the credentials expire and then fail every read.
 	std::unique_ptr<CredentialRefresher> refresher;
 	auto chain_secrets = ExternalAccessEnabled(*db.instance) ? std::vector<ChainSecret>() : FindChainSecrets(*db.instance);
 	if (!chain_secrets.empty()) {
@@ -247,8 +249,8 @@ int Serve(const NodeOptions &options) {
 			    SystemRefreshClocks());
 			refresher->Start();
 		} catch (std::exception &error) {
-			std::cerr << "[qod-node] cannot refresh the credentials of any secret, they will expire: " << error.what()
-			          << std::endl;
+			throw std::runtime_error("starting the credential refresh failed: " +
+			                         duckdb::ErrorData(error).RawMessage());
 		}
 	}
 

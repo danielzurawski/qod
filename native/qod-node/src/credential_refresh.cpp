@@ -189,6 +189,7 @@ int64_t SinceEpochMs(std::chrono::nanoseconds since_epoch) {
 
 std::vector<ChainSecret> FindChainSecrets(DatabaseInstance &db) {
 	std::vector<ChainSecret> found;
+	std::string persistent;
 	Connection con(db);
 	con.context->RunFunctionInTransaction([&] {
 		auto &manager = SecretManager::Get(*con.context);
@@ -204,8 +205,7 @@ std::vector<ChainSecret> FindChainSecrets(DatabaseInstance &db) {
 			}
 			auto &name = secret->GetName().GetIdentifierName();
 			if (entry.persist_type != SecretPersistType::TEMPORARY) {
-				std::cerr << "[qod-node] secret '" << name
-				          << "' is persistent: its credentials are not refreshed, create it TEMPORARY" << std::endl;
+				persistent = name;
 				continue;
 			}
 			ChainSecret chain;
@@ -221,6 +221,10 @@ std::vector<ChainSecret> FindChainSecrets(DatabaseInstance &db) {
 			found.push_back(std::move(chain));
 		}
 	});
+	if (!persistent.empty()) {
+		throw std::runtime_error("secret '" + persistent +
+		                         "' is persistent: qod-node cannot refresh its credentials, create it TEMPORARY");
+	}
 	return found;
 }
 
@@ -355,49 +359,42 @@ bool CredentialRefresher::Answered(Resolution &resolution) {
 
 bool CredentialRefresher::Apply(Tracked &entry, Resolution &resolution) {
 	auto &name = entry.secret.name.GetIdentifierName();
-	try {
-		if (!resolution.error.empty()) {
-			throw std::runtime_error(resolution.error);
-		}
-		if (!resolution.fresh || Text(*resolution.fresh, "key_id").empty()) {
-			auto next_try_ms = Text(*entry.expected, "key_id").empty() ? kRefreshWithoutExpiryMs : kRefreshRetryMs;
-			Schedule(entry, {next_try_ms, std::nullopt});
-			std::cerr << "[qod-node] cannot refresh the credentials of secret '" << name
-			          << "', keeping the current ones: the credential chain handed out no credentials, next try in "
-			          << next_try_ms / 60000 << " min" << std::endl;
-			return false;
-		}
-		auto &fresh = *resolution.fresh;
-		auto expiration = ExpirationMs(fresh);
-		auto now = clocks.wall_ms();
-		if (expiration && *expiration <= now) {
-			throw std::runtime_error("the credential chain handed out credentials that expired at " +
-			                         Instant(*expiration));
-		}
-		switch (InstallIfOurs(db, entry.secret, *entry.expected, fresh)) {
-		case InstallOutcome::DROPPED:
-			Release(entry, "was dropped");
-			return false;
-		case InstallOutcome::REPLACED:
-			Release(entry, "was replaced");
-			return false;
-		case InstallOutcome::UNCHANGED:
-			Schedule(entry, DeadlineAfterRefresh(expiration, now));
-			return false;
-		case InstallOutcome::INSTALLED:
-			break;
-		}
-		entry.expected = std::move(resolution.fresh);
-		Schedule(entry, DeadlineAfterRefresh(expiration, now));
-		std::cerr << "[qod-node] refreshed the credentials of secret '" << name << "'"
-		          << (expiration ? ", valid until " + Instant(*expiration) : std::string()) << std::endl;
-		return true;
-	} catch (std::exception &error) {
-		Schedule(entry, {kRefreshRetryMs, std::nullopt});
+	if (!resolution.error.empty()) {
+		throw std::runtime_error(resolution.error);
+	}
+	if (!resolution.fresh || Text(*resolution.fresh, "key_id").empty()) {
+		auto next_try_ms = Text(*entry.expected, "key_id").empty() ? kRefreshWithoutExpiryMs : kRefreshRetryMs;
+		Schedule(entry, {next_try_ms, std::nullopt});
 		std::cerr << "[qod-node] cannot refresh the credentials of secret '" << name
-		          << "', keeping the current ones: " << ErrorData(error).RawMessage() << std::endl;
+		          << "', keeping the current ones: the credential chain handed out no credentials, next try in "
+		          << next_try_ms / 60000 << " min" << std::endl;
 		return false;
 	}
+	auto &fresh = *resolution.fresh;
+	auto expiration = ExpirationMs(fresh);
+	auto now = clocks.wall_ms();
+	if (expiration && *expiration <= now) {
+		throw std::runtime_error("the credential chain handed out credentials that expired at " +
+		                         Instant(*expiration));
+	}
+	switch (InstallIfOurs(db, entry.secret, *entry.expected, fresh)) {
+	case InstallOutcome::DROPPED:
+		Release(entry, "was dropped");
+		return false;
+	case InstallOutcome::REPLACED:
+		Release(entry, "was replaced");
+		return false;
+	case InstallOutcome::UNCHANGED:
+		Schedule(entry, DeadlineAfterRefresh(expiration, now));
+		return false;
+	case InstallOutcome::INSTALLED:
+		break;
+	}
+	entry.expected = std::move(resolution.fresh);
+	Schedule(entry, DeadlineAfterRefresh(expiration, now));
+	std::cerr << "[qod-node] refreshed the credentials of secret '" << name << "'"
+	          << (expiration ? ", valid until " + Instant(*expiration) : std::string()) << std::endl;
+	return true;
 }
 
 size_t CredentialRefresher::RefreshDue() {
@@ -406,41 +403,48 @@ size_t CredentialRefresher::RefreshDue() {
 		if (Stopping()) {
 			break;
 		}
-		auto answered = entry.pending && Answered(*entry.pending);
-		if (!answered && !Due(entry)) {
-			continue;
-		}
-		if (!entry.pending) {
-			switch (CurrentState(db, entry.secret, *entry.expected)) {
-			case SecretState::DROPPED:
-				Release(entry, "was dropped");
+		try {
+			auto answered = entry.pending && Answered(*entry.pending);
+			if (!answered && !Due(entry)) {
 				continue;
-			case SecretState::REPLACED:
-				Release(entry, "was replaced");
+			}
+			if (!entry.pending) {
+				switch (CurrentState(db, entry.secret, *entry.expected)) {
+				case SecretState::DROPPED:
+					Release(entry, "was dropped");
+					continue;
+				case SecretState::REPLACED:
+					Release(entry, "was replaced");
+					continue;
+				case SecretState::OURS:
+					break;
+				}
+				entry.pending = StartResolution(entry.secret);
+				answered = Await(*entry.pending);
+			}
+			if (!answered) {
+				if (Stopping()) {
+					break;
+				}
+				if (!entry.pending->reported) {
+					entry.pending->reported = true;
+					std::cerr << "[qod-node] cannot refresh the credentials of secret '"
+					          << entry.secret.name.GetIdentifierName()
+					          << "', keeping the current ones: the credential chain has not answered within "
+					          << resolve_wait.count() << " ms" << std::endl;
+				}
+				Schedule(entry, {kRefreshRetryMs, std::nullopt});
 				continue;
-			case SecretState::OURS:
-				break;
 			}
-			entry.pending = StartResolution(entry.secret);
-			answered = Await(*entry.pending);
-		}
-		if (!answered) {
-			if (Stopping()) {
-				break;
+			auto resolution = std::move(entry.pending);
+			if (Apply(entry, *resolution)) {
+				replaced++;
 			}
-			if (!entry.pending->reported) {
-				entry.pending->reported = true;
-				std::cerr << "[qod-node] cannot refresh the credentials of secret '"
-				          << entry.secret.name.GetIdentifierName()
-				          << "', keeping the current ones: the credential chain has not answered within "
-				          << resolve_wait.count() << " ms" << std::endl;
-			}
+		} catch (std::exception &error) {
 			Schedule(entry, {kRefreshRetryMs, std::nullopt});
-			continue;
-		}
-		auto resolution = std::move(entry.pending);
-		if (Apply(entry, *resolution)) {
-			replaced++;
+			std::cerr << "[qod-node] cannot refresh the credentials of secret '"
+			          << entry.secret.name.GetIdentifierName()
+			          << "', keeping the current ones: " << ErrorData(error).RawMessage() << std::endl;
 		}
 	}
 	tracked.erase(std::remove_if(tracked.begin(), tracked.end(), [](const Tracked &entry) { return entry.released; }),
