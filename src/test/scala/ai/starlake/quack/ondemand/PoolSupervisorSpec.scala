@@ -333,6 +333,9 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
     private val nodes = TrieMap.empty[String, RunningNode]
     val specs     = scala.collection.mutable.ListBuffer.empty[NodeSpec]
+    /** Completed starts per pool, safe to read while another thread starts nodes. */
+    val startsByPool = TrieMap.empty[PoolKey, java.util.concurrent.atomic.AtomicInteger]
+    def startsOf(key: PoolKey): Int = startsByPool.get(key).map(_.get).getOrElse(0)
     val stopped   = scala.collection.mutable.Set.empty[String]
     /** Node ids whose stop raises (simulated apiserver failure). */
     val failStops = scala.collection.mutable.Set.empty[String]
@@ -355,6 +358,9 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       else
         IO {
           specs += spec
+          startsByPool
+            .getOrElseUpdate(spec.poolKey, new java.util.concurrent.atomic.AtomicInteger)
+            .incrementAndGet()
           val n = RunningNode(spec.nodeId, spec.poolKey, spec.role,
             "127.0.0.1", 21000 + nodes.size, "tok-" + spec.nodeId,
             spawnPid, None, Instant.EPOCH, maxConcurrent = spec.maxConcurrent)
@@ -967,6 +973,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       bootstrap = IO.unit,
       restore = IO.pure(true),
       provision = IO.unit,
+      planDuckLakeInit = IO.unit,
       initDuckLake = IO.unit,
       discover = IO.raiseError(new RuntimeException("pod list timed out")),
       reconcile = IO.unit,
@@ -2363,6 +2370,136 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       Thread.sleep(10)
     leader.cancel.unsafeRunSync()
     sup.isDuckLakeInitPendingForTest(a.id) shouldBe false
+  }
+
+  // ---------- the leader's DuckLake init pass: per database, once per process ----------
+
+  /** A supervisor whose DuckLake initializer records each call's dbName, throws what `failing`
+    * holds for it and, for a dbName in `held`, waits until the test opens its latch (30 s at most).
+    * `duties` are the leader duties as Main composes them around this supervisor; `dutiesRan`
+    * counts their completed runs (the last step's).
+    */
+  private final class InitPassFixture:
+    val backend   = new CapturingBackend
+    val store     = new InMemoryControlPlaneStore()
+    val calls     = new Calls()
+    val failing   = TrieMap.empty[String, Throwable]
+    val held      = TrieMap.empty[String, java.util.concurrent.CountDownLatch]
+    val entered   = TrieMap.empty[String, Unit]
+    val dutiesRan = new java.util.concurrent.atomic.AtomicInteger
+    val sup       = new PoolSupervisor(
+      backend,
+      new NodeLoadTracker,
+      store,
+      defaultMetastore = sparseDefaults,
+      duckLakeInitializer = (m, _, _) =>
+        val db = m.getOrElse("dbName", "")
+        calls.add(db)
+        held.get(db).foreach { latch =>
+          entered.put(db, ())
+          latch.await(30, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        failing.get(db).foreach(t => throw t)
+    )
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+
+    def lake(name: String): TenantDb = lakeDb(sup, name)
+
+    val duties: ai.starlake.quack.boot.LeaderDuties = ai.starlake.quack.boot.LeaderDuties.inOrder(
+      bootstrap = IO.unit,
+      restore = IO.pure(true),
+      provision = IO.unit,
+      planDuckLakeInit = sup.planDuckLakeInit(),
+      initDuckLake = sup.runPlannedDuckLakeInit(),
+      discover = IO.unit,
+      reconcile = sup.reconcile(),
+      seedRevoked = IO(dutiesRan.incrementAndGet()).void
+    )
+
+  private def awaitThat(what: String)(cond: => Boolean): Unit =
+    val deadlineNs = System.nanoTime() + 10_000_000_000L
+    while !cond && System.nanoTime() < deadlineNs do Thread.sleep(2)
+    withClue(s"waited 10 s for $what: ")(cond shouldBe true)
+
+  "The leader's DuckLake init pass" should
+    "reconcile the other databases' pools while one catalog's init is held" in {
+      val f    = new InitPassFixture
+      val keyA = PoolKey("acme", "acme_a", "pa")
+      val keyZ = PoolKey("acme", "acme_z", "pz")
+      f.lake("a")
+      val z = f.lake("z")
+      f.sup.createPool(keyA, RoleDistribution(0, 0, 1)).unsafeRunSync()
+      f.sup.createPool(keyZ, RoleDistribution(0, 0, 1)).unsafeRunSync()
+      val release = new java.util.concurrent.CountDownLatch(1)
+      f.held.put("acme_z", release)
+      f.calls.clear() // the creates' own inits
+      val runner = ai.starlake.quack.boot.LeaderDutiesRunner.highlyAvailable(() => Some(1L))
+      val gate   = () => runner.reconcileMayRun
+
+      try
+        runner
+          .refreshLoop(duties = f.duties, refresh = IO.unit, period = 5.millis)
+          .background
+          .flatMap(_ => f.sup.reconcileLoop(5.millis, gate).background)
+          .use(_ =>
+            IO.blocking {
+              // The pass inits acme_a first (by name), then holds in acme_z's init.
+              awaitThat("acme_z's init to be held")(f.entered.contains("acme_z"))
+              f.calls.toArray.toList shouldBe List("acme_a", "acme_z")
+              f.sup.plannedDuckLakeInitForTest shouldBe List(z.id)
+              val aBefore = f.backend.startsOf(keyA)
+              val zBefore = f.backend.startsOf(keyZ)
+              // CapturingBackend's nodes always read dead, so each pass respawns acme_a's node:
+              // two respawns mean a whole pass ran after the hold began.
+              awaitThat("two passes to respawn acme_a's node")(
+                f.backend.startsOf(keyA) >= aBefore + 2
+              )
+              f.backend.startsOf(keyZ) shouldBe zBefore
+              f.dutiesRan.get shouldBe 0
+              release.countDown()
+              awaitThat("acme_z's node to be respawned once its init ran")(
+                f.backend.startsOf(keyZ) > zBefore
+              )
+              awaitThat("the duties to complete")(f.dutiesRan.get == 1)
+              f.sup.plannedDuckLakeInitForTest shouldBe Nil
+            }
+          )
+          .unsafeRunSync()
+      finally release.countDown()
+    }
+
+  it should "skip an unchanged catalog in a later term and init a changed or failed one again" in {
+    val f = new InitPassFixture
+    f.lake("a")
+    val b = f.lake("b")
+    f.lake("c")
+    f.failing.put("acme_c", new java.sql.SQLException("connection refused"))
+    f.calls.clear()
+    val term   = new java.util.concurrent.atomic.AtomicReference[Option[Long]](Some(1L))
+    val runner = ai.starlake.quack.boot.LeaderDutiesRunner.highlyAvailable(() => term.get)
+
+    runner
+      .refreshLoop(duties = f.duties, refresh = IO.unit, period = 5.millis)
+      .background
+      .use(_ =>
+        IO.blocking {
+          awaitThat("term 1's duties")(f.dutiesRan.get == 1)
+          f.calls.toArray.toList shouldBe List("acme_a", "acme_b", "acme_c")
+          f.calls.clear()
+          // A peer changes b's row, which a restore reads; c's init failed in term 1.
+          f.store.upsertTenantDb(b.copy(metastore = b.metastore.updated("catalogAlias", "lake_b")))
+          f.sup.restore()
+          term.set(Some(2L))
+          awaitThat("term 2's duties")(f.dutiesRan.get == 2)
+          f.calls.toArray.toList shouldBe List("acme_b", "acme_c")
+          // Term 3: b is now current too; only the still failing c runs again.
+          f.calls.clear()
+          term.set(Some(3L))
+          awaitThat("term 3's duties")(f.dutiesRan.get == 3)
+          f.calls.toArray.toList shouldBe List("acme_c")
+        }
+      )
+      .unsafeRunSync()
   }
 
   "metastoreDefaults" should "expose the raw configured defaults" in {

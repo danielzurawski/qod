@@ -2467,7 +2467,8 @@ object Main extends IOApp with LazyLogging:
             tenantDbs = tenantDbs,
             pools = pools
           ),
-          initDuckLake = sup.ensureDuckLakeInitialized(),
+          planDuckLakeInit = sup.planDuckLakeInit(),
+          initDuckLake = sup.runPlannedDuckLakeInit(),
           // Repopulate the K8s per-pod token cache from the qod-token-* Secrets
           // before reconcile() adopts pods; no-op in local mode.
           discover = backend

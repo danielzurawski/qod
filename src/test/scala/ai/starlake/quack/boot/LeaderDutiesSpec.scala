@@ -27,6 +27,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
       bootstrap = duty("bootstrap"),
       restore = duty("restore").as(true),
       provision = duty("provision"),
+      planDuckLakeInit = duty("planDuckLakeInit"),
       initDuckLake = duty("initDuckLake"),
       discover = duty("discover"),
       reconcile = duty("reconcile"),
@@ -37,6 +38,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
       "bootstrap",
       "restore",
       "provision",
+      "planDuckLakeInit",
       "initDuckLake",
       "discover",
       "reconcile",
@@ -51,6 +53,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
       bootstrap = duty("bootstrap"),
       restore = duty("restore").as(false),
       provision = duty("provision"),
+      planDuckLakeInit = duty("planDuckLakeInit"),
       initDuckLake = duty("initDuckLake"),
       discover = duty("discover"),
       reconcile = duty("reconcile"),
@@ -234,7 +237,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
       val runner  = LeaderDutiesRunner.highlyAvailable(() => Some(3L))
       val stepped = new SteppedRefresh
       val duties  =
-        failingAt(initDuckLake = IO.raiseError(new RuntimeException("catalog lock timeout")))
+        failingAt(planDuckLakeInit = IO.raiseError(new RuntimeException("cache read failed")))
 
       val (_, events) = LogCapture.logged(classOf[LeaderDutiesRunner].getName)(
         stepped.run(runner, duties)(stepped.awaitFailedTicks(n + 1))
@@ -243,12 +246,12 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
       lines.take(n - 1).map(_._1).distinct shouldBe List(Level.WARN)
       lines.take(n - 1).foreach { case (_, msg) =>
         msg should (
-          include("'initDuckLake'") and include("term 3") and include("catalog lock timeout")
+          include("'planDuckLakeInit'") and include("term 3") and include("cache read failed")
         )
       }
       lines(n - 1)._1 shouldBe Level.ERROR
       lines(n - 1)._2 should (
-        include("'initDuckLake'") and include("term 3") and include(s"$n consecutive ticks")
+        include("'planDuckLakeInit'") and include("term 3") and include(s"$n consecutive ticks")
       )
       lines(n)._1 shouldBe Level.WARN
     }
@@ -282,7 +285,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
     val runner  = LeaderDutiesRunner.highlyAvailable(() => term.get)
     val stepped = new SteppedRefresh
     val duties  =
-      failingAt(initDuckLake = IO.raiseError(new RuntimeException("catalog lock timeout")))
+      failingAt(planDuckLakeInit = IO.raiseError(new RuntimeException("cache read failed")))
 
     val (_, events) = LogCapture.logged(classOf[LeaderDutiesRunner].getName)(
       stepped.run(runner, duties) {
@@ -320,14 +323,15 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
   /** Duties whose prerequisites fail at the step given a failing IO. */
   private def failingAt(
       restore: IO[Boolean] = IO.pure(true),
-      initDuckLake: IO[Unit] = IO.unit,
+      planDuckLakeInit: IO[Unit] = IO.unit,
       discover: IO[Unit] = IO.unit
   ): LeaderDuties =
     LeaderDuties.inOrder(
       bootstrap = IO.unit,
       restore = restore,
       provision = IO.unit,
-      initDuckLake = initDuckLake,
+      planDuckLakeInit = planDuckLakeInit,
+      initDuckLake = IO.unit,
       discover = discover,
       reconcile = IO.unit,
       seedRevoked = IO.unit

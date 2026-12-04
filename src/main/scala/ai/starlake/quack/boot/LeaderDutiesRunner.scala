@@ -19,7 +19,8 @@ final class LeaderDutiesRunner private (term: () => Option[Long], highlyAvailabl
 
   /** The reconcile gate: this replica leads and the [[LeaderDuties.prerequisites]] completed for
     * its current term. It does not wait for the rest of the duties, so a failing later step does
-    * not stop the periodic healing of every pool.
+    * not stop the periodic healing of every pool, and the DuckLake inits, a later step, hold back
+    * only the pools of the databases they have not reached yet (`PoolSupervisor.reconcile`).
     */
   def reconcileMayRun: Boolean = term().contains(prerequisitesDoneFor.get())
 

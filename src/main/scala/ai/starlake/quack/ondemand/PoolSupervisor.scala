@@ -295,6 +295,21 @@ final class PoolSupervisor(
   // by deleteTenantDb; in-memory only.
   private val duckLakeInitFailed = TrieMap.empty[String, PoolSupervisor.InitFailure]
 
+  // tenant-db.id -> the digest of what this process last initialized its catalog with
+  // ([[PoolSupervisor.initDigest]] of [[initInputOf]]), recorded by a successful init. A planned
+  // pass ([[planDuckLakeInit]]) skips a row whose input is unchanged, so a new leadership term does
+  // not initialize every catalog again; a new row, a changed one and one whose last init failed,
+  // timed out or was refused are attempted again. A digest, so no second copy of the row's secrets
+  // is kept. Dropped by any init that does not succeed, by deleteTenantDb and by a restore that no
+  // longer holds the row; in-memory only.
+  private val duckLakeInitializedAs = TrieMap.empty[String, String]
+
+  // The tenant-db ids the current DuckLake init pass still owes an attempt, in pass order
+  // ([[planDuckLakeInit]]). reconcile() holds back these databases' pools until their own init has
+  // run, and only them; an id leaves once its init was attempted, whatever the outcome.
+  private val plannedDuckLakeInit =
+    new java.util.concurrent.atomic.AtomicReference[List[String]](Nil)
+
   /** Module-contributed veto hooks (quota policy). Set once by Main after moduleStart; empty in
     * zero-module boots and in every existing test, so default behavior is unchanged.
     */
@@ -816,6 +831,10 @@ final class PoolSupervisor(
   private def blockOf(td: TenantDb): Option[PoolSupervisor.BlockReason] =
     localFilesBlock(td).orElse(azureAccountBlock(td)).orElse(dataPathBlocked.get(td.id))
 
+  /** The id of `key`'s tenant-db, when the pool has a persisted row. */
+  private def tenantDbIdOf(key: PoolKey): Option[String] =
+    poolIdByKey.get(key).flatMap(poolRows.get).map(_.tenantDbId)
+
   /** True when `key`'s tenant-db is blocked ([[blockOf]]). False when the pool has no persisted row
     * (InMemory-only test pools): such a pool never wrote to the store, so it can't race a boot-time
     * DuckLakeInitializer failure.
@@ -1083,6 +1102,9 @@ final class PoolSupervisor(
     dataPathBlocked.keys.toList.filterNot(snapTenantDbIds).foreach(dataPathBlocked.remove)
     duckLakeInitPending.keys.toList.filterNot(snapTenantDbIds).foreach(duckLakeInitPending.remove)
     duckLakeInitFailed.keys.toList.filterNot(snapTenantDbIds).foreach(duckLakeInitFailed.remove)
+    duckLakeInitializedAs.keys.toList
+      .filterNot(snapTenantDbIds)
+      .foreach(duckLakeInitializedAs.remove)
     federationFailed.keys.toList.filterNot(snapTenantDbIds).foreach(federationFailed.remove)
 
     snap.tenants.foreach(t => tenants.put(t.id, t))
@@ -1258,19 +1280,78 @@ final class PoolSupervisor(
       else t.getMessage
     logger.warn(s"$wrapper[$op]: mutation failed, caches rebuilt from store: $why")
 
-  /** Initialize the DuckLake catalog for every `kind=ducklake` tenant-db, one controlled session
-    * per tenant-db so concurrent node ATTACHes don't race on the `ducklake_metadata` CREATE TABLE.
+  /** Initialize the DuckLake catalog for every `kind=ducklake` tenant-db that needs it, one
+    * controlled session per tenant-db so concurrent node ATTACHes don't race on the
+    * `ducklake_metadata` CREATE TABLE: [[planDuckLakeInit]], then [[runPlannedDuckLakeInit]].
     * Idempotent. Runs after [[restore]] (tenant-dbs cache populated) and BEFORE [[reconcile]]
     * (nodes find a ready catalog); the YAML import path persists tenant-dbs without per-row
     * bootstrap.
     */
-  def ensureDuckLakeInitialized(): IO[Unit] = IO.blocking {
-    tenantDbs.values.toList.foreach { td =>
-      // Not a row no node may serve: a new catalog would record its local path for good.
-      if td.kind == TenantDbKind.DuckLake && localFilesBlock(td).isEmpty then
-        initDuckLake(td, "ensureDuckLakeInitialized")
-    }
+  def ensureDuckLakeInitialized(): IO[Unit] = planDuckLakeInit() *> runPlannedDuckLakeInit()
+
+  /** Plans a DuckLake init pass: every DuckLake tenant-db a node may serve, except one this process
+    * already initialized with the same input ([[duckLakeInitializedAs]]) whose init has not failed,
+    * timed out or been refused since. Ordered by name. Until [[runPlannedDuckLakeInit]] has
+    * attempted a planned database, [[reconcile]] holds back its pools and
+    * [[retryPendingDuckLakeInit]] leaves it to the pass; every other database is reconciled
+    * meanwhile. A plan replaces the previous one. It reads only the cache, so it is quick: the
+    * leader's prerequisites end with it ([[ai.starlake.quack.boot.LeaderDuties]]).
+    */
+  def planDuckLakeInit(): IO[Unit] = IO.delay {
+    val owed = tenantDbs.values.toList
+      .filter(td => needsDuckLakeInit(td) && !initializedAsNow(td))
+      .sortBy(td => (td.name, td.id))
+      .map(_.id)
+    plannedDuckLakeInit.set(owed)
   }
+
+  /** Attempts the planned DuckLake inits ([[planDuckLakeInit]]) one database at a time, each its
+    * own blocking step, and releases each database's pools to [[reconcile]] once its own init was
+    * attempted, whether it succeeded or not. Run again after a failure, it attempts only what the
+    * plan still owes.
+    */
+  def runPlannedDuckLakeInit(): IO[Unit] =
+    IO.delay(plannedDuckLakeInit.get()).flatMap(_.traverse_(id => IO.blocking(initPlanned(id))))
+
+  /** The tenant-db ids the current init pass still owes an attempt. */
+  private[ondemand] def plannedDuckLakeInitForTest: List[String] = plannedDuckLakeInit.get()
+
+  private def initPlanned(id: String): Unit =
+    try
+      tenantDbs
+        .get(id)
+        .filter(needsDuckLakeInit)
+        .foreach(initDuckLake(_, "ensureDuckLakeInitialized"))
+    finally
+      plannedDuckLakeInit.updateAndGet(_.filterNot(_ == id))
+      ()
+
+  /** A row the DuckLake init serves: a DuckLake row a node may serve (not one blocked for a local
+    * path: a new catalog would record that path for good).
+    */
+  private def needsDuckLakeInit(td: TenantDb): Boolean =
+    td.kind == TenantDbKind.DuckLake && localFilesBlock(td).isEmpty
+
+  /** True when this process's last init of `td` succeeded with exactly the input it would hand the
+    * initializer now, and no failure, lock timeout or refusal was recorded for it since.
+    */
+  private def initializedAsNow(td: TenantDb): Boolean =
+    !dataPathBlocked.contains(td.id) && !duckLakeInitPending.contains(td.id) &&
+      !duckLakeInitFailed.contains(td.id) &&
+      duckLakeInitializedAs
+        .get(td.id)
+        .exists(done => Try(PoolSupervisor.initDigest(initInputOf(td))).toOption.contains(done))
+
+  /** What [[initDuckLake]] hands the DuckLake initializer for `td`: its effective metastore, its
+    * encryption flag and whether its catalog is on the default server. The init-once key is built
+    * from exactly this, so any change that would change the init runs it again.
+    */
+  private def initInputOf(td: TenantDb): PoolSupervisor.InitInput =
+    PoolSupervisor.InitInput(
+      effectiveMetastoreFor(td),
+      td.encrypted,
+      TenantDb.onDefaultServer(td.metastore, defaultMetastore)
+    )
 
   /** Re-run the DuckLake init of every tenant-db whose last one hit a catalog lock timeout (see
     * [[duckLakeInitPending]]). Run by [[reconcileLoop]] before each pass, so behind the same leader
@@ -1280,12 +1361,14 @@ final class PoolSupervisor(
     IO.blocking(retryPendingDuckLakeInitAt(System.currentTimeMillis()))
 
   /** [[retryPendingDuckLakeInit]] at `nowMs`: every lock-timed-out init, and every failed one
-    * ([[duckLakeInitFailed]]) whose delay has passed.
+    * ([[duckLakeInitFailed]]) whose delay has passed, except those the current pass still owes
+    * ([[plannedDuckLakeInit]]), which it attempts itself.
     */
   private[ondemand] def retryPendingDuckLakeInitAt(nowMs: Long): Unit =
-    val due = duckLakeInitPending.keys.toList ++
+    val planned = plannedDuckLakeInit.get().toSet
+    val due     = duckLakeInitPending.keys.toList ++
       duckLakeInitFailed.collect { case (id, f) if f.nextAttemptMs <= nowMs => id }
-    due.distinct.foreach { id =>
+    due.distinct.filterNot(planned).foreach { id =>
       tenantDbs.get(id) match
         case Some(td) => initDuckLake(td, "retryPendingDuckLakeInit", nowMs)
         case None     =>
@@ -1319,15 +1402,14 @@ final class PoolSupervisor(
       ctx: String,
       nowMs: Long = System.currentTimeMillis()
   ): Unit =
+    duckLakeInitializedAs.remove(td.id)
     try
-      duckLakeInitializer(
-        effectiveMetastoreFor(td),
-        td.encrypted,
-        TenantDb.onDefaultServer(td.metastore, defaultMetastore)
-      )
+      val input = initInputOf(td)
+      duckLakeInitializer(input.metastore, input.encrypted, input.onDefaultServer)
       dataPathBlocked.remove(td.id)
       duckLakeInitPending.remove(td.id)
       duckLakeInitFailed.remove(td.id)
+      duckLakeInitializedAs.put(td.id, PoolSupervisor.initDigest(input))
     catch
       case t: DuckLakeInitializer.PreInitMismatchException =>
         // Not transient: every future node spawn hits the same DuckDB DATA_PATH or encryption
@@ -1363,8 +1445,25 @@ final class PoolSupervisor(
     // A dataPath-blocked tenant-db must not have its pools' spawns retried every pass (that
     // reproduces the per-node DATA_PATH noise this guard eliminates). Skip those pools; the guard
     // only re-runs at boot/create/update, never per tick.
-    val (blocked, runnable) = pools.toList.partition { case (key, _) => isDataPathBlocked(key) }
-    val skipLog             = blocked
+    val (blocked, unblocked) = pools.toList.partition { case (key, _) => isDataPathBlocked(key) }
+    // The pools of a database the current DuckLake init pass has not reached yet wait for it (a
+    // dataPath or encryption refusal would block them); every other pool is reconciled now.
+    val owedInit            = plannedDuckLakeInit.get().toSet
+    val (waiting, runnable) = unblocked.partition { case (key, _) =>
+      owedInit.nonEmpty && tenantDbIdOf(key).exists(owedInit)
+    }
+    val waitLog = waiting
+      .groupBy { case (key, _) => key.tenantDb }
+      .toList
+      .foldLeft(IO.unit) { case (acc, (tenantDbName, ps)) =>
+        acc *> IO.delay(
+          logger.info(
+            s"reconcile: holding ${ps.size} pool(s) of tenant-db '$tenantDbName' until its " +
+              "DuckLake init has run"
+          )
+        )
+      }
+    val skipLog = blocked
       .groupBy { case (key, _) => key.tenantDb }
       .toList
       .foldLeft(IO.unit) { case (acc, (tenantDbName, ps)) =>
@@ -1380,7 +1479,7 @@ final class PoolSupervisor(
         s"reconcile: checking ${runnable.size} pool(s), " +
           s"${runnable.map(_._2.nodes.size).sum} node(s)"
       )
-    ) *> skipLog *>
+    ) *> skipLog *> waitLog *>
       backend.reservePorts(pools.values.toList.flatMap(_.nodes)).handleErrorWith { t =>
         IO.delay(logger.warn(s"reconcile: reserving leftover node ports failed: ${t.getMessage}"))
       } *>
@@ -3336,6 +3435,7 @@ final class PoolSupervisor(
                   dataPathBlocked.remove(td.id)
                   duckLakeInitPending.remove(td.id)
                   duckLakeInitFailed.remove(td.id)
+                  duckLakeInitializedAs.remove(td.id)
                   federationFailed.remove(td.id)
                   try onTenantDbDeleted(tn, tenantDbName)
                   catch case _: Throwable => ()
@@ -6224,6 +6324,33 @@ object PoolSupervisor:
   object StartupProblem:
     enum Kind:
       case Blocked, Federation, InitFailed
+
+  /** What the DuckLake initializer is handed for one tenant-db: its effective metastore (which
+    * holds the catalog password, so `toString` names no value), its encryption flag and whether its
+    * catalog is on the default server.
+    */
+  private[ondemand] final case class InitInput(
+      metastore: Map[String, String],
+      encrypted: Boolean,
+      onDefaultServer: Boolean
+  ):
+    override def toString: String =
+      s"InitInput(keys=${metastore.keys.toList.sorted.mkString(",")}, encrypted=$encrypted, " +
+        s"onDefaultServer=$onDefaultServer)"
+
+  /** A SHA-256 digest of `input`, every entry length-prefixed so that no two inputs encode alike:
+    * what [[PoolSupervisor]] remembers of a successful init, rather than the secrets themselves.
+    */
+  private[ondemand] def initDigest(input: InitInput): String =
+    def field(s: String): String = s"${s.length}:$s"
+    val text                     = input.metastore.toList.sorted
+      .map { case (k, v) => field(k) + field(v) }
+      .mkString("m", "", s"e${input.encrypted}d${input.onDefaultServer}")
+    java.security.MessageDigest
+      .getInstance("SHA-256")
+      .digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      .map(b => f"${b & 0xff}%02x")
+      .mkString
 
   /** A tenant-db's last failed DuckLake init (not a lock timeout, not a refusal): its message, when
     * the next attempt is due, the delay that led there and how many attempts in a row failed with

@@ -473,6 +473,7 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
         bootstrap = IO.unit,
         restore = IO.pure(true),
         provision = IO.unit,
+        planDuckLakeInit = IO.unit,
         initDuckLake = IO.unit,
         discover = IO.unit,
         reconcile = fx.sup.reconcile(),
