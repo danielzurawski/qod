@@ -73,8 +73,18 @@ nonce_line() {
   printf -- '-- qod:init-nonce %s\n' "${1-$init_nonce}"
 }
 
+# A port for a node to serve on: below the kernel's range for outgoing connections (Linux from 32768,
+# macOS from 49152), where a connection an earlier test opened can still hold the port, and not one
+# something already listens on.
 port() {
-  echo $((30000 + RANDOM % 20000))
+  local p tries=0
+  while :; do
+    p=$((20000 + RANDOM % 12768))
+    if ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null || [ $((tries += 1)) -ge 50 ]; then
+      echo "$p"
+      return
+    fi
+  done
 }
 
 # A blank and non-ASCII letters in the name: the path reaches qod-node as an argument.
