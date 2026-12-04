@@ -2744,39 +2744,86 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     f.backend.startsOf(keyX) should be > before
   }
 
-  it should "attempt a row that keeps changing once more in the pass, then leave it to the " +
-    "retry before the next reconcile pass" in {
+  it should "keep a row that keeps changing held until an init of its current row has run" in {
     val f         = new InitPassFixture
+    val keyX      = PoolKey("acme", "acme_x", "px")
     val x         = f.lake("x")
+    f.sup.createPool(keyX, RoleDistribution(0, 0, 1)).unsafeRunSync()
     val v1        = x.dataPath
     val v2        = "/data/acme_x_v2"
     val v3        = "/data/acme_x_v3"
     val releaseV1 = new java.util.concurrent.CountDownLatch(1)
     val releaseV2 = new java.util.concurrent.CountDownLatch(1)
+    val releaseV3 = new java.util.concurrent.CountDownLatch(1)
     f.heldPaths.put(v1, releaseV1)
     f.heldPaths.put(v2, releaseV2)
+    f.heldPaths.put(v3, releaseV3)
     f.paths.clear()
     f.sup.planDuckLakeInit().unsafeRunSync()
 
-    withPass(f, releaseV1, releaseV2) { awaitPass =>
+    withPass(f, releaseV1, releaseV2, releaseV3) { awaitPass =>
       awaitThat("v1's init to be held")(f.enteredPaths.contains(v1))
       movePath(f, x, v2)
       releaseV1.countDown()
       awaitThat("v2's init to be held")(f.enteredPaths.contains(v2))
       movePath(f, x.copy(dataPath = v2), v3)
-      releaseV2.countDown()
+      releaseV2.countDown() // v2's init succeeds, for a row that has moved again
+      awaitThat("v3's init to be held")(f.enteredPaths.contains(v3))
+      // Neither earlier init released the database: its pool is still held.
+      f.sup.plannedDuckLakeInitForTest shouldBe List(x.id)
+      f.sup.isDuckLakeInitPendingForTest(x.id) shouldBe false
+      f.sup.reconcilePartition(_ => false).waiting.map(_._1) shouldBe List(keyX)
+      val held = f.backend.startsOf(keyX)
+      f.sup.reconcile().unsafeRunSync()
+      f.backend.startsOf(keyX) shouldBe held
+      releaseV3.countDown()
       awaitPass()
     }
 
-    // The pass ended after two attempts; the row is pending, so its pools are not held.
-    f.paths.toArray.toList shouldBe List(v1, v2)
-    f.sup.plannedDuckLakeInitForTest shouldBe Nil
-    f.sup.isDuckLakeInitPendingForTest(x.id) shouldBe true
-    f.sup.retryPendingDuckLakeInitAt(System.currentTimeMillis())
     f.paths.toArray.toList shouldBe List(v1, v2, v3)
+    f.sup.plannedDuckLakeInitForTest shouldBe Nil
     f.sup.isDuckLakeInitPendingForTest(x.id) shouldBe false
+    val before = f.backend.startsOf(keyX)
+    f.sup.reconcile().unsafeRunSync()
+    f.backend.startsOf(keyX) should be > before
     f.sup.planDuckLakeInit().unsafeRunSync()
     f.sup.plannedDuckLakeInitForTest shouldBe Nil
+  }
+
+  it should "record neither a lock timeout nor a failure of an init for an earlier row" in {
+    val stale = List[(String, String => Throwable)](
+      "a lock timeout" -> (db => lockTimeout(db)),
+      "a failure"      -> (_ => new java.sql.SQLException("connection refused"))
+    )
+    stale.foreach { case (what, error) =>
+      withClue(s"$what: ") {
+        val f         = new InitPassFixture
+        val keyX      = PoolKey("acme", "acme_x", "px")
+        val x         = f.lake("x")
+        f.sup.createPool(keyX, RoleDistribution(0, 0, 1)).unsafeRunSync()
+        val v1        = x.dataPath
+        val v2        = "/data/acme_x_v2"
+        val releaseV1 = new java.util.concurrent.CountDownLatch(1)
+        f.heldPaths.put(v1, releaseV1)
+        f.failingPaths.put(v1, error("acme_x"))
+        f.paths.clear()
+        f.sup.planDuckLakeInit().unsafeRunSync()
+
+        withPass(f, releaseV1) { awaitPass =>
+          awaitThat("v1's init to be held")(f.enteredPaths.contains(v1))
+          movePath(f, x, v2)
+          releaseV1.countDown() // v1's init ends badly, for a row that has moved
+          awaitPass()
+        }
+
+        f.paths.toArray.toList shouldBe List(v1, v2)
+        f.sup.isDuckLakeInitPendingForTest(x.id) shouldBe false
+        f.sup.initFailureForTest(x.id) shouldBe None
+        f.sup.plannedDuckLakeInitForTest shouldBe Nil
+        f.sup.planDuckLakeInit().unsafeRunSync()
+        f.sup.plannedDuckLakeInitForTest shouldBe Nil
+      }
+    }
   }
 
   "retryPendingDuckLakeInit" should "keep a row pending when its retry finished for an earlier row" in {

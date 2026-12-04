@@ -289,11 +289,13 @@ final class PoolSupervisor(
   // successful resolution and by deleteTenantDb; in-memory only.
   private val federationFailed = TrieMap.empty[String, String]
 
-  // tenant-db.id -> the CatalogLockTimeoutException message of its last DuckLake init: a table
-  // lock on the catalog was not granted in time (a long read or an open transaction on a node).
-  // Transient, so unlike dataPathBlocked it never skips the tenant-db's pools: reconcileLoop just
-  // re-runs the init before each pass until it succeeds. Cleared by that success and by
-  // deleteTenantDb; in-memory only, like dataPathBlocked (the next boot re-runs every init anyway).
+  // tenant-db.id -> the CatalogLockTimeoutException message of its last DuckLake init (the one
+  // createTenantDb runs, or [[initDuckLake]]'s for the row's current input): a table lock on the
+  // catalog was not granted in time (a long read or an open transaction on a node). Transient, so
+  // unlike dataPathBlocked it never skips the tenant-db's pools: reconcileLoop just re-runs the
+  // init before each pass until it succeeds. Cleared by that success, by a failure of another kind
+  // (whose own delay then governs the retries), by deleteTenantDb and by a restore that no longer
+  // holds the row; in-memory only, like dataPathBlocked (the next boot re-runs every init anyway).
   private val duckLakeInitPending = TrieMap.empty[String, String]
 
   // tenant-db.id -> its last DuckLake init's failure of any other kind (the catalog's Postgres
@@ -317,8 +319,8 @@ final class PoolSupervisor(
   // The tenant-db ids the current DuckLake init pass still owes an attempt, in pass order
   // ([[planDuckLakeInit]]). reconcile() holds back these databases' pools until their own init has
   // run, and only them; an id leaves once an init was attempted with its row's current input,
-  // whatever the outcome. An init whose row changed while it ran goes to the end of the plan once
-  // per pass ([[initPlanned]]).
+  // whatever the outcome. An init whose row changed while it ran puts its id back at the end of
+  // the plan ([[initPlanned]]).
   private val plannedDuckLakeInit =
     new java.util.concurrent.atomic.AtomicReference[List[String]](Nil)
 
@@ -1491,19 +1493,14 @@ final class PoolSupervisor(
     *
     * The plan is read again before each database, so a database whose row changed while its init
     * ran, which [[initPlanned]] puts back at the end of the plan, is attempted again in the same
-    * pass, at most once more.
+    * pass with its current row. Each such attempt follows a change of the row's init input, so the
+    * pass does not loop on its own; `inTerm` still ends it.
     */
   def runPlannedDuckLakeInit(inTerm: () => Boolean): IO[Unit] =
-    initEachPlanned(inTerm, requeued = Set.empty)
-
-  private def initEachPlanned(inTerm: () => Boolean, requeued: Set[String]): IO[Unit] =
     IO.defer(plannedDuckLakeInit.get() match
       case Nil             => IO.unit
       case ids @ (id :: _) =>
-        if inTerm() then
-          IO.blocking(initPlanned(id, requeuedThisPass = requeued.contains(id))).flatMap { again =>
-            initEachPlanned(inTerm, if again then requeued + id else requeued)
-          }
+        if inTerm() then IO.blocking(initPlanned(id)) *> runPlannedDuckLakeInit(inTerm)
         else
           IO.delay(
             logger.info(
@@ -1517,32 +1514,20 @@ final class PoolSupervisor(
 
   /** One planned database's init. Its id then leaves the plan, unless the row changed while the
     * init ran ([[initDuckLake]] dropped the outcome): the id then goes to the end of the plan, so
-    * its pools stay held and the pass attempts the current row too. Once per pass: an id the pass
-    * already put back (`requeuedThisPass`) whose row changed again leaves the plan marked pending
-    * ([[duckLakeInitPending]]), which [[retryPendingDuckLakeInit]] runs before the next reconcile
-    * pass, so a row that keeps changing cannot hold the pass. True when the id was put back.
+    * its pools stay held until an init of its current row has run. A row deleted meanwhile is put
+    * back too, and leaves at its next turn without an init.
     */
-  private def initPlanned(id: String, requeuedThisPass: Boolean): Boolean =
-    val requeue = new java.util.concurrent.atomic.AtomicBoolean(false)
+  private def initPlanned(id: String): Unit =
+    var requeue = false
     try
-      val current = tenantDbs
+      requeue = !tenantDbs
         .get(id)
         .filter(needsDuckLakeInit)
         .forall(initDuckLake(_, "ensureDuckLakeInitialized"))
-      if !current then
-        if requeuedThisPass then
-          duckLakeInitPending.put(id, "its configuration changed again while its DuckLake init ran")
-          logger.info(
-            s"ensureDuckLakeInitialized: tenant-db " +
-              s"'${tenantDbs.get(id).map(_.name).getOrElse(id)}' changed again while its DuckLake init " +
-              "ran; it is retried before the next reconcile pass"
-          )
-        else requeue.set(true)
     finally
-      if requeue.get then plannedDuckLakeInit.updateAndGet(ids => ids.filterNot(_ == id) :+ id)
+      if requeue then plannedDuckLakeInit.updateAndGet(ids => ids.filterNot(_ == id) :+ id)
       else plannedDuckLakeInit.updateAndGet(_.filterNot(_ == id))
       ()
-    requeue.get
 
   /** A row the DuckLake init serves: a DuckLake row a node may serve (not one blocked for a local
     * path: a new catalog would record that path for good).
@@ -1622,8 +1607,8 @@ final class PoolSupervisor(
   private def initDigestOf(td: TenantDb): Option[String] =
     Try(PoolSupervisor.initDigest(initInputOf(td))).toOption
 
-  /** One tenant-db's DuckLake init with its outcome recorded. Never throws: one bad tenant-db must
-    * not abort the loop over the others, nor boot.
+  /** One tenant-db's DuckLake init with its outcome recorded. The init's own failure never throws:
+    * one bad tenant-db must not abort the loop over the others, nor boot.
     *
     * The outcome (success, block, lock timeout, failure) is recorded only when the row this process
     * holds for `td.id` still has the input the init ran with (compared by
@@ -1648,20 +1633,25 @@ final class PoolSupervisor(
       if !current then
         logger.info(
           s"$ctx: tenant-db '${td.name}' changed while its DuckLake init ran; that init's " +
-            "outcome is dropped and the current row is initialized again"
+            "outcome is dropped and the database stays owed an init of its current configuration"
         )
       current
-    try
-      val input = initInputOf(td)
-      duckLakeInitializer(input.metastore, input.encrypted, input.onDefaultServer)
-      settle {
-        dataPathBlocked.remove(td.id)
-        duckLakeInitPending.remove(td.id)
-        duckLakeInitFailed.remove(td.id)
-        duckLakeInitializedAs.put(td.id, PoolSupervisor.initDigest(input))
-      }
-    catch
-      case t: DuckLakeInitializer.PreInitMismatchException =>
+    // The init alone is guarded, so that nothing a record does is ever read as the init's failure.
+    val outcome: Either[Throwable, PoolSupervisor.InitInput] =
+      try
+        val input = initInputOf(td)
+        duckLakeInitializer(input.metastore, input.encrypted, input.onDefaultServer)
+        Right(input)
+      catch case t: Throwable => Left(t)
+    outcome match
+      case Right(input) =>
+        settle {
+          dataPathBlocked.remove(td.id)
+          duckLakeInitPending.remove(td.id)
+          duckLakeInitFailed.remove(td.id)
+          duckLakeInitializedAs.put(td.id, PoolSupervisor.initDigest(input))
+        }
+      case Left(t: DuckLakeInitializer.PreInitMismatchException) =>
         // Not transient: every future node spawn hits the same DuckDB DATA_PATH or encryption
         // error, so log loudly and block this tenant-db's pools from reconcile()'s spawns (see
         // isDataPathBlocked). The boot banner and the pool status report it too.
@@ -1680,7 +1670,7 @@ final class PoolSupervisor(
           dataPathBlocked.put(td.id, block)
           logger.error(s"$ctx: '${td.name}' pools not started: ${block.sentence}")
         }
-      case t: DuckLakeInitializer.CatalogLockTimeoutException =>
+      case Left(t: DuckLakeInitializer.CatalogLockTimeoutException) =>
         // Transient: the lock holder is a read or a transaction that ends. Retry later rather than
         // block anything; the bounded wait already happened inside the initializer.
         settle {
@@ -1688,7 +1678,7 @@ final class PoolSupervisor(
           duckLakeInitFailed.remove(td.id)
           logger.warn(s"$ctx: tenant-db '${td.name}': ${t.getMessage}")
         }
-      case t: Throwable =>
+      case Left(t) =>
         // A node spawn creates a catalog that does not exist yet, but never migrates one, and runs
         // none of the guards: reported and retried rather than left at a WARN the default log
         // level hides. The failure's own delay governs the retry from now on, so a pending mark
