@@ -303,14 +303,24 @@ final class FleetQuackBackend(
     )
   }
 
+  /** The silence past which [[livenessOf]] calls a server dead, for the store's orphan release:
+    * None when it never does (`reassignAfterSec = -1`).
+    */
+  private def deadAfterSec: Option[Long] =
+    Option.when(cfg.reassignAfterSec != -1)(
+      math.max(cfg.heartbeatTimeoutSec, cfg.reassignAfterSec).toLong
+    )
+
   /** Leader duty at boot / promotion. Nothing to adopt (node rows live in the store already); the
     * useful work is releasing claims a crashed manager left behind before the node row was written.
     *
     * Only claims whose server's stored report says their node does not run are released here,
     * judged by the store at the release (`FleetServerStore.orphanReportReleases`): a report about
     * another claim of the server (a late `stopped` of the previous one, a `none` recorded before
-    * the claim) keeps the claim. A `running` claim with no node row is deliberately left alone, for
-    * two reasons:
+    * the claim) keeps the claim, until the server has been silent longer than the fleet calls a
+    * server dead (`reassignAfterSec`, the threshold at which reconcile moves its pool nodes), past
+    * which any claim with no node row is released whatever its last report. A `running` claim with
+    * no node row on a server that is not dead is deliberately left alone, for two reasons:
     *   - ephemeral maintenance and merge nodes are claimed, run and released without ever getting a
     *     node row; releasing them here would kill a job in flight. They are safe only because the
     *     release reads `running`, or a report about their own claim, and nothing else, as theirs (a
@@ -329,10 +339,10 @@ final class FleetQuackBackend(
         // runs ahead would otherwise release a fresh claim another replica is still starting. The
         // store judges it again at the release, with the stored report and whether that report is
         // about this claim, so a claim replaced or reported running since this read is kept.
-        val orphan =
-          r.nodeState != "running" && r.claimAgeSeconds.exists(_ > cfg.startupTimeoutSec.toLong)
+        val orphan = r.claimAgeSeconds.exists(_ > cfg.startupTimeoutSec.toLong) &&
+          (r.nodeState != "running" || livenessOf(r) == ServerLiveness.Dead)
         if orphan && !nodeRowExists(claim.nodeId) &&
-          store.releaseOrphanClaim(claim, cfg.startupTimeoutSec.toLong)
+          store.releaseOrphanClaim(claim, cfg.startupTimeoutSec.toLong, deadAfterSec)
         then
           logger.warn(
             s"fleet: releasing orphan assignment ${claim.nodeId} on ${r.name} " +

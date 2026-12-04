@@ -580,10 +580,14 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers:
     // node row, and the node fails and starts its retry before the release.
     final class TrackedBeforeRelease(underlying: InMemoryFleetServerStore) extends FleetServerStore:
       export underlying.{releaseOrphanClaim as _, *}
-      def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long): Boolean =
+      def releaseOrphanClaim(
+          claim: FleetClaim,
+          olderThanSec: Long,
+          deadAfterSec: Option[Long]
+      ): Boolean =
         underlying.readNodeRowsFrom(_ == claim.nodeId)
         agent.reportAs = "failed"; agent.beat()
-        underlying.releaseOrphanClaim(claim, olderThanSec)
+        underlying.releaseOrphanClaim(claim, olderThanSec, deadAfterSec)
     val backend = new FleetQuackBackend(
       new TrackedBeforeRelease(inner),
       FleetConfig(joinToken = "j", startupTimeoutSec = 2, stopTimeoutSec = 1),
@@ -604,8 +608,12 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers:
       30,
       None
     )
+    // The server reports on the claim at once (`starting`, the claim's digest): from here only the
+    // claim's age decides. The beat moves the store clock one second.
+    agent.beat()
     // A newly promoted manager whose JVM clock runs an hour ahead of the database: the claim is
-    // one second old on the store clock, so another replica may still be starting it.
+    // two seconds old on the store clock, not past the 2 s startup timeout, so another replica may
+    // still be starting it.
     val ahead = new FleetQuackBackend(
       store,
       FleetConfig(joinToken = "j", startupTimeoutSec = 2, stopTimeoutSec = 1),
@@ -618,9 +626,7 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers:
     ahead.discoverExisting().unsafeRunSync() shouldBe Nil
     store.get("srv-1").get.assignedNodeId shouldBe Some("fresh")
     // Past the startup timeout on the store clock it is an orphan, whatever the JVM clock says.
-    // The server has reported on the claim since (a report older than the claim says nothing
-    // about it, see FleetServerStore.orphanReportReleases).
-    setNow(now().plusSeconds(10)); agent.beat()
+    setNow(now().plusSeconds(10))
     ahead.discoverExisting().unsafeRunSync() shouldBe Nil
     store.get("srv-1").get.assignedNodeId shouldBe None
   }
@@ -634,6 +640,18 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers:
     backend.nodeRowExists = _ => false
     backend.discoverExisting().unsafeRunSync() shouldBe Nil
     store.get("srv-1").get.assignedNodeId shouldBe Some("quack-acme-db-bi__maint-1")
+  }
+
+  it should "release a running claim with no node row once its server is dead" in {
+    val (store, backend, setNow, now) = fixture()
+    val agent                         = new FakeAgent(store, "srv-1"); agent.beat()
+    withAgent(agent)(backend.start(spec("quack-acme-db-bi__maint-1")))
+    // Silent past reassignAfterSec (600 s by default): the fleet calls the server dead, and its
+    // last report, `running`, no longer keeps a claim nothing else would release.
+    setNow(now().plusSeconds(700))
+    backend.nodeRowExists = _ => false
+    backend.discoverExisting().unsafeRunSync() shouldBe Nil
+    store.get("srv-1").get.assignedNodeId shouldBe None
   }
 
   "start (stale reports)" should "not confirm on a report of the claim it replaced in place" in {

@@ -271,7 +271,11 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
     rows.get(claim.server).filter(FleetClaim.of(_).contains(claim)).exists(_ => releaseHeld(claim))
   }
 
-  def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long): Boolean = synchronized {
+  def releaseOrphanClaim(
+      claim: FleetClaim,
+      olderThanSec: Long,
+      deadAfterSec: Option[Long]
+  ): Boolean = synchronized {
     rows
       .get(claim.server)
       .map(withSilent)
@@ -281,7 +285,10 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
             claim,
             r.nodeState,
             r.nodeTokenSha256,
-            r.claimedAt.exists(c => r.lastHeartbeatAt.isAfter(c))
+            r.claimedAt.exists(c => r.lastHeartbeatAt.isAfter(c)),
+            deadAfterSec.exists(d =>
+              Duration.between(r.lastHeartbeatAt, clock()).compareTo(Duration.ofSeconds(d)) > 0
+            )
           ) &&
           !nodeRowExists(claim.nodeId) && r.claimAgeSeconds.exists(_ > olderThanSec)
       )

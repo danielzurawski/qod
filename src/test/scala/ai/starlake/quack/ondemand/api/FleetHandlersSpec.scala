@@ -362,17 +362,22 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
           requiredMemoryBytes: Option[Long],
           selector: Map[String, String]
       ): Either[ClaimMiss, FleetServerRow] = Left(ClaimMiss.NoneFree)
-      def setAssignment(name: String, a: FleetAssignment): Unit              = ()
-      def release(nodeId: String): Option[String]                            = None
-      def releaseClaim(claim: FleetClaim): Boolean                           = false
-      def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long): Boolean = false
-      def drainServer(server: String): Option[String]                        = None
-      def get(name: String): Option[FleetServerRow]                          = None
-      def list(): List[FleetServerRow]                                       = Nil
-      def byNodeId(nodeId: String): Option[FleetServerRow]                   = None
-      def setUnschedulable(name: String, value: Boolean): Boolean            = false
-      def delete(name: String): Boolean                                      = false
-      def approve(name: String, by: String): ApproveResult = ApproveResult.NotFound
+      def setAssignment(name: String, a: FleetAssignment): Unit = ()
+      def release(nodeId: String): Option[String]               = None
+      def releaseClaim(claim: FleetClaim): Boolean              = false
+      def releaseOrphanClaim(
+          claim: FleetClaim,
+          olderThanSec: Long,
+          deadAfterSec: Option[Long]
+      ): Boolean =
+        false
+      def drainServer(server: String): Option[String]             = None
+      def get(name: String): Option[FleetServerRow]               = None
+      def list(): List[FleetServerRow]                            = Nil
+      def byNodeId(nodeId: String): Option[FleetServerRow]        = None
+      def setUnschedulable(name: String, value: Boolean): Boolean = false
+      def delete(name: String): Boolean                           = false
+      def approve(name: String, by: String): ApproveResult        = ApproveResult.NotFound
     val h = new FleetHandlers(
       failing,
       hbCfg,
@@ -960,8 +965,12 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
       released += nodeId
       inner.release(nodeId)
     def releaseClaim(claim: FleetClaim): Boolean = inner.releaseClaim(claim)
-    def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long): Boolean =
-      inner.releaseOrphanClaim(claim, olderThanSec)
+    def releaseOrphanClaim(
+        claim: FleetClaim,
+        olderThanSec: Long,
+        deadAfterSec: Option[Long]
+    ): Boolean =
+      inner.releaseOrphanClaim(claim, olderThanSec, deadAfterSec)
     def drainServer(server: String): Option[String] =
       beforeDrainWrite()
       val id = inner.drainServer(server)

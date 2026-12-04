@@ -246,11 +246,14 @@ trait FleetServerStore:
   def releaseClaim(claim: FleetClaim): Boolean
 
   /** [[releaseClaim]] of a claim left behind by a start that never finished: only while the stored
-    * report says its node does not run (`FleetServerStore.orphanReportReleases`: a report about
-    * another claim keeps it), no node row tracks its node and the claim is older than
-    * `olderThanSec` on the store clock, all judged at the write. True when it was released.
+    * report says its node does not run, or its server has been silent longer than `deadAfterSec`
+    * (`FleetServerStore.orphanReportReleases`: a report about another claim keeps it), no node row
+    * tracks its node and the claim is older than `olderThanSec`, all on the store clock and judged
+    * at the write. `deadAfterSec` is the silence past which the fleet calls a server dead (None:
+    * never, `reassignAfterSec = -1`); required, as a default would decide liveness for the caller.
+    * True when it was released.
     */
-  def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long): Boolean
+  def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long, deadAfterSec: Option[Long]): Boolean
 
   /** Mark `server` unschedulable and clear whatever assignment it holds, as [[release]] does, in
     * one step: a claim that lands on the server after an undrain is never released by this drain,
@@ -313,14 +316,22 @@ object FleetServerStore:
     *   - no digest (a join process older than the digest, or a heartbeat written by a manager older
     *     than it): judged by the state alone, as before the digest existed: any state but `running`
     *     releases, a late report about the previous claim included.
+    *
+    * Whatever the report, `silentPastDead` (the server silent longer than the fleet calls a server
+    * dead, `reassignAfterSec`, on the store clock) releases: a server silent since before the
+    * claim, or one whose last report is about another claim, would otherwise hold the claim until
+    * an operator drains it, and a merge node has no other releaser. Reconcile moves a dead server's
+    * pool nodes at that same threshold. A `running` report within it keeps the claim.
     */
   def orphanReportReleases(
       claim: FleetClaim,
       state: String,
       digest: Option[String],
-      reportedAfterClaim: Boolean
+      reportedAfterClaim: Boolean,
+      silentPastDead: Boolean
   ): Boolean =
-    if state == "none" then reportedAfterClaim
+    if silentPastDead then true
+    else if state == "none" then reportedAfterClaim
     else
       digest match
         case Some(d) => d == FleetClaim.tokenSha256(claim.token) && state != "running"

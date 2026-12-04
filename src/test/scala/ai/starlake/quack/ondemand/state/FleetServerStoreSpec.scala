@@ -125,7 +125,7 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
       val row   = s.claim(assignment("n1"), 30, None).toOption.get
       val claim = FleetClaim.of(row).get
       h.backdateClaim("a", 120)
-      s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe true
+      s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe true
       h.publishNode(startedNode("n1", Some("a"), claim.token)) shouldBe false
       h.nodeRowExists("n1") shouldBe false
     }
@@ -137,7 +137,7 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
       val claim = FleetClaim.of(row).get
       h.publishNode(startedNode("n1", Some("a"), claim.token)) shouldBe true
       h.backdateClaim("a", 120)
-      s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe false
+      s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
       s.get("a").get.assignedNodeId shouldBe Some("n1")
     }
 
@@ -390,7 +390,7 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
         s.recordHeartbeat(hb("a"))
         val row   = s.claim(assignment("n1"), 30, None).toOption.get
         val claim = FleetClaim.of(row).get
-        s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe false
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
         h.backdateClaim("a", 120)
         s.recordHeartbeat(
           hb(
@@ -398,12 +398,12 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
             node = NodeReport(row.assignmentEpoch, Some("n1"), "running", Some(1L), None, None)
           )
         )
-        s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe false
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
         s.get("a").get.assignedNodeId shouldBe Some("n1")
         s.recordHeartbeat(
           hb("a", node = NodeReport(row.assignmentEpoch, Some("n1"), "starting", None, None, None))
         )
-        s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe true
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe true
         s.get("a").get.assignedNodeId shouldBe None
       }
 
@@ -434,7 +434,7 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
           hb("a", node = NodeReport(row.assignmentEpoch, Some("n1"), "failed", None, None, None))
         )
         h.trackNode("n1")
-        s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe false
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
         s.get("a").get.assignedNodeId shouldBe Some("n1")
       }
 
@@ -469,11 +469,11 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
         s.recordHeartbeat(hb("a", node = reportA("stopped")))
         s.get("a").get.nodeState shouldBe "stopped"
         h.backdateClaim("a", 120)
-        s.releaseOrphanClaim(claimB, olderThanSec = 60) shouldBe false
+        s.releaseOrphanClaim(claimB, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
         s.get("a").get.assignedNodeId shouldBe Some("n2")
         // B's own failure is about B: the claim goes.
         s.recordHeartbeat(hb("a", node = reportB("failed")))
-        s.releaseOrphanClaim(claimB, olderThanSec = 60) shouldBe true
+        s.releaseOrphanClaim(claimB, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe true
         s.get("a").get.assignedNodeId shouldBe None
       }
 
@@ -488,11 +488,83 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
         h.backdateClaim("a", 120)
         h.backdate("a", 200)
         s.get("a").get.nodeState shouldBe "none"
-        s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe false
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
         s.get("a").get.assignedNodeId shouldBe Some("n1")
         s.recordHeartbeat(hb("a"))
-        s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe true
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe true
         s.get("a").get.assignedNodeId shouldBe None
+      }
+
+    // Liveness bound: a report about another claim keeps a claim only while its server lives. Past
+    // the silence at which the fleet calls a server dead, the claim goes whatever the report says.
+    it should "releaseOrphanClaim release a foreign-report claim once its server is dead" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val row   = s.claim(assignment("n1").copy(token = "tok-b"), 30, None).toOption.get
+        val claim = FleetClaim.of(row).get
+        h.backdateClaim("a", 120)
+        s.recordHeartbeat(
+          hb(
+            "a",
+            node = NodeReport(
+              row.assignmentEpoch - 1,
+              Some("n0"),
+              "stopped",
+              None,
+              None,
+              None,
+              tokenSha256 = Some(FleetClaim.tokenSha256("tok-old"))
+            )
+          )
+        )
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
+        h.backdate("a", 700)
+        s.get("a").get.nodeTokenSha256 shouldBe Some(FleetClaim.tokenSha256("tok-old"))
+        // A fleet that never calls a server dead (reassignAfterSec = -1) keeps it.
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = None) shouldBe false
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(800)) shouldBe false
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe true
+        s.get("a").get.assignedNodeId shouldBe None
+      }
+
+    it should "releaseOrphanClaim release a claim on a server silent since before it once dead" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val claim = FleetClaim.of(s.claim(assignment("n1"), 30, None).toOption.get).get
+        h.backdateClaim("a", 120)
+        h.backdate("a", 300)
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
+        h.backdate("a", 700)
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe true
+        s.get("a").get.assignedNodeId shouldBe None
+      }
+
+    it should "releaseOrphanClaim keep a running claim on a server not yet dead" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val row   = s.claim(assignment("n1"), 30, None).toOption.get
+        val claim = FleetClaim.of(row).get
+        h.backdateClaim("a", 120)
+        s.recordHeartbeat(
+          hb(
+            "a",
+            node = NodeReport(
+              row.assignmentEpoch,
+              Some("n1"),
+              "running",
+              Some(1L),
+              None,
+              None,
+              tokenSha256 = Some(FleetClaim.tokenSha256("tok"))
+            )
+          )
+        )
+        h.backdate("a", 500)
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
+        s.get("a").get.assignedNodeId shouldBe Some("n1")
       }
 
     // A join process of an earlier release sends no digest: its report is judged as before, by
@@ -510,7 +582,7 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
             node = NodeReport(row.assignmentEpoch - 1, Some("n0"), "stopped", None, None, None)
           )
         )
-        s.releaseOrphanClaim(claim, olderThanSec = 60) shouldBe true
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe true
         s.get("a").get.assignedNodeId shouldBe None
       }
 
@@ -1069,7 +1141,10 @@ class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
       def backdate(name: String, seconds: Long): Unit =
         TestPostgres.psql(
           dbName,
-          s"UPDATE qodstate_fleet_heartbeat SET last_heartbeat_at = now() - interval '$seconds seconds' WHERE name = '$name'; " +
+          // The digest stays the stored report's: its stamp moves with the heartbeat's.
+          s"UPDATE qodstate_fleet_heartbeat SET last_heartbeat_at = now() - interval '$seconds seconds', " +
+            s"node_token_sha256_at = CASE WHEN node_token_sha256_at = last_heartbeat_at " +
+            s"THEN now() - interval '$seconds seconds' ELSE node_token_sha256_at END WHERE name = '$name'; " +
             s"UPDATE qodstate_fleet_server SET joined_at = joined_at - interval '$seconds seconds' WHERE name = '$name'"
         )
       def backdateClaim(name: String, seconds: Long): Unit =
@@ -1235,11 +1310,11 @@ class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
         holder.commit()
         late.get(30, java.util.concurrent.TimeUnit.SECONDS) shouldBe HeartbeatOutcome.Updated
         pg.get("a").get.nodeState shouldBe "none"
-        pg.releaseOrphanClaim(claim, olderThanSec = 0) shouldBe false
+        pg.releaseOrphanClaim(claim, olderThanSec = 0, deadAfterSec = Some(600)) shouldBe false
         pg.get("a").get.assignedNodeId shouldBe Some("n1")
         // A `none` begun after the claim says the server runs nothing.
         pg.recordHeartbeat(hb("a"))
-        pg.releaseOrphanClaim(claim, olderThanSec = 0) shouldBe true
+        pg.releaseOrphanClaim(claim, olderThanSec = 0, deadAfterSec = Some(600)) shouldBe true
       finally
         holder.close()
         pool.shutdownNow()

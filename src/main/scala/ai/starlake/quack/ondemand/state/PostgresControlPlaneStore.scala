@@ -2664,7 +2664,11 @@ final class PostgresControlPlaneStore(
 
   override def releaseClaim(claim: FleetClaim): Boolean = withConn(c => releaseClaimIn(c, claim))
 
-  override def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long): Boolean = inFleetTx { c =>
+  override def releaseOrphanClaim(
+      claim: FleetClaim,
+      olderThanSec: Long,
+      deadAfterSec: Option[Long]
+  ): Boolean = inFleetTx { c =>
     // The server row, then its heartbeat row: the order a heartbeat writes them, so the two never
     // wait on each other. Holding both, no report can land between this check and the release.
     // The node row is written under a FOR SHARE lock of the server row (publishNode), so it is
@@ -2679,21 +2683,29 @@ final class PostgresControlPlaneStore(
     }(_.getBoolean(1)).contains(true)
     // The stored report, judged by FleetServerStore.orphanReportReleases: its state, its digest
     // (valid only when written by this very report, as rowFrom reads it) and whether it was
-    // recorded after the claim. The join reads the server row this transaction already holds.
-    // No heartbeat row (none is ever written without its server row) keeps the claim.
+    // recorded after the claim, and whether the server has been silent past deadAfterSec. The
+    // join reads the server row this transaction already holds. No heartbeat row (none is ever
+    // written without its server row) keeps the claim.
     val reportReleases = queryOne(
       c,
       """SELECT h.node_state,
         |  CASE WHEN h.node_token_sha256_at = h.last_heartbeat_at THEN h.node_token_sha256 END,
-        |  COALESCE(h.last_heartbeat_at > s.claimed_at, false)
+        |  COALESCE(h.last_heartbeat_at > s.claimed_at, false),
+        |  COALESCE(h.last_heartbeat_at < now() - make_interval(secs => ?), false)
         |FROM qodstate_fleet_heartbeat h JOIN qodstate_fleet_server s ON s.name = h.name
         |WHERE h.name = ? FOR UPDATE OF h""".stripMargin
-    )(_.setString(1, claim.server)) { rs =>
+    ) { ps =>
+      deadAfterSec match
+        case Some(d) => ps.setLong(1, d)
+        case None    => ps.setNull(1, Types.BIGINT)
+      ps.setString(2, claim.server)
+    } { rs =>
       FleetServerStore.orphanReportReleases(
         claim,
         rs.getString(1),
         Option(rs.getString(2)),
-        rs.getBoolean(3)
+        rs.getBoolean(3),
+        rs.getBoolean(4)
       )
     }.contains(true)
     val tracked =
