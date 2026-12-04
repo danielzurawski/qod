@@ -1013,9 +1013,12 @@ timeouts, failures whose delay has passed) holds its database's pools while it r
 while it ran runs again at once with the current row, so its pools are released only once an init
 of the current configuration has run; a row the init no longer serves (deleted, or blocked for a
 local path) is not retried and its pending mark and failure go. The retry reads the reconcile loop's
-gate before each attempt and, closed, leaves the hold and the pending mark or failure to the next
-tick it opens. Attempts for one database run one at a time (`initAttemptLocks`): a planned init
-waits for a retry an earlier term started, so neither ends the other's hold while it runs. Every
+gate before each attempt and again once it holds the database's attempt lock and, closed, runs
+nothing and leaves the hold an earlier round placed (if any) and the pending mark or failure to the
+next tick it opens. Attempts for one database run one at a time (`initAttemptLocks`); a planned init
+never waits for one: finding a retry running (one an earlier term started), it leaves the plan and
+places a retry hold in one step under `tenantDbRowLock`, so a planned init never ends a retry's hold
+while that retry runs, and the hold ends with the next retry init of the current row. Every
 write to the plan and the holds goes through state methods that require `tenantDbRowLock`
 (`replacePlan`, `dequeuePlanned`, `requeuePlanned`, `holdRetry`, `releaseRetry`; a removed row
 drops its hold). The hold orders an init of a database's current configuration before the heal of

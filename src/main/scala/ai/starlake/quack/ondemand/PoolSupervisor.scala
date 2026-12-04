@@ -337,22 +337,26 @@ final class PoolSupervisor(
 
   // One lock per tenant-db id, held by each DuckLake init attempt ([[initPlanned]], one
   // [[retryCurrent]] round) from its read of the row to the end of its settle step, so attempts
-  // for one database never overlap: a planned attempt and a retry wait for each other. An attempt
-  // that ends with an init of the row's current input may therefore release the database's hold
-  // whoever placed it, since no other attempt for it is running then; one that waits places its
-  // hold again when it starts. Kept for the life of the process (a lock per id ever attempted).
+  // for one database never overlap. An attempt that ends with an init of the row's current input
+  // may therefore release the database's hold whoever placed it, since no other attempt for it is
+  // running then. A retry round waits for the lock and places its hold again when it starts; a
+  // planned attempt never waits: finding the lock taken, it leaves the database to the retry that
+  // holds it ([[initPlanned]]). Kept for the life of the process (a lock per id ever attempted).
   private val initAttemptLocks =
     TrieMap.empty[String, java.util.concurrent.locks.ReentrantLock]
 
-  private def withInitAttempt[A](id: String)(body: => A): A =
-    val lock = initAttemptLocks.getOrElseUpdate(id, new java.util.concurrent.locks.ReentrantLock())
-    lock.lock()
-    try body
-    finally lock.unlock()
+  private def initAttemptLock(id: String): java.util.concurrent.locks.ReentrantLock =
+    initAttemptLocks.getOrElseUpdate(id, new java.util.concurrent.locks.ReentrantLock())
 
   /** True while an init attempt for `id` waits for another to end ([[initAttemptLocks]]). */
   private[ondemand] def initAttemptWaitingForTest(id: String): Boolean =
     initAttemptLocks.get(id).exists(_.hasQueuedThreads)
+
+  private def withInitAttempt[A](id: String)(body: => A): A =
+    val lock = initAttemptLock(id)
+    lock.lock()
+    try body
+    finally lock.unlock()
 
   // The state methods of the plan and the retry holds: every write to either goes through one of
   // them, under [[tenantDbRowLock]], so it is ordered with every row change and every settle step.
@@ -1594,11 +1598,36 @@ final class PoolSupervisor(
     * of the outcome and the id's removal or move are one step under [[tenantDbRowLock]], so no row
     * change lands between them. A row deleted, or no longer one the init serves, leaves the plan
     * without an init. When recording the outcome throws, the id stays in the plan, its pools held,
-    * and the exception ends the pass: the leader duties run the pass again on the next tick. A
-    * retry of the same database running meanwhile (one an earlier term started) is waited for
-    * ([[initAttemptLocks]]), so this attempt never ends that retry's hold while it still runs.
+    * and the exception ends the pass: the leader duties run the pass again on the next tick.
+    *
+    * When a retry of the same database is running (one an earlier term started:
+    * [[initAttemptLocks]] is taken), this attempt does not wait for it and runs no init: in one
+    * step under [[tenantDbRowLock]] the id leaves the plan and the database gets a retry hold
+    * (unless its row is gone or no longer one the init serves), so its pools stay held whether or
+    * not that retry has placed its own yet. The retry runs until an init of the current row has
+    * run, which ends the hold; a hold left after that retry's last settle is ended by the next
+    * retry's init. So a planned attempt never ends a retry's hold while that retry runs.
     */
-  private def initPlanned(id: String): Unit = withInitAttempt(id) {
+  private def initPlanned(id: String): Unit =
+    val lock = initAttemptLock(id)
+    if lock.tryLock() then
+      try initPlannedLocked(id)
+      finally lock.unlock()
+    else
+      val name = tenantDbRowLock.synchronized {
+        dequeuePlanned(id)
+        val td = tenantDbs.get(id).filter(needsDuckLakeInit)
+        td.foreach(_ => holdRetry(id))
+        td.map(_.name)
+      }
+      name.foreach(n =>
+        logger.info(
+          s"ensureDuckLakeInitialized: tenant-db '$n' has a DuckLake init retry running; its " +
+            "pools stay held until that retry has initialized its current configuration"
+        )
+      )
+
+  private def initPlannedLocked(id: String): Unit =
     val row = tenantDbRowLock.synchronized {
       val td = tenantDbs.get(id).filter(needsDuckLakeInit)
       if td.isEmpty then dequeuePlanned(id)
@@ -1613,7 +1642,6 @@ final class PoolSupervisor(
       )
       ()
     }
-  }
 
   /** A row the DuckLake init serves: a DuckLake row a node may serve (not one blocked for a local
     * path: a new catalog would record that path for good).
@@ -1671,34 +1699,45 @@ final class PoolSupervisor(
     * released on a configuration no init has seen. When recording an outcome throws, the hold stays
     * and the exception propagates: the reconcile loop's next pass retries it.
     *
-    * `gate` (the reconcile loop's leader gate) is read before each attempt: a replica that may no
-    * longer lead runs no catalog operation, and leaves what is still owed (the hold, the pending
-    * mark or failure) to the next call its gate opens, or to the next term's planned pass. Each
-    * attempt waits for any other attempt for the same database to end ([[initAttemptLocks]]).
+    * `gate` (the reconcile loop's leader gate) is read before each attempt, and again once the
+    * attempt holds the database's attempt lock (it may have waited for another attempt there): a
+    * replica that may no longer lead runs no catalog operation, and leaves what is still owed (a
+    * hold an earlier round placed, the pending mark or failure) as it is, to the next call its gate
+    * opens or to the next term's planned pass. Each attempt waits for any other attempt for the
+    * same database to end ([[initAttemptLocks]]).
     */
   @scala.annotation.tailrec
   private def retryCurrent(id: String, nowMs: Long, gate: () => Boolean): Unit =
-    if !gate() then
-      if retryingDuckLakeInit.contains(id) then
-        logger.info(
-          s"retryPendingDuckLakeInit: this replica may no longer lead; tenant-db " +
-            s"'${tenantDbs.get(id).map(_.name).getOrElse(id)}' stays owed a DuckLake init of its " +
-            "current configuration, its pools held"
-        )
-    else
-      val rerun = withInitAttempt(id) {
-        val row = tenantDbRowLock.synchronized {
-          val td = tenantDbs.get(id).filter(needsDuckLakeInit)
-          if td.isEmpty then
-            duckLakeInitPending.remove(id)
-            duckLakeInitFailed.remove(id)
-            releaseRetry(id)
-          else holdRetry(id)
-          td
+    val rerun =
+      if !gate() then leftOwed(id)
+      else
+        withInitAttempt(id) {
+          if !gate() then leftOwed(id)
+          else
+            val row = tenantDbRowLock.synchronized {
+              val td = tenantDbs.get(id).filter(needsDuckLakeInit)
+              if td.isEmpty then
+                duckLakeInitPending.remove(id)
+                duckLakeInitFailed.remove(id)
+                releaseRetry(id)
+              else holdRetry(id)
+              td
+            }
+            row.exists(td =>
+              !initDuckLake(td, "retryPendingDuckLakeInit", nowMs, settled = _ => ())
+            )
         }
-        row.exists(td => !initDuckLake(td, "retryPendingDuckLakeInit", nowMs, settled = _ => ()))
-      }
-      if rerun then retryCurrent(id, nowMs, gate)
+    if rerun then retryCurrent(id, nowMs, gate)
+
+  /** A retry its gate stopped: nothing changes, and no further round runs (false). */
+  private def leftOwed(id: String): Boolean =
+    if retryingDuckLakeInit.contains(id) then
+      logger.info(
+        s"retryPendingDuckLakeInit: this replica may no longer lead; tenant-db " +
+          s"'${tenantDbs.get(id).map(_.name).getOrElse(id)}' stays owed a DuckLake init of its " +
+          "current configuration, its pools held"
+      )
+    false
 
   /** Records a failed DuckLake init of `td` (see [[duckLakeInitFailed]]) and logs it at ERROR, the
     * default level, when its message is new: a repeat of the same failure stays quiet.

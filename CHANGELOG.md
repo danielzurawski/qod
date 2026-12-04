@@ -143,9 +143,13 @@
   before each reconcile pass, holds its database's pools while it runs, and one that ends after the
   row changed runs again at once with the current configuration, so the pools are released only once
   an init of it has run; a database deleted, or blocked for a local data path, is no longer retried.
-  The retry checks before each attempt that the replica still leads, and otherwise leaves the
-  database owed and held for the next tick it leads; the term's pass and a retry an earlier term
-  started never run an init of the same database at once. This hold orders an init of a database's
+  The retry checks before each attempt, and again once no other init of the database runs, that the
+  replica still leads; otherwise it runs nothing and leaves the database owed for the next tick it
+  leads, its pools held if an earlier round of the retry placed a hold, else its pending mark or
+  failure left as it is. A term's pass that finds a retry an earlier term started running for a
+  database does not wait for it: it leaves the database to that retry and holds its pools until a
+  retry has initialized its current configuration, so a planned init never ends a running retry's
+  hold. This hold orders an init of a database's
   current configuration before the heal of its pools. It does not cover a row edited while a
   reconcile pass has already chosen the pools it starts, nor a row edited while no init of it runs:
   such a row (`database/update` runs no init) is still initialized only at the next term, unless it
