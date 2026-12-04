@@ -1008,11 +1008,14 @@ final class PoolSupervisor(
     * (a slow `createTenantDb`). So a restore that times out suspends it ([[preferenceSuspended]]):
     * new outermost mutations pass as before, rather than stall every local write for the whole wait
     * of each restore attempted meanwhile (the NOTIFY handlers, the snapshot refresh, the leader
-    * duties). It is re-armed once every outermost mutation already admitted when the restore timed
+    * duties). It is re-armed once every outermost mutation already admitted when that restore timed
     * out has ended ([[suspendedThrough]]), whatever was admitted since: the one that outlasted the
     * wait is among them, and short writes that keep overlapping after it, as on a busy leader, must
-    * not keep it off. A restore that had every permit, or a mutation that sees the lock fully free,
-    * re-arms it too.
+    * not keep it off. Another restore timing out during the suspension keeps that cutoff, for the
+    * same reason. A restore that had every permit, or a mutation that sees the lock fully free,
+    * re-arms it too. A long mutation admitted during the suspension and still running at the re-arm
+    * holds new mutations back for one restore's wait at most: that restore times out behind it and
+    * suspends the preference again, through it.
     *
     * It cannot deadlock. A thread that waits here holds no permit of this supervisor (its depth is
     * 0, and the depth counts every permit the thread holds), so the queued restore, which waits for
@@ -1033,8 +1036,8 @@ final class PoolSupervisor(
   private var restoresQueued = 0
 
   /** The writer preference is off ([[restoreQueue]]): a restore timed out, and some outermost
-    * mutation admitted before it ([[suspendedThrough]]) is still running. Written under
-    * [[restoreQueue]].
+    * mutation admitted before the first such timeout ([[suspendedThrough]]) is still running.
+    * Written under [[restoreQueue]].
     */
   @volatile private var preferenceSuspended = false
 
@@ -1046,8 +1049,9 @@ final class PoolSupervisor(
   /** The admission numbers of the outermost mutations running now, guarded by [[restoreQueue]]. */
   private val admittedRunning = new java.util.TreeSet[java.lang.Long]()
 
-  /** [[admitSeq]] when a restore last timed out: the suspension ends once no outermost mutation
-    * numbered up to it runs any more. Guarded by [[restoreQueue]].
+  /** [[admitSeq]] when the current suspension began (the first restore to time out while the
+    * preference was armed): it ends once no outermost mutation numbered up to it runs any more.
+    * Guarded by [[restoreQueue]].
     */
   private var suspendedThrough = 0L
 
@@ -1122,16 +1126,20 @@ final class PoolSupervisor(
     try restoresQueued += 1
     finally restoreQueue.unlock()
 
-  /** `held`: whether the restore had every permit; one that timed out suspends the preference
-    * through the mutations admitted so far ([[suspendedThrough]]) and lets every mutation waiting
-    * at it go.
+  /** `held`: whether the restore had every permit, which re-arms the preference. One that timed out
+    * lets every mutation waiting at it go and, unless the preference is already suspended, suspends
+    * it through the mutations admitted so far ([[suspendedThrough]]). A timeout during a suspension
+    * keeps its cutoff: moving it past the mutations admitted since would let finite writes that
+    * keep overlapping, each admitted before the next timeout, keep it off for good.
     */
   private def dequeueRestore(held: Boolean): Unit =
     restoreQueue.lock()
     try
       restoresQueued -= 1
-      preferenceSuspended = !held
-      if !held then suspendedThrough = admitSeq
+      if held then preferenceSuspended = false
+      else if !preferenceSuspended then
+        preferenceSuspended = true
+        suspendedThrough = admitSeq
       if restoresQueued == 0 || !held then restoreDequeued.signalAll()
     finally restoreQueue.unlock()
 

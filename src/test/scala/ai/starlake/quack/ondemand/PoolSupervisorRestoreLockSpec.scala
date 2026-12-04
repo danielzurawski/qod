@@ -429,3 +429,56 @@ class PoolSupervisorRestoreLockSpec extends AnyFlatSpec with Matchers:
       relay.stop.set(true)
     Await.result(relaying, 10.seconds)
   }
+
+  it should "keep the first timeout's cutoff while suspended, so later timeouts cannot keep it off" in {
+    val store = new SlowSnapshotStore
+    val sup   = supervisor(store)
+    // A write that holds its permit until `go`, once `held` says it has it.
+    final class Held(name: String):
+      val held = new CountDownLatch(1)
+      val go   = new CountDownLatch(1)
+      val done = Future(sup.mutationForTest {
+        held.countDown()
+        go.await(60, TimeUnit.SECONDS)
+        name
+      })
+      held.await(10, TimeUnit.SECONDS) shouldBe true
+    val a = new Held("a")
+    try
+      // The first timeout suspends the preference through the writes admitted so far: a.
+      sup.tryRestore() shouldBe false
+      sup.preferenceSuspendedForTest shouldBe true
+      // b is admitted during the suspension; a restore timing out behind a and b must not move
+      // the cutoff past b, or a chain of such handoffs never re-arms the preference.
+      val b = new Held("b")
+      try
+        sup.tryRestore() shouldBe false
+        sup.preferenceSuspendedForTest shouldBe true
+        a.go.countDown()
+        Await.result(a.done, 10.seconds) shouldBe "a"
+        // Every write admitted before the first timeout ended: re-armed while b still runs.
+        sup.preferenceSuspendedForTest shouldBe false
+        // b, a long write admitted during the suspension, stalls writes for one restore's wait
+        // at most: the next restore holds a new write back, times out behind b, and suspends
+        // the preference again, through b.
+        val restoring = Future(sup.tryRestore())
+        awaitThat("the restore to queue")(sup.restoresQueuedForTest == 1)
+        val heldBack = Future(sup.mutationForTest("held back"))
+        Thread.sleep(500)
+        heldBack.isCompleted shouldBe false
+        Await.result(restoring, 10.seconds) shouldBe false
+        Await.result(heldBack, 10.seconds) shouldBe "held back"
+        sup.preferenceSuspendedForTest shouldBe true
+        // While b runs, a restore queued meanwhile holds no write back.
+        val queued = Future(sup.tryRestore())
+        awaitThat("the next restore to queue")(sup.restoresQueuedForTest == 1)
+        val t0 = System.nanoTime()
+        sup.mutationForTest("passes") shouldBe "passes"
+        (System.nanoTime() - t0) / 1_000_000L should be < 1_000L
+        b.go.countDown()
+        Await.result(queued, 10.seconds) shouldBe true
+        Await.result(b.done, 10.seconds) shouldBe "b"
+        sup.preferenceSuspendedForTest shouldBe false
+      finally b.go.countDown()
+    finally a.go.countDown()
+  }
