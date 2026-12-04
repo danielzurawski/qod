@@ -229,7 +229,10 @@ jobs:
           sbt -no-colors 'set Compile / resourceGenerators := Seq.empty' \
             'testOnly ai.starlake.quack.ondemand.runtime.QodNodeDecideSpec ai.starlake.quack.edge.authz.PolicyRouteSpec' \
             2>&1 | tee "$RUNNER_TEMP/row-policy-integration.log"
-          ! grep -Eq '\*\*\* (CANCELED|ABORTED) \*\*\*' "$RUNNER_TEMP/row-policy-integration.log"
+          # A spec that cannot reach the node cancels its tests instead of failing them, and sbt
+          # then exits 0. ScalaTest marks a cancelled test `!!! CANCELED !!!` and an aborted suite
+          # `*** ABORTED ***`: either fails this step.
+          ! grep -qF -e '!!! CANCELED !!!' -e '*** ABORTED ***' "$RUNNER_TEMP/row-policy-integration.log"
 
   windows:
     name: ${{ matrix.platform }}
