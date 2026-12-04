@@ -113,7 +113,10 @@ final class LeaderDutiesRunner private (
                 inTerm,
                 duties.prerequisites.drop(done),
                 completed = () =>
-                  prerequisiteSteps.updateAndGet(s => s.copy(count = s.count + 1))
+                  // Counted for term `t` only: a later term's run may have reset the count.
+                  prerequisiteSteps.updateAndGet(s =>
+                    if s.term == t then s.copy(count = s.count + 1) else s
+                  )
                   ()
               )
                 .onError(e => IO.delay(prerequisitesFailed(t, e)))

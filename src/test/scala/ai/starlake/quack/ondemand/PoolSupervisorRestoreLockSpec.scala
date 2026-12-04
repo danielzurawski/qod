@@ -13,7 +13,7 @@ import org.scalatest.matchers.should.Matchers
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.locks.LockSupport
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
-import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.{blocking, Await, ExecutionContext, Future}
 import scala.concurrent.duration.{DurationInt, DurationLong}
 import scala.util.Try
 
@@ -437,11 +437,13 @@ class PoolSupervisorRestoreLockSpec extends AnyFlatSpec with Matchers:
     final class Held(name: String):
       val held = new CountDownLatch(1)
       val go   = new CountDownLatch(1)
-      val done = Future(sup.mutationForTest {
+      // Each body below blocks a thread: `blocking` lets the global pool add one, so a runner
+      // with two cores cannot starve them.
+      val done = Future(blocking(sup.mutationForTest {
         held.countDown()
         go.await(60, TimeUnit.SECONDS)
         name
-      })
+      }))
       held.await(10, TimeUnit.SECONDS) shouldBe true
     val a = new Held("a")
     try
@@ -461,16 +463,16 @@ class PoolSupervisorRestoreLockSpec extends AnyFlatSpec with Matchers:
         // b, a long write admitted during the suspension, stalls writes for one restore's wait
         // at most: the next restore holds a new write back, times out behind b, and suspends
         // the preference again, through b.
-        val restoring = Future(sup.tryRestore())
+        val restoring = Future(blocking(sup.tryRestore()))
         awaitThat("the restore to queue")(sup.restoresQueuedForTest == 1)
-        val heldBack = Future(sup.mutationForTest("held back"))
+        val heldBack = Future(blocking(sup.mutationForTest("held back")))
         Thread.sleep(500)
         heldBack.isCompleted shouldBe false
         Await.result(restoring, 10.seconds) shouldBe false
         Await.result(heldBack, 10.seconds) shouldBe "held back"
         sup.preferenceSuspendedForTest shouldBe true
         // While b runs, a restore queued meanwhile holds no write back.
-        val queued = Future(sup.tryRestore())
+        val queued = Future(blocking(sup.tryRestore()))
         awaitThat("the next restore to queue")(sup.restoresQueuedForTest == 1)
         val t0 = System.nanoTime()
         sup.mutationForTest("passes") shouldBe "passes"

@@ -179,21 +179,12 @@ class SetMaxConcurrentPublicationSpec extends AnyFlatSpec with Matchers:
         fx.backend.onStart = _ => IO.unit
         queued = fx.setsDuring(spec.nodeId, 7)
         // Then a scale to two nodes, issued while the restart still holds the lock.
-        val before = fx.locker.reached.get()
-        val done   = new AtomicInteger(0)
-        scaling = Some(
-          fx.sup
-            .scale(fx.key, 2, RoleDistribution(0, 0, 2), force = true)
-            .guarantee(IO(done.incrementAndGet()).void)
-            .start
-            .unsafeRunSync()
+        val (fiber, call) = QueuedSets.issue(
+          fx.locker,
+          fx.sup.scale(fx.key, 2, RoleDistribution(0, 0, 2), force = true)
         )
-        val deadline = System.nanoTime() + 5.seconds.toNanos
-        while fx.locker.reached.get() == before && done.get() == 0 &&
-          System.nanoTime() < deadline
-        do Thread.sleep(5)
-        if fx.locker.reached.get() == before && done.get() == 0 then
-          throw new AssertionError("the scale neither reached the pool's lock nor answered in 5 s")
+        scaling = Some(fiber)
+        QueuedSets.awaitSettled(List(call), "the scale")
       }
     fx.sup.restartNode(fx.key, old.nodeId).unsafeRunSync() shouldBe Right(())
     fx.answers(queued) shouldBe List(Right(7))

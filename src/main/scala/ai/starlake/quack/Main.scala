@@ -2437,8 +2437,10 @@ object Main extends IOApp with LazyLogging:
       // those pools (inverting leaves the REST/UI on an empty cache after boot); serve
       // provisioning creates through the supervisor AFTER it, before DuckLake init and reconcile.
       // Extracted so they run either at boot (a single manager) or on the HA refresh loop
-      // (haRefreshFiber); leaderDutiesRunner runs them once per leadership term.
-      def leaderDuties: LeaderDuties =
+      // (haRefreshFiber); leaderDutiesRunner runs them once per leadership term. One value, not a
+      // def: the bootstrap step's restore mark lives in the instance, so both call sites must hand
+      // the runner the same one.
+      val leaderDuties: LeaderDuties =
         val bootstrap = DemoBootstrapHook.run(
           env = k => sys.env.get(k).orElse(sys.props.get(k)),
           readFile = path =>

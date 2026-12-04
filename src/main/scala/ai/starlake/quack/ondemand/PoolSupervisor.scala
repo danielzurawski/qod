@@ -1161,10 +1161,11 @@ final class PoolSupervisor(
     * mutation's recovery, a NOTIFY handled on the writer's thread), it is deferred to the moment
     * the outermost one gives its permit back, which waiting here would deadlock. While it waits, no
     * new outermost mutation starts, unless an earlier restore timed out and an outermost mutation
-    * admitted before that timeout still runs ([[restoreQueue]]). One that cannot have every permit
-    * within [[PoolSupervisor.RestoreLockWaitMs]] (a local mutation running that long) is skipped
-    * with a WARN: the next NOTIFY, snapshot refresh or local mutation runs it. A stall is bounded,
-    * never a hang.
+    * admitted before the first timeout of the current suspension still runs ([[restoreQueue]]; a
+    * restore that times out during the suspension keeps that cutoff). One that cannot have every
+    * permit within [[PoolSupervisor.RestoreLockWaitMs]] (a local mutation running that long) is
+    * skipped with a WARN: the next NOTIFY, snapshot refresh or local mutation runs it. A stall is
+    * bounded, never a hang.
     */
   def restore(): Unit = tryRestore(): Unit
 
