@@ -1,0 +1,38 @@
+name: helm chart
+
+# Render checks for deploy/charts/quack-on-demand (scripts/ci/chart-checks.sh): the NetworkPolicies
+# open exactly the port node pods listen on (quackNode.port, QOD_K8S_QUACK_PORT), and values the
+# chart refuses stay refused. The release workflow only lints the chart.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - deploy/charts/**
+      - scripts/ci/chart-checks.sh
+      - .github/workflows/helm-chart.yml
+  push:
+    branches: [main]
+    paths:
+      - deploy/charts/**
+      - scripts/ci/chart-checks.sh
+      - .github/workflows/helm-chart.yml
+
+jobs:
+  render:
+    name: chart render checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+      - name: PyYAML
+        run: |
+          python3 -m venv "${{ runner.temp }}/venv"
+          "${{ runner.temp }}/venv/bin/pip" install -q pyyaml
+      - name: Render checks
+        env:
+          PYTHON: ${{ runner.temp }}/venv/bin/python
+        run: scripts/ci/chart-checks.sh

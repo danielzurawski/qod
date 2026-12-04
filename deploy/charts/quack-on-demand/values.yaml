@@ -166,11 +166,9 @@ pdb:
 # stops authorization for every tenant.
 networkPolicy:
   enabled: false
-  # Ports the manager assigns to spawned Quack node pods (LocalQuackBackend /
-  # KubernetesQuackBackend). Matches manager.k8s.nodePortRange.
-  nodePortRange:
-    from: 21900
-    to: 22500
+  # Manager-to-node traffic is opened on quackNode.port, the port every node
+  # pod listens on (QOD_K8S_QUACK_PORT). The former nodePortRange value is
+  # refused: it named the local backend's ports, which node pods never use.
   # External Postgres reachable from both the manager and every node pod.
   postgres:
     cidr: ""                # empty = allow the destination port to any address
@@ -239,6 +237,10 @@ quackNode:
   # a full image ref to pin something else; `:latest-snapshot` is the moving
   # alias updated on every push to main that touches deploy/docker/quack-node/**.
   image: ""
+  # The port every node pod listens on, and the port of its Service
+  # (QOD_K8S_QUACK_PORT). The NetworkPolicies open exactly this port from the
+  # manager to the node pods.
+  port: 8080
 
 # --- DuckLake storage --------------------------------------------------------
 # Path the DuckLake catalog persists for parquet files. The same string is

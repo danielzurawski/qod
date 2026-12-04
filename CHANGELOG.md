@@ -49,6 +49,13 @@
 
 ### Fixed
 
+- **The Helm chart's NetworkPolicies let the manager reach its node pods** (#419). With
+  `networkPolicy.enabled`, both policies opened TCP 21900-22500, the local backend's node ports,
+  while node pods listen on 8080, so no pool became ready. They now open `quackNode.port` (new,
+  default 8080), which the chart also passes to the manager as `QOD_K8S_QUACK_PORT`.
+  `networkPolicy.nodePortRange` is removed and refused at render, as is `env.QOD_K8S_QUACK_PORT`:
+  drop the range from your values, and set `quackNode.port` instead of the env.
+  `scripts/ci/chart-checks.sh` (workflow `helm chart`) checks the rendered ports.
 - **The macOS natives run on macOS 11.0 and later.** qod-node and libquackwire took the macOS of
   the machine that built them: on Apple Silicon 0.15.0 to 0.16.1 required macOS 26 (most earlier
   releases 15 or 26), on Intel macOS 15, so on an earlier macOS libquackwire could not load and the

@@ -20,6 +20,8 @@ data:
   # always tracks the manager pod's own namespace.
   QOD_K8S_IMAGE:           {{ .Values.quackNode.image | default (printf "starlakeai/quack-on-demand-node:%s" .Chart.AppVersion) | quote }}
   QOD_K8S_SERVICE_ACCOUNT: {{ include "qod.serviceAccountName" . | quote }}
+  # Node pods listen here; the NetworkPolicies open this port and no other.
+  QOD_K8S_QUACK_PORT:      {{ include "qod.nodePort" . | quote }}
 
   # ---- Admin bootstrap (idempotent) ----------------------------------------
   QOD_ADMIN_USERNAME:      {{ .Values.admin.username | quote }}
