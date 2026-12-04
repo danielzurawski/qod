@@ -146,7 +146,9 @@
   20 second login and a 60 second answer timeout, so an unreachable server, or one that stops
   answering those connections, fails the init, which is retried, instead of holding it. The
   ATTACH's own connection has no answer timeout: a server that stays reachable but never answers
-  one of its statements still holds the init.
+  one of its statements still holds the init, and with it the leader's later duties; during a
+  `database/create` it also holds every restore on that replica, which keeps the leader's
+  reconcile closed.
 - **A new leader's reconcile is no longer held back by local writes.** A restore of the caches was
   skipped whenever local writes held the lock it needs for 5 seconds, and the term's reconcile
   waited for a complete restore, so a steady stream of overlapping writes on the leader kept

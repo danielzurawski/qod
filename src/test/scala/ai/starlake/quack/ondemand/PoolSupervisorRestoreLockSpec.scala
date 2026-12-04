@@ -420,7 +420,7 @@ class PoolSupervisorRestoreLockSpec extends AnyFlatSpec with Matchers:
         .use(_ => IO.blocking(awaitThat("the reconcile gate to open")(runner.reconcileMayRun)))
         .unsafeRunSync()
       sup.preferenceSuspendedForTest shouldBe false
-      // The relay goes on: the lock was never seen free.
+      // The relay goes on once the restore is done.
       val after = relay.handOffs.get()
       relay.awaitHandOffs(after + 2)
     finally
