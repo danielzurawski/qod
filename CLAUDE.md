@@ -698,9 +698,11 @@ catalog metadata, which only superusers reach"), because a plain view runs with 
 binding still does (the parse screen's checks, a user's S3 credential fetch). A restore that cannot
 take every permit of the versions lock within 5 s (`PoolSupervisor.RestoreLockWaitMs`) is skipped with
 a WARN and owed to a later local mutation's end (see "HA mode"), NOTIFY or snapshot refresh, and each
-such wait holds new local mutations on that replica back for up to 5 s; a slow `createTenantDb`
+such wait holds new local mutations on that replica back for up to 5 s (and, once the restore holds every
+permit, until its snapshot and hooks finish); a slow `createTenantDb`
 (database creation and DuckLake init run inside the mutation) still makes restores time out, the first
-timeout lifting that hold until the writes admitted before it have ended. A multi-statement submission binds each statement
+timeout lifting that hold until the writes admitted before it have ended (a restore timing out meanwhile
+keeps that cutoff). A multi-statement submission binds each statement
 as it reaches it, under the one handle sent before its PREPARE, so a statement that binds more than
 60 s after the send is refused `qod-node: this connection has no verified principal`, COMMIT included,
 for superusers too (a single statement may run longer). The merge is not affected: it sends one PREPARE
@@ -986,15 +988,21 @@ the leader duty '<step>' and the ones after it did not start`), the DuckLake ini
 between databases, with an INFO of its own; a step already running (a reconcile pass included) and a periodic reconcile pass
 in flight finish, and the next term runs every step again. Periodic reconcile waits for the
 prerequisites of the current term (bootstrap, a complete restore, provisioning, `planDuckLakeInit`:
-`LeaderDuties.prerequisites`); a failing later step does not stop it. The restore prerequisite is
-met by any restore that read the store after the tick's bootstrap step, whatever ran it
-(`PoolSupervisor.restoreMark` / `tryRestoreSince`), as bootstrap writes the store outside the
-versions lock. `planDuckLakeInit` only lists the databases whose init the term still owes; the inits
+`LeaderDuties.prerequisites`); a failing later step does not stop it. Bootstrap and its restore
+mark run once per term: a retry tick resumes at the first prerequisite that has not completed in the
+term, never one that did. The restore prerequisite is met by any restore that read the store after
+the term's bootstrap step, whatever ran it (`PoolSupervisor.restoreMark` / `tryRestoreSince`), as
+bootstrap writes the store outside the versions lock, so a restore the snapshot refresh completed
+after that mark meets it. `planDuckLakeInit` only lists the databases whose init the term still owes; the inits
 run after the gate opens, one database at a time (`runPlannedDuckLakeInit`), and reconcile holds back
 only the pools of the databases the pass has not attempted yet (`reconcilePartition`, which reads the
 plan before the blocks; INFO `reconcile: holding N pool(s) of tenant-db '<db>' until its DuckLake init
-has run`), releasing each database's pools once its own init was attempted, failed or timed out
-included, so one slow catalog holds back only its own pools. A catalog this process already
+has run`), releasing each database's pools once an init of its row's current configuration was
+attempted, failed or timed out included. The inits run one at a time, so a slow catalog holds back
+its own pools and those of every database planned after it until its init ends. An init whose row
+changed while it ran records nothing (no success, block, pending mark or failure): the database
+stays planned and held, and the pass attempts its current row, as many times as the row changes,
+until an init of the current configuration has run. A catalog this process already
 initialized with the same input (`duckLakeInitializedAs`: the effective metastore, the encryption
 flag, the server) and whose last init succeeded is not initialized again in a later term; a new,
 changed, failed, timed-out or refused row is. That memory is the process's: a catalog changed outside
@@ -1030,8 +1038,12 @@ up to 5 s for this replica's own running mutations (the versions lock, `PoolSupe
 and is otherwise skipped with a WARN and run later, never published unlocked. While it waits, new
 outermost local mutations on that replica wait for it (writer preference; a nested mutation does
 not), so overlapping short writes cannot starve it; a restore that times out suspends the preference
-until every outermost mutation admitted before the timeout has ended (or a restore gets every
-permit), so one long mutation does not hold the other writes back. A skipped restore is owed: a
+until every outermost mutation admitted before the first timeout has ended (or a restore gets every
+permit), so one long mutation does not hold the other writes back. A restore that times out during
+the suspension keeps that first cutoff, so a chain of long writes cannot keep the preference off; a
+long write admitted during the suspension costs at most one more restore wait of held-back writes
+once the preference is back. The 5 s bounds the restore's wait for the lock; once it holds every
+permit, held-back writes also wait for its snapshot and hooks to finish. A skipped restore is owed: a
 mutation's end runs it only when the lock is then free, else the last mutation holding a permit runs
 it when it ends. JWT revocations persist in `qodstate_revoked_jti`. Every replica signs
 sessions with the same secret without any configuration: an unset
@@ -1399,8 +1411,12 @@ set waits for whatever holds that lock (a drain or a create of several nodes has
 own; a node start alone takes up to the backend's startup timeout), applies to the node the pool
 then holds (a restart's replacement included), and answers `404 not_found`, nothing changed, for a
 node with no row. A publication writes the max concurrency the node was started with, and a
-restart's replacement takes its row's. `scale` and `deletePool` read the pool's state once they hold
-the lock. `setPoolDisabled`, `setPoolResources` and `setPoolTemplate` take no pool lock. A drain is one transaction
+restart's replacement takes its row's. `scale` and `deletePool` act on the pool's node rows read from
+the store once they hold the lock, never on this replica's cache alone, which can lag a peer's write: a
+delete stops every node a row names (on a fleet, releasing its claim) and every cached one before it
+deletes any row, and a scale counts, numbers and removes nodes by those rows (the highest slot index
+first) and drops a cached node no row names, so a replica whose cache is behind neither leaves a
+peer's node running past the target nor starts a node over a peer's claim. `setPoolDisabled`, `setPoolResources` and `setPoolTemplate` take no pool lock. A drain is one transaction
 under the server row's lock (`drainServer`): unschedulable, then the release of what the server
 holds, so neither a claim made after an undrain nor a node another manager moved elsewhere is
 released. `release(nodeId)` stays for a stop (a pool node's stop holds its pool lock; a maintenance
