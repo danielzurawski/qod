@@ -35,7 +35,7 @@ final class PostgresTelemetryStore(
     hc.setMinimumIdle(1)
     hc.setConnectionTimeout(5000)
     hc.setPoolName("qod-telemetry")
-    new HikariDataSource(hc)
+    new HikariDataSource(ai.starlake.quack.ondemand.state.ReadCommitted.pin(hc))
 
   private def withConn[A](f: Connection => A): A =
     val c = dataSource.getConnection

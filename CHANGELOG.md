@@ -49,6 +49,12 @@
 
 ### Fixed
 
+- **The control plane runs at READ COMMITTED whatever the server's default** (#416). Its pools
+  and the connections it opens for rows took the server's `default_transaction_isolation`, so on a
+  Postgres set to REPEATABLE READ or SERIALIZABLE, concurrent writes the code expects to wait for
+  each other (fleet claims, upserts two replicas race, the lockout counter) could fail with a
+  serialization error, failing the request or the reconcile pass. Every control-plane pool and
+  every connection it opens to read or write rows now pins READ COMMITTED.
 - **A kill no longer commits the write it stops.** A client's write (stamped by default,
   `QOD_STAMP_WRITES`), a table restore and an undrop commit when their result is read. A kill that
   landed after the node had answered, while that result was still open (`POST

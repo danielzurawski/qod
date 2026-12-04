@@ -61,7 +61,7 @@ final class PatStore(
     hc.setMinimumIdle(math.min(2, poolSize))
     hc.setConnectionTimeout(5000)
     hc.setPoolName("qod-pat-store")
-    new HikariDataSource(hc)
+    new HikariDataSource(ReadCommitted.pin(hc))
 
   private def withConn[A](f: Connection => A): A =
     val c = dataSource.getConnection
