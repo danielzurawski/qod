@@ -3009,8 +3009,8 @@ eviction are opt-in knobs.
   pods alone in a policy of your own. The rules
   match the release namespace only: with `QOD_K8S_NAMESPACE` set to another
   namespace you need `namespaceSelector` rules the chart does not template. Tune `networkPolicy.postgres.cidr`,
-  `networkPolicy.objectStore.cidrs`, and `networkPolicy.nodePortRange` in the
-  chart values (`helm show values oci://ghcr.io/starlake-ai/charts/quack-on-demand`).
+  `networkPolicy.objectStore.cidrs`, and `quackNode.port` (the node pods' port,
+  which the policies open from the manager) in the chart values (`helm show values oci://ghcr.io/starlake-ai/charts/quack-on-demand`).
   Sanity-check a rendered policy with
   `helm template --set networkPolicy.enabled=true` before applying.
 

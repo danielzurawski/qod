@@ -152,6 +152,8 @@ Refusals checked on every render (deployment.yaml includes this first):
 - env.QOD_POD_IP is the chart's own (downward API): a user value would win
   over it and name another address for the nodes' verdict calls.
 - env.QOD_INTERNAL_PORT is the chart's own: the NetworkPolicies and the container port use 20901.
+- env.QOD_K8S_QUACK_PORT is the chart's own (quackNode.port): the NetworkPolicies open that port.
+- networkPolicy.nodePortRange was removed: it named the local backend's ports, never a node pod's.
 - env.QOD_INTERNAL_URL is refused at any replica count: each replica names
   itself through its pod IP, the chart's Service has no verdict port, and one
   shared URL would send every node's verdict calls to a single replica.
@@ -176,6 +178,21 @@ azure.credentialChain, else workload_identity when workload identity is on.
 {{- $chain -}}
 {{- end -}}
 
+{{/*
+The port node pods listen on (quackNode.port, QOD_K8S_QUACK_PORT), also the
+one port the NetworkPolicies open from the manager to the nodes.
+*/}}
+{{- define "qod.nodePort" -}}
+{{- $port := .Values.quackNode.port | default 8080 | toString -}}
+{{- if not (regexMatch "^[0-9]+$" $port) -}}
+{{- fail "quackNode.port must be a port number" -}}
+{{- end -}}
+{{- if or (lt (atoi $port) 1) (gt (atoi $port) 65535) -}}
+{{- fail "quackNode.port must be a port number from 1 to 65535" -}}
+{{- end -}}
+{{- $port -}}
+{{- end -}}
+
 {{- define "qod.validateValues" -}}
 {{- $azAccount := "" }}{{- with .Values.azure }}{{- $azAccount = toString (.accountName | default "") }}{{- end }}
 {{- $azChain := include "qod.azureChain" . }}
@@ -198,6 +215,12 @@ azure.credentialChain, else workload_identity when workload identity is on.
 {{- if trim (toString $key) }}
 {{- fail "apiKey was removed: the manager no longer accepts a static API key; use a personal access token" }}
 {{- end }}
+{{- end }}
+{{- if hasKey (.Values.networkPolicy | default dict) "nodePortRange" }}
+{{- fail "networkPolicy.nodePortRange was removed: it named the local backend's node ports, and node pods listen on quackNode.port (default 8080), which the NetworkPolicies now open; remove it, and set quackNode.port if your nodes use another port" }}
+{{- end }}
+{{- if hasKey (.Values.env | default dict) "QOD_K8S_QUACK_PORT" }}
+{{- fail "env.QOD_K8S_QUACK_PORT must stay unset: set quackNode.port, which the NetworkPolicies open too" }}
 {{- end }}
 {{- $_ := required "admin.password or admin.existingSecret is required: it seeds the admin on first boot, and nobody can log in without one" (or .Values.admin.existingSecret .Values.admin.password) }}
 {{- if hasKey (.Values.env | default dict) "QOD_POD_IP" }}

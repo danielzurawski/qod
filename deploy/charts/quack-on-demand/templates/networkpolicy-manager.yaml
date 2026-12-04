@@ -49,8 +49,7 @@ spec:
               managed-by: quack-on-demand
       ports:
         - protocol: TCP
-          port: {{ .Values.networkPolicy.nodePortRange.from }}
-          endPort: {{ .Values.networkPolicy.nodePortRange.to }}
+          port: {{ include "qod.nodePort" . }}
     # Postgres (control plane + DuckLake catalogs)
     - to:
         {{- if .Values.networkPolicy.postgres.cidr }}
