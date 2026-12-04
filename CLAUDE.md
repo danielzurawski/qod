@@ -1012,7 +1012,15 @@ timeouts, failures whose delay has passed) holds its database's pools while it r
 (`retryingDuckLakeInit`, read by `reconcilePartition` with the plan), and a retry whose row changed
 while it ran runs again at once with the current row, so its pools are released only once an init
 of the current configuration has run; a row the init no longer serves (deleted, or blocked for a
-local path) is not retried and its pending mark and failure go. A row whose configuration changes
+local path) is not retried and its pending mark and failure go. The retry reads the reconcile loop's
+gate before each attempt and, closed, leaves the hold and the pending mark or failure to the next
+tick it opens. Attempts for one database run one at a time (`initAttemptLocks`): a planned init
+waits for a retry an earlier term started, so neither ends the other's hold while it runs. Every
+write to the plan and the holds goes through state methods that require `tenantDbRowLock`
+(`replacePlan`, `dequeuePlanned`, `requeuePlanned`, `holdRetry`, `releaseRetry`; a removed row
+drops its hold). The hold orders an init of a database's current configuration before the heal of
+its pools; it is no guarantee against a row edited while a reconcile pass has already chosen the
+pools it starts, nor against a row edited while no init of it runs. A row whose configuration changes
 when no init of it runs (`updateTenantDb` runs none) is not initialized until the next term plans
 it, unless it holds a pending mark or a failure whose delay has passed, which the next retry before a
 reconcile pass runs with its current row. A catalog this process already initialized with the same input (`duckLakeInitializedAs`: the

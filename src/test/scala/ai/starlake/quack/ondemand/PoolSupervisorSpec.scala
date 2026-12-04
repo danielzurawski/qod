@@ -2198,9 +2198,9 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
     // Not due yet: nothing runs. Due: it runs again, fails the same way and waits twice as long.
     calls.clear()
-    sup.retryPendingDuckLakeInitAt(first.nextAttemptMs - 1)
+    sup.retryPendingDuckLakeInitAt(first.nextAttemptMs - 1, () => true)
     calls.toArray.toList shouldBe Nil
-    sup.retryPendingDuckLakeInitAt(first.nextAttemptMs)
+    sup.retryPendingDuckLakeInitAt(first.nextAttemptMs, () => true)
     calls.toArray.toList shouldBe List("acme_a")
     val second = sup.initFailureForTest(a.id).get
     second.repeats shouldBe 1
@@ -2208,7 +2208,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
     // Healed: the next due attempt succeeds and the problem is gone.
     failing.remove("acme_a")
-    sup.retryPendingDuckLakeInitAt(second.nextAttemptMs)
+    sup.retryPendingDuckLakeInitAt(second.nextAttemptMs, () => true)
     sup.initFailureForTest(a.id) shouldBe None
     sup.startupProblems() shouldBe Nil
   }
@@ -2329,16 +2329,16 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     sup.ensureDuckLakeInitialized().unsafeRunSync()
 
     calls.clear()
-    sup.retryPendingDuckLakeInit().unsafeRunSync()
+    sup.retryPendingDuckLakeInit(() => true).unsafeRunSync()
     calls.toArray.toList shouldBe List("acme_a")
     sup.isDuckLakeInitPendingForTest(a.id) shouldBe true // still timing out
 
     failing.remove("acme_a")
-    sup.retryPendingDuckLakeInit().unsafeRunSync()
+    sup.retryPendingDuckLakeInit(() => true).unsafeRunSync()
     sup.isDuckLakeInitPendingForTest(a.id) shouldBe false
 
     calls.clear()
-    sup.retryPendingDuckLakeInit().unsafeRunSync()
+    sup.retryPendingDuckLakeInit(() => true).unsafeRunSync()
     calls.isEmpty shouldBe true
   }
 
@@ -2350,7 +2350,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     sup.deleteTenantDb("acme", "acme_a").unsafeRunSync().isRight shouldBe true
     sup.isDuckLakeInitPendingForTest(a.id) shouldBe false
     calls.clear()
-    sup.retryPendingDuckLakeInit().unsafeRunSync()
+    sup.retryPendingDuckLakeInit(() => true).unsafeRunSync()
     calls.isEmpty shouldBe true
   }
 
@@ -2363,12 +2363,12 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
     failing.put("acme_a", new java.sql.SQLException("connection refused"))
     val nowMs = System.currentTimeMillis()
-    sup.retryPendingDuckLakeInitAt(nowMs)
+    sup.retryPendingDuckLakeInitAt(nowMs, () => true)
     sup.isDuckLakeInitPendingForTest(a.id) shouldBe false
     sup.initFailureForTest(a.id).isDefined shouldBe true
     // Within the failure's delay, no retry runs.
     calls.clear()
-    sup.retryPendingDuckLakeInitAt(nowMs + 1000)
+    sup.retryPendingDuckLakeInitAt(nowMs + 1000, () => true)
     calls.isEmpty shouldBe true
   }
 
@@ -2914,8 +2914,10 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     f.heldPaths.put(v2, releaseV2)
     f.paths.clear()
 
-    val retry =
-      IO.blocking(f.sup.retryPendingDuckLakeInitAt(System.currentTimeMillis())).start.unsafeRunSync()
+    val retry = IO
+      .blocking(f.sup.retryPendingDuckLakeInitAt(System.currentTimeMillis(), () => true))
+      .start
+      .unsafeRunSync()
     try
       awaitThat("v1's retry to be held")(f.enteredPaths.contains(v1))
       // While its retry runs, the database's pools are held.
@@ -2955,11 +2957,11 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     f.paths.clear()
     f.sup.afterInitRecordForTest = _ => throw new IllegalStateException("the record failed")
     val failed =
-      try scala.util.Try(f.sup.retryPendingDuckLakeInitAt(System.currentTimeMillis()))
+      try scala.util.Try(f.sup.retryPendingDuckLakeInitAt(System.currentTimeMillis(), () => true))
       finally f.sup.afterInitRecordForTest = _ => ()
     failed.failed.map(_.getMessage).toOption shouldBe Some("the record failed")
     f.sup.reconcilePartition(_ => false).waiting.map(_._1) shouldBe List(keyX)
-    f.sup.retryPendingDuckLakeInitAt(System.currentTimeMillis())
+    f.sup.retryPendingDuckLakeInitAt(System.currentTimeMillis(), () => true)
     f.paths.toArray.toList shouldBe List(v1, v1)
     f.sup.isDuckLakeInitPendingForTest(x.id) shouldBe false
     f.sup.reconcilePartition(_ => false).waiting shouldBe Nil
@@ -2985,14 +2987,116 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
         // Its local data path is blocked once local files are off: no init may run for it.
         f.backend.allowsLocal = false
         f.paths.clear()
-        f.sup.retryPendingDuckLakeInitAt(Long.MaxValue)
+        f.sup.retryPendingDuckLakeInitAt(Long.MaxValue, () => true)
         f.paths.toArray.toList shouldBe Nil
         f.sup.isDuckLakeInitPendingForTest(x.id) shouldBe false
         f.sup.initFailureForTest(x.id) shouldBe None
-        f.sup.retryPendingDuckLakeInitAt(Long.MaxValue)
+        f.sup.retryPendingDuckLakeInitAt(Long.MaxValue, () => true)
         f.paths.toArray.toList shouldBe Nil
       }
     }
+  }
+
+  it should "keep a row held while an earlier term's retry still runs, even once the next " +
+    "term's planned init of that row has finished" in {
+    val f    = new InitPassFixture
+    val keyX = PoolKey("acme", "acme_x", "px")
+    val x    = f.lake("x")
+    f.sup.createPool(keyX, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    val v1 = x.dataPath
+    val v2 = "/data/acme_x_v2"
+    f.failingPaths.put(v1, lockTimeout("acme_x"))
+    f.sup.ensureDuckLakeInitialized().unsafeRunSync()
+    f.sup.isDuckLakeInitPendingForTest(x.id) shouldBe true
+    f.failingPaths.remove(v1)
+    val releaseRetry = new java.util.concurrent.CountDownLatch(1)
+    f.heldPaths.put(v1, releaseRetry)
+    f.paths.clear()
+
+    // Term 1's retry starts on v1 and is held there.
+    val retry = IO
+      .blocking(f.sup.retryPendingDuckLakeInitAt(System.currentTimeMillis(), () => true))
+      .start
+      .unsafeRunSync()
+    try
+      awaitThat("the retry's v1 init to be held")(f.enteredPaths.contains(v1))
+      // Only the retry's call waits: an init of v1 that starts now finishes at once.
+      f.heldPaths.remove(v1)
+      // The replica leads again: term 2 plans the database and runs its pass.
+      f.sup.planDuckLakeInit().unsafeRunSync()
+      f.sup.plannedDuckLakeInitForTest shouldBe List(x.id)
+      withPass(f, releaseRetry) { awaitPass =>
+        awaitThat("the planned init to wait for the retry, or to end")(
+          f.sup.initAttemptWaitingForTest(x.id) || f.sup.plannedDuckLakeInitForTest.isEmpty
+        )
+        // A peer moves the row while the retry still runs for v1.
+        movePath(f, x, v2)
+        // No init of v2 has run: the database's pools stay held.
+        f.sup.reconcilePartition(_ => false).waiting.map(_._1) shouldBe List(keyX)
+        val held = f.backend.startsOf(keyX)
+        f.sup.reconcile().unsafeRunSync()
+        f.backend.startsOf(keyX) shouldBe held
+        releaseRetry.countDown()
+        retry.joinWithNever.timeout(10.seconds).unsafeRunSync()
+        awaitPass()
+      }
+    finally
+      releaseRetry.countDown()
+      retry.cancel.timeout(10.seconds).unsafeRunSync()
+
+    f.paths.toArray.toList.headOption shouldBe Some(v1)
+    f.paths.toArray.toList should contain(v2)
+    f.sup.plannedDuckLakeInitForTest shouldBe Nil
+    f.sup.isDuckLakeInitPendingForTest(x.id) shouldBe false
+    f.sup.reconcilePartition(_ => false).waiting shouldBe Nil
+    val before = f.backend.startsOf(keyX)
+    f.sup.reconcile().unsafeRunSync()
+    f.backend.startsOf(keyX) should be > before
+  }
+
+  it should "run no init of a changed row once its gate closes, and leave it owed to the next " +
+    "call its gate opens" in {
+    val f    = new InitPassFixture
+    val keyX = PoolKey("acme", "acme_x", "px")
+    val x    = f.lake("x")
+    f.sup.createPool(keyX, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    val v1 = x.dataPath
+    val v2 = "/data/acme_x_v2"
+    f.failingPaths.put(v1, lockTimeout("acme_x"))
+    f.sup.ensureDuckLakeInitialized().unsafeRunSync()
+    f.failingPaths.remove(v1)
+    val releaseV1 = new java.util.concurrent.CountDownLatch(1)
+    f.heldPaths.put(v1, releaseV1)
+    f.paths.clear()
+    val leads = new java.util.concurrent.atomic.AtomicBoolean(true)
+
+    val retry = IO
+      .blocking(f.sup.retryPendingDuckLakeInitAt(System.currentTimeMillis(), () => leads.get))
+      .start
+      .unsafeRunSync()
+    try
+      awaitThat("v1's retry to be held")(f.enteredPaths.contains(v1))
+      movePath(f, x, v2)
+      leads.set(false) // the replica loses the lead while v1's init runs
+      releaseV1.countDown()
+      retry.joinWithNever.timeout(10.seconds).unsafeRunSync()
+    finally
+      releaseV1.countDown()
+      retry.cancel.timeout(10.seconds).unsafeRunSync()
+
+    // No init of v2 as a follower; what is owed stays: the hold and the pending mark.
+    f.paths.toArray.toList shouldBe List(v1)
+    f.sup.isDuckLakeInitPendingForTest(x.id) shouldBe true
+    f.sup.reconcilePartition(_ => false).waiting.map(_._1) shouldBe List(keyX)
+    // A closed gate starts nothing on a later call either.
+    f.sup.retryPendingDuckLakeInitAt(System.currentTimeMillis(), () => leads.get)
+    f.paths.toArray.toList shouldBe List(v1)
+    // The next call its gate opens runs the current row.
+    leads.set(true)
+    f.sup.retryPendingDuckLakeInitAt(System.currentTimeMillis(), () => leads.get)
+    f.paths.toArray.toList shouldBe List(v1, v2)
+    f.sup.isDuckLakeInitPendingForTest(x.id) shouldBe false
+    f.sup.reconcilePartition(_ => false).waiting shouldBe Nil
   }
 
   "metastoreDefaults" should "expose the raw configured defaults" in {
