@@ -2004,22 +2004,19 @@ final class PoolSupervisor(
     backend.stop(key, nodeId) <*
       IO(events.emit(ManagerEvent.NodeStopped(key.tenant, key.tenantDb, key.pool, nodeId, reason)))
 
-  /** Writes the node row of a node a start returned, with the max concurrency the pool cache holds
-    * for it (`setMaxConcurrent` may have changed it since the start), and answers whether it was
-    * written. A fleet claim released meanwhile (an orphan release, a drain) gets no row: its server
-    * stops the node, so the node leaves the pool cache (this very node: same id and token, never a
-    * later start of the slot) and the tracker, and reconcile starts the slot again. A caller that
-    * puts the cache after publishing leaves a refused node out itself.
+  /** Writes the node row of a node a start returned, and answers whether it was written. A fleet
+    * claim released meanwhile (an orphan release, a drain) gets no row: its server stops the node,
+    * so the node leaves the pool cache (this very node: same id and token, never a later start of
+    * the slot) and the tracker, and reconcile starts the slot again. A caller that puts the cache
+    * after publishing leaves a refused node out itself.
+    *
+    * Every caller holds the pool's lock from the start to this write (createPool, scale, reconcile,
+    * resumePool, restartNode), and so does [[setMaxConcurrent]], so no set lands between them: the
+    * row carries the max concurrency the node was started with.
     */
   private def publishNode(n: RunningNode, poolId: String): IO[Boolean] =
-    val row = cachedMaxConcurrent(n).fold(n)(max => n.copy(maxConcurrent = max))
-    IO.blocking(store.publishNode(row, poolId)).flatTap { written =>
-      if written then
-        // A setMaxConcurrent between the cache read above and the row's commit found no row to
-        // update; its value is in the cache, so it is applied now.
-        cachedMaxConcurrent(n)
-          .filter(_ != row.maxConcurrent)
-          .fold(IO.unit)(max => IO.blocking(store.setNodeMaxConcurrent(n.nodeId, max)).void)
+    IO.blocking(store.publishNode(n, poolId)).flatTap { written =>
+      if written then IO.unit
       else
         IO.delay {
           logger.warn(
@@ -2058,13 +2055,6 @@ final class PoolSupervisor(
     */
   private def forgetUnclaimed(n: RunningNode): IO[Unit] =
     IO.blocking(store.deleteNode(n.nodeId)) *> IO.delay(tracker.remove(n.nodeId))
-
-  /** The max concurrency the pool cache holds for this very node (same id and token). */
-  private def cachedMaxConcurrent(n: RunningNode): Option[Int] =
-    pools
-      .get(n.poolKey)
-      .flatMap(_.nodes.find(c => c.nodeId == n.nodeId && c.token == n.token))
-      .map(_.maxConcurrent)
 
   /** [[stopNodeEmitting]] that degrades a backend failure to a loud warn instead of raising:
     * teardown paths must never let a dead pod (or an apiserver blip) block registry cleanup. The
@@ -4365,21 +4355,44 @@ final class PoolSupervisor(
       }
     }
 
-  def setMaxConcurrent(key: PoolKey, nodeId: String, max: Int): IO[Option[RunningNode]] =
-    pools.get(key).flatMap(s => s.nodes.find(_.nodeId == nodeId)) match
-      case None    => IO.pure(None)
-      case Some(n) =>
-        withCacheRecoveryIO("setMaxConcurrent") {
-          val u        = n.copy(maxConcurrent = max)
-          val state    = pools(key)
-          val newNodes = state.nodes.map(x => if x.nodeId == nodeId then u else x)
-          pools.put(key, state.copy(nodes = newNodes))
-          // Only a row that exists changes: a node that its start has not published yet gets its row
-          // from that publication, under the claim check.
-          IO.blocking(store.setNodeMaxConcurrent(nodeId, max)).map { _ =>
-            publish.topologyChanged(); Some(u)
-          }
-        }
+  /** Sets one node's max concurrent statements, in its row and then in the pool cache. It runs
+    * under the pool's lock, like every other mutation of the pool, so it is ordered against
+    * restarts, respawns, scales and node publications: it waits for the lock, which a restart, a
+    * scale or a reconcile pass holds for a node's whole start (up to the backend's startup
+    * timeout), and then applies to the node the pool holds by then (a restart's replacement
+    * included). NotFound, with nothing changed, when the pool cache holds no such node, or when the
+    * node has no row (a start not recorded yet, or a node removed meanwhile, as a peer replica's
+    * cache can still show).
+    */
+  def setMaxConcurrent(
+      key: PoolKey,
+      nodeId: String,
+      max: Int
+  ): IO[Either[SupervisorError, RunningNode]] =
+    locks.withLock(key)(IO.blocking {
+      withCacheRecovery("setMaxConcurrent") {
+        pools.get(key).flatMap(_.nodes.find(_.nodeId == nodeId)) match
+          case None    => Left(SupervisorError.NotFound(s"node $nodeId not found in $key"))
+          case Some(n) =>
+            if !store.setNodeMaxConcurrent(nodeId, max) then
+              Left(
+                SupervisorError.NotFound(
+                  s"node $nodeId in $key has no node row (not recorded yet, or removed); " +
+                    "nothing was changed"
+                )
+              )
+            else
+              val u = n.copy(maxConcurrent = max)
+              pools.get(key).foreach { state =>
+                pools.put(
+                  key,
+                  state.copy(nodes = state.nodes.map(x => if x.nodeId == nodeId then u else x))
+                )
+              }
+              publish.topologyChanged()
+              Right(u)
+      }
+    })
 
   def scale(
       key: PoolKey,

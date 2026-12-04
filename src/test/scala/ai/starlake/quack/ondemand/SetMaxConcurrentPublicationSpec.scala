@@ -17,52 +17,153 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.time.Instant
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 
-/** A max concurrency set while a started node is still being published ends up in its row. */
+/** `setMaxConcurrent` runs under the pool's lock, as a single manager wires it (the in-process
+  * locker): a set issued while a create or a restart holds the lock waits for it and then applies
+  * to the node the pool holds by then, in its row and in the pool cache alike.
+  */
 class SetMaxConcurrentPublicationSpec extends AnyFlatSpec with Matchers:
 
+  /** Mints a new token per start, as every real backend does, and runs `onStart` inside a start. */
   private final class Backend extends QuackBackend:
-    def allowsLocalFiles                       = true
-    def start(spec: NodeSpec): IO[RunningNode] = IO.pure(
-      RunningNode(
-        spec.nodeId,
-        spec.poolKey,
-        spec.role,
-        "10.0.0.1",
-        21900,
-        s"tok-${spec.nodeId}",
-        None,
-        None,
-        Instant.EPOCH,
-        maxConcurrent = spec.maxConcurrent
+    private val starts                          = new AtomicInteger(0)
+    @volatile var onStart: NodeSpec => IO[Unit] = _ => IO.unit
+    def allowsLocalFiles                        = true
+    def start(spec: NodeSpec): IO[RunningNode]  =
+      onStart(spec) *> IO(
+        RunningNode(
+          spec.nodeId,
+          spec.poolKey,
+          spec.role,
+          "10.0.0.1",
+          21900,
+          s"tok-${spec.nodeId}-${starts.incrementAndGet()}",
+          None,
+          None,
+          Instant.EPOCH,
+          maxConcurrent = spec.maxConcurrent
+        )
       )
-    )
     def stop(key: PoolKey, id: String): IO[Unit]  = IO.unit
     def isAlive(id: String): Boolean              = true
     def discoverExisting(): IO[List[RunningNode]] = IO.pure(Nil)
     def cleanup(): IO[Unit]                       = IO.unit
 
-  /** Runs `beforePublish` inside the node-row publication, before the row is written. */
-  private final class PublicationHookStore extends ControlPlaneStore:
+  /** Records, in order, every node row publication and every max concurrency write (whether a row
+    * matched), and runs hooks just before and just after a publication's write.
+    */
+  private final class RecordingStore extends ControlPlaneStore:
     val inner = new InMemoryControlPlaneStore()
-    export inner.{publishNode as _, *}
-    @volatile var beforePublish: RunningNode => Unit                  = _ => ()
-    override def publishNode(n: RunningNode, poolId: String): Boolean =
+    export inner.{publishNode as _, setNodeMaxConcurrent as _, *}
+    val events                                               = new ConcurrentLinkedQueue[String]()
+    @volatile var beforePublish: RunningNode => Unit         = _ => ()
+    @volatile var afterPublish: RunningNode => Unit          = _ => ()
+    def publishNode(n: RunningNode, poolId: String): Boolean =
       beforePublish(n)
-      inner.publishNode(n, poolId)
+      val written = inner.publishNode(n, poolId)
+      events.add(s"publish ${n.token}")
+      afterPublish(n)
+      written
+    def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean =
+      val matched = inner.setNodeMaxConcurrent(nodeId, max)
+      events.add(s"set $max ${if matched then "row" else "no row"}")
+      matched
+    def log: List[String] = events.asScala.toList
 
-  "setMaxConcurrent" should "keep its value when the node's row is published after it" in {
-    val store = new PublicationHookStore
-    val sup   = new PoolSupervisor(new Backend, new NodeLoadTracker, store)
+  private final class Fx:
+    val backend = new Backend
+    val store   = new RecordingStore
+    val locker  = new CountingPoolLocker
+    val sup     = new PoolSupervisor(backend, new NodeLoadTracker, store, locks = locker)
+    val key     = PoolKey("acme", "acme_db", "bi")
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
       .createTenantDb("acme", "db", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
       .unsafeRunSync()
-    val key = PoolKey("acme", "acme_db", "bi")
-    store.beforePublish = n =>
-      store.beforePublish = _ => ()
-      sup.setMaxConcurrent(key, n.nodeId, 7).unsafeRunSync().map(_.maxConcurrent) shouldBe Some(7)
-    sup.createPool(key, RoleDistribution(0, 0, 1), maxConcurrentPerNode = 2).unsafeRunSync()
-    store.listNodes(sup.poolId(key).get).map(_.maxConcurrent) shouldBe List(7)
-    sup.get(key).get.nodes.map(_.maxConcurrent) shouldBe List(7)
+
+    def rows: List[RunningNode]  = store.listNodes(sup.poolId(key).get)
+    def cache: List[RunningNode] = sup.get(key).get.nodes
+
+    def setsDuring(nodeId: String, maxes: Int*): List[QueuedSets.Answer] =
+      QueuedSets.during(sup, locker, key, nodeId, maxes*)
+    def answers(fibers: List[QueuedSets.Answer]): List[Either[SupervisorError, Int]] =
+      QueuedSets.answers(fibers)
+
+  "setMaxConcurrent" should "wait for a node's publication and then change its row and cache" in {
+    val fx               = new Fx
+    @volatile var queued = List.empty[QueuedSets.Answer]
+    fx.store.beforePublish = n =>
+      fx.store.beforePublish = _ => ()
+      queued = fx.setsDuring(n.nodeId, 7)
+    fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1), maxConcurrentPerNode = 2).unsafeRunSync()
+    fx.answers(queued) shouldBe List(Right(7))
+    val token = fx.cache.head.token
+    // The set ran once the publication was done, on the row it wrote: nothing to catch up.
+    fx.store.log shouldBe List(s"publish $token", "set 7 row")
+    fx.rows.map(_.maxConcurrent) shouldBe List(7)
+    fx.cache.map(_.maxConcurrent) shouldBe List(7)
+  }
+
+  it should "leave row and cache at the same value when two sets land during a restart" in {
+    val fx = new Fx
+    fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1), maxConcurrentPerNode = 4).unsafeRunSync()
+    val old = fx.cache.head
+    fx.store.events.clear()
+    @volatile var queued = List.empty[QueuedSets.Answer]
+    fx.backend.onStart = spec =>
+      IO.blocking {
+        fx.backend.onStart = _ => IO.unit
+        queued = fx.setsDuring(spec.nodeId, 7, 11)
+      }
+    fx.sup.restartNode(fx.key, old.nodeId).unsafeRunSync() shouldBe Right(())
+    fx.answers(queued).toSet shouldBe Set(Right(7), Right(11))
+    val replacement = fx.cache.head
+    replacement.token should not be old.token
+    // Row and cache name the replacement with the same value, one of the two sets'.
+    fx.cache.map(n => (n.token, n.maxConcurrent)) shouldBe
+      fx.rows.map(n => (n.token, n.maxConcurrent))
+    fx.rows.map(_.token) shouldBe List(replacement.token)
+    Set(7, 11) should contain(fx.rows.head.maxConcurrent)
+    // Both sets came after the replacement's row, one after the other; the later one holds.
+    val log = fx.store.log
+    log.head shouldBe s"publish ${replacement.token}"
+    log.tail.toSet shouldBe Set("set 7 row", "set 11 row")
+    fx.rows.head.maxConcurrent shouldBe log.last.split(' ')(1).toInt
+  }
+
+  it should "apply a set made inside a restart's publication to the replacement afterwards" in {
+    val fx = new Fx
+    fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1), maxConcurrentPerNode = 4).unsafeRunSync()
+    val old = fx.cache.head
+    fx.store.events.clear()
+    @volatile var queued = List.empty[QueuedSets.Answer]
+    // Right after the replacement's row is written, before the restart puts the pool cache.
+    fx.store.afterPublish = n =>
+      fx.store.afterPublish = _ => ()
+      queued = fx.setsDuring(n.nodeId, 1)
+    fx.sup.restartNode(fx.key, old.nodeId).unsafeRunSync() shouldBe Right(())
+    fx.answers(queued) shouldBe List(Right(1))
+    val replacement = fx.cache.head
+    replacement.token should not be old.token
+    fx.store.log shouldBe List(s"publish ${replacement.token}", "set 1 row")
+    fx.rows.map(n => (n.token, n.maxConcurrent)) shouldBe List((replacement.token, 1))
+    fx.cache.map(n => (n.token, n.maxConcurrent)) shouldBe List((replacement.token, 1))
+  }
+
+  it should "answer not found, changing nothing, for a node the cache holds without a row" in {
+    val fx = new Fx
+    fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1), maxConcurrentPerNode = 2).unsafeRunSync()
+    val nodeId = fx.cache.head.nodeId
+    fx.store.inner.deleteNode(nodeId)
+    fx.store.events.clear()
+    fx.sup.setMaxConcurrent(fx.key, nodeId, 7).timeout(10.seconds).unsafeRunSync() match
+      case Left(SupervisorError.NotFound(m)) => m should include("has no node row")
+      case other                             => fail(s"expected NotFound, got $other")
+    fx.cache.map(_.maxConcurrent) shouldBe List(2)
+    fx.rows shouldBe Nil
+    fx.store.log shouldBe List("set 7 no row")
   }

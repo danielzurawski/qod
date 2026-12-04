@@ -207,7 +207,30 @@ class NodeHandlersSpec extends AnyFlatSpec with Matchers:
     // Store-first ordering: the in-memory flag must not have been flipped.
     tracker.snapshot(nodeId).quarantined shouldBe false
 
-  "setMaxConcurrent" should "map a raised store error to 502, not a bodyless 500" in:
+  "setMaxConcurrent" should "answer 404 not_found, changing nothing, for a node with no row" in:
+    val store = new InMemoryControlPlaneStore()
+    val sup   = new PoolSupervisor(new StubQuackBackend(), new NodeLoadTracker, store)
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    sup
+      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+      .unsafeRunSync()
+    val key = PoolKey("acme", "acme_default", "sales")
+    sup.createPool(key, RoleDistribution(0, 0, 1), maxConcurrentPerNode = 2).unsafeRunSync()
+    val nodeId = sup.get(key).get.nodes.head.nodeId
+    // The pool cache holds it, its row is gone (not recorded yet, or removed meanwhile).
+    store.deleteNode(nodeId)
+    val h   = new NodeHandlers(sup, new NodeLoadTracker, store, StateChangePublisher.noop)
+    val out = h
+      .setMaxConcurrent(SetMaxConcurrentRequest("acme", "acme_default", "sales", nodeId, 7), None)(
+        _ => SessionScope.Superuser
+      )
+      .unsafeRunSync()
+    out.left.toOption.map(_._1) shouldBe Some(StatusCode.NotFound)
+    out.left.toOption.map(_._2.error) shouldBe Some("not_found")
+    out.left.toOption.map(_._2.message).get should include("has no node row")
+    sup.get(key).get.nodes.map(_.maxConcurrent) shouldBe List(2)
+
+  it should "map a raised store error to 502, not a bodyless 500" in:
     val backend = new StubQuackBackend()
     val tracker = new NodeLoadTracker
     // Supervisor-side store raises on the node write once armed (post pool creation).

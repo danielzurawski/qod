@@ -422,6 +422,23 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
     out.isLeft shouldBe true
   }
 
+  it should "surface not_found for a node the pool holds without a row" in {
+    val f      = new Fixture
+    val nodeId = f.sup.get(Key).get.nodes.head.nodeId
+    f.store.deleteNode(nodeId)
+    val out = f.call(
+      "set_node_max_concurrent",
+      McpSuperuserPat.principal,
+      "tenant"   -> Json.fromString(Tenant0),
+      "database" -> Json.fromString(TenantDb),
+      "pool"     -> Json.fromString(Pool),
+      "node_id"  -> Json.fromString(nodeId),
+      "max"      -> Json.fromInt(4)
+    )
+    out.left.toOption.get should startWith("not_found: ")
+    out.left.toOption.get should include("has no node row")
+  }
+
   "create_database and list_databases_admin" should "round-trip a tenant-db" in {
     val f       = new Fixture
     val created = f.call(

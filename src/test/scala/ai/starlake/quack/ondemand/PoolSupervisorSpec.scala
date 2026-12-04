@@ -768,13 +768,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     sup.createPool(key, RoleDistribution(0, 0, 2), maxConcurrentPerNode = 2).unsafeRunSync()
     val firstId = sup.get(key).get.nodes.head.nodeId
     val updated = sup.setMaxConcurrent(key, firstId, 7).unsafeRunSync()
-    updated.map(_.maxConcurrent) shouldBe Some(7)
+    updated.map(_.maxConcurrent) shouldBe Right(7)
     sup.get(key).get.nodes.head.maxConcurrent shouldBe 7
 
-  it should "return None for unknown node" in:
+  it should "answer NotFound for unknown node" in:
     val sup = freshSupervisor()
     sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
-    sup.setMaxConcurrent(key, "nope", 5).unsafeRunSync() shouldBe None
+    sup.setMaxConcurrent(key, "nope", 5).unsafeRunSync() shouldBe
+      Left(SupervisorError.NotFound(s"node nope not found in $key"))
 
   "PoolSupervisor.stopPool" should "stop all nodes but keep the pool (scaled to 0)" in:
     val sup = freshSupervisor()
@@ -4425,9 +4426,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     *   - `failAfterUpsertRole`: the role row IS persisted, then the call throws. Simulates a store
     *     write that lands followed by a failure BEFORE the supervisor's cache update runs (the
     *     cache would silently miss the persisted row without recovery).
-    *   - `failNodeWrite`: the node write is refused outright. `setMaxConcurrent` updates the pools
-    *     cache BEFORE its store write, so this leaves the cache AHEAD of the store without
-    *     recovery.
+    *   - `failNodeWrite`: the node write is refused outright. `setMaxConcurrent` writes the row
+    *     before the pools cache, so the cache must stay at the stored value.
     */
   private final class FaultInjectingStore extends ControlPlaneStore:
     val inner = new InMemoryControlPlaneStore()
@@ -4465,7 +4465,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       sup.rbacResolver.role(persisted.get.id) shouldBe defined
     }
 
-  it should "roll the pool cache back to the store when the store write fails after the cache update" in {
+  it should "leave the pool cache at the store's value when the node write fails" in {
     val store = new FaultInjectingStore
     val sup   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)
     sup.createTenant(Tenant("acme")).unsafeRunSync()
@@ -4480,8 +4480,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     }
     boom.getMessage should include("node write refused")
 
-    // setMaxConcurrent puts the patched node list into the pools cache BEFORE the
-    // store write; the recovery must converge the cache back to the store value.
+    // setMaxConcurrent writes the row first: a refused write leaves the cache untouched (and the
+    // recovery rebuilds it from the store anyway).
     sup.get(key).get.nodes.find(_.nodeId == nodeId).get.maxConcurrent shouldBe 2
   }
 

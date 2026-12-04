@@ -55,16 +55,12 @@ final class NodeHandlers(
             sup
               .setMaxConcurrent(PoolKey(req.tenant, req.tenantDb, req.pool), req.nodeId, req.max)
               .map {
-                case Some(_) => Right(())
-                case None    =>
+                case Right(_)  => Right(())
+                case Left(err) =>
                   Left(
-                    (
-                      StatusCode.NotFound,
-                      ErrorResponse(
-                        "not_found",
-                        s"node ${req.nodeId} not found in ${req.tenant}/${req.tenantDb}/${req.pool}"
-                      )
-                    )
+                    SupervisorErrorHttp
+                      .special(err)
+                      .getOrElse((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
                   )
               }
           }

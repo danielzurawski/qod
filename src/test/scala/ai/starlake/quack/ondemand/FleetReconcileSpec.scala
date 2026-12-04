@@ -1072,18 +1072,19 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
 
   "a fleet node whose claim goes before its row is written" should
     "get no row, leave the pool cache and the answer, and be started again by the next pass" in {
-      val fx = new Fx
+      val locker = new CountingPoolLocker
+      val fx     = new Fx(locker)
       fx.join("a"); fx.join("b"); fx.join("c")
       fx.run {
         // -1's start on a has returned; inside its publication, before the row is written, a is
-        // drained (its claim released) and a max concurrency is set for -1, so the cache holds a
-        // value its publication would re-apply to a written row.
+        // drained (its claim released) and a max concurrency is set for -1. The create holds the
+        // pool's lock, so the set waits for it.
+        @volatile var queued = List.empty[QueuedSets.Answer]
         fx.cp.beforePublish = n =>
           if n.nodeId == id(1) then
             fx.cp.beforePublish = _ => ()
             fx.inner.drainServer("a") shouldBe Some(id(1))
-            fx.sup.setMaxConcurrent(fx.key, id(1), 7).unsafeRunSync().map(_.maxConcurrent) shouldBe
-              Some(7)
+            queued = QueuedSets.during(fx.sup, locker, fx.key, id(1), 7)
         val (answer, warnings) =
           lostClaimWarnings(fx.sup.createPool(fx.key, RoleDistribution(0, 0, 2)).unsafeRunSync())
         answer.map(_.nodeId) shouldBe List(id(2))
@@ -1092,7 +1093,12 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
             "reconcile starts it again"
         )
         fx.rowIds shouldBe List(id(2))
+        // Then the set finds no -1 in the pool and writes nothing.
+        QueuedSets.answers(queued) match
+          case List(Left(SupervisorError.NotFound(_))) => succeed
+          case other                                   => fail(s"expected NotFound, got $other")
         fx.cp.maxConcurrentAfterPublication.keySet should not contain id(1)
+        fx.rowIds shouldBe List(id(2))
         fx.sup.get(fx.key).get.nodes.map(_.nodeId) shouldBe List(id(2))
         fx.sup.pendingCount(fx.key) shouldBe 1
         // The next pass claims the slot afresh, on the only free server.

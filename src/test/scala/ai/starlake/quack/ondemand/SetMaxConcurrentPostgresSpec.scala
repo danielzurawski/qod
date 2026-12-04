@@ -24,10 +24,12 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.time.Instant
+import scala.concurrent.duration.*
 import scala.util.Try
 
 /** The node concurrency operation changes a node row that publication wrote; it never writes the
-  * row itself. Runs on Postgres with a second connection in the role of the orphan release.
+  * row itself, and answers not found when there is none. Runs on Postgres with a second connection
+  * in the role of the orphan release.
   */
 class SetMaxConcurrentPostgresSpec extends AnyFlatSpec with Matchers:
 
@@ -122,7 +124,7 @@ class SetMaxConcurrentPostgresSpec extends AnyFlatSpec with Matchers:
     finally Try(TestPostgres.dropDatabase(dbName))
 
   "setMaxConcurrent" should
-    "not write the row of a node whose claim an orphan release clears meanwhile" in withSupervisor {
+    "answer not found and write no row for a node whose claim an orphan release clears meanwhile" in withSupervisor {
       (store, sup, key, nodeId, url) =>
         val release =
           java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
@@ -137,7 +139,12 @@ class SetMaxConcurrentPostgresSpec extends AnyFlatSpec with Matchers:
           val seen =
             st.executeQuery(s"SELECT count(*) FROM qodstate_node WHERE node_id = '$nodeId'")
           seen.next(); seen.getInt(1) shouldBe 0; seen.close()
-          sup.setMaxConcurrent(key, nodeId, 7).unsafeRunSync().map(_.maxConcurrent) shouldBe Some(7)
+          // Bounded: a set that waited on the server row the release holds would fail here, not
+          // hang the suite.
+          sup.setMaxConcurrent(key, nodeId, 7).timeout(10.seconds).unsafeRunSync() match
+            case Left(SupervisorError.NotFound(m)) => m should include("has no node row")
+            case other                             => fail(s"expected NotFound, got $other")
+          sup.get(key).get.nodes.map(_.maxConcurrent) shouldBe List(0)
           st.executeUpdate(
             "UPDATE qodstate_fleet_server SET assigned_node_id = NULL, assignment = NULL, " +
               "claimed_at = NULL, assignment_epoch = assignment_epoch + 1 WHERE name = 'a'"
@@ -149,7 +156,7 @@ class SetMaxConcurrentPostgresSpec extends AnyFlatSpec with Matchers:
 
   it should "change the max concurrency of a node row that exists" in withSupervisor {
     (store, sup, key, nodeId, _) =>
-      sup.setMaxConcurrent(key, nodeId, 7).unsafeRunSync().map(_.maxConcurrent) shouldBe Some(7)
+      sup.setMaxConcurrent(key, nodeId, 7).unsafeRunSync().map(_.maxConcurrent) shouldBe Right(7)
       store.listNodes(sup.poolId(key).get).map(n => (n.nodeId, n.maxConcurrent)) shouldBe
         List((nodeId, 7))
   }
