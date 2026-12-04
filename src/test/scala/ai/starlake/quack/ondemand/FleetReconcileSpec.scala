@@ -429,20 +429,29 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       )
       .unsafeRunSync()
 
+    // Held by each tick and by every change a test makes to the clock or to which agents beat, so
+    // a tick never runs half before and half after such a change: a tick that had read an agent
+    // as unpaused would otherwise beat it after the test paused it and backdated its heartbeat,
+    // and the server would read as alive again.
+    private val tickLock = new Object
+
     /** Joins a server (one immediate beat, one second apart, so join order is deterministic). */
     def join(
         name: String,
         autoApprove: Boolean = true,
         labels: Map[String, String] = Map.empty
-    ): Agent =
+    ): Agent = tickLock.synchronized {
       val a = new Agent(store, name, s"10.0.0.${agents.size + 1}", autoApprove, labels)
       agents.put(name, a); clockNow = clockNow.plusSeconds(1); a.beat(); a
+    }
 
     /** Every 10ms: one simulated second passes and every unpaused agent beats. */
     private val ticker: IO[Nothing] =
       (IO.sleep(10.millis) *> IO.blocking {
-        clockNow = clockNow.plusSeconds(1)
-        agents.values.filterNot(_.paused).foreach(_.beat())
+        tickLock.synchronized {
+          clockNow = clockNow.plusSeconds(1)
+          agents.values.filterNot(_.paused).foreach(_.beat())
+        }
       }).foreverM
 
     def run[A](body: => A): A =
@@ -457,8 +466,17 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       cp.listNodes(sup.poolId(key).get).find(_.nodeId == nodeId).flatMap(_.serverName)
 
     /** Kills a server: its agent stops beating and its heartbeat is backdated past the grace. */
-    def kill(name: String): Unit =
-      agents(name).paused = true; inner.backdate(name, 3600)
+    def kill(name: String): Unit = silence(name, 3600)
+
+    /** Silences a server: its agent stops beating and its last heartbeat is `seconds` old. */
+    def silence(name: String, seconds: Long): Unit = tickLock.synchronized {
+      agents(name).paused = true; inner.backdate(name, seconds)
+    }
+
+    /** Pauses or resumes a server's agent, between two ticks. */
+    def setPaused(name: String, paused: Boolean): Unit = tickLock.synchronized {
+      agents(name).paused = paused
+    }
 
     /** Waits (wall clock) for `cond`, at most 5s. */
     def eventually(cond: => Boolean): Unit =
@@ -764,7 +782,7 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       fx.store.beforeClaimReplacing = nodeId =>
         if nodeId == id(1) then
           fx.store.beforeClaimReplacing = _ => ()
-          fx.agents("a").paused = false
+          fx.setPaused("a", false)
           fx.agents("a").beat()
       fx.sup.reconcile().unsafeRunSync()
       fx.sup.reconcile().unsafeRunSync()
@@ -877,7 +895,7 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       fx.holder(id(1)) shouldBe List("a")
       fx.inner.get("a").get.assignmentEpoch shouldBe epoch
       // The server returns: its agent still runs the node under the same epoch.
-      fx.agents("a").paused = false
+      fx.setPaused("a", false)
       fx.agents("a").beat()
       fx.sup.reconcile().unsafeRunSync()
       fx.holder(id(1)) shouldBe List("a")
@@ -933,7 +951,7 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       fx.inner.get("a").get.assignedNodeId shouldBe None
       fx.sup.pendingReason(fx.key) shouldBe None
       // The old server returns: no assignment any more, so its agent stops the orphan node.
-      fx.agents("a").paused = false
+      fx.setPaused("a", false)
       fx.eventually(fx.inner.get("a").exists(_.nodeState == "stopped"))
       fx.inner.get("a").get.assignedNodeId shouldBe None
       fx.sup.reconcile().unsafeRunSync()
@@ -948,8 +966,7 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
     fx.run {
       fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1)).unsafeRunSync()
       fx.holder(id(1)) shouldBe List("a")
-      fx.agents("a").paused = true
-      fx.inner.backdate("a", 40) // unreachable (> 30s), inside the 60s grace
+      fx.silence("a", 40) // unreachable (> 30s), inside the 60s grace
       val h = new FleetHandlers(
         fx.store,
         cfg,
@@ -967,7 +984,7 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       fx.rowServer(id(1)) shouldBe Some("b")
       // The removed agent comes back: it re-joins as a fresh, free server, and its old node is
       // not the pool's any more (a removed-but-running agent may rejoin).
-      fx.agents("a").paused = false
+      fx.setPaused("a", false)
       fx.eventually(fx.inner.get("a").exists(_.nodeState == "stopped"))
       fx.inner.get("a").get.assignedNodeId shouldBe None
       fx.sup.reconcile().unsafeRunSync()
@@ -1035,7 +1052,7 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1)).unsafeRunSync()
       fx.holder(id(1)) shouldBe List("a")
       // The agent is slow to confirm the stop: the scale-down releases -1, then waits.
-      fx.agents("a").paused = true
+      fx.setPaused("a", true)
       val scaling = fx.sup
         .scale(fx.key, 0, RoleDistribution(0, 0, 0), force = true)
         .start
@@ -1045,7 +1062,7 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       // holds it) and respawns it on the pre-scale target of 1.
       val reconciling = fx.sup.reconcile().start.unsafeRunSync()
       Thread.sleep(200)
-      fx.agents("a").paused = false // the agent confirms the stop (or runs a respawned -1)
+      fx.setPaused("a", false) // the agent confirms the stop (or runs a respawned -1)
       scaling.joinWithNever.unsafeRunSync()
       reconciling.joinWithNever.unsafeRunSync()
       fx.sup.reconcile().unsafeRunSync()

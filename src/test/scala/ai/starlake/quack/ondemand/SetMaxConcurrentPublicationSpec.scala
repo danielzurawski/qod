@@ -192,6 +192,8 @@ class SetMaxConcurrentPublicationSpec extends AnyFlatSpec with Matchers:
         while fx.locker.reached.get() == before && done.get() == 0 &&
           System.nanoTime() < deadline
         do Thread.sleep(5)
+        if fx.locker.reached.get() == before && done.get() == 0 then
+          throw new AssertionError("the scale neither reached the pool's lock nor answered in 5 s")
       }
     fx.sup.restartNode(fx.key, old.nodeId).unsafeRunSync() shouldBe Right(())
     fx.answers(queued) shouldBe List(Right(7))

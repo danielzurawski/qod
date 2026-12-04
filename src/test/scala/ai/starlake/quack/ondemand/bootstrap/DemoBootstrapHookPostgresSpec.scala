@@ -8,9 +8,9 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.sql.SQLException
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
-import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.{blocking, Await, ExecutionContext, Future}
 import scala.util.{Success, Try}
 
 /** The demo bootstrap imports only into a store without tenants, and that decision must hold until
@@ -57,7 +57,10 @@ class DemoBootstrapHookPostgresSpec extends AnyFlatSpec with Matchers:
       )
       .unsafeRunSync()
 
-  /** Runs `body` while another transaction holds an uncommitted tenant write, then commits it. */
+  /** Runs `body` while another transaction holds an uncommitted tenant write, then commits it.
+    * Every wait is bounded: a write that fails, or never gets a connection, fails the test with its
+    * cause instead of hanging it, and the open transaction commits after a minute at most.
+    */
   private def whileTenantWriteOpen(store: PostgresControlPlaneStore, write: => Unit)(
       body: => Unit
   ): Unit =
@@ -66,9 +69,10 @@ class DemoBootstrapHookPostgresSpec extends AnyFlatSpec with Matchers:
     val writing = Future(store.atomically {
       write
       written.countDown()
-      commit.await()
+      blocking(commit.await(60, TimeUnit.SECONDS))
     })
-    written.await()
+    if !written.await(30, TimeUnit.SECONDS) then
+      fail(s"the tenant write did not happen within 30 s: ${writing.value}")
     try body
     finally
       commit.countDown()
@@ -87,13 +91,16 @@ class DemoBootstrapHookPostgresSpec extends AnyFlatSpec with Matchers:
         store.listTenants().map(_.id).toSet shouldBe Set("initech")
     }
 
-  it should "skip a store with tenants without waiting for an open tenant write" in withStore {
-    (store, _) =>
-      store.upsertTenant(Tenant(id = "initech"))
-      whileTenantWriteOpen(store, store.upsertTenant(Tenant(id = "initech", displayName = "I"))) {
-        Await.result(Future(bootstrap(store, lockTimeout = 20.seconds)), 30.seconds)
-      }
-      store.listTenants().map(_.id).toSet shouldBe Set("initech")
+  // Not the race of the test above (the hook before the fix passes this too, as it took no lock
+  // at all): it pins the fix's own pre-check, that the import's lock is taken only while the store
+  // looks empty, so a store that holds a tenant never waits behind a tenant write. Taking the lock
+  // there would wait out the 20 s lock timeout and fail with it.
+  it should "not take the import's lock on a store that holds a tenant" in withStore { (store, _) =>
+    store.upsertTenant(Tenant(id = "initech"))
+    whileTenantWriteOpen(store, store.upsertTenant(Tenant(id = "initech", displayName = "I"))) {
+      Await.result(Future(bootstrap(store, lockTimeout = 20.seconds)), 30.seconds)
+    }
+    store.listTenants().map(_.id).toSet shouldBe Set("initech")
   }
 
   it should "import into a store without tenants" in withStore { (store, _) =>

@@ -1102,6 +1102,16 @@ class HeartbeatSpec extends AnyFlatSpec with Matchers:
       )
     }
 
+  // The join process sends this digest (fleet_join._token_sha256) and the start compares it with
+  // its own claim's: both sides are held to these constants, and cli/tests/test_fleet_join.py pins
+  // the same ones, so neither side can change its encoding alone.
+  "FleetClaim.tokenSha256" should "be the lowercase hex SHA-256 of the token's UTF-8 bytes" in {
+    FleetClaim.tokenSha256("tok") shouldBe
+      "1a7674eb4ee78df7e1ac439a93c3fa8e3c945784d4dec9fd8e3011738b2f1d62"
+    FleetClaim.tokenSha256("t\u00f6k") shouldBe
+      "2c0edbabf162720a9136d3705445464cb3d57b313c967ee52616084ec8a7e31d"
+  }
+
 class InMemoryFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetServerStoreBehaviour:
   private def withMem(test: FleetStoreHarness => Unit): Unit =
     var now = Instant.parse("2026-09-25T10:00:00Z")
@@ -1269,7 +1279,10 @@ class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
         serverName = Some("a")
       )
       // A second connection does what the orphan release does: it locks the server row, reads no
-      // node row, and only then clears the claim and commits. The publication runs in between.
+      // node row, and only then clears the claim and commits. The publication runs in between:
+      // the release commits only once Postgres shows the publisher waiting for the row lock, so a
+      // publication that checked the claim without locking the row would answer before the wait
+      // and fail the test every run, whatever the JVM's warmth.
       val release =
         java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
       try
@@ -1278,7 +1291,9 @@ class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
         st.executeQuery("SELECT 1 FROM qodstate_fleet_server WHERE name = 'a' FOR UPDATE").close()
         val seen = st.executeQuery("SELECT count(*) FROM qodstate_node WHERE node_id = 'n1'")
         seen.next(); seen.getInt(1) shouldBe 0; seen.close()
-        val publishing = Future(pg.publishNode(node, "acme-db-bi"))(ExecutionContext.global)
+        val publishing =
+          Future(pg.publishNode(node, "acme-db-bi"))(using ExecutionContext.global)
+        awaitRowLockWaiter(url, "FROM qodstate_fleet_server WHERE")
         st.executeUpdate(
           "UPDATE qodstate_fleet_server SET assigned_node_id = NULL, assignment = NULL, " +
             "claimed_at = NULL, assignment_epoch = assignment_epoch + 1 WHERE name = 'a'"
@@ -1320,29 +1335,45 @@ class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
         pool.shutdownNow()
     }
 
-  /** Waits until a session of the database at `url` waits for a row lock of `table` (a
-    * `transactionid` or `tuple` lock not granted, held by a session that reads `table`); fails the
-    * calling test after `timeoutMs`.
+  /** Waits until a session of the database at `url` whose statement contains `statement` waits for
+    * a row lock (a `transactionid` or `tuple` lock not granted); fails the calling test after
+    * `timeoutMs`.
     */
-  private def awaitRowLockWaiter(url: String, table: String, timeoutMs: Long = 10000): Unit =
+  private def awaitRowLockWaiter(url: String, statement: String, timeoutMs: Long = 10000): Unit =
+    awaitLockWaiter(url, Seq("transactionid", "tuple"), statement, timeoutMs)
+
+  /** Waits until a session of the database at `url` whose statement contains `statement` waits for
+    * a lock of one of `lockTypes` (`pg_locks` joined to `pg_stat_activity` by pid, limited to this
+    * database: a `transactionid` lock records none); fails the calling test after `timeoutMs`.
+    */
+  private def awaitLockWaiter(
+      url: String,
+      lockTypes: Seq[String],
+      statement: String,
+      timeoutMs: Long
+  ): Unit =
     val deadline = System.nanoTime() + timeoutMs * 1000000L
     val c = java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
     try
       def waiting(): Boolean =
         val ps = c.prepareStatement(
           "SELECT count(*) FROM pg_locks w JOIN pg_stat_activity a ON a.pid = w.pid " +
-            "WHERE NOT w.granted AND w.locktype IN ('transactionid', 'tuple') " +
-            "AND a.datname = current_database() AND a.query ILIKE ?"
+            "WHERE NOT w.granted AND w.locktype = ANY(?) " +
+            "AND a.datname = current_database() AND strpos(a.query, ?) > 0"
         )
         try
-          ps.setString(1, s"%$table%")
+          ps.setArray(1, c.createArrayOf("text", lockTypes.toArray[AnyRef]))
+          ps.setString(2, statement)
           val rs = ps.executeQuery()
           try { rs.next(); rs.getInt(1) > 0 }
           finally rs.close()
         finally ps.close()
       while !waiting() do
         if System.nanoTime() > deadline then
-          fail(s"no session waited for a row lock of $table in $timeoutMs ms")
+          fail(
+            s"no session running '$statement' waited for a ${lockTypes.mkString(" or ")} lock " +
+              s"in $timeoutMs ms"
+          )
         Thread.sleep(20)
     finally c.close()
 
@@ -1387,6 +1418,144 @@ class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
     pg.publishNode(node, "acme-db-bi") shouldBe true
     pg.nodeExists("n1") shouldBe true
   }
+
+  // The orphan release locks the server row, then the heartbeat row, the order a heartbeat writes
+  // them. Ordered on Postgres's own lock waits: a report the server is still writing holds the
+  // heartbeat row, so the release waits for it while holding the server row, and a heartbeat that
+  // changes labels (it writes the server row first) waits for the release in turn. The release
+  // then judges the report that committed, not the one before it.
+  it should "releaseOrphanClaim hold the server row while it waits for a report being written" in
+    withDb { (pg, url, dbName) =>
+      pg.recordHeartbeat(hb("a"))
+      val row                   = pg.claim(assignment("n1"), 30, None).toOption.get
+      val claim                 = FleetClaim.of(row).get
+      val digest                = FleetClaim.tokenSha256(claim.token)
+      def report(state: String) =
+        hb(
+          "a",
+          node = NodeReport(
+            row.assignmentEpoch,
+            Some("n1"),
+            state,
+            None,
+            None,
+            None,
+            tokenSha256 = Some(digest)
+          )
+        )
+      def release(): Boolean =
+        pg.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600))
+      // The server reports the claim starting, and the claim is past the startup timeout: on its
+      // own, that report releases it (the control at the end).
+      pg.recordHeartbeat(report("starting"))
+      TestPostgres.psql(
+        dbName,
+        "UPDATE qodstate_fleet_server SET claimed_at = claimed_at - interval '120 seconds' " +
+          "WHERE name = 'a'"
+      )
+      val reporter =
+        java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      val pool = Executors.newFixedThreadPool(2)
+      try
+        reporter.setAutoCommit(false)
+        // The server's next report, `running`, written by its heartbeat but not committed yet.
+        reporter
+          .createStatement()
+          .executeUpdate(
+            "UPDATE qodstate_fleet_heartbeat SET node_state = 'running', " +
+              s"last_heartbeat_at = now(), node_token_sha256 = '$digest', " +
+              "node_token_sha256_at = now() WHERE name = 'a'"
+          )
+        val releasing = pool.submit(() => release())
+        awaitRowLockWaiter(url, "FROM qodstate_fleet_heartbeat h JOIN qodstate_fleet_server s")
+        // The release holds the server row by now: a heartbeat changing the labels waits for it.
+        val relabel = pool.submit(() =>
+          pg.recordHeartbeat(report("running").copy(labels = Some(Map("zone" -> "eu"))))
+        )
+        awaitRowLockWaiter(url, "SET labels")
+        reporter.commit()
+        releasing.get(30, java.util.concurrent.TimeUnit.SECONDS) shouldBe false
+        relabel.get(30, java.util.concurrent.TimeUnit.SECONDS) shouldBe HeartbeatOutcome.Updated
+      finally
+        reporter.close()
+        pool.shutdownNow()
+      pg.get("a").get.assignedNodeId shouldBe Some("n1")
+      pg.get("a").get.labels shouldBe Map("zone" -> "eu")
+      // The control: once the server reports the claim failed, the same release lets it go.
+      pg.recordHeartbeat(report("failed"))
+      release() shouldBe true
+    }
+
+  // The drain reads the server row under its lock. A claim holding that row when the drain
+  // arrives (a claim takes it FOR UPDATE SKIP LOCKED) lands first, and the drain then releases
+  // it, so no node is left on a drained server.
+  it should "drainServer release an assignment a claim makes while the drain waits for the row" in
+    withDb { (pg, url, _) =>
+      pg.recordHeartbeat(hb("a"))
+      val claimer =
+        java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      val pool = Executors.newSingleThreadExecutor()
+      try
+        claimer.setAutoCommit(false)
+        val st = claimer.createStatement()
+        st.executeQuery("SELECT 1 FROM qodstate_fleet_server WHERE name = 'a' FOR UPDATE").close()
+        val draining = pool.submit(() => pg.drainServer("a"))
+        awaitRowLockWaiter(url, "qodstate_fleet_server")
+        st.executeUpdate(
+          "UPDATE qodstate_fleet_server SET assigned_node_id = 'n-late', claimed_at = now(), " +
+            "assignment_epoch = assignment_epoch + 1 WHERE name = 'a'"
+        )
+        claimer.commit()
+        draining.get(30, java.util.concurrent.TimeUnit.SECONDS) shouldBe Some("n-late")
+      finally
+        claimer.close()
+        pool.shutdownNow()
+      val drained = pg.get("a").get
+      (drained.unschedulable, drained.assignedNodeId) shouldBe (true, None)
+    }
+
+  // The drain flips the server and releases its claim in one transaction, under the row's lock:
+  // an undrain waits for both, so a claim made after it is one the drain can no longer release.
+  // A gate in the test database holds the drain between its flip and its release: a trigger makes
+  // the release wait for an advisory lock the test holds.
+  it should "drainServer commit its flip with its release, while an undrain waits for both" in
+    withDb { (pg, url, dbName) =>
+      pg.recordHeartbeat(hb("a"))
+      pg.claim(assignment("n1"), 30, None).map(_.name) shouldBe Right("a")
+      TestPostgres.psql(
+        dbName,
+        """CREATE FUNCTION qod_test_release_gate() RETURNS trigger LANGUAGE plpgsql AS $$
+          |BEGIN
+          |  IF OLD.assigned_node_id IS NOT NULL AND NEW.assigned_node_id IS NULL THEN
+          |    PERFORM pg_advisory_xact_lock(4242);
+          |  END IF;
+          |  RETURN NEW;
+          |END $$;
+          |CREATE TRIGGER qod_test_release_gate BEFORE UPDATE ON qodstate_fleet_server
+          |  FOR EACH ROW EXECUTE FUNCTION qod_test_release_gate()""".stripMargin
+      )
+      val gate =
+        java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      val pool = Executors.newFixedThreadPool(2)
+      try
+        gate.createStatement().execute("SELECT pg_advisory_lock(4242)")
+        val draining = pool.submit(() => pg.drainServer("a"))
+        awaitLockWaiter(url, Seq("advisory"), "SET assigned_node_id = NULL", 10000)
+        // The drain has flipped the row and waits inside its release: nothing of it is committed.
+        val during = pg.get("a").get
+        (during.unschedulable, during.assignedNodeId) shouldBe (false, Some("n1"))
+        val undraining = pool.submit(() => pg.setUnschedulable("a", false))
+        awaitRowLockWaiter(url, "SET unschedulable")
+        gate.createStatement().execute("SELECT pg_advisory_unlock(4242)")
+        draining.get(30, java.util.concurrent.TimeUnit.SECONDS) shouldBe Some("n1")
+        undraining.get(30, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+      finally
+        gate.close()
+        pool.shutdownNow()
+      pg.claim(assignment("n-after"), 30, None).map(_.name) shouldBe Right("a")
+      val after = pg.get("a").get
+      (after.unschedulable, after.assignedNodeId) shouldBe (false, Some("n-after"))
+    }
 
   it should "answer NoneFree, not NoneFits, when the only fitting server is locked by a concurrent claim" in withDb {
     (pg, url, _) =>

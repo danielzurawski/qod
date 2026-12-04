@@ -17,14 +17,21 @@ import ai.starlake.quack.ondemand.state.{
 import cats.effect.{IO, Ref}
 import cats.effect.unsafe.implicits.global
 import ch.qos.logback.classic.Level
+import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimitedTests}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import org.scalatest.time.{Seconds, Span}
 
 import java.time.Instant
 import java.util.concurrent.TimeoutException
 import scala.concurrent.duration._
 
-class FleetQuackBackendSpec extends AnyFlatSpec with Matchers:
+class FleetQuackBackendSpec extends AnyFlatSpec with Matchers with TimeLimitedTests:
+
+  // Most tests freeze the clock and move it by hand, so a start whose wait never ends would hang
+  // the suite: every test fails after a minute instead (the thread running it is interrupted).
+  override val timeLimit: Span               = Span(60, Seconds)
+  override val defaultTestSignaler: Signaler = ThreadSignaler
 
   /** The one movable instant behind both the store's clock and the backend's deadline clock. A
     * FakeAgent beat moves it one second forward first, so a heartbeat is always strictly later than
@@ -778,7 +785,10 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers:
       pollInterval = 20.millis,
       nodeFiles = ai.starlake.quack.NodeFilesConfig()
     )
-    a[FleetClaimLost] should be thrownBy backend.start(spec("n1")).unsafeRunSync()
+    // The clock moves on its own: a start that missed the replacement would wait out its 2 s
+    // deadline and fail with FleetStartTimeout, not hang.
+    a[FleetClaimLost] should be thrownBy
+      ticker.background.use(_ => backend.start(spec("n1"))).unsafeRunSync()
     inner.get("srv-1").flatMap(_.assignment).map(_.token) shouldBe Some("t2")
   }
 
