@@ -123,8 +123,9 @@
   completes them an INFO (`ha: reconcile open in term N after K failed ticks of the leader duties`).
   A manager that loses the lock stops reconciling and starts no further leader duty, with an INFO
   (`ha: term N ended while its leader duties ran; ...`): a duty already running, a reconcile pass
-  included, finishes, and the DuckLake init pass stops before its next database, with an INFO of its
-  own. The demo bootstrap (`QOD_BOOTSTRAP_YAML`), one of the leader duties, skips a store that holds
+  included, finishes, and the DuckLake init pass stops before its next database, or before an init
+  it was about to start (that database stays planned for the next term), with an INFO of its own.
+  The demo bootstrap (`QOD_BOOTSTRAP_YAML`), one of the leader duties, skips a store that holds
   a tenant without waiting for any lock, and imports into an empty one in a transaction that keeps
   other tenants from being created, so a leader that runs it on promotion never imports over tenants
   another replica creates meanwhile. It waits at most 5 seconds for tenant writes in progress; past
@@ -143,10 +144,10 @@
   before each reconcile pass, holds its database's pools while it runs, and one that ends after the
   row changed runs again at once with the current configuration, so the pools are released only once
   an init of it has run; a database deleted, or blocked for a local data path, is no longer retried.
-  The retry checks before each attempt, and again once no other init of the database runs, that the
-  replica still leads; otherwise it runs nothing and leaves the database owed for the next tick it
-  leads, its pools held if an earlier round of the retry placed a hold, else its pending mark or
-  failure left as it is. A term's pass that finds a retry an earlier term started running for a
+  The retry checks before each attempt, again once no other init of the database runs and again
+  right before its init, that the replica still leads; otherwise it runs nothing and leaves the
+  database owed for the next tick it leads: any hold already placed stays, one this round placed just
+  before that last check included, its pools held, and so does its pending mark or failure. A term's pass that finds a retry an earlier term started running for a
   database does not wait for it: it leaves the database to that retry and holds its pools until a
   retry has initialized its current configuration, so a planned init never ends a running retry's
   hold. This hold orders an init of a database's

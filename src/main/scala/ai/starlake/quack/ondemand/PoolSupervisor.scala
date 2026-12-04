@@ -396,9 +396,10 @@ final class PoolSupervisor(
   // placing the retry hold and removing the id from the plan, under [[tenantDbRowLock]].
   @volatile private[ondemand] var betweenHoldAndDequeueForTest: String => Unit = _ => ()
 
-  // Test-only seam: run by [[updateTenantDb]] right after it wrote the row to the cache (and
-  // cleared the row's block), outside [[tenantDbRowLock]].
-  @volatile private[ondemand] var afterUpdateRowWriteForTest: String => Unit = _ => ()
+  // Test-only seams: run by [[updateTenantDb]] right before and right after it writes the row to
+  // the cache (and clears the row's block), outside [[tenantDbRowLock]].
+  @volatile private[ondemand] var beforeUpdateRowWriteForTest: String => Unit = _ => ()
+  @volatile private[ondemand] var afterUpdateRowWriteForTest: String => Unit  = _ => ()
 
   /** Runs `body` holding [[tenantDbRowLock]], as a row change does (tests only). */
   private[ondemand] def withTenantDbRowLockForTest[A](body: => A): A =
@@ -1910,11 +1911,13 @@ final class PoolSupervisor(
     * unblocked, its init could then block it and leave the plan, and the pass would start the pools
     * of a database refused for good (an encryption mismatch attaches silently).
     *
-    * The plan is read before the holds, and neither read takes [[tenantDbRowLock]]. So a step that
-    * moves a database from one protection to the other writes the protection it places before it
-    * removes the one it lifts: the hold before the plan entry goes ([[initPlanned]] leaving a
-    * database to a running retry), the plan entry before a hold goes. Removed first, a pass reading
-    * between the two writes would see neither and start the pools.
+    * The plan is read before the holds, and neither read takes [[tenantDbRowLock]]. So the one move
+    * between them, from the plan to a hold ([[initPlanned]] leaving a database to a running retry),
+    * places the hold before the plan entry goes: a pass that read the entry holds the pools, and
+    * one that did not reads the holds after the hold was placed. Removed first, a pass reading
+    * between the two writes would see neither and start the pools. No step may move a database from
+    * a hold to the plan: whatever the order of its two writes, a pass could read the plan before
+    * the entry is placed and the holds after the hold is gone, and see neither.
     */
   private[ondemand] def reconcilePartition(
       blockedNow: PoolKey => Boolean
@@ -3821,26 +3824,30 @@ final class PoolSupervisor(
                                     Left(SupervisorError.Internal(t.getMessage))
                                   case t: Throwable =>
                                     store.upsertTenantDb(td)
-                                    recordManagedPrefix()
-                                    // The row and its pending mark or failure in one step: a
-                                    // retry drops the mark of a row it does not find cached.
-                                    tenantDbRowLock.synchronized {
-                                      putTenantDbRow(td)
-                                      t match
-                                        case _: DuckLakeInitializer.CatalogLockTimeoutException =>
-                                          logger.warn(
-                                            s"createTenantDb: DuckLake pre-init for '$full' " +
-                                              s"failed; retried later. Cause: ${t.getMessage}"
-                                          )
-                                          duckLakeInitPending.put(td.id, t.getMessage)
-                                        case _ =>
-                                          recordInitFailure(
-                                            td,
-                                            "createTenantDb",
-                                            t,
-                                            System.currentTimeMillis()
-                                          )
-                                    }
+                                    // The row is committed: the row and its pending mark or
+                                    // failure go to the cache in one step (a retry drops the
+                                    // mark of a row it does not find cached), even when the
+                                    // managed prefix write then fails, whose error the create
+                                    // still answers.
+                                    try recordManagedPrefix()
+                                    finally
+                                      tenantDbRowLock.synchronized {
+                                        putTenantDbRow(td)
+                                        t match
+                                          case _: DuckLakeInitializer.CatalogLockTimeoutException =>
+                                            logger.warn(
+                                              s"createTenantDb: DuckLake pre-init for '$full' " +
+                                                s"failed; retried later. Cause: ${t.getMessage}"
+                                            )
+                                            duckLakeInitPending.put(td.id, t.getMessage)
+                                          case _ =>
+                                            recordInitFailure(
+                                              td,
+                                              "createTenantDb",
+                                              t,
+                                              System.currentTimeMillis()
+                                            )
+                                      }
                                     dataFoldersChanged()
                                     publish.topologyChanged()
                                     events.emit(ManagerEvent.TenantDbCreated(tenantName, td.name))
@@ -4126,11 +4133,7 @@ final class PoolSupervisor(
                 )
               )
             else {
-              val nodeAffecting =
-                merged.metastore != td.metastore ||
-                  merged.objectStore != td.objectStore ||
-                  merged.initSql != td.initSql ||
-                  merged.initSqlTrusted != td.initSqlTrusted
+              val nodeAffecting = PoolSupervisor.nodeAffectingChange(td, merged)
               // The one IO mutator that changes a decision input (the data-folder deny set): its
               // store block holds a permit of the versions lock, as every withCacheRecovery body.
               val refresh = withCacheRecoveryIO("updateTenantDb") {
@@ -4141,9 +4144,15 @@ final class PoolSupervisor(
                   // tenant-db's pools forever. Optimistic: a wrong fix re-blocks on the next boot.
                   // Cleared in one step with the row write, under the row lock, so the block an
                   // init of the new row records afterwards stands.
+                  // Decided against the row in the cache when the new one replaces it, not the one
+                  // read before the update: a concurrent update may have published this very row
+                  // already, and an init of it recorded its block since.
+                  beforeUpdateRowWriteForTest(merged.id)
                   tenantDbRowLock.synchronized {
+                    val changesNodes =
+                      tenantDbs.get(merged.id).forall(PoolSupervisor.nodeAffectingChange(_, merged))
                     putTenantDbRow(merged)
-                    if nodeAffecting then dataPathBlocked.remove(merged.id)
+                    if changesNodes then dataPathBlocked.remove(merged.id)
                   }
                   afterUpdateRowWriteForTest(merged.id)
                   if merged.metastore != td.metastore || merged.dataPath != td.dataPath ||
@@ -6981,6 +6990,15 @@ final class PoolSupervisor(
   private def newId(prefix: String): String = ai.starlake.quack.model.Names.newSurrogateId(prefix)
 
 object PoolSupervisor:
+
+  /** Whether `after` changes what `before`'s nodes run with: its metastore, its object store, its
+    * initSql or the trust of that initSql.
+    */
+  def nodeAffectingChange(before: TenantDb, after: TenantDb): Boolean =
+    after.metastore != before.metastore ||
+      after.objectStore != before.objectStore ||
+      after.initSql != before.initSql ||
+      after.initSqlTrusted != before.initSqlTrusted
 
   /** Why a tenant-db's pools are not started: what disagrees, and the operator's ways out, most
     * likely first (none when the reason carries its own, as an encryption mismatch does).

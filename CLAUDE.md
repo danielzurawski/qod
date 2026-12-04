@@ -985,7 +985,8 @@ promotion during a run gets one more run right after it); each later tick
 (`QOD_TOPOLOGY_REFRESH_SEC`) retries what the term has not completed. A run checks the term before
 each step and stops at a term change with an INFO (`ha: term N ended while its leader duties ran;
 the leader duty '<step>' and the ones after it did not start`), the DuckLake init pass likewise
-between databases, with an INFO of its own; a step already running (a reconcile pass included) and a
+between databases and again right before each init (after waiting for `tenantDbRowLock`), leaving that
+database planned, with an INFO of its own; a step already running (a reconcile pass included) and a
 periodic reconcile pass in flight finish, and the next term runs every step again. Periodic
 reconcile waits for the prerequisites of the current term (bootstrap, a complete restore,
 provisioning, `planDuckLakeInit`: `LeaderDuties.prerequisites`); a failing later step does not stop
@@ -1013,9 +1014,9 @@ timeouts, failures whose delay has passed) holds its database's pools while it r
 while it ran runs again at once with the current row, so its pools are released only once an init
 of the current configuration has run; a row the init no longer serves (deleted, or blocked for a
 local path) is not retried and its pending mark and failure go. The retry reads the reconcile loop's
-gate before each attempt and again once it holds the database's attempt lock and, closed, runs
-nothing and leaves the hold an earlier round placed (if any) and the pending mark or failure to the
-next tick it opens. Attempts for one database run one at a time (`initAttemptLocks`); a planned init
+gate before each attempt, again once it holds the database's attempt lock and again right before its
+init and, closed, runs nothing and leaves any hold already placed (one this round placed just before
+that last check included) and the pending mark or failure to the next tick it opens. Attempts for one database run one at a time (`initAttemptLocks`); a planned init
 never waits for one: finding a retry running (one an earlier term started), it leaves the plan and
 places a retry hold in one step under `tenantDbRowLock`, so a planned init never ends a retry's hold
 while that retry runs, and the hold ends with the next retry init of the current row. Every

@@ -3381,6 +3381,66 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       f.backend.startsOf(keyX) shouldBe before
     }
 
+  it should "keep two identical updates from clearing the block an init of their row recorded" in {
+    val f    = new InitPassFixture
+    val keyX = PoolKey("acme", "acme_x", "px")
+    val x    = f.lake("x")
+    f.sup.createPool(keyX, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    f.sup.planDuckLakeInit().unsafeRunSync()
+    f.sup.plannedDuckLakeInitForTest shouldBe List(x.id)
+    // Every init of x is refused for good; the first one (the row's v1) is held.
+    val releaseV1 = new java.util.concurrent.CountDownLatch(1)
+    f.held.put("acme_x", releaseV1)
+    f.failing.put(
+      "acme_x",
+      DuckLakeInitializer.EncryptionMismatchException("acme_x: catalog encrypted, row not")
+    )
+    // The first update to reach the row write (B) stops there; it read v1.
+    val first   = new java.util.concurrent.atomic.AtomicBoolean(true)
+    val atSeam  = new java.util.concurrent.CountDownLatch(1)
+    val resumeB = new java.util.concurrent.CountDownLatch(1)
+    f.sup.beforeUpdateRowWriteForTest = id =>
+      if id == x.id && first.getAndSet(false) then
+        atSeam.countDown()
+        resumeB.await(30, java.util.concurrent.TimeUnit.SECONDS)
+        ()
+    val patch = TenantDbPatch(
+      metastore = Some(x.metastore.updated("catalogAlias", "lake_x")),
+      writerTrusted = true
+    )
+
+    val pass = f.sup.runPlannedDuckLakeInit(inTerm = () => true).start.unsafeRunSync()
+    val updB = new java.util.concurrent.atomic.AtomicReference[
+      cats.effect.FiberIO[Either[SupervisorError, TenantDbUpdateResult]]
+    ](null)
+    try
+      awaitThat("v1's init to be held")(f.entered.contains("acme_x"))
+      updB.set(f.sup.updateTenantDb("acme", "acme_x", patch).start.unsafeRunSync())
+      atSeam.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+      // A, the identical update, publishes v2 in full.
+      f.sup.updateTenantDb("acme", "acme_x", patch).unsafeRunSync().isRight shouldBe true
+      // v1's init ends for a row that changed (dropped); the pass inits v2, which is refused.
+      releaseV1.countDown()
+      pass.joinWithNever.timeout(10.seconds).unsafeRunSync()
+      f.sup.isDataPathBlockedForTest(x.id) shouldBe true
+      f.sup.plannedDuckLakeInitForTest shouldBe Nil
+      // B writes the very row v2's init was refused for.
+      resumeB.countDown()
+      updB.get.joinWithNever.timeout(10.seconds).unsafeRunSync().isRight shouldBe true
+    finally
+      f.sup.beforeUpdateRowWriteForTest = _ => ()
+      releaseV1.countDown()
+      resumeB.countDown()
+      pass.cancel.timeout(10.seconds).unsafeRunSync()
+      Option(updB.get).foreach(_.cancel.timeout(10.seconds).unsafeRunSync())
+
+    f.sup.isDataPathBlockedForTest(x.id) shouldBe true
+    f.backend.liveIds = Some(Set.empty) // every node reads dead: reconcile would respawn
+    val before = f.backend.startsOf(keyX)
+    f.sup.reconcile().unsafeRunSync()
+    f.backend.startsOf(keyX) shouldBe before
+  }
+
   "createTenantDb" should "keep the pending mark of its lock-timed-out init from a retry" in {
     val enteredUpsert = new java.util.concurrent.CountDownLatch(1)
     val releaseUpsert = new java.util.concurrent.CountDownLatch(1)
@@ -3439,6 +3499,54 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     calls.toArray.toList shouldBe List("acme_y")
     sup.isDuckLakeInitPendingForTest(y.id) shouldBe false
   }
+
+  it should
+    "record its timed-out init when the managed prefix write fails after the row is committed" in {
+      val store = new InMemoryControlPlaneStore():
+        override def insertManagedPrefix(
+            id: String,
+            tenant: String,
+            tenantDbName: String,
+            prefix: String,
+            createdAt: java.time.Instant
+        ): Unit = throw new RuntimeException("managed prefix write failed")
+      val timingOut = new java.util.concurrent.atomic.AtomicBoolean(true)
+      val calls     = new java.util.concurrent.atomic.AtomicInteger
+      val sup       = new PoolSupervisor(
+        fakeBackend(),
+        new NodeLoadTracker,
+        store,
+        defaultMetastore = Map.empty,
+        dbAdmin = new RecordingDbAdmin,
+        managedStore = Some(managedCfg()),
+        duckLakeInitializer = (_, _, _) =>
+          calls.incrementAndGet()
+          if timingOut.get then throw lockTimeout("acme_sales")
+      )
+      sup.createTenant(Tenant("acme")).unsafeRunSync()
+      val out = sup
+        .createTenantDb(
+          "acme",
+          "sales",
+          TenantDbKind.DuckLake,
+          managedMeta,
+          dataPath = "",
+          managedStorage = true,
+          writerTrusted = true
+        )
+        .attempt
+        .unsafeRunSync()
+      // The create answers the prefix write's error, but the row was committed.
+      out.swap.toOption.map(_.getMessage) shouldBe Some("managed prefix write failed")
+      val td = sup.findTenantDb("acme", "acme_sales").get
+      sup.isDuckLakeInitPendingForTest(td.id) shouldBe true
+      // The next open retry runs the init.
+      timingOut.set(false)
+      calls.set(0)
+      sup.retryPendingDuckLakeInitAt(System.currentTimeMillis(), () => true)
+      calls.get shouldBe 1
+      sup.isDuckLakeInitPendingForTest(td.id) shouldBe false
+    }
 
   "metastoreDefaults" should "expose the raw configured defaults" in {
     sparseFixture().metastoreDefaults shouldBe sparseDefaults
