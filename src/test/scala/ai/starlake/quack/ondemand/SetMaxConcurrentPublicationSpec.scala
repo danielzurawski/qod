@@ -167,3 +167,55 @@ class SetMaxConcurrentPublicationSpec extends AnyFlatSpec with Matchers:
     fx.rows shouldBe Nil
     fx.store.log shouldBe List("set 7 no row")
   }
+
+  it should "be kept by a scale queued behind it during a restart" in {
+    val fx = new Fx
+    fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1), maxConcurrentPerNode = 4).unsafeRunSync()
+    val old               = fx.cache.head
+    @volatile var queued  = List.empty[QueuedSets.Answer]
+    @volatile var scaling = Option.empty[cats.effect.FiberIO[List[RunningNode]]]
+    fx.backend.onStart = spec =>
+      IO.blocking {
+        fx.backend.onStart = _ => IO.unit
+        queued = fx.setsDuring(spec.nodeId, 7)
+        // Then a scale to two nodes, issued while the restart still holds the lock.
+        val before = fx.locker.reached.get()
+        val done   = new AtomicInteger(0)
+        scaling = Some(
+          fx.sup
+            .scale(fx.key, 2, RoleDistribution(0, 0, 2), force = true)
+            .guarantee(IO(done.incrementAndGet()).void)
+            .start
+            .unsafeRunSync()
+        )
+        val deadline = System.nanoTime() + 5.seconds.toNanos
+        while fx.locker.reached.get() == before && done.get() == 0 &&
+          System.nanoTime() < deadline
+        do Thread.sleep(5)
+      }
+    fx.sup.restartNode(fx.key, old.nodeId).unsafeRunSync() shouldBe Right(())
+    fx.answers(queued) shouldBe List(Right(7))
+    scaling.get.joinWithNever.timeout(10.seconds).unsafeRunSync().size shouldBe 2
+    def first(nodes: List[RunningNode]) =
+      nodes.find(_.nodeId == old.nodeId).map(n => (n.token, n.maxConcurrent))
+    // The scale read the pool once it held the lock: it keeps the replacement and its value.
+    first(fx.cache) shouldBe first(fx.rows)
+    first(fx.cache).map(_._1) should not be Some(old.token)
+    first(fx.cache).map(_._2) shouldBe Some(7)
+    fx.cache.map(_.nodeId).sorted shouldBe fx.rows.map(_.nodeId).sorted
+    fx.cache should have size 2
+  }
+
+  "restartNode" should "start the replacement with its row's max concurrency, newer than the cache" in {
+    val fx = new Fx
+    fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1), maxConcurrentPerNode = 4).unsafeRunSync()
+    val old = fx.cache.head
+    // A peer replica's set committed; this replica's cache has not been restored yet.
+    fx.store.inner.setNodeMaxConcurrent(old.nodeId, 9) shouldBe true
+    fx.cache.map(_.maxConcurrent) shouldBe List(4)
+    fx.sup.restartNode(fx.key, old.nodeId).unsafeRunSync() shouldBe Right(())
+    val replacement = fx.cache.head
+    replacement.token should not be old.token
+    fx.rows.map(n => (n.token, n.maxConcurrent)) shouldBe List((replacement.token, 9))
+    fx.cache.map(n => (n.token, n.maxConcurrent)) shouldBe List((replacement.token, 9))
+  }

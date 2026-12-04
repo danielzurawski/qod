@@ -4356,13 +4356,13 @@ final class PoolSupervisor(
     }
 
   /** Sets one node's max concurrent statements, in its row and then in the pool cache. It runs
-    * under the pool's lock, like every other mutation of the pool, so it is ordered against
-    * restarts, respawns, scales and node publications: it waits for the lock, which a restart, a
-    * scale or a reconcile pass holds for a node's whole start (up to the backend's startup
-    * timeout), and then applies to the node the pool holds by then (a restart's replacement
-    * included). NotFound, with nothing changed, when the pool cache holds no such node, or when the
-    * node has no row (a start not recorded yet, or a node removed meanwhile, as a peer replica's
-    * cache can still show).
+    * under the pool's lock, as a pool's create, scale, reconcile pass, restart, resume, suspend and
+    * delete do, so it is ordered against them and against their node publications: it waits for the
+    * lock, which a restart, a scale or a reconcile pass holds for a node's whole start (up to the
+    * backend's startup timeout), and then applies to the node the pool holds by then (a restart's
+    * replacement included). NotFound, with nothing changed, when the pool cache holds no such node,
+    * or when the node has no row (a start not recorded yet, or a node removed meanwhile, as a peer
+    * replica's cache can still show).
     */
   def setMaxConcurrent(
       key: PoolKey,
@@ -4423,7 +4423,9 @@ final class PoolSupervisor(
         IO.raiseError(new ai.starlake.quack.spi.QuotaExceededException(reason))
       case Right(()) =>
         lockFor(key, onBusy) {
-          withCacheRecoveryIO("scale")(scaleUnlocked(key, targetSize, newDist, force))
+          // Deferred: the pool state is read once the lock is held, never before, so a restart or a
+          // max concurrency set that held the lock first is not put back by this scale.
+          withCacheRecoveryIO("scale")(IO.defer(scaleUnlocked(key, targetSize, newDist, force)))
         }
           .flatTap { nodes =>
             IO(
@@ -4676,7 +4678,9 @@ final class PoolSupervisor(
   def deletePool(key: PoolKey, force: Boolean): IO[Unit] =
     locks
       .withLock(key) {
-        withCacheRecoveryIO("deletePool")(deletePoolUnlocked(key, force))
+        // Deferred: the nodes to stop are read once the lock is held, so a node a scale or a
+        // restart started meanwhile is stopped too.
+        withCacheRecoveryIO("deletePool")(IO.defer(deletePoolUnlocked(key, force)))
       }
       .flatTap(_ => IO(onPoolTeardown(key)))
 
@@ -4813,11 +4817,22 @@ final class PoolSupervisor(
                 // Read before the stop clears the entry: a refused publication puts it back.
                 val wasQuarantined = tracker.snapshot(n.nodeId).quarantined
                 for
+                  // The replacement takes the max concurrency of the node's row: a set a peer
+                  // replica committed may not have reached this replica's cache yet.
+                  rowMax <- IO.blocking(
+                    poolIdByKey
+                      .get(key)
+                      .flatMap(pid => store.listNodes(pid).find(_.nodeId == nodeId))
+                      .map(_.maxConcurrent)
+                  )
                   _          <- stopNodeEmitting(key, n.nodeId, "respawn")
                   _          <- IO.delay(tracker.remove(n.nodeId))
                   spawnState <- stateWithFreshBlob(key, state)
-                  fresh      <- startNodeEmitting(key, respawnSpec(key, spawnState, n))
-                  published  <- poolIdByKey.get(key) match
+                  fresh      <- startNodeEmitting(
+                    key,
+                    respawnSpec(key, spawnState, rowMax.fold(n)(m => n.copy(maxConcurrent = m)))
+                  )
+                  published <- poolIdByKey.get(key) match
                     case Some(pid) => publishNode(fresh, pid)
                     case None      => IO.pure(true)
                   result <-

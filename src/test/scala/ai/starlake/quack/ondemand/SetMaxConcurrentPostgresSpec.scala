@@ -139,9 +139,14 @@ class SetMaxConcurrentPostgresSpec extends AnyFlatSpec with Matchers:
           val seen =
             st.executeQuery(s"SELECT count(*) FROM qodstate_node WHERE node_id = '$nodeId'")
           seen.next(); seen.getInt(1) shouldBe 0; seen.close()
-          // Bounded: a set that waited on the server row the release holds would fail here, not
-          // hang the suite.
-          sup.setMaxConcurrent(key, nodeId, 7).timeout(10.seconds).unsafeRunSync() match
+          // Bounded: the set runs on a fiber of its own and only the wait for its answer times
+          // out, as its JDBC call cannot be interrupted. A set that waited on the server row the
+          // release holds fails here; closing the release connection below then frees it.
+          sup
+            .setMaxConcurrent(key, nodeId, 7)
+            .start
+            .flatMap(_.joinWithNever.timeout(10.seconds))
+            .unsafeRunSync() match
             case Left(SupervisorError.NotFound(m)) => m should include("has no node row")
             case other                             => fail(s"expected NotFound, got $other")
           sup.get(key).get.nodes.map(_.maxConcurrent) shouldBe List(0)
