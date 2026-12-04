@@ -690,24 +690,24 @@ through a raw passthrough (`postgres_execute`, `postgres_query`, `mysql_*`, whos
 node does not read), a maintenance function taking a catalog name, an ATTACH of the same source under
 another alias, or CHECKPOINT / VACUUM; each is superuser-only, so no other principal reaches them. A
 superuser's `SET GLOBAL` of a parser setting can make the gateway's policy screens read a policy
-holder's statement differently from the node. A principal holding
-create on a schema may create a plain view over a DuckLake metadata catalog (`__ducklake_metadata_*`):
-nothing is read at creation, and every non-superuser read through it is refused ("... is DuckLake
-catalog metadata, which only superusers reach"), because a plain view runs with its reader's rights
-(spec decision 4; owner ruling C16). In an OPA dry run the plan never executes, but what happens while
-binding still does (the parse screen's checks, a user's S3 credential fetch). A restore that cannot
-take every permit of the versions lock within 5 s (`PoolSupervisor.RestoreLockWaitMs`) is skipped with
-a WARN and owed to a later local mutation's end (see "HA mode"), NOTIFY or snapshot refresh, and each
-such wait holds new local mutations on that replica back for up to 5 s (and, once the restore holds every
-permit, until its snapshot and hooks finish); a slow `createTenantDb`
-(database creation and DuckLake init run inside the mutation) still makes restores time out, the first
-timeout lifting that hold until the writes admitted before it have ended (a restore timing out meanwhile
-keeps that cutoff). A multi-statement submission binds each statement
-as it reaches it, under the one handle sent before its PREPARE, so a statement that binds more than
-60 s after the send is refused `qod-node: this connection has no verified principal`, COMMIT included,
-for superusers too (a single statement may run longer). The merge is not affected: it sends one PREPARE
-per statement. A statement a tenant user writes can still be answered as a retryable outage, and so stay out of
-the denial audit, in four ways: a decision slower than `QOD_AUTHZ_DECIDE_TIMEOUT_MS` (no node can tell
+holder's statement differently from the node. A principal holding create on a schema may create a
+plain view over a DuckLake metadata catalog (`__ducklake_metadata_*`): nothing is read at creation,
+and every non-superuser read through it is refused ("... is DuckLake catalog metadata, which only
+superusers reach"), because a plain view runs with its reader's rights (spec decision 4; owner
+ruling C16). In an OPA dry run the plan never executes, but what happens while binding still does
+(the parse screen's checks, a user's S3 credential fetch). A restore that cannot take every permit
+of the versions lock within 5 s (`PoolSupervisor.RestoreLockWaitMs`) is skipped with a WARN and owed
+to a later local mutation's end (see "HA mode"), NOTIFY or snapshot refresh, and each such wait
+holds new local mutations on that replica back for up to 5 s (and, once the restore holds every
+permit, until its snapshot and hooks finish); a slow `createTenantDb` (database creation and
+DuckLake init run inside the mutation) still makes restores time out, the first timeout lifting that
+hold until the writes admitted before it have ended (a restore timing out meanwhile keeps that
+cutoff). A multi-statement submission binds each statement as it reaches it, under the one handle
+sent before its PREPARE, so a statement that binds more than 60 s after the send is refused
+`qod-node: this connection has no verified principal`, COMMIT included, for superusers too (a single
+statement may run longer). The merge is not affected: it sends one PREPARE per statement. A
+statement a tenant user writes can still be answered as a retryable outage, and so stay out of the
+denial audit, in four ways: a decision slower than `QOD_AUTHZ_DECIDE_TIMEOUT_MS` (no node can tell
 it from a slow replica); an OPA tenant's OPA failing or timing out on a large or slow input the
 statement makes (`OpaAuthorizer.UnavailableMessage`); more tenant statements per second than
 `QOD_AUTHZ_HANDLE_CONTEXTS_MAX / 360`, which evicts handle contexts so refusals read `authorization
@@ -985,71 +985,72 @@ promotion during a run gets one more run right after it); each later tick
 (`QOD_TOPOLOGY_REFRESH_SEC`) retries what the term has not completed. A run checks the term before
 each step and stops at a term change with an INFO (`ha: term N ended while its leader duties ran;
 the leader duty '<step>' and the ones after it did not start`), the DuckLake init pass likewise
-between databases, with an INFO of its own; a step already running (a reconcile pass included) and a periodic reconcile pass
-in flight finish, and the next term runs every step again. Periodic reconcile waits for the
-prerequisites of the current term (bootstrap, a complete restore, provisioning, `planDuckLakeInit`:
-`LeaderDuties.prerequisites`); a failing later step does not stop it. Bootstrap and its restore
-mark run once per term: a retry tick resumes at the first prerequisite that has not completed in the
-term, never one that did. The restore prerequisite is met by any restore that read the store after
-the term's bootstrap step, whatever ran it (`PoolSupervisor.restoreMark` / `tryRestoreSince`), as
-bootstrap writes the store outside the versions lock, so a restore the snapshot refresh completed
-after that mark meets it. `planDuckLakeInit` only lists the databases whose init the term still owes; the inits
-run after the gate opens, one database at a time (`runPlannedDuckLakeInit`), and reconcile holds back
-only the pools of the databases the pass has not attempted yet (`reconcilePartition`, which reads the
-plan before the blocks; INFO `reconcile: holding N pool(s) of tenant-db '<db>' until its DuckLake init
-has run`), releasing each database's pools once an init of its row's current configuration was
-attempted, failed or timed out included. The inits run one at a time, so a slow catalog holds back
-its own pools and those of every database planned after it until its init ends. An init whose row
-changed while it ran records nothing (no success, block, pending mark or failure): the database
-stays planned and held, and the pass attempts its current row, as many times as the row changes,
-until an init of the current configuration has run. A catalog this process already
-initialized with the same input (`duckLakeInitializedAs`: the effective metastore, the encryption
-flag, the server) and whose last init succeeded is not initialized again in a later term; a new,
-changed, failed, timed-out or refused row is. That memory is the process's: a catalog changed outside
-QoD while its row stays the same is initialized again only after a restart. Discovery is a later
-step: reconcile lists each pool's live nodes itself (`QuackBackend.liveNodeIds`, failing open) and
-takes node rows and their tokens from the store, so it neither adopts through discovery nor starts a
-second node without it. With `QOD_RECONCILE_INTERVAL_SEC=0` the term's only reconcile is the duty's,
-after the inits and discovery, so a failing discovery holds it back until a later tick. The first
-tick of a term whose prerequisites fail logs an ERROR with the cause (`ha: reconcile waits in term N:
-the leader duty '<step>' ...`), as the default level shows nothing below it, each later one that
-line as a WARN, every `LeaderDutiesRunner.StalledAfterTicks` (10, about 5 minutes at the default 30 s
-refresh) consecutive failures in one term an ERROR (`ha: reconcile stalled in term N: ...`), and the
-tick that completes them after failures an INFO (`ha: reconcile open in term N after K failed ticks
+between databases, with an INFO of its own; a step already running (a reconcile pass included) and a
+periodic reconcile pass in flight finish, and the next term runs every step again. Periodic
+reconcile waits for the prerequisites of the current term (bootstrap, a complete restore,
+provisioning, `planDuckLakeInit`: `LeaderDuties.prerequisites`); a failing later step does not stop
+it. Bootstrap and its restore mark run once per term: a retry tick resumes at the first prerequisite
+that has not completed in the term, never one that did; once they completed, a failed later step
+makes the next tick run every later step again. The restore prerequisite is met by any restore that
+read the store after the term's bootstrap step, whatever ran it (`PoolSupervisor.restoreMark` /
+`tryRestoreSince`), as bootstrap writes the store outside the versions lock, so a restore the
+snapshot refresh completed after that mark meets it. `planDuckLakeInit` only lists the databases
+whose init the term still owes; the inits run after the gate opens, one database at a time
+(`runPlannedDuckLakeInit`), and reconcile holds back only the pools of the databases the pass has
+not attempted yet (`reconcilePartition`, which reads the plan before the blocks; INFO `reconcile:
+holding N pool(s) of tenant-db '<db>' until its DuckLake init has run`), releasing each database's
+pools once an init of its row's current configuration was attempted, failed or timed out included.
+The inits run one at a time, so a slow catalog holds back its own pools and those of every database
+planned after it until its init ends. An init whose row changed while it ran records nothing (no
+success, block, pending mark or failure): the database stays planned and held, and the pass attempts
+its current row, as many times as the row changes, until an init of the current configuration has
+run. A catalog this process already initialized with the same input (`duckLakeInitializedAs`: the
+effective metastore, the encryption flag, the server) and whose last init succeeded is not
+initialized again in a later term; a new, changed, failed, timed-out or refused row is. That memory
+is the process's: a catalog changed outside QoD while its row stays the same is initialized again
+only after a restart. Discovery is a later step: reconcile lists each pool's live nodes itself
+(`QuackBackend.liveNodeIds`, failing open) and takes node rows and their tokens from the store, so
+it neither adopts through discovery nor starts a second node without it. With
+`QOD_RECONCILE_INTERVAL_SEC=0` the term's only reconcile is the duty's, after the inits and
+discovery, so a failing discovery holds it back until a later tick. The first tick of a term whose
+prerequisites fail logs an ERROR with the cause (`ha: reconcile waits in term N: the leader duty
+'<step>' ...`), as the default level shows nothing below it, each later one that line as a WARN,
+every `LeaderDutiesRunner.StalledAfterTicks` (10, about 5 minutes at the default 30 s refresh)
+consecutive failures in one term an ERROR (`ha: reconcile stalled in term N: ...`), and the tick
+that completes them after failures an INFO (`ha: reconcile open in term N after K failed ticks
 ...`); a later duty that fails logs a WARN (`ha: the leader duty '<step>' failed in term N; retried
 next tick`). Two per-replica gauges show the gate without the logs: `qod_ha_reconcile_waiting` (1
 while this replica leads and its current term's prerequisites have not completed) and
 `qod_ha_leader_term` (this replica's own term, 0 while it follows, 1 on a single manager; not
-comparable across replicas). A single manager still runs the duties before it serves, and a step that
-fails there fails its boot (its log line still reads `retried next tick`).
+comparable across replicas). A single manager still runs the duties before it serves, and a step
+that fails there fails its boot (its log line still reads `retried next tick`).
 The demo bootstrap (`QOD_BOOTSTRAP_YAML`) is one of the duties, so it also runs on promotion; it
 imports only inside `ControlPlaneStore.whenNoTenants`: a store that already holds a tenant is
 skipped without a lock; an empty-looking one is checked again and imported in one transaction that
 locks out tenant creation, so it never imports over tenants another replica creates meanwhile. That
 lock waits at most `DemoBootstrapHook.LockTimeout` (5 s, `lock_timeout`); past it the duty fails and
 the refresh tick logs it like any failed leader duty.
-Pool mutations serialize across replicas via
-per-pool advisory locks (`PoolLocker`; a single non-HA manager serializes them in-process
-through `PoolLocker.inProcess()`, so pool mutations are per-pool serialized on every runtime); caches propagate via LISTEN/NOTIFY on
-`qod_topology` / `qod_rbac` / `qod_revocation` with a periodic snapshot-refresh
-fallback (a federated source write sends `qod_topology` too, and a tenant's SSO settings rebuild its
-`TenantOidcRegistry` authenticator on every replica whose tenant mirror changed). A `restore()` waits
-up to 5 s for this replica's own running mutations (the versions lock, `PoolSupervisor.RestoreLockWaitMs`)
-and is otherwise skipped with a WARN and run later, never published unlocked. While it waits, new
-outermost local mutations on that replica wait for it (writer preference; a nested mutation does
-not), so overlapping short writes cannot starve it; a restore that times out suspends the preference
-until every outermost mutation admitted before the first timeout has ended (or a restore gets every
-permit), so one long mutation does not hold the other writes back. A restore that times out during
-the suspension keeps that first cutoff, so a chain of long writes cannot keep the preference off; a
-long write admitted during the suspension costs at most one more restore wait of held-back writes
-once the preference is back. The 5 s bounds the restore's wait for the lock; once it holds every
-permit, held-back writes also wait for its snapshot and hooks to finish. A skipped restore is owed: a
-mutation's end runs it only when the lock is then free, else the last mutation holding a permit runs
-it when it ends. JWT revocations persist in `qodstate_revoked_jti`. Every replica signs
-sessions with the same secret without any configuration: an unset
-`QOD_SESSION_JWT_SECRET` resolves to the one row in `qodstate_boot_secret` (see
-"Session model"), so HA no longer refuses an empty one. HA with the local
-backend is refused at config load. See
+Pool mutations serialize across replicas via per-pool advisory locks (`PoolLocker`; a single non-HA
+manager serializes them in-process through `PoolLocker.inProcess()`, so pool mutations are per-pool
+serialized on every runtime); caches propagate via LISTEN/NOTIFY on `qod_topology` / `qod_rbac` /
+`qod_revocation` with a periodic snapshot-refresh fallback (a federated source write sends
+`qod_topology` too, and a tenant's SSO settings rebuild its `TenantOidcRegistry` authenticator on
+every replica whose tenant mirror changed). A `restore()` waits up to 5 s for this replica's own
+running mutations (the versions lock, `PoolSupervisor.RestoreLockWaitMs`) and is otherwise skipped
+with a WARN and run later, never published unlocked. While it waits, new outermost local mutations
+on that replica wait for it (writer preference; a nested mutation does not), so overlapping short
+writes cannot starve it; a restore that times out suspends the preference until every outermost
+mutation admitted before the first timeout has ended (or a restore gets every permit), so one long
+mutation does not hold the other writes back. A restore that times out during the suspension keeps
+that first cutoff, so a chain of long writes cannot keep the preference off; a long write admitted
+during the suspension costs at most one more restore wait of held-back writes once the preference is
+back. The 5 s bounds the restore's wait for the lock; once it holds every permit, held-back writes
+also wait for its snapshot and hooks to finish. A skipped restore is owed: a mutation's end runs it
+only when the lock is then free, else the last mutation holding a permit runs it when it ends. JWT
+revocations persist in `qodstate_revoked_jti`. Every replica signs sessions with the same secret
+without any configuration: an unset `QOD_SESSION_JWT_SECRET` resolves to the one row in
+`qodstate_boot_secret` (see "Session model"), so HA no longer refuses an empty one. HA with the
+local backend is refused at config load. See
 docs/superpowers/specs/2026-07-02-manager-ha-zero-downtime-design.md.
 
 Managed DuckLake maintenance is split (issue #210): the leader enqueues runs and reaps dead ones
@@ -1404,35 +1405,37 @@ any quarantine). A node restart whose replacement loses its claim before its row
 `503 claim_lost` (retryable, `SupervisorError.ClaimLost`, audited as an error): the row, the cache
 and any quarantine stay as they were, the stopped node reads unhealthy, and reconcile respawns it as
 for a crash, quarantine included, unless that respawn finds no free server or loses its claim too,
-when the row and the quarantine go. No other path inserts a node row: `setMaxConcurrent` changes only
-a row that exists (`setNodeMaxConcurrent`) and runs under the pool lock, which a pool's create, scale,
-reconcile pass, restart, resume, suspend and delete hold, every start through its publication; so a
-set waits for whatever holds that lock (a drain or a create of several nodes has no bound of its
-own; a node start alone takes up to the backend's startup timeout), applies to the node the pool
-then holds (a restart's replacement included), and answers `404 not_found`, nothing changed, for a
-node with no row. A publication writes the max concurrency the node was started with, and a
-restart's replacement takes its row's. `scale` and `deletePool` act on the pool's node rows read from
-the store once they hold the lock, never on this replica's cache alone, which can lag a peer's write: a
-delete stops every node a row names (on a fleet, releasing its claim) and every cached one before it
-deletes any row, and a scale counts, numbers and removes nodes by those rows (the highest slot index
-first) and drops a cached node no row names, so a replica whose cache is behind neither leaves a
-peer's node running past the target nor starts a node over a peer's claim. `setPoolDisabled`, `setPoolResources` and `setPoolTemplate` take no pool lock. A drain is one transaction
-under the server row's lock (`drainServer`): unschedulable, then the release of what the server
-holds, so neither a claim made after an undrain nor a node another manager moved elsewhere is
+when the row and the quarantine go. No other path inserts a node row: `setMaxConcurrent` changes
+only a row that exists (`setNodeMaxConcurrent`) and runs under the pool lock, which a pool's create,
+scale, reconcile pass, restart, resume, suspend and delete hold, every start through its
+publication; so a set waits for whatever holds that lock (a drain or a create of several nodes has
+no bound of its own; a node start alone takes up to the backend's startup timeout), applies to the
+node the pool then holds (a restart's replacement included), and answers `404 not_found`, nothing
+changed, for a node with no row. A publication writes the max concurrency the node was started with,
+and a restart's replacement takes its row's. `scale` and `deletePool` act on the pool's node rows
+read from the store once they hold the lock, never on this replica's cache alone, which can lag a
+peer's write: a delete stops every node a row names (on a fleet, releasing its claim) and every
+cached one before it deletes any row, and a scale counts, numbers and removes nodes by those rows
+(the highest slot index first) and drops a cached node no row names, so a replica whose cache is
+behind neither leaves a peer's node running past the target nor starts a node over a peer's claim.
+`setPoolDisabled`, `setPoolResources` and `setPoolTemplate` take no pool lock. A drain is one
+transaction under the server row's lock (`drainServer`): unschedulable, then the release of what the
+server holds, so neither a claim made after an undrain nor a node another manager moved elsewhere is
 released. `release(nodeId)` stays for a stop (a pool node's stop holds its pool lock; a maintenance
 or merge node's id is unique per run, which is what makes the maintenance reaper's and liveness
-watch's stops safe, as they hold no pool lock) and inside `claimReplacing`. A start takes a stored node state as the answer to its claim only when the report
-names the claim's token: `qod fleet join` sends the SHA-256 of its assignment's token
-(`node.tokenSha256`), kept in `qodstate_fleet_heartbeat.node_token_sha256` with the time of the
-heartbeat that wrote it (`node_token_sha256_at`, Liquibase `0063`). The heartbeat judges its state
-against an unlocked read of the server row and is stamped with its transaction's start, so neither
-the epoch nor the stamps can tell a report about the previous claim from one about this claim. The
-fleet row answers the digest only when `node_token_sha256_at` is the row's `last_heartbeat_at`: a
-heartbeat recorded by a manager of an earlier release writes the state and the time but neither
-digest column, so its report has no digest. A report without a digest (that one, or one from a join
-process of an earlier release) is judged by `last_heartbeat_at > claimed_at`, as before. These
-guarantees hold once no manager of an earlier release, and none of its writes in flight, remains:
-such a manager still releases by node id.
+watch's stops safe, as they hold no pool lock) and inside `claimReplacing`. A start takes a stored
+node state as the answer to its claim only when the report names the claim's token: `qod fleet join`
+sends the SHA-256 of its assignment's token (`node.tokenSha256`), kept in
+`qodstate_fleet_heartbeat.node_token_sha256` with the time of the heartbeat that wrote it
+(`node_token_sha256_at`, Liquibase `0063`). The heartbeat judges its state against an unlocked read
+of the server row and is stamped with its transaction's start, so neither the epoch nor the stamps
+can tell a report about the previous claim from one about this claim. The fleet row answers the
+digest only when `node_token_sha256_at` is the row's `last_heartbeat_at`: a heartbeat recorded by a
+manager of an earlier release writes the state and the time but neither digest column, so its report
+has no digest. A report without a digest (that one, or one from a join process of an earlier
+release) is judged by `last_heartbeat_at > claimed_at`, as before. These guarantees hold once no
+manager of an earlier release, and none of its writes in flight, remains: such a manager still
+releases by node id.
 Join approval (Liquibase `0041`): a new server row starts unapproved and the claim query skips
 it (`AND s.approved`), so a pending server never receives an assignment or its credentials. The
 heartbeat handler resolves the client address from the TCP peer (`X-Forwarded-For` only when the

@@ -107,53 +107,54 @@
   server then stopped stayed on that server, with `pending` 0, until `POST /api/node/restart`. A
   manager that won the lock during its own boot logged `ha: booting as follower` and ran the leader
   duties on every HA refresh tick. Every HA replica now serves before it runs the leader duties, and
-  the leader runs them once each time it wins the lock (also when it wins it back after a
-  demotion), at once: winning the lock wakes the HA refresh loop, so a promotion no longer waits
-  for the next refresh tick (`QOD_TOPOLOGY_REFRESH_SEC`), which only retries the steps a term has
-  not completed: a failed tick resumes at the first step that has not completed, so it no longer
-  runs the demo bootstrap, or any step that completed in the term, again. A replica whose boot tick wins the lock logs `ha: leading at boot; leader duties
-  run once REST is up` and runs them as soon as REST is up. Periodic reconcile waits for bootstrap,
-  a complete restore, provisioning and the plan of the term's DuckLake inits; with `QOD_RECONCILE_INTERVAL_SEC=0` a term's only reconcile
-  is the leader duty's, which runs after the DuckLake inits and discovery and so waits for them.
-  While those steps fail, the first failed tick of a term logs an ERROR naming the step and the
-  term (`ha: reconcile waits in term N: ...`), each later one the same line as a WARN, every 10
-  consecutive failures (about 5 minutes) an ERROR (`ha: reconcile stalled in term N: ...`), and the
-  tick that completes them an INFO (`ha: reconcile open in term N after K failed ticks of the
-  leader duties`). A manager that loses the lock stops reconciling and starts no further leader
-  duty, with an INFO (`ha: term N ended while its leader duties ran; ...`): a duty already
-  running, a reconcile pass included, finishes, and the DuckLake init pass stops before its next
-  database, with an INFO of its own. The demo bootstrap (`QOD_BOOTSTRAP_YAML`), one of the leader duties, skips a store that
-  holds a tenant without waiting for any lock, and imports into an empty one in a transaction that
-  keeps other tenants from being created, so a leader that runs it on promotion never imports over
-  tenants another replica creates meanwhile. It waits at most 5 seconds for tenant writes in
-  progress; past that the duty fails and is retried on the next tick, with the logs above.
+  the leader runs them once each time it wins the lock (also when it wins it back after a demotion),
+  at once: winning the lock wakes the HA refresh loop, so a promotion no longer waits for the next
+  refresh tick (`QOD_TOPOLOGY_REFRESH_SEC`), which retries what the term has not completed: a failed
+  tick resumes at the first of bootstrap, restore, provisioning and the plan of the DuckLake inits
+  that has not completed, so it no longer runs the demo bootstrap again; once those completed, a
+  failed later step makes the next tick run every later step again. A replica whose boot tick wins
+  the lock logs `ha: leading at boot; leader duties run once REST is up` and runs them as soon as
+  REST is up. Periodic reconcile waits for bootstrap, a complete restore, provisioning and the plan
+  of the term's DuckLake inits; with `QOD_RECONCILE_INTERVAL_SEC=0` a term's only reconcile is the
+  leader duty's, which runs after the DuckLake inits and discovery and so waits for them. While
+  those steps fail, the first failed tick of a term logs an ERROR naming the step and the term (`ha:
+  reconcile waits in term N: ...`), each later one the same line as a WARN, every 10 consecutive
+  failures (about 5 minutes) an ERROR (`ha: reconcile stalled in term N: ...`), and the tick that
+  completes them an INFO (`ha: reconcile open in term N after K failed ticks of the leader duties`).
+  A manager that loses the lock stops reconciling and starts no further leader duty, with an INFO
+  (`ha: term N ended while its leader duties ran; ...`): a duty already running, a reconcile pass
+  included, finishes, and the DuckLake init pass stops before its next database, with an INFO of its
+  own. The demo bootstrap (`QOD_BOOTSTRAP_YAML`), one of the leader duties, skips a store that holds
+  a tenant without waiting for any lock, and imports into an empty one in a transaction that keeps
+  other tenants from being created, so a leader that runs it on promotion never imports over tenants
+  another replica creates meanwhile. It waits at most 5 seconds for tenant writes in progress; past
+  that the duty fails and is retried on the next tick, with the logs above.
 - **A slow catalog no longer holds back every pool after a leader change.** A new leader ran the
   DuckLake init of every database, one after the other, before its first reconcile, and again at
   every new term, so one slow or unreachable catalog kept the dead nodes of every database from
   being respawned. The inits now run after the term's reconcile opens, one database at a time, and
   reconcile holds back only the pools of the databases whose init the term has not attempted yet
   (INFO `reconcile: holding N pool(s) of tenant-db '<db>' until its DuckLake init has run`),
-  releasing each database's pools once its init ran, failed or timed out. The inits still run one
-  at a time, so a slow catalog holds back its own pools and those of the databases planned after it
+  releasing each database's pools once its init ran, failed or timed out. The inits still run one at
+  a time, so a slow catalog holds back its own pools and those of the databases planned after it
   until its init ends. An init that ends after its database's row changed (a new data path, say)
   records nothing, neither success nor failure: the database's pools stay held and the same pass
-  initializes the current configuration. A catalog this manager
-  process already initialized, whose row has not changed and whose last init succeeded, is not
-  initialized again at each new term; a new or changed row, or one whose init failed, timed out or
-  was refused, is. A catalog changed outside QoD while its row stays the same is initialized again
-  only once the manager restarts.
+  attempts an init of the current configuration. A catalog this manager process already initialized,
+  whose row has not changed and whose last init succeeded, is not initialized again at each new
+  term; a new or changed row, or one whose init failed, timed out or was refused, is. A catalog
+  changed outside QoD while its row stays the same is initialized again only once the manager
+  restarts.
 - **The DuckLake init no longer waits without bound on a held init lock or an unreachable catalog
-  server.** The init lock
-  (`qod-ducklake-init:<db>`) had no lock timeout, so a node spawning against the catalog or another
-  manager's init held the init as long as it ran. The init now waits at most 5 seconds for that
-  lock, as for the catalog's table locks, and is retried later. Every connection it opens to the
-  catalog's server has a 10 second connect timeout and TCP keepalive, and its JDBC connections a
-  20 second login and a 60 second answer timeout, so an unreachable server, or one that stops
-  answering those connections, fails the init, which is retried, instead of holding it. The
-  ATTACH's own connection has no answer timeout: a server that stays reachable but never answers
+  server.** The init lock (`qod-ducklake-init:<db>`) had no lock timeout, so a node spawning against
+  the catalog or another manager's init held the init as long as it ran. The init now waits at most
+  5 seconds for that lock, as for the catalog's table locks, and is retried later. Every connection
+  it opens to the catalog's server has a 10 second connect timeout and TCP keepalive, and its JDBC
+  connections a 20 second login and a 60 second answer timeout, so an unreachable server, or one
+  that stops answering those connections, fails the init, which is retried, instead of holding it.
+  The ATTACH's own connection has no answer timeout: a server that stays reachable but never answers
   one of its statements still holds the init, and with it the leader's later duties; during a
-  `database/create` it also holds every restore on that replica, which keeps the leader's
-  reconcile closed.
+  `database/create` it also holds every restore on that replica, which keeps the leader's reconcile
+  closed.
 - **A new leader's reconcile is no longer held back by local writes.** A restore of the caches was
   skipped whenever local writes held the lock it needs for 5 seconds, and the term's reconcile
   waited for a complete restore, so a steady stream of overlapping writes on the leader kept
@@ -162,10 +163,10 @@
   those writes also wait while it reads the store and refreshes the caches. Once a restore times out
   behind a long write (a slow database create), that hold is lifted until the writes admitted before
   that first timeout have ended, so other writes go on; a restore that times out again meanwhile
-  keeps that first point, so a chain of long writes cannot keep the hold lifted. A restore that read the store after the term's bootstrap step
-  now counts for the term, whatever ran it (a NOTIFY, a snapshot refresh). A restore owed after a
-  timeout runs at a write's end only when no other write holds the lock, so it no longer makes an
-  unrelated request wait up to 5 seconds.
+  keeps that first point, so a chain of long writes cannot keep the hold lifted. A restore that read
+  the store after the term's bootstrap step now counts for the term, whatever ran it (a NOTIFY, a
+  snapshot refresh). A restore owed after a timeout runs at a write's end only when no other write
+  holds the lock, so it no longer makes an unrelated request wait up to 5 seconds.
 - **A fleet node whose row write is refused leaves the pool at once.** When a node's claim was
   released between its start and its row write (a drain, an orphan release), the node got no row
   but stayed in a single manager's pool cache, and the create, scale-up or resume that started it
@@ -188,16 +189,16 @@
   not_found`, changing nothing, for a node with no row yet. A restart's replacement takes the max
   concurrency of the node's row, and a scale or a pool delete acts on the pool as it finds it once
   it holds the lock.
-- **A pool delete or scale on an HA replica whose cache is behind no longer misses a peer's
-  nodes.** Both acted on the nodes in the serving replica's cache. After another replica scaled
-  the pool up, and before its change reached this one, a delete or a scale to zero there stopped
-  only the nodes it knew of: the other node kept running with its row (on a fleet, its server
-  assignment too), and reconcile does not stop a node over the target. A scale-up there numbered
-  its new nodes from its own count and started a node over one already running, on a fleet taking
-  over its server claim. Both now act on the pool's node rows read under the pool's lock: a delete
-  stops every node a row names before it deletes the rows, and a scale counts and numbers the nodes
-  by those rows. A scale-down removes the nodes with the highest numbers first (it removed the
-  last name in text order, so a pool of ten nodes scaled to nine lost `-9` and kept `-10`).
+- **A pool delete or scale on an HA replica whose cache is behind no longer misses a peer's nodes.**
+  Both acted on the nodes in the serving replica's cache. After another replica scaled the pool up,
+  and before its change reached this one, a delete or a scale to zero there stopped only the nodes
+  it knew of: the other node kept running with its row (on a fleet, its server assignment too), and
+  reconcile does not stop a node over the target. A scale-up there numbered its new nodes from its
+  own count and started a node over one already running, on a fleet taking over its server claim.
+  Both now act on the pool's node rows read under the pool's lock: a delete stops every node a row
+  names before it deletes the rows, and a scale counts and numbers the nodes by those rows. A
+  scale-down removes the nodes with the highest numbers first (it removed the last name in text
+  order, so a pool of ten nodes scaled to nine lost `-9` and kept `-10`).
 - **The macOS natives run on macOS 11.0 and later.** qod-node and libquackwire took the macOS of
   the machine that built them: on Apple Silicon 0.15.0 to 0.16.1 required macOS 26 (most earlier
   releases 15 or 26), on Intel macOS 15, so on an earlier macOS libquackwire could not load and the
