@@ -996,8 +996,8 @@ final class PoolSupervisor(
     * of each restore attempted meanwhile (the NOTIFY handlers, the snapshot refresh, the leader
     * duties). It is re-armed once every outermost mutation already admitted when the restore timed
     * out has ended ([[suspendedThrough]]), whatever was admitted since: the one that outlasted the
-    * wait is among them, and short writes that keep overlapping after it, F3's own load, must not
-    * keep it off. A restore that had every permit, or a mutation that sees the lock fully free,
+    * wait is among them, and short writes that keep overlapping after it, as on a busy leader, must
+    * not keep it off. A restore that had every permit, or a mutation that sees the lock fully free,
     * re-arms it too.
     *
     * It cannot deadlock. A thread that waits here holds no permit of this supervisor (its depth is

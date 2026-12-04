@@ -395,7 +395,8 @@ class PoolSupervisorRestoreLockSpec extends AnyFlatSpec with Matchers:
     held.await(10, TimeUnit.SECONDS) shouldBe true
     sup.tryRestore() shouldBe false
     sup.preferenceSuspendedForTest shouldBe true
-    // F3's load: short writes that overlap with no gap, from before the long one ends to after.
+    // A busy leader's load: short writes that overlap with no gap, from before the long one ends
+    // to after.
     val relay    = new Relay(sup, store)
     val relaying = relay.start()
     val runner   = LeaderDutiesRunner.highlyAvailable(() => Some(1L), new LeaderWake)
