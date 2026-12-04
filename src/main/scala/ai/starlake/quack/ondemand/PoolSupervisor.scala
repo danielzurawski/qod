@@ -1450,7 +1450,8 @@ final class PoolSupervisor(
     * while other databases are reconciled meanwhile; the YAML import path persists tenant-dbs
     * without per-row bootstrap.
     */
-  def ensureDuckLakeInitialized(): IO[Unit] = planDuckLakeInit() *> runPlannedDuckLakeInit()
+  def ensureDuckLakeInitialized(): IO[Unit] =
+    planDuckLakeInit() *> runPlannedDuckLakeInit(inTerm = () => true)
 
   /** Plans a DuckLake init pass: every DuckLake tenant-db a node may serve, except one this process
     * already initialized with the same input ([[duckLakeInitializedAs]]) whose init has not failed,
@@ -1471,10 +1472,27 @@ final class PoolSupervisor(
   /** Attempts the planned DuckLake inits ([[planDuckLakeInit]]) one database at a time, each its
     * own blocking step, and releases each database's pools to [[reconcile]] once its own init was
     * attempted, whether it succeeded or not. Run again after a failure, it attempts only what the
-    * plan still owes.
+    * plan still owes. `inTerm` is read before each database: the leader's run hands its term check
+    * ([[ai.starlake.quack.boot.LeaderDuty]]), so a replica demoted during the pass starts no
+    * further init and leaves the rest planned (its reconcile is closed, and the next term plans
+    * again); a caller outside the leader duties hands `() => true`.
     */
-  def runPlannedDuckLakeInit(): IO[Unit] =
-    IO.delay(plannedDuckLakeInit.get()).flatMap(_.traverse_(id => IO.blocking(initPlanned(id))))
+  def runPlannedDuckLakeInit(inTerm: () => Boolean): IO[Unit] =
+    IO.delay(plannedDuckLakeInit.get()).flatMap(initEachPlanned(_, inTerm))
+
+  private def initEachPlanned(ids: List[String], inTerm: () => Boolean): IO[Unit] = ids match
+    case Nil        => IO.unit
+    case id :: rest =>
+      IO.defer(
+        if inTerm() then IO.blocking(initPlanned(id)) *> initEachPlanned(rest, inTerm)
+        else
+          IO.delay(
+            logger.info(
+              s"ha: the leadership term ended; the DuckLake init pass stops with ${ids.size} " +
+                "database(s) not attempted"
+            )
+          )
+      )
 
   /** The tenant-db ids the current init pass still owes an attempt. */
   private[ondemand] def plannedDuckLakeInitForTest: List[String] = plannedDuckLakeInit.get()

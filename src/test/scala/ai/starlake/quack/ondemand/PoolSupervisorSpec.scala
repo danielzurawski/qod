@@ -975,7 +975,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       restore = _ => IO.pure(true),
       provision = IO.unit,
       planDuckLakeInit = IO.unit,
-      initDuckLake = IO.unit,
+      initDuckLake = _ => IO.unit,
       discover = IO.raiseError(new RuntimeException("pod list timed out")),
       reconcile = IO.unit,
       seedRevoked = IO.unit
@@ -2412,7 +2412,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       restore = _ => IO.pure(true),
       provision = IO.unit,
       planDuckLakeInit = sup.planDuckLakeInit(),
-      initDuckLake = sup.runPlannedDuckLakeInit(),
+      initDuckLake = inTerm => sup.runPlannedDuckLakeInit(inTerm),
       discover = IO.unit,
       reconcile = sup.reconcile(),
       seedRevoked = IO(dutiesRan.incrementAndGet()).void
@@ -2469,6 +2469,55 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
           .unsafeRunSync()
       finally release.countDown()
     }
+
+  it should "start no further init once the replica is demoted during the pass" in {
+    val f    = new InitPassFixture
+    val keyC = PoolKey("acme", "acme_c", "pc")
+    f.lake("a")
+    f.lake("b")
+    val c = f.lake("c")
+    f.sup.createPool(keyC, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    val release = new java.util.concurrent.CountDownLatch(1)
+    f.held.put("acme_b", release)
+    f.calls.clear() // the creates' own inits
+    val term   = new java.util.concurrent.atomic.AtomicReference[Option[Long]](Some(1L))
+    val runner = ai.starlake.quack.boot.LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val ticks  = new java.util.concurrent.atomic.AtomicInteger
+    val cStart = f.backend.startsOf(keyC)
+
+    try
+      runner
+        .refreshLoop(
+          duties = f.duties,
+          refresh = IO(ticks.incrementAndGet()).void,
+          period = 5.millis
+        )
+        .background
+        .use(_ =>
+          IO.blocking {
+            awaitThat("acme_b's init to be held")(f.entered.contains("acme_b"))
+            term.set(None) // demoted while acme_b's catalog is initialized
+            val before = ticks.get
+            release.countDown()
+            awaitThat("the run in flight to end, then a follower's tick")(
+              ticks.get >= before + 2
+            )
+            // acme_c's init never started, and stays planned; no later duty ran.
+            f.calls.toArray.toList shouldBe List("acme_a", "acme_b")
+            f.sup.plannedDuckLakeInitForTest shouldBe List(c.id)
+            f.dutiesRan.get shouldBe 0
+            f.backend.startsOf(keyC) shouldBe cStart
+            // The next term plans again and attempts only what it still owes.
+            f.calls.clear()
+            term.set(Some(2L))
+            awaitThat("term 2's duties")(f.dutiesRan.get == 1)
+            f.calls.toArray.toList shouldBe List("acme_c")
+            f.sup.plannedDuckLakeInitForTest shouldBe Nil
+          }
+        )
+        .unsafeRunSync()
+    finally release.countDown()
+  }
 
   it should "skip an unchanged catalog in a later term and init a changed or failed one again" in {
     val f = new InitPassFixture
@@ -2556,7 +2605,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     // init runs (it writes the block, then x leaves the plan), then the pass carries on.
     val partition = f.sup.reconcilePartition { key =>
       val blockedThen = f.sup.isDataPathBlockedForTest(x.id)
-      if key == keyX then f.sup.runPlannedDuckLakeInit().unsafeRunSync()
+      if key == keyX then f.sup.runPlannedDuckLakeInit(inTerm = () => true).unsafeRunSync()
       blockedThen
     }
 

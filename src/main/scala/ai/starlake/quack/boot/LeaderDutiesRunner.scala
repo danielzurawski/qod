@@ -42,21 +42,54 @@ final class LeaderDutiesRunner private (term: () => Option[Long], highlyAvailabl
   def refreshLoop(duties: LeaderDuties, refresh: IO[Unit], period: FiniteDuration): IO[Unit] =
     (forCurrentTerm(duties).handleError(_ => ()) *> refresh *> IO.sleep(period)).foreverM.void
 
+  /** One run of the duties for the current term `t`. Before each step it checks that `t` is still
+    * the current term (a demoted replica's is None, one that won the lock again is in a later term)
+    * and stops the run there when it is not, with one INFO naming the term and the step it did not
+    * start, so a replica demoted while a long step runs (a DuckLake init) starts no later step for
+    * the term it lost; the next term runs them all again. A single manager's term never changes.
+    */
   private def forCurrentTerm(duties: LeaderDuties): IO[Unit] =
     IO.defer(term() match
       case Some(t) if dutiesDoneFor.get() != t =>
-        val prerequisites =
-          if prerequisitesDoneFor.get() == t then IO.unit
+        val inTerm: () => Boolean = () => term().contains(t)
+        val prerequisites         =
+          if prerequisitesDoneFor.get() == t then IO.pure(true)
           else
-            duties.prerequisites.onError(e => IO.delay(prerequisitesFailed(t, e))) *>
-              IO.delay(prerequisitesCompleted(t))
-        prerequisites *>
-          duties.afterPrerequisites.onError(e =>
-            IO.delay(
-              logger.warn(s"ha: the leader duty ${stepOf(e)} failed in term $t; retried next tick")
-            )
-          ) *> IO.delay(dutiesDoneFor.set(t))
+            inOrder(t, inTerm, duties.prerequisites)
+              .onError(e => IO.delay(prerequisitesFailed(t, e)))
+              .flatTap(ran => IO.delay(if ran then prerequisitesCompleted(t)))
+        prerequisites.flatMap(ran =>
+          if !ran then IO.unit
+          else
+            inOrder(t, inTerm, duties.afterPrerequisites)
+              .onError(e =>
+                IO.delay(
+                  logger.warn(
+                    s"ha: the leader duty ${stepOf(e)} failed in term $t; retried next tick"
+                  )
+                )
+              )
+              .flatMap(ran => IO.delay(if ran then dutiesDoneFor.set(t)))
+        )
       case _ => IO.unit)
+
+  /** Runs `steps` one after the other while term `t` lasts: true when every step ran, false when
+    * the run stopped before one because the term ended.
+    */
+  private def inOrder(t: Long, inTerm: () => Boolean, steps: List[LeaderDuty]): IO[Boolean] =
+    steps match
+      case Nil          => IO.pure(true)
+      case step :: rest =>
+        IO.defer(
+          if inTerm() then step.run(inTerm) *> inOrder(t, inTerm, rest)
+          else
+            IO.delay(
+              logger.info(
+                s"ha: term $t ended while its leader duties ran; the leader duty " +
+                  s"'${step.step}' and the ones after it did not start"
+              )
+            ).as(false)
+        )
 
   private def prerequisitesFailed(t: Long, e: Throwable): Unit =
     val count =

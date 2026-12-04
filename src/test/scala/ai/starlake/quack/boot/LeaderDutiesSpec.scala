@@ -1,6 +1,7 @@
 package ai.starlake.quack.boot
 
 import cats.effect.IO
+import cats.syntax.all.*
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -29,12 +30,12 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
       restore = mark => duty(s"restore since $mark").as(true),
       provision = duty("provision"),
       planDuckLakeInit = duty("planDuckLakeInit"),
-      initDuckLake = duty("initDuckLake"),
+      initDuckLake = _ => duty("initDuckLake"),
       discover = duty("discover"),
       reconcile = duty("reconcile"),
       seedRevoked = duty("seedRevoked")
     )
-    (duties.prerequisites *> duties.afterPrerequisites).unsafeRunSync()
+    (duties.prerequisites ++ duties.afterPrerequisites).traverse_(_.run(() => true)).unsafeRunSync()
     ran.toList shouldBe List(
       "bootstrap",
       "restoreMark",
@@ -57,12 +58,12 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
       restore = mark => duty(s"restore since $mark").as(false),
       provision = duty("provision"),
       planDuckLakeInit = duty("planDuckLakeInit"),
-      initDuckLake = duty("initDuckLake"),
+      initDuckLake = _ => duty("initDuckLake"),
       discover = duty("discover"),
       reconcile = duty("reconcile"),
       seedRevoked = duty("seedRevoked")
     )
-    duties.prerequisites.attempt.unsafeRunSync().isLeft shouldBe true
+    duties.prerequisites.traverse_(_.run(() => true)).attempt.unsafeRunSync().isLeft shouldBe true
     ran.toList shouldBe List("bootstrap", "restoreMark", "restore since 7")
   }
 
@@ -151,6 +152,111 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
     }
   }
 
+  it should "start no later duty once the replica is demoted during the DuckLake init" in {
+    val term        = new AtomicReference[Option[Long]](Some(1L))
+    val runner      = LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val steps       = new CountedSteps(holdAt = "initDuckLake")
+    val ticks       = new AtomicInteger
+    val (_, events) = LogCapture.logged(classOf[LeaderDutiesRunner].getName)(
+      try
+        refreshing(runner, steps.duties, ticks) {
+          await("the DuckLake init to be held")(steps.entered.getCount == 0)
+          term.set(None) // the coordinator's tick lost the lock while the init ran
+          val before = ticks.get
+          steps.release.countDown()
+          // The run in flight ends, then one more tick, a follower's, runs nothing.
+          awaitTicks(ticks, before + 2)
+          steps.counts shouldBe Map(
+            "bootstrap"        -> 1,
+            "restore"          -> 1,
+            "provision"        -> 1,
+            "planDuckLakeInit" -> 1,
+            "initDuckLake"     -> 1
+          )
+          runner.reconcileMayRun shouldBe false
+          // Promoted again: a new term runs every duty, from the first.
+          term.set(Some(2L))
+          await("term 2's duties")(steps.count("seedRevoked") == 1)
+          steps.counts shouldBe Map(
+            "bootstrap"        -> 2,
+            "restore"          -> 2,
+            "provision"        -> 2,
+            "planDuckLakeInit" -> 2,
+            "initDuckLake"     -> 2,
+            "discover"         -> 1,
+            "reconcile"        -> 1,
+            "seedRevoked"      -> 1
+          )
+          runner.reconcileMayRun shouldBe true
+        }
+      finally steps.release.countDown()
+    )
+    runnerLines(events).filter(_._2.contains("ended")) shouldBe List(
+      Level.INFO -> ("ha: term 1 ended while its leader duties ran; the leader duty 'discover' " +
+        "and the ones after it did not start")
+    )
+  }
+
+  it should "start no later duty of a term lost and won back during a prerequisite" in {
+    val term        = new AtomicReference[Option[Long]](Some(1L))
+    val runner      = LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val steps       = new CountedSteps(holdAt = "provision")
+    val ticks       = new AtomicInteger
+    val (_, events) = LogCapture.logged(classOf[LeaderDutiesRunner].getName)(
+      try
+        refreshing(runner, steps.duties, ticks) {
+          await("provisioning to be held")(steps.entered.getCount == 0)
+          term.set(Some(2L))
+          steps.release.countDown()
+          await("term 2's duties")(steps.count("seedRevoked") == 1)
+          // Term 1 stopped after provision; term 2 ran every duty once.
+          steps.counts shouldBe Map(
+            "bootstrap"        -> 2,
+            "restore"          -> 2,
+            "provision"        -> 2,
+            "planDuckLakeInit" -> 1,
+            "initDuckLake"     -> 1,
+            "discover"         -> 1,
+            "reconcile"        -> 1,
+            "seedRevoked"      -> 1
+          )
+          runner.reconcileMayRun shouldBe true
+        }
+      finally steps.release.countDown()
+    )
+    runnerLines(events).filter(_._2.contains("ended")).map(_._2) shouldBe List(
+      "ha: term 1 ended while its leader duties ran; the leader duty 'planDuckLakeInit' and the " +
+        "ones after it did not start"
+    )
+  }
+
+  it should "hand the DuckLake init the run's term check" in {
+    val term   = new AtomicReference[Option[Long]](Some(1L))
+    val runner = LeaderDutiesRunner.highlyAvailable(() => term.get)
+    val seen   = new java.util.concurrent.ConcurrentLinkedQueue[Boolean]
+    val ticks  = new AtomicInteger
+    val duties = LeaderDuties.inOrder(
+      bootstrap = IO.unit,
+      restoreMark = IO.pure(0L),
+      restore = _ => IO.pure(true),
+      provision = IO.unit,
+      planDuckLakeInit = IO.unit,
+      initDuckLake = inTerm =>
+        IO {
+          seen.add(inTerm())
+          term.set(None)
+          seen.add(inTerm())
+        }.void,
+      discover = IO.unit,
+      reconcile = IO.unit,
+      seedRevoked = IO.unit
+    )
+    refreshing(runner, duties, ticks) {
+      await("the init to read its term check twice")(seen.size == 2)
+    }
+    seen.toArray.toList shouldBe List(true, false)
+  }
+
   it should "open the reconcile gate once the prerequisites completed, not before" in {
     val term                          = new AtomicReference[Option[Long]](Some(1L))
     val runner                        = LeaderDutiesRunner.highlyAvailable(() => term.get)
@@ -160,7 +266,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
       started.incrementAndGet()
       IO.interruptible(releases(step).await())
     }
-    val duties = LeaderDuties(prerequisites = blocking(0), afterPrerequisites = blocking(1))
+    val duties = twoSteps(prerequisites = blocking(0), afterPrerequisites = blocking(1))
     val ticks  = new AtomicInteger
     refreshing(runner, duties, ticks) {
       await("the prerequisites to start")(started.get == 1)
@@ -178,7 +284,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
     val runner   = LeaderDutiesRunner.highlyAvailable(() => Some(1L))
     val prereqs  = new AtomicInteger
     val attempts = new AtomicInteger
-    val duties   = LeaderDuties(
+    val duties   = twoSteps(
       prerequisites = IO(prereqs.incrementAndGet()).void,
       afterPrerequisites = IO {
         if attempts.incrementAndGet() == 1 then throw new RuntimeException("reconcile failed")
@@ -207,7 +313,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
     val runner   = LeaderDutiesRunner.highlyAvailable(() => Some(1L))
     val failing  = new java.util.concurrent.atomic.AtomicBoolean(true)
     val attempts = new AtomicInteger
-    val duties   = LeaderDuties(
+    val duties   = twoSteps(
       prerequisites = IO {
         attempts.incrementAndGet()
         if failing.get then throw new RuntimeException("discovery failed")
@@ -330,6 +436,13 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
     lines.head._2 should (include("'discover'") and include("term 2"))
   }
 
+  /** Duties of one prerequisite step and one later step. */
+  private def twoSteps(prerequisites: IO[Unit], afterPrerequisites: IO[Unit]): LeaderDuties =
+    LeaderDuties(
+      prerequisites = List(LeaderDuty.of("prerequisites", prerequisites)),
+      afterPrerequisites = List(LeaderDuty.of("afterPrerequisites", afterPrerequisites))
+    )
+
   /** Duties whose prerequisites fail at the step given a failing IO. */
   private def failingAt(
       restore: IO[Boolean] = IO.pure(true),
@@ -342,7 +455,7 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
       restore = _ => restore,
       provision = IO.unit,
       planDuckLakeInit = planDuckLakeInit,
-      initDuckLake = IO.unit,
+      initDuckLake = _ => IO.unit,
       discover = discover,
       reconcile = IO.unit,
       seedRevoked = IO.unit
@@ -383,11 +496,45 @@ class LeaderDutiesSpec extends AnyFlatSpec with Matchers:
         if before > 0 then release(1)
         awaitTicks(before + 1)
 
+  /** The duties of [[LeaderDuties.inOrder]], each counting its runs; the run of `holdAt` that runs
+    * first waits (bounded) for `release` once it has counted `entered` down.
+    */
+  private final class CountedSteps(holdAt: String):
+    val entered     = new CountDownLatch(1)
+    val release     = new CountDownLatch(1)
+    private val ran = new java.util.concurrent.ConcurrentHashMap[String, AtomicInteger]
+
+    def count(step: String): Int = Option(ran.get(step)).fold(0)(_.get)
+
+    def counts: Map[String, Int] =
+      import scala.jdk.CollectionConverters.*
+      ran.asScala.view.mapValues(_.get).toMap
+
+    private def step(name: String): IO[Unit] = IO.defer {
+      val n = ran.computeIfAbsent(name, _ => new AtomicInteger).incrementAndGet()
+      if name == holdAt && n == 1 then
+        entered.countDown()
+        IO.interruptible(release.await(10, java.util.concurrent.TimeUnit.SECONDS)).void
+      else IO.unit
+    }
+
+    val duties: LeaderDuties = LeaderDuties.inOrder(
+      bootstrap = step("bootstrap"),
+      restoreMark = IO.pure(0L),
+      restore = _ => step("restore").as(true),
+      provision = step("provision"),
+      planDuckLakeInit = step("planDuckLakeInit"),
+      initDuckLake = _ => step("initDuckLake"),
+      discover = step("discover"),
+      reconcile = step("reconcile"),
+      seedRevoked = step("seedRevoked")
+    )
+
   /** Counts the runs of each part of the duties. */
   private final class Steps:
     val prerequisites      = new AtomicInteger
     val afterPrerequisites = new AtomicInteger
-    val duties             = LeaderDuties(
+    val duties             = twoSteps(
       prerequisites = IO(prerequisites.incrementAndGet()).void,
       afterPrerequisites = IO(afterPrerequisites.incrementAndGet()).void
     )

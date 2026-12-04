@@ -253,7 +253,7 @@ class PoolSupervisorRestoreLockSpec extends AnyFlatSpec with Matchers:
         restore = mark => IO.blocking(sup.tryRestoreSince(mark)),
         provision = IO.unit,
         planDuckLakeInit = IO.unit,
-        initDuckLake = IO.unit,
+        initDuckLake = _ => IO.unit,
         discover = IO.unit,
         reconcile = IO.unit,
         seedRevoked = IO.unit
@@ -405,7 +405,7 @@ class PoolSupervisorRestoreLockSpec extends AnyFlatSpec with Matchers:
       restore = mark => IO.blocking(sup.tryRestoreSince(mark)),
       provision = IO.unit,
       planDuckLakeInit = IO.unit,
-      initDuckLake = IO.unit,
+      initDuckLake = _ => IO.unit,
       discover = IO.unit,
       reconcile = IO.unit,
       seedRevoked = IO.unit

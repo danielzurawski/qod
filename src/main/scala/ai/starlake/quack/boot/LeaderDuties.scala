@@ -21,8 +21,29 @@ import cats.effect.IO
   * so it adopts nothing through discovery. On Kubernetes discovery refills a token cache, removes
   * old-named Secrets and warns about missing ones; on a fleet it releases claims a crashed manager
   * left, and a start of the same node id replaces such a claim anyway.
+  *
+  * Each step is a [[LeaderDuty]] of its own, so that [[LeaderDutiesRunner]] can stop a run between
+  * two of them once the term it started in has ended.
   */
-final case class LeaderDuties(prerequisites: IO[Unit], afterPrerequisites: IO[Unit])
+final case class LeaderDuties(
+    prerequisites: List[LeaderDuty],
+    afterPrerequisites: List[LeaderDuty]
+)
+
+/** One step of the [[LeaderDuties]]. `body` is handed the run's term check, true while the term the
+  * run started in is still this replica's current one: a step that loops over many items (the
+  * DuckLake inits, one database at a time) reads it between items and stops once it is false.
+  */
+final case class LeaderDuty(step: String, body: (() => Boolean) => IO[Unit]):
+
+  /** Runs the step; a failure fails as a [[LeaderDutyFailed]] that names it. */
+  def run(inTerm: () => Boolean): IO[Unit] =
+    IO.defer(body(inTerm)).adaptError { case t => LeaderDutyFailed(step, t) }
+
+object LeaderDuty:
+
+  /** A step that runs to its end once started. */
+  def of(step: String, duty: IO[Unit]): LeaderDuty = LeaderDuty(step, _ => duty)
 
 object LeaderDuties:
 
@@ -32,7 +53,7 @@ object LeaderDuties:
     * store after the mark, never one that read it before, as bootstrap writes the store outside the
     * versions lock. A restore that did not (`restore` answers false) fails the prerequisites: the
     * steps after it would act on a stale cache. A failing step fails as a [[LeaderDutyFailed]] that
-    * names it.
+    * names it. `initDuckLake` is handed the run's term check ([[LeaderDuty]]).
     */
   def inOrder(
       bootstrap: IO[Unit],
@@ -40,7 +61,7 @@ object LeaderDuties:
       restore: Long => IO[Boolean],
       provision: IO[Unit],
       planDuckLakeInit: IO[Unit],
-      initDuckLake: IO[Unit],
+      initDuckLake: (() => Boolean) => IO[Unit],
       discover: IO[Unit],
       reconcile: IO[Unit],
       seedRevoked: IO[Unit]
@@ -51,14 +72,19 @@ object LeaderDuties:
       )
     )
     LeaderDuties(
-      prerequisites = named("bootstrap", bootstrap) *> named("restore", completeRestore) *>
-        named("provision", provision) *> named("planDuckLakeInit", planDuckLakeInit),
-      afterPrerequisites = named("initDuckLake", initDuckLake) *> named("discover", discover) *>
-        named("reconcile", reconcile) *> named("seedRevoked", seedRevoked)
+      prerequisites = List(
+        LeaderDuty.of("bootstrap", bootstrap),
+        LeaderDuty.of("restore", completeRestore),
+        LeaderDuty.of("provision", provision),
+        LeaderDuty.of("planDuckLakeInit", planDuckLakeInit)
+      ),
+      afterPrerequisites = List(
+        LeaderDuty("initDuckLake", initDuckLake),
+        LeaderDuty.of("discover", discover),
+        LeaderDuty.of("reconcile", reconcile),
+        LeaderDuty.of("seedRevoked", seedRevoked)
+      )
     )
-
-  private def named(step: String, duty: IO[Unit]): IO[Unit] =
-    duty.adaptError { case t => LeaderDutyFailed(step, t) }
 
 /** A leader duty that failed, with the name of its step in [[LeaderDuties.inOrder]]. */
 final case class LeaderDutyFailed(step: String, cause: Throwable)
