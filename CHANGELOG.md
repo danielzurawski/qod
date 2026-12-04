@@ -139,7 +139,12 @@
   a time, so a slow catalog holds back its own pools and those of the databases planned after it
   until its init ends. An init that ends after its database's row changed (a new data path, say)
   records nothing, neither success nor failure: the database's pools stay held and the same pass
-  attempts an init of the current configuration. A catalog this manager process already initialized,
+  attempts an init of the current configuration. A retry of an init that timed out or failed, run
+  before each reconcile pass, holds its database's pools while it runs, and one that ends after the
+  row changed runs again at once with the current configuration, so the pools are released only once
+  an init of it has run; a database deleted, or blocked for a local data path, is no longer retried.
+  A row changed while no init of it runs (`database/update` runs none) is still initialized only at
+  the next term. A catalog this manager process already initialized,
   whose row has not changed and whose last init succeeded, is not initialized again at each new
   term; a new or changed row, or one whose init failed, timed out or was refused, is. A catalog
   changed outside QoD while its row stays the same is initialized again only once the manager

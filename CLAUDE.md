@@ -1004,7 +1004,17 @@ The inits run one at a time, so a slow catalog holds back its own pools and thos
 planned after it until its init ends. An init whose row changed while it ran records nothing (no
 success, block, pending mark or failure): the database stays planned and held, and the pass attempts
 its current row, as many times as the row changes, until an init of the current configuration has
-run. A catalog this process already initialized with the same input (`duckLakeInitializedAs`: the
+run. The check of the row, the record of the outcome and the id's removal from the plan (or its move
+to the end) are one step under `tenantDbRowLock`, the lock every change of a cached row takes, so no
+row change lands between them; a record that throws leaves the id planned and the pass fails, to run
+again on the next tick. The retry before each reconcile pass (`retryPendingDuckLakeInit`: lock
+timeouts, failures whose delay has passed) holds its database's pools while it runs
+(`retryingDuckLakeInit`, read by `reconcilePartition` with the plan), and a retry whose row changed
+while it ran runs again at once with the current row, so its pools are released only once an init
+of the current configuration has run; a row the init no longer serves (deleted, or blocked for a
+local path) is not retried and its pending mark and failure go. A row whose configuration changes
+when no init of it runs (`updateTenantDb` runs none) is not initialized until the next term plans
+it. A catalog this process already initialized with the same input (`duckLakeInitializedAs`: the
 effective metastore, the encryption flag, the server) and whose last init succeeded is not
 initialized again in a later term; a new, changed, failed, timed-out or refused row is. That memory
 is the process's: a catalog changed outside QoD while its row stays the same is initialized again

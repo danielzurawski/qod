@@ -320,9 +320,21 @@ final class PoolSupervisor(
   // ([[planDuckLakeInit]]). reconcile() holds back these databases' pools until their own init has
   // run, and only them; an id leaves once an init was attempted with its row's current input,
   // whatever the outcome. An init whose row changed while it ran puts its id back at the end of
-  // the plan ([[initPlanned]]).
+  // the plan ([[initPlanned]]). Both happen under [[tenantDbRowLock]], in the same step as the
+  // check of the row and the record of the outcome ([[initDuckLake]]).
   private val plannedDuckLakeInit =
     new java.util.concurrent.atomic.AtomicReference[List[String]](Nil)
+
+  // The tenant-db ids whose DuckLake init retry ([[retryPendingDuckLakeInitAt]]) runs, or ran for
+  // an earlier row and so still owes an init of the current one. reconcile() holds back their pools
+  // as it does a planned database's. An id leaves, under [[tenantDbRowLock]], once an init of its
+  // row's current input has run, whatever the outcome, or once its row is gone or no longer one
+  // the init serves; in-memory only.
+  private val retryingDuckLakeInit = TrieMap.empty[String, Unit]
+
+  // Test-only seam: run by [[initDuckLake]] right after it recorded an outcome, under
+  // [[tenantDbRowLock]], before the plan or the retry is settled.
+  @volatile private[ondemand] var afterInitRecordForTest: String => Unit = _ => ()
 
   /** Module-contributed veto hooks (quota policy). Set once by Main after moduleStart; empty in
     * zero-module boots and in every existing test, so default behavior is unchanged.
@@ -1286,6 +1298,7 @@ final class PoolSupervisor(
     dataPathBlocked.keys.toList.filterNot(snapTenantDbIds).foreach(dataPathBlocked.remove)
     duckLakeInitPending.keys.toList.filterNot(snapTenantDbIds).foreach(duckLakeInitPending.remove)
     duckLakeInitFailed.keys.toList.filterNot(snapTenantDbIds).foreach(duckLakeInitFailed.remove)
+    retryingDuckLakeInit.keys.toList.filterNot(snapTenantDbIds).foreach(retryingDuckLakeInit.remove)
     duckLakeInitializedAs.keys.toList
       .filterNot(snapTenantDbIds)
       .foreach(duckLakeInitializedAs.remove)
@@ -1523,20 +1536,35 @@ final class PoolSupervisor(
 
   /** One planned database's init. Its id then leaves the plan, unless the row changed while the
     * init ran ([[initDuckLake]] dropped the outcome): the id then goes to the end of the plan, so
-    * its pools stay held until an init of its current row has run. A row deleted meanwhile is put
-    * back too, and leaves at its next turn without an init.
+    * its pools stay held until an init of its current row has run. The check of the row, the record
+    * of the outcome and the id's removal or move are one step under [[tenantDbRowLock]], so no row
+    * change lands between them. A row deleted, or no longer one the init serves, leaves the plan
+    * without an init. When recording the outcome throws, the id stays in the plan, its pools held,
+    * and the exception ends the pass: the leader duties run the pass again on the next tick.
     */
   private def initPlanned(id: String): Unit =
-    var requeue = false
-    try
-      requeue = !tenantDbs
-        .get(id)
-        .filter(needsDuckLakeInit)
-        .forall(initDuckLake(_, "ensureDuckLakeInitialized"))
-    finally
-      if requeue then plannedDuckLakeInit.updateAndGet(ids => ids.filterNot(_ == id) :+ id)
-      else plannedDuckLakeInit.updateAndGet(_.filterNot(_ == id))
+    val row = tenantDbRowLock.synchronized {
+      val td = tenantDbs.get(id).filter(needsDuckLakeInit)
+      if td.isEmpty then dequeuePlanned(id)
+      td
+    }
+    row.foreach { td =>
+      initDuckLake(
+        td,
+        "ensureDuckLakeInitialized",
+        System.currentTimeMillis(),
+        settled = current => if current then dequeuePlanned(id) else requeuePlanned(id)
+      )
       ()
+    }
+
+  private def dequeuePlanned(id: String): Unit =
+    plannedDuckLakeInit.updateAndGet(_.filterNot(_ == id))
+    ()
+
+  private def requeuePlanned(id: String): Unit =
+    plannedDuckLakeInit.updateAndGet(ids => ids.filterNot(_ == id) :+ id)
+    ()
 
   /** A row the DuckLake init serves: a DuckLake row a node may serve (not one blocked for a local
     * path: a new catalog would record that path for good).
@@ -1572,25 +1600,40 @@ final class PoolSupervisor(
   def retryPendingDuckLakeInit(): IO[Unit] =
     IO.blocking(retryPendingDuckLakeInitAt(System.currentTimeMillis()))
 
-  /** [[retryPendingDuckLakeInit]] at `nowMs`: every lock-timed-out init, and every failed one
-    * ([[duckLakeInitFailed]]) whose delay has passed, except those the current pass still owes
-    * ([[plannedDuckLakeInit]]), which it attempts itself. A retry whose row changed while it ran
-    * records nothing ([[initDuckLake]]), so the row stays pending or due and the next call runs it
-    * again with its current input.
+  /** [[retryPendingDuckLakeInit]] at `nowMs`: every lock-timed-out init, every failed one
+    * ([[duckLakeInitFailed]]) whose delay has passed and every retry that has not settled
+    * ([[retryingDuckLakeInit]]), except those the current pass still owes
+    * ([[plannedDuckLakeInit]]), which it attempts itself. Each one is [[retryCurrent]].
     */
   private[ondemand] def retryPendingDuckLakeInitAt(nowMs: Long): Unit =
     val planned = plannedDuckLakeInit.get().toSet
     val due     = duckLakeInitPending.keys.toList ++
-      duckLakeInitFailed.collect { case (id, f) if f.nextAttemptMs <= nowMs => id }
-    due.distinct.filterNot(planned).foreach { id =>
-      tenantDbs.get(id) match
-        case Some(td) =>
-          initDuckLake(td, "retryPendingDuckLakeInit", nowMs)
-          ()
-        case None =>
-          duckLakeInitPending.remove(id)
-          duckLakeInitFailed.remove(id)
+      duckLakeInitFailed.collect { case (id, f) if f.nextAttemptMs <= nowMs => id } ++
+      retryingDuckLakeInit.keys.toList
+    due.distinct.filterNot(planned).foreach(retryCurrent(_, nowMs))
+
+  /** One database's retry, held ([[retryingDuckLakeInit]]) from before its init starts until an
+    * init of its row's current input has run. A row deleted, or no longer one the init serves (its
+    * path became local with local files off, say), is not initialized: its pending mark, failure
+    * and hold go. A retry whose row changed while it ran records nothing ([[initDuckLake]]) and
+    * runs again at once with the current row, as many times as the row changes, so the database is
+    * never left to a later call (or stranded once the term's init pass has finished) with its pools
+    * released on a configuration no init has seen. When recording an outcome throws, the hold stays
+    * and the exception propagates: the reconcile loop's next pass retries it.
+    */
+  @scala.annotation.tailrec
+  private def retryCurrent(id: String, nowMs: Long): Unit =
+    val row = tenantDbRowLock.synchronized {
+      val td = tenantDbs.get(id).filter(needsDuckLakeInit)
+      if td.isEmpty then
+        duckLakeInitPending.remove(id)
+        duckLakeInitFailed.remove(id)
+        retryingDuckLakeInit.remove(id)
+      else retryingDuckLakeInit.put(id, ())
+      td
     }
+    if row.exists(td => !initDuckLake(td, "retryPendingDuckLakeInit", nowMs, settled = _ => ()))
+    then retryCurrent(id, nowMs)
 
   /** Records a failed DuckLake init of `td` (see [[duckLakeInitFailed]]) and logs it at ERROR, the
     * default level, when its message is new: a repeat of the same failure stays quiet.
@@ -1625,19 +1668,34 @@ final class PoolSupervisor(
     * earlier row (its data path moved while it ran, say) records nothing: neither a success that
     * would clear the newer row's hold or block, nor a block, a pending mark or a failure that would
     * hold back the newer row. False then, so the caller attempts the current row again.
+    *
+    * `settled` is the caller's part of the same step: run under [[tenantDbRowLock]] right after the
+    * check and the record, with whether the row still has the input the init ran with (read again
+    * after the record), so a caller's plan or hold moves with the outcome and no row change lands
+    * in between. An init of the current input ends the database's retry hold
+    * ([[retryingDuckLakeInit]]). When the record throws, neither runs and the exception propagates.
     */
   private def initDuckLake(
       td: TenantDb,
       ctx: String,
-      nowMs: Long = System.currentTimeMillis()
+      nowMs: Long,
+      settled: Boolean => Unit
   ): Boolean =
     duckLakeInitializedAs.remove(td.id)
-    val ran                              = initDigestOf(td)
+    val ran                = initDigestOf(td)
+    def isCurrent: Boolean =
+      tenantDbs.get(td.id).filter(needsDuckLakeInit).map(initDigestOf).contains(ran)
     def settle(record: => Unit): Boolean =
       val current = tenantDbRowLock.synchronized {
-        val now = tenantDbs.get(td.id).filter(needsDuckLakeInit).map(initDigestOf).contains(ran)
-        if now then record
-        now
+        val ranOnCurrent = isCurrent
+        if ranOnCurrent then
+          record
+          afterInitRecordForTest(td.id)
+        // Read again: the step goes by the row as it stands at its end.
+        val stillCurrent = ranOnCurrent && isCurrent
+        if stillCurrent then retryingDuckLakeInit.remove(td.id)
+        settled(stillCurrent)
+        stillCurrent
       }
       if !current then
         logger.info(
@@ -1701,19 +1759,20 @@ final class PoolSupervisor(
 
   /** One reconcile pass's pools: `blocked` (their database is blocked, [[isDataPathBlocked]] as
     * `blockedNow` reads it), `waiting` (their database's DuckLake init is still owed by the current
-    * pass, [[plannedDuckLakeInit]]) and `runnable` (the rest).
+    * pass, [[plannedDuckLakeInit]], or by a retry, [[retryingDuckLakeInit]]) and `runnable` (the
+    * rest).
     *
-    * The plan is read FIRST, before any block. An init writes its block ([[initDuckLake]]) before
-    * its id leaves the plan ([[initPlanned]]), so a database read as still planned is held, and one
-    * read as no longer planned has its block, if any, already written when the block is read. Read
-    * the other way round, a pass could read a database as unblocked, its init could then block it
-    * and leave the plan, and the pass would start the pools of a database refused for good (an
-    * encryption mismatch attaches silently).
+    * The plan and the retry holds are read FIRST, before any block. An init writes its block
+    * ([[initDuckLake]]) before its id leaves the plan ([[initPlanned]]) or its hold, so a database
+    * read as still owed is held, and one read as no longer owed has its block, if any, already
+    * written when the block is read. Read the other way round, a pass could read a database as
+    * unblocked, its init could then block it and leave the plan, and the pass would start the pools
+    * of a database refused for good (an encryption mismatch attaches silently).
     */
   private[ondemand] def reconcilePartition(
       blockedNow: PoolKey => Boolean
   ): PoolSupervisor.ReconcilePartition =
-    val owedInit             = plannedDuckLakeInit.get().toSet
+    val owedInit             = plannedDuckLakeInit.get().toSet ++ retryingDuckLakeInit.keySet
     val (blocked, unblocked) = pools.toList.partition { case (key, _) => blockedNow(key) }
     val (waiting, runnable)  = unblocked.partition { case (key, _) =>
       owedInit.nonEmpty && tenantDbIdOf(key).exists(owedInit)
@@ -3741,6 +3800,7 @@ final class PoolSupervisor(
                   duckLakeInitPending.remove(td.id)
                   duckLakeInitFailed.remove(td.id)
                   duckLakeInitializedAs.remove(td.id)
+                  retryingDuckLakeInit.remove(td.id)
                   federationFailed.remove(td.id)
                   try onTenantDbDeleted(tn, tenantDbName)
                   catch case _: Throwable => ()
