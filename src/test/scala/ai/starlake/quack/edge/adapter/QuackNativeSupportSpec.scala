@@ -124,7 +124,22 @@ class QuackNativeSupportSpec extends AnyFlatSpec with Matchers:
     QuackNativeSupport.RosettaJvm should include("arm64 JVM")
   }
 
-  it should "ask whether the host is Apple Silicon only for an x86_64 Mac" in {
+  "QuackNativeSupport.hostRefusal" should "refuse an Intel Mac and an x86_64 JVM under Rosetta" in {
+    QuackNativeSupport.hostRefusal("Mac OS X", "x86_64", appleSilicon = false) shouldBe
+      Some(QuackNativeSupport.IntelMacUnsupported)
+    QuackNativeSupport.hostRefusal("Mac OS X", "x86_64", appleSilicon = true) shouldBe
+      Some(QuackNativeSupport.RosettaJvm)
+  }
+
+  it should "pass every other host without asking whether it is Apple Silicon" in {
+    def asked: Boolean = fail("asked whether the host is Apple Silicon")
+    Seq("Mac OS X" -> "aarch64", "Linux" -> "amd64", "Linux" -> "aarch64", "Windows 11" -> "amd64")
+      .foreach { case (os, arch) =>
+        QuackNativeSupport.hostRefusal(os, arch, appleSilicon = asked) shouldBe None
+      }
+  }
+
+  "QuackNativeSupport.bootCheck" should "ask whether the host is Apple Silicon only for an x86_64 Mac" in {
     def asked: Boolean = fail("asked whether the host is Apple Silicon")
     QuackNativeSupport.bootCheck(
       bundled = true,

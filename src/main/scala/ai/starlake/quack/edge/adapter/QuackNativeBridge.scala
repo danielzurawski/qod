@@ -224,6 +224,20 @@ object QuackNativeSupport extends com.typesafe.scalalogging.LazyLogging:
       }
       .getOrElse(false)
 
+  /** Why this host cannot run the manager, None when it can: an Intel Mac, or an x86_64 JVM on
+    * Apple Silicon (Rosetta). `appleSilicon` is asked only on an x86_64 Mac. Main asks it before
+    * anything starts, the demo's or the embedded control plane's Postgres included, as none is
+    * shipped for an Intel Mac; [[bootCheck]] asks it first too.
+    */
+  def hostRefusal(
+      osName: String = sys.props.getOrElse("os.name", "unknown"),
+      osArch: String = sys.props.getOrElse("os.arch", "unknown"),
+      appleSilicon: => Boolean = hostIsAppleSilicon()
+  ): Option[String] =
+    if platform(osName, osArch).contains("osx-x86_64") then
+      Some(if appleSilicon then RosettaJvm else IntelMacUnsupported)
+    else None
+
   /** The boot gate: Right when the native client can run here, else a message naming the platform,
     * the `libquackwire/binaries/<platform>` binary the jar should have bundled and the
     * `DUCKDB_CACHE_DIR` hint. Main turns a Left into a boot failure. An Intel Mac, or an x86_64 JVM
@@ -241,9 +255,9 @@ object QuackNativeSupport extends com.typesafe.scalalogging.LazyLogging:
       preloaded: => Option[Path] = LibDuckDbPreload.lastLoaded,
       appleSilicon: => Boolean = hostIsAppleSilicon()
   ): Either[String, Unit] =
-    if platform(osName, osArch).contains("osx-x86_64") then
-      Left(if appleSilicon then RosettaJvm else IntelMacUnsupported)
-    else checkBundled(bundled, load, osName, osArch, preloaded)
+    hostRefusal(osName, osArch, appleSilicon) match
+      case Some(refusal) => Left(refusal)
+      case None          => checkBundled(bundled, load, osName, osArch, preloaded)
 
   private def checkBundled(
       bundled: Boolean,
