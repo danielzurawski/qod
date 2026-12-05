@@ -208,18 +208,29 @@ class StageGraphSpec extends AnyFlatSpec with Matchers:
     val bad = graph.copy(stages = graph.stages.updated(1, s1))
     StageGraph.check(bad) shouldBe neither(1)
 
+  private val TwoRanges =
+    Vector(RangeSpec(None, Some("5"), nulls = true), RangeSpec(Some("5"), None, nulls = false))
+
   /** Stage 0 reads get 0 whole in one task and moves it by range into stage 1's two tasks, which
-    * gather into the final stage.
+    * read get 3 cut on the same ranges (`reads`) and gather into the final stage.
     */
-  private def ranged(change: Exchange => Exchange = identity): StageGraph =
-    val cut = ExchangeCut(
-      "BIGINT",
-      Vector(RangeSpec(None, Some("5"), nulls = true), RangeSpec(Some("5"), None, nulls = false))
-    )
+  private def ranged(
+      change: Exchange => Exchange = identity,
+      reads: List[StageRead] = List(StageRead(3, Some(CutSpec("k", "BIGINT", TwoRanges))))
+  ): StageGraph =
+    val cut = ExchangeCut("BIGINT", TwoRanges)
     StageGraph(
       List(
         Stage(0, 0, 1, List(StageOp(0, OpMode.Whole)), List(StageRead(0, None)), Nil, List(0)),
-        Stage(1, 1, 2, List(StageOp(1, OpMode.Whole)), Nil, List(StageInput(0, 1, 0)), List(1)),
+        Stage(
+          1,
+          1,
+          2,
+          List(StageOp(1, OpMode.Whole), StageOp(3, OpMode.Whole)),
+          reads,
+          List(StageInput(0, 1, 0)),
+          List(1)
+        ),
         Stage(2, 2, 1, List(StageOp(2, OpMode.Whole)), Nil, List(StageInput(1, 2, 0)), Nil)
       ),
       List(
@@ -250,6 +261,31 @@ class StageGraphSpec extends AnyFlatSpec with Matchers:
     StageGraph
       .check(ranged(e => e.copy(keys = List(ExchangeKey(0, "INTEGER")))))
       .get should include("keys a type other than its cut's")
+
+  it should "be refused when a reader holds no cut read on its ranges" in:
+    val refused = "range exchange 0 reader stage 1 has no cut read on its ranges"
+    StageGraph.check(ranged(reads = Nil)) shouldBe Some(refused)
+    StageGraph.check(ranged(reads = List(StageRead(3, None)))) shouldBe Some(refused)
+    // Another bound, and another type.
+    val moved = TwoRanges
+      .updated(0, TwoRanges(0).copy(hi = Some("6")))
+      .updated(1, TwoRanges(1).copy(lo = Some("6")))
+    StageGraph.check(
+      ranged(reads = List(StageRead(3, Some(CutSpec("k", "BIGINT", moved)))))
+    ) shouldBe
+      Some(refused)
+    StageGraph.check(
+      ranged(reads = List(StageRead(3, Some(CutSpec("k", "INTEGER", TwoRanges)))))
+    ) shouldBe Some(refused)
+    // Another count: three ranges in a stage of two tasks are refused as the read's own cut.
+    val three = Vector(
+      RangeSpec(None, Some("3"), nulls = true),
+      RangeSpec(Some("3"), Some("5"), nulls = false),
+      RangeSpec(Some("5"), None, nulls = false)
+    )
+    StageGraph
+      .check(ranged(reads = List(StageRead(3, Some(CutSpec("k", "BIGINT", three))))))
+      .get should include("stage 1 cuts get 3 into ranges that are not 2 contiguous ranges")
 
   "an exchange that does not range" should "be refused a cut" in:
     val cut = ExchangeCut("BIGINT", Vector(RangeSpec(None, None, nulls = true)))

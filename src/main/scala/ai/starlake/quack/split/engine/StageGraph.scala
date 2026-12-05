@@ -311,6 +311,12 @@ object StageGraph:
             s"range exchange ${e.id} has ranges that are not its ${e.partitions} partitions' contiguous ranges"
           case e if e.kind == ExchangeKind.Range && e.keys.head.typeName != e.cut.get.typeName =>
             s"range exchange ${e.id} keys a type other than its cut's"
+          // A range exchange's rows meet the cut side's only in a reader that reads a get by the
+          // very ranges it sends by: the reader's task i reads range i, and receives partition i.
+          case e
+              if e.kind == ExchangeKind.Range && e.readers.exists(r => !readsCut(g.stages(r), e)) =>
+            val r = e.readers.find(r => !readsCut(g.stages(r), e)).get
+            s"range exchange ${e.id} reader stage $r has no cut read on its ranges"
           case e if e.kind != ExchangeKind.Range && e.cut.nonEmpty =>
             s"${e.kind.wire} exchange ${e.id} has a cut"
           case e if e.kind.partitioned && e.readers.exists(g.stages(_).tasks != e.partitions) =>
@@ -322,6 +328,12 @@ object StageGraph:
         }
     )
     checks.iterator.map(_()).collectFirst { case Some(p) => p }
+
+  /** Whether `stage` reads a get cut by range exchange `e`'s own cut: its type and its ranges. */
+  private def readsCut(stage: Stage, e: Exchange): Boolean =
+    e.cut.exists(c =>
+      stage.reads.exists(_.cut.exists(r => r.typeName == c.typeName && r.ranges == c.ranges))
+    )
 
   /** Exactly `tasks` ranges, the first open below and holding the NULLs, the last open above, each
     * starting where the one before ends.

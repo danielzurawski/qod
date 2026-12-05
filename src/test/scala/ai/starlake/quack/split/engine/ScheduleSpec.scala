@@ -180,7 +180,15 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
     val g = StageGraph(
       List(
         Stage(0, 0, 1, List(StageOp(0, OpMode.Whole)), List(StageRead(0, None)), Nil, List(0)),
-        Stage(1, 1, 2, List(StageOp(1, OpMode.Whole)), Nil, List(StageInput(0, 1, 0)), List(1)),
+        Stage(
+          1,
+          1,
+          2,
+          List(StageOp(1, OpMode.Whole), StageOp(3, OpMode.Whole)),
+          List(StageRead(3, Some(CutSpec("k", cut.typeName, cut.ranges)))),
+          List(StageInput(0, 1, 0)),
+          List(1)
+        ),
         Stage(2, 2, 1, List(StageOp(2, OpMode.Whole)), Nil, List(StageInput(1, 2, 0)), Nil)
       ),
       List(
@@ -189,6 +197,7 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
       ),
       2
     )
+    StageGraph.check(g) shouldBe None
     val s = Schedule(g, 2)
     s.pins(1) shouldBe Vector(Some(Schedule.owner(0, 2)), Some(Schedule.owner(1, 2)))
     s.receivers(0) shouldBe List(0, 1).groupBy(Schedule.owner(_, 2)).toList.sortBy(_._1)
