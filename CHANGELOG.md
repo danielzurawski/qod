@@ -228,6 +228,26 @@
   clears when it writes the target, and refuses a pool stored as
   suspended (`409 pool_suspended`, as for a pool the replica already knows is suspended); a stop of
   such a pool stops it as a suspended pool.
+- **The control plane runs at READ COMMITTED whatever the server's default** (#416). Its pools
+  and the connections it opens for rows took the server's `default_transaction_isolation`, so on a
+  Postgres set to REPEATABLE READ or SERIALIZABLE, concurrent writes the code expects to wait for
+  each other (fleet claims, upserts two replicas race, the lockout counter) could fail with a
+  serialization error, failing the request or the reconcile pass. Every control-plane pool and
+  every connection it opens to read or write rows now pins READ COMMITTED.
+- **A kill no longer commits the write it stops.** A client's write (stamped by default,
+  `QOD_STAMP_WRITES`), a table restore and an undrop commit when their result is read. A kill that
+  landed after the node had answered, while that result was still open (`POST
+  /api/statement/kill`, or the kill that revoking a personal access token runs), closed the result,
+  and the close sent the COMMIT: the statement was reported killed while the write landed. The
+  kill now drops the COMMIT, so the write rolls back with its connection.
+- **A stopping manager waits for its running statements again** (#413). The drain's deadline was
+  set when the manager booted, so a manager up longer than `QOD_DRAIN_TIMEOUT_SEC` (60 s), the
+  usual case at a rolling update, cut its running FlightSQL statements off at once on SIGTERM. It
+  now waits up to `QOD_DRAIN_TIMEOUT_SEC` from the signal.
+- **An HA leader that is stopping hands over leadership before it drains** (#414). It held the
+  leader lock until its whole shutdown ended, so no replica ran reconcile or the other leader
+  duties meanwhile. It now releases the lock as soon as its duties stop, and another replica takes
+  over within one HA tick (`QOD_LEADER_RETRY_SEC`, 3 s) while it finishes its own statements.
 - **The Helm chart's NetworkPolicies let the manager reach its node pods** (#419). With
   `networkPolicy.enabled`, both policies opened TCP 21900-22500, the local backend's node ports,
   while node pods listen on 8080, so no pool became ready. They now open `quackNode.port` (new,
@@ -235,6 +255,16 @@
   `networkPolicy.nodePortRange` is removed and refused at render, as is `env.QOD_K8S_QUACK_PORT`:
   drop the range from your values, and set `quackNode.port` instead of the env.
   `scripts/ci/chart-checks.sh` (workflow `helm chart`) checks the rendered ports.
+- **FlightSQL answers ENUM columns** (#420). DuckDB exports an ENUM as a dictionary-encoded Arrow
+  column, and the edge started its stream without the dictionaries, so any FlightSQL query
+  returning one failed with an internal error (a `NullPointerException` in the manager log). The
+  edge now sends ENUM values as text, at any depth (inside a LIST or a STRUCT too), and announces
+  them as `VARCHAR` in the statement's schema, since the Arrow Flight SQL JDBC driver reads no
+  dictionary and would show the indexes (`2` for `'happy'`). Such a column carries the Flight SQL
+  type name `ENUM`, which the JDBC driver shows as `TYPE_NAME` in `DatabaseMetaData.getColumns`
+  (its result-set metadata says `VARCHAR`, from the Arrow type alone). The readers that wrap a
+  node's result also answer dictionary lookups now, which the REST data edge's encoder of an ENUM
+  needed too.
 - **The macOS natives run on macOS 11.0 and later.** qod-node and libquackwire took the macOS of
   the machine that built them: on Apple Silicon 0.15.0 to 0.16.1 required macOS 26 (most earlier
   releases 15 or 26), on Intel macOS 15, so on an earlier macOS libquackwire could not load and the

@@ -37,14 +37,20 @@ final case class QueryResult(
 
 object QueryResults:
 
+  /** Disarms `answer` when it is a stamped write's reader, so that its close sends no COMMIT and
+    * the write rolls back with its connection. Nothing for any other answer.
+    */
+  def disarm(answer: Any): Unit =
+    answer match
+      case c: ai.starlake.quack.edge.adapter.CommitOnClose => c.disarm()
+      case _                                               => ()
+
   /** Releases `qr` without letting it take effect: a stamped write's reader is disarmed before the
     * close, so the connection goes without its COMMIT and the write rolls back. For a caller that
     * told its client the statement failed (a timeout) and must not let it land afterwards.
     */
   def abandon(qr: QueryResult): Unit =
-    qr.rows match
-      case c: ai.starlake.quack.edge.adapter.CommitOnClose => c.disarm()
-      case _                                               => ()
+    disarm(qr.rows)
     qr.close()
 
 /** Transport-neutral sibling of [[QueryResult]] returned by [[FlightSqlRouter.executeWith]]:
@@ -1470,7 +1476,14 @@ final class FlightSqlRouter(
                             val closedOnce = new java.util.concurrent.atomic.AtomicBoolean(false)
                             val closeOnce: () => Unit =
                               () => if closedOnce.compareAndSet(false, true) then close()
-                            stmtId.foreach(registry.attachCancel(_, closeOnce))
+                            // A kill stops the statement: a stamped write's reader is disarmed
+                            // before the close, which would otherwise COMMIT what the admin killed.
+                            stmtId.foreach(
+                              registry.attachCancel(
+                                _,
+                                () => { QueryResults.disarm(reader); closeOnce() }
+                              )
+                            )
                             val closeAndDeregister: () => Unit = () => {
                               stmtId.foreach(registry.deregister)
                               closeOnce()
@@ -1759,7 +1772,10 @@ final class FlightSqlRouter(
                       val closedOnce = new java.util.concurrent.atomic.AtomicBoolean(false)
                       val closeOnce: () => Unit =
                         () => if closedOnce.compareAndSet(false, true) then close()
-                      stmtId.foreach(registry.attachCancel(_, closeOnce))
+                      // As on the primary path: a kill sends no COMMIT.
+                      stmtId.foreach(
+                        registry.attachCancel(_, () => { QueryResults.disarm(reader); closeOnce() })
+                      )
                       val closeAndDeregister: () => Unit = () => {
                         stmtId.foreach(registry.deregister)
                         closeOnce()

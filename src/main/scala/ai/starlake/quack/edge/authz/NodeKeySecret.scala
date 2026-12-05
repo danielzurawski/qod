@@ -33,7 +33,7 @@ object NodeKeySecret extends LazyLogging:
     * parameter, which statement logging or pgaudit would record on every boot.
     */
   def loadOrCreate(ds: DataSource): String =
-    val c = ds.getConnection
+    val c = ai.starlake.quack.ondemand.state.ReadCommitted.pin(ds.getConnection)
     try
       val insert  = c.createStatement()
       val created =

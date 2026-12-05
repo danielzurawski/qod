@@ -100,7 +100,8 @@ final class ReleaseGate(
 ):
   import ReleasePolicy.Version
 
-  private def connect(): Connection = DriverManager.getConnection(jdbcUrl, user, password)
+  private def connect(): Connection =
+    ReadCommitted.pin(DriverManager.getConnection(jdbcUrl, user, password))
 
   /** Before Liquibase: `Left` is the refusal to print; `Right` holds notes to print (stderr). */
   def check(): Either[String, List[String]] = build match

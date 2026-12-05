@@ -44,7 +44,7 @@ object SessionSecretStore:
     * logging or pgaudit would record.
     */
   def loadOrCreate(ds: DataSource): Resolved =
-    val c = ds.getConnection
+    val c = ReadCommitted.pin(ds.getConnection)
     try
       val insert  = c.createStatement()
       val created =

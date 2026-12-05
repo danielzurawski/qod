@@ -66,7 +66,7 @@ final class PostgresControlPlaneStore(
     hc.setMinimumIdle(math.min(2, poolSize))
     hc.setConnectionTimeout(5000)
     hc.setPoolName("qod-control-plane")
-    new HikariDataSource(hc)
+    new HikariDataSource(ReadCommitted.pin(hc))
 
   /** SPI access for module-owned qodhosted_* tables. Modules share the control-plane pool rather
     * than opening their own.

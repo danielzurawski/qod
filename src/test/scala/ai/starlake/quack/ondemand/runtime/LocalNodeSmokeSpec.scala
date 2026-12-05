@@ -12,6 +12,7 @@ import io.circe.parser.parse
 import org.apache.arrow.flight.sql.FlightSqlClient
 import org.apache.arrow.flight.{FlightCallHeaders, FlightClient, HeaderCallOption, Location}
 import org.apache.arrow.memory.RootAllocator
+import org.apache.arrow.vector.types.pojo.{ArrowType, Schema}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -216,7 +217,12 @@ class LocalNodeSmokeSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     }
     session = login()
 
-  private def selectFortyTwo(): String =
+  private def selectFortyTwo(): String = select("SELECT 42 AS answer")._2
+
+  /** `sql`'s first column over FlightSQL, each value as text, with the schema its FlightInfo
+    * announced and the one its stream carried.
+    */
+  private def select(sql: String): ((Schema, Schema), String) =
     val allocator         = new RootAllocator()
     val raw: FlightClient =
       FlightClient.builder(allocator, Location.forGrpcInsecure("127.0.0.1", FlightPort)).build()
@@ -231,7 +237,7 @@ class LocalNodeSmokeSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
       )
       val opt    = new HeaderCallOption(hdrs)
       val fsql   = new FlightSqlClient(raw)
-      val info   = fsql.execute("SELECT 42 AS answer", opt)
+      val info   = fsql.execute(sql, opt)
       val stream = fsql.getStream(info.getEndpoints.get(0).getTicket, opt)
       try
         val values = scala.collection.mutable.ListBuffer.empty[String]
@@ -239,7 +245,7 @@ class LocalNodeSmokeSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
           val root = stream.getRoot
           for i <- 0 until root.getRowCount do
             values += String.valueOf(root.getVector(0).getObject(i))
-        values.mkString(",")
+        ((info.getSchema, stream.getSchema), values.mkString(","))
       finally stream.close()
     finally
       raw.close()
@@ -314,4 +320,19 @@ class LocalNodeSmokeSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     ticked.hcursor.get[Boolean]("healthy") shouldBe Right(true)
     await("SELECT 42 through the edge", 30.seconds)(Try(selectFortyTwo()).toOption) shouldBe "42"
     poolNodes().headOption.flatMap(_.hcursor.get[Boolean]("healthy").toOption) shouldBe Some(true)
+  }
+
+  // Issue #420: an ENUM arrives dictionary-encoded from the node (libquackwire's import, through
+  // ChainedQuackArrowReader), and the edge streams and announces its values.
+  "local node smoke 5" should "answer an ENUM column with its labels" in step(
+    "5 ENUM over FlightSQL"
+  ) {
+    val sql =
+      "SELECT CAST(s AS ENUM('sad', 'ok', 'happy')) AS m FROM (VALUES ('ok'), ('happy')) v(s)"
+    // The node answered step 3: a failure here is the statement's own, so it is not retried.
+    val ((announced, streamed), values) = select(sql)
+    values shouldBe "ok,happy"
+    streamed shouldBe announced
+    announced.getFields.get(0).getDictionary shouldBe null
+    announced.getFields.get(0).getType shouldBe ArrowType.Utf8.INSTANCE
   }

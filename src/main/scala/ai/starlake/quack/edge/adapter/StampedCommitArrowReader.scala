@@ -47,6 +47,11 @@ private[adapter] final class StampedCommitArrowReader(
   override def getDictionaryVectors: java.util.Map[java.lang.Long, Dictionary] =
     underlying.getDictionaryVectors
 
+  // The base class answers these only once it initialized itself, which this delegate never does.
+  override def lookup(id: Long): Dictionary = underlying.lookup(id)
+
+  override def getDictionaryIds: java.util.Set[java.lang.Long] = underlying.getDictionaryIds
+
   override def bytesRead(): Long = underlying.bytesRead()
 
   override def close(closeReadSource: Boolean): Unit =

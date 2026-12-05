@@ -81,7 +81,7 @@ class FederatedSourceStore(
     ControlPlaneTx.joined(jdbcUrl) match
       case Some(tx) => f(tx)
       case None     =>
-        val c = DriverManager.getConnection(boundedUrl, user, password)
+        val c = ReadCommitted.pin(DriverManager.getConnection(boundedUrl, user, password))
         try f(c)
         finally c.close()
 
@@ -270,7 +270,10 @@ class FederatedSourceStore(
   // joins a transaction the caller already holds, or opens one. The secrets go first, so a row
   // write that fails (a unique alias, a lost connection) brings them back with the rollback.
   def upsertSourceClearingSecrets(s: FederatedSource): Int =
-    ControlPlaneTx.run(jdbcUrl, () => DriverManager.getConnection(boundedUrl, user, password)) {
+    ControlPlaneTx.run(
+      jdbcUrl,
+      () => ReadCommitted.pin(DriverManager.getConnection(boundedUrl, user, password))
+    ) {
       val cleared = withConn { c =>
         val ps = c.prepareStatement(
           "DELETE FROM qodstate_federated_secret WHERE federated_source_id = ?"
