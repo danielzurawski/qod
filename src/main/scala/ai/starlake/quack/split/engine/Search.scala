@@ -218,6 +218,51 @@ final class Search(
           case _ => move(a, bytes(c), ExchangeKind.Hash, keys, p)
       })
 
+  /** The cut of `family` (every leaf of a family shares its bounds), if the plan reads one. */
+  private def familyCut(family: Int): Option[LeafCut] =
+    leaves.cuts.valuesIterator.flatten.find(_.family == family)
+
+  /** `other`'s rows moved into the ranges `kept` sits in, when `kept` is spread by a range cut on
+    * one side of a plain pair of `pairs` (`leftSide`: `kept` is the join's left input): each row to
+    * the task whose range holds its value of the pair's other column, NULLs to the first. Priced as
+    * a hash move into as many partitions. None for a CTE reference, a cast pair, or a column of
+    * another type than the cut's.
+    */
+  private def rangeMoved(
+      kept: Alt,
+      other: FactOp,
+      pairs: List[KeyPair],
+      leftSide: Boolean
+  ): Option[Alt] =
+    kept.dist match
+      case Dist.Spread(t, Placement.Range(family, cols)) if !isCteRef(other) =>
+        for
+          cut <- familyCut(family).filter(_.tasks == t)
+          spec = cut.spec
+          pair <- pairs.find(p => p.plain && cols(if leftSide then p.left else p.right))
+          col = if leftSide then pair.right else pair.left
+          if typeOf(col) == spec.typeName
+          moved <- cheapest(table(other.id).map { a =>
+            val b    = bytes(other)
+            val plan = PNode.Move(
+              ExchangeKind.Range,
+              List(ExchangeKey(col, spec.typeName)),
+              t,
+              tasksOf(a.dist),
+              a.plan,
+              Some(ExchangeCut(spec.typeName, spec.ranges))
+            )
+            Alt(
+              Dist.Spread(t, Placement.Range(family, Set(col))),
+              total(a) + transferSec(b / nodes),
+              b / t * math.ceil(t.toDouble / nodes),
+              0,
+              plan
+            )
+          })
+        yield moved
+      case _ => None
+
   private def sameKeys(ks: List[HashKey], keys: List[ExchangeKey]): Boolean =
     ks.size == keys.size && ks.zip(keys).forall((k, e) => k.cols(e.col) && k.typeName == e.typeName)
 
@@ -400,9 +445,10 @@ final class Search(
     }
 
   /** A join (design, "Operators"): co-located inputs, one input in every task when the join never
-    * emits that input's unmatched rows, both hashed on the pairs (or one hashed to match the
-    * other), or both in one task. `pairs` is empty for a join with no equality, a cross product and
-    * a null-aware mark join, which then only broadcasts or gathers.
+    * emits that input's unmatched rows, both hashed on the pairs (or one hashed to match the other,
+    * or moved into the other's cut ranges), or both in one task. `pairs` is empty for a join with
+    * no equality, a cross product and a null-aware mark join, which then only broadcasts or
+    * gathers.
     */
   private def join(op: FactOp, joinType: String, pairs: List[KeyPair]): List[Alt] =
     val l        = facts.op(op.children(0))
@@ -480,7 +526,11 @@ final class Search(
                 .flatMap(combine(_, b))
             case _ => None
         }
-        leftKept ++ rightKept
+        val leftRanged =
+          la.flatMap(a => rangeMoved(a, r, pairs, leftSide = true).flatMap(combine(a, _)))
+        val rightRanged =
+          ra.flatMap(b => rangeMoved(b, l, pairs, leftSide = false).flatMap(combine(_, b)))
+        leftKept ++ rightKept ++ leftRanged ++ rightRanged
     val broadcastRight =
       if repRight then replicated(r).flatMap(b => la.flatMap(combine(_, b))) else Nil
     val broadcastLeft =
