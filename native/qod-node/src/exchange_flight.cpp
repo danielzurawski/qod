@@ -416,8 +416,8 @@ private:
 
 class FlightTransport : public ExchangeTransport {
 public:
-	void Send(duckdb::ClientContext &context, const std::string &address, const std::string &credential,
-	          int64_t partition, duckdb::ColumnDataCollection &rows, ExchangeCodec codec) override {
+	int64_t Send(duckdb::ClientContext &context, const std::string &address, const std::string &credential,
+	             int64_t partition, duckdb::ColumnDataCollection &rows, ExchangeCodec codec) override {
 		auto client = ClientFor(address);
 		ArrowRowWriter writer(context, rows.Types());
 		SchemaGuard exported;
@@ -503,6 +503,8 @@ public:
 		}
 		std::shared_ptr<arrow::Buffer> ack;
 		auto read = put.reader->ReadMetadata(&ack);
+		// The record batches' IPC bodies as written, after compression (the schema and metadata messages left out).
+		auto wire = put.writer->stats().total_serialized_body_size;
 		auto closed = put.writer->Close();
 		if (!closed.ok() || !read.ok()) {
 			throw failed(closed.ok() ? read : closed);
@@ -511,6 +513,7 @@ public:
 			context.BlockingInterruptCheck();
 			throw std::runtime_error("the receiver did not acknowledge the stream's rows");
 		}
+		return wire;
 	}
 
 private:

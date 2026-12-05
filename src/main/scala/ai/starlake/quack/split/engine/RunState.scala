@@ -1,9 +1,10 @@
 package ai.starlake.quack.split.engine
 
-/** What a producer task said it sent: `rows` rows, `bytes` bytes to partition `partition` of
-  * exchange `exchange` (one row of its answer, summed over its threads by the task's own SQL).
+/** What a producer task said it sent: `rows` rows, `bytes` bytes (as DuckDB held them) to partition
+  * `partition` of exchange `exchange`, `wire` of them on the wire (after compression; 0 for rows
+  * that stayed on the node). One row of its answer, summed over its threads by the task's own SQL.
   */
-final case class SentRows(exchange: Int, partition: Int, rows: Long, bytes: Long)
+final case class SentRows(exchange: Int, partition: Int, rows: Long, bytes: Long, wire: Long = 0L)
 
 /** A run's progress over its [[Schedule]] (design: "Scheduling" and "The barrier"): the tasks done,
   * running and waiting, and the rows each node sent each partition (`sent`, by exchange, partition
@@ -63,7 +64,8 @@ final case class RunState(
     val keys    = answer.map(r => (r.exchange, r.partition))
     val bad     = answer.exists(r =>
       !outputs(r.exchange) || r.partition < 0 ||
-        r.partition >= graph.exchange(r.exchange).partitions || r.rows < 0 || r.bytes < 0
+        r.partition >= graph.exchange(r.exchange).partitions ||
+        r.rows < 0 || r.bytes < 0 || r.wire < 0
     )
     if bad || keys.distinct.size != keys.size then Left("a producer's answer")
     else

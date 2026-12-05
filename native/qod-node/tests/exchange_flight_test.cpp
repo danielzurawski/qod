@@ -427,12 +427,17 @@ struct LocalRows {
 };
 
 //! A stream sent from the parent with the node's own transport, compressed with `codec`: its error text, empty when
-//! taken.
+//! taken, and in `wire`, when given, the bytes the transport said it put on the wire.
 std::string TransportSend(LocalRows &local, const Child &receiver, const std::string &credential, int64_t partition,
-                          const std::string &sql, qod::ExchangeCodec codec = qod::ExchangeCodec::LZ4) {
+                          const std::string &sql, qod::ExchangeCodec codec = qod::ExchangeCodec::LZ4,
+                          int64_t *wire = nullptr) {
 	auto rows = local.Rows(sql);
 	try {
-		qod::MakeFlightTransport()->Send(*local.con.context, receiver.Address(), credential, partition, *rows, codec);
+		auto transport = qod::MakeFlightTransport();
+		auto sent = transport->Send(*local.con.context, receiver.Address(), credential, partition, *rows, codec);
+		if (wire) {
+			*wire = sent;
+		}
 		return "";
 	} catch (std::exception &error) {
 		return error.what();
@@ -1180,19 +1185,27 @@ int TestMain() {
 	       "a row past the message bound fails its send: " + (past.error.empty() ? "it was sent" : past.error));
 	ExpectIncomplete(b, run2, 9, 0, {{a.id, 1}}, "a partition whose only row was past the bound");
 
-	// ---- compressed streams: each codec's stream arrives whole and reads back as sent.
+	// ---- compressed streams: each codec's stream arrives whole and reads back as sent, and its send says the bytes it
+	// put on the wire.
 	Open(b, run2, {{14, {0}, {a.id}}, {15, {0}, {a.id}}, {16, {0}, {a.id}}});
 	int64_t compressed = 14;
+	int64_t wire[3] = {-1, -1, -1};
 	for (auto &named : std::vector<std::pair<std::string, qod::ExchangeCodec>> {
 	         {"lz4", qod::ExchangeCodec::LZ4}, {"zstd", qod::ExchangeCodec::ZSTD}, {"none", qod::ExchangeCodec::NONE}}) {
 		auto sent = TransportSend(local, b, Credential(b, a.id, {run2, compressed, {0}}), 0,
 		                          "SELECT i::BIGINT AS c0, repeat('x', 1000) AS c1 FROM range(2000) t(i)",
-		                          named.second);
+		                          named.second, &wire[compressed - 14]);
 		Expect(sent.empty(), "a stream compressed with " + named.first + " is sent: " + sent);
 		ExpectRead(b, run2, compressed, 0, {{a.id, 2000}}, Expected(0, 2000, 1, 0),
 		           "a stream compressed with " + named.first);
 		compressed++;
 	}
+	// The same 2 MB of repeated text: LZ4 and ZSTD put far fewer bytes on the wire than no compression, which puts
+	// at least the rows' own bytes there, and ZSTD fewer than LZ4 (so a swapped codec mapping shows).
+	Expect(wire[0] > 0 && wire[1] > 0 && wire[0] * 4 < wire[2] && wire[1] * 4 < wire[2] && wire[2] >= 2000 * 1000 &&
+	           wire[1] < wire[0],
+	       "wire bytes: lz4 " + std::to_string(wire[0]) + ", zstd " + std::to_string(wire[1]) + ", none " +
+	           std::to_string(wire[2]));
 	// A row past the bound uncompressed fails its send under every codec, however small it compresses: the receiver
 	// allocates each message's uncompressed size.
 	Open(b, run2, {{17, {0}, {a.id}}, {18, {0}, {a.id}}});

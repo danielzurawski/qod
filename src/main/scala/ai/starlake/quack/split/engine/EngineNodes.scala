@@ -94,13 +94,18 @@ object EngineReasons:
     if i > 0 && !m.substring(0, i).contains(':') then m.substring(i + " Error: ".length) else m
 
   /** A producer task's rows as [[SentRows]], or None when one is not `(exchange, partition, rows,
-    * bytes)` of four integers, the ids within an int.
+    * bytes, wire)` of five integers, the ids within an int.
     */
   def sent(rows: List[List[EngineCell]]): Option[List[SentRows]] =
     val read = rows.map {
-      case List(EngineCell.Num(e), EngineCell.Num(p), EngineCell.Num(n), EngineCell.Num(b))
-          if e.isValidInt && p.isValidInt =>
-        Some(SentRows(e.toInt, p.toInt, n, b))
+      case List(
+            EngineCell.Num(e),
+            EngineCell.Num(p),
+            EngineCell.Num(n),
+            EngineCell.Num(b),
+            EngineCell.Num(w)
+          ) if e.isValidInt && p.isValidInt =>
+        Some(SentRows(e.toInt, p.toInt, n, b, w))
       case _ => None
     }
     if read.contains(None) then None else Some(read.flatten)

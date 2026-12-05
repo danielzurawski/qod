@@ -187,7 +187,7 @@ unique_ptr<FunctionData> SendBind(ClientContext &context, TableFunctionBindInput
 		}
 	}
 	data->exchange = info.exchange;
-	for (auto name : {"exchange", "partition", "rows", "bytes"}) {
+	for (auto name : {"exchange", "partition", "rows", "bytes", "wire"}) {
 		return_types.push_back(LogicalType::BIGINT);
 		names.emplace_back(name);
 	}
@@ -202,9 +202,11 @@ unique_ptr<FunctionData> SendBind(ClientContext &context, TableFunctionBindInput
 struct SendLocalState : public LocalTableFunctionState {
 	std::vector<std::vector<unique_ptr<ColumnDataCollection>>> rows;
 	std::vector<std::vector<unique_ptr<ColumnDataAppendState>>> appends;
-	//! What went out of each partition already, rows and bytes.
+	//! What went out of each partition already: rows, bytes, and the bytes of those the transport put on the wire
+	//! (after compression; none for rows that stayed on this node).
 	std::vector<std::vector<int64_t>> sent;
 	std::vector<std::vector<int64_t>> bytes;
+	std::vector<std::vector<int64_t>> wire;
 	//! A partition with receivers streams once it holds this many bytes and a whole vector of rows: its share of
 	//! kExchangeThreadFlushBytes, at most kExchangeFlushBytes.
 	idx_t flush_bytes = kExchangeFlushBytes;
@@ -233,11 +235,12 @@ struct SendGlobalState : public GlobalTableFunctionState {
 
 //! Delivers `rows` of partition `partition` of exchange `e` to each node owning it: over the transport to
 //! another node, compressed with the directive's codec, through this node's own admission to itself (last, as that
-//! moves the rows), uncompressed.
-void Deliver(ClientContext &context, const SendBindData &data, idx_t e, int64_t partition,
-             ColumnDataCollection &rows) {
+//! moves the rows), uncompressed. Returns the bytes the transport put on the wire, 0 for this node's own delivery.
+int64_t Deliver(ClientContext &context, const SendBindData &data, idx_t e, int64_t partition,
+                ColumnDataCollection &rows) {
 	auto &node = *data.exchange;
 	const StageTarget *self = nullptr;
+	int64_t wire = 0;
 	for (auto &target : data.targets[e]) {
 		if (std::find(target.partitions.begin(), target.partitions.end(), partition) == target.partitions.end()) {
 			continue;
@@ -253,7 +256,7 @@ void Deliver(ClientContext &context, const SendBindData &data, idx_t e, int64_t 
 		// A cancel (or DuckDB's own statement deadline) stays an interrupt, never a failed send, which a run reruns;
 		// a DuckDB exception's what() is its JSON, so its raw message goes after the prefix.
 		try {
-			transport->Send(context, target.address, target.credential, partition, rows, data.codec);
+			wire += transport->Send(context, target.address, target.credential, partition, rows, data.codec);
 		} catch (InterruptException &) {
 			throw;
 		} catch (Exception &error) {
@@ -271,6 +274,7 @@ void Deliver(ClientContext &context, const SendBindData &data, idx_t e, int64_t 
 			throw InvalidInputException(std::string(kExchangeSendFailed) + ": " + self->node + ": " + error.what());
 		}
 	}
+	return wire;
 }
 
 //! Sends what partition `p` of exchange `e` holds on this thread and starts it afresh.
@@ -291,7 +295,7 @@ void Flush(ClientContext &context, const SendBindData &data, SendLocalState &loc
 		data.exchange->Store().Append(data.run, data.exchanges[e], static_cast<int64_t>(p), data.exchange->NodeId(),
 		                              *collection);
 	} else if (collection->Count() > 0) {
-		Deliver(context, data, e, static_cast<int64_t>(p), *collection);
+		local.wire[e][p] += Deliver(context, data, e, static_cast<int64_t>(p), *collection);
 	}
 	collection.reset();
 }
@@ -316,6 +320,7 @@ unique_ptr<LocalTableFunctionState> SendInitLocal(ExecutionContext &context, Tab
 		most = MaxValue<idx_t>(most, static_cast<idx_t>(partitions));
 		local->sent.emplace_back(static_cast<size_t>(partitions), 0);
 		local->bytes.emplace_back(static_cast<size_t>(partitions), 0);
+		local->wire.emplace_back(static_cast<size_t>(partitions), 0);
 	}
 	for (idx_t c = 0; c < data.row_types.size(); c++) {
 		local->row_columns.push_back(c);
@@ -427,6 +432,7 @@ OperatorFinalizeResultType SendFinal(ExecutionContext &context, TableFunctionInp
 			output.data[1].Append(Value::BIGINT(static_cast<int64_t>(p)));
 			output.data[2].Append(Value::BIGINT(local.sent[e][p]));
 			output.data[3].Append(Value::BIGINT(local.bytes[e][p]));
+			output.data[4].Append(Value::BIGINT(local.wire[e][p]));
 			row++;
 		}
 	}

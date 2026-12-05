@@ -36,9 +36,9 @@ public:
 	//! `credential`, and returns once that node acknowledged all of them; throws duckdb::InterruptException when
 	//! `context`'s statement is cancelled, std::runtime_error naming why otherwise (never the credential).
 	//! `context` gives the client properties the rows are written with; `codec` compresses the stream's record
-	//! batches.
-	virtual void Send(duckdb::ClientContext &context, const std::string &address, const std::string &credential,
-	                  int64_t partition, duckdb::ColumnDataCollection &rows, ExchangeCodec codec) = 0;
+	//! batches. Returns the bytes the stream put on the wire (Arrow IPC bodies after compression).
+	virtual int64_t Send(duckdb::ClientContext &context, const std::string &address, const std::string &credential,
+	                     int64_t partition, duckdb::ColumnDataCollection &rows, ExchangeCodec codec) = 0;
 };
 
 class ExchangeNode {

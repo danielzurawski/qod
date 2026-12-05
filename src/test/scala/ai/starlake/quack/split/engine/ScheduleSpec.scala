@@ -110,6 +110,7 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
     s.finish(0, 0, 0, List(SentRows(1, 0, 1L, 1L))).isLeft shouldBe true
     s.finish(0, 0, 0, List(SentRows(0, Q01.exchange(0).partitions, 1L, 1L))).isLeft shouldBe true
     s.finish(0, 0, 0, List(SentRows(0, 0, -1L, 1L))).isLeft shouldBe true
+    s.finish(0, 0, 0, List(SentRows(0, 0, 1L, 1L, -1L))).isLeft shouldBe true
     s.finish(0, 0, 0, List(SentRows(0, 0, 1L, 1L), SentRows(0, 0, 1L, 1L))).isLeft shouldBe true
     s.finish(0, 0, 0, Nil).isRight shouldBe true
   }

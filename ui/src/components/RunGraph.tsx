@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { layoutGraph } from '../history/graphLayout';
 import {
+  exchangeKindLabel,
+  exchangeTitle,
   formatBytes,
   formatCount,
   formatMs,
@@ -39,17 +41,9 @@ function boxLines(s: ProfileStage, p: RunProfile, expanded: boolean): { ops: str
   return { ops, more: all.length - ops.length, reads, summary };
 }
 
-function exchangeKind(e: ProfileExchange): string {
-  return e.kind === 'hash' ? `hash ×${e.partitions}` : e.kind;
-}
-
 /** An exchange's label beside its producer: its kind, its keys, the bytes it moved. */
 function labelLines(e: ProfileExchange): string[] {
-  return [exchangeKind(e), ...(e.keys.length ? [e.keys.join(', ')] : []), formatBytes(e.bytes)];
-}
-
-function edgeLabel(e: ProfileExchange): string {
-  return `${exchangeKind(e)}${e.keys.length ? ` on ${e.keys.join(', ')}` : ''} · ${formatBytes(e.bytes)}`;
+  return [exchangeKindLabel(e), ...(e.keys.length ? [e.keys.join(', ')] : []), formatBytes(e.bytes)];
 }
 
 /** Stroke width 1 to 4 px on log10 of the bytes an exchange moved (1 KB and less: 1 px; 1 GB: 4 px). */
@@ -135,7 +129,7 @@ export function RunGraph({
                 strokeWidth={strokeOf(ex.bytes)}
                 markerEnd="url(#run-arrow)"
               >
-                <title>{`exchange ${ex.id}: ${edgeLabel(ex)}, stage ${ex.from} to stage ${e.to}`}</title>
+                <title>{`exchange ${ex.id}: ${exchangeTitle(ex)}, stage ${ex.from} to stage ${e.to}`}</title>
               </path>
               {ex.readers[0] === e.to && (
                 <text x={x1 + 6} y={y1 + 14} className="run-edge-label">

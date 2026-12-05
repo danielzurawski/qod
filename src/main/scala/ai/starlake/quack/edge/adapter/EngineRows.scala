@@ -7,8 +7,8 @@ import org.apache.arrow.vector.types.pojo.ArrowType
 import scala.jdk.CollectionConverters.*
 
 /** One cell of an answer the distributed engine reads back itself ([[EngineRows]]): the writer's
-  * `(stage, task, sql)`, a producer task's `(exchange, partition, rows, bytes)`, an exchange open's
-  * or close's `(run, n)`.
+  * `(stage, task, sql)`, a producer task's `(exchange, partition, rows, bytes, wire)`, an exchange
+  * open's or close's `(run, n)`.
   */
 enum EngineCell:
   case Null

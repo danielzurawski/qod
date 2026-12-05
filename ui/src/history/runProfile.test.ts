@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatBytes, formatMs, formatRange, parseProfile } from './runProfile';
+import { exchangeKindLabel, exchangeTitle, formatBytes, formatMs, formatRange, parseProfile } from './runProfile';
 
 const ok = {
   v: 1,
@@ -24,6 +24,28 @@ describe('parseProfile', () => {
     expect(parseProfile({ ...ok, exchanges: [{ ...ok.exchanges[0], readers: [7] }] })).toBeNull();
     expect(parseProfile(null)).toBeNull();
     expect(parseProfile('x')).toBeNull();
+  });
+
+  it('takes an exchange with or without its wire bytes, and refuses wire bytes that are not a number', () => {
+    expect(parseProfile({ ...ok, exchanges: [{ ...ok.exchanges[0], wireBytes: 32 }] })?.exchanges[0].wireBytes).toBe(32);
+    expect(parseProfile(ok)?.exchanges[0].wireBytes).toBeUndefined();
+    expect(parseProfile({ ...ok, exchanges: [{ ...ok.exchanges[0], wireBytes: '32' }] })).toBeNull();
+  });
+});
+
+describe('exchanges', () => {
+  it('labels a range exchange with its partitions and shows wire bytes in its title', () => {
+    const e = { id: 0, kind: 'range', from: 0, readers: [1], partitions: 8, keys: ['o_orderkey'], bytes: 4e9, wireBytes: 1e9 };
+    expect(exchangeKindLabel(e)).toBe('range ×8');
+    expect(exchangeTitle(e)).toBe(`range ×8 on o_orderkey · ${formatBytes(4e9)} · ${formatBytes(1e9)} on the wire`);
+    expect(exchangeTitle({ ...e, kind: 'gather', partitions: 1, keys: [], wireBytes: undefined })).toBe(`gather · ${formatBytes(4e9)}`);
+  });
+
+  it('labels a hash exchange with its partitions, a broadcast or a gather by its kind alone', () => {
+    const e = { id: 0, kind: 'hash', from: 0, readers: [1], partitions: 4, keys: ['k'], bytes: 10 };
+    expect(exchangeKindLabel(e)).toBe('hash ×4');
+    expect(exchangeKindLabel({ ...e, kind: 'broadcast' })).toBe('broadcast');
+    expect(exchangeTitle({ ...e, wireBytes: 0 })).toBe(`hash ×4 on k · ${formatBytes(10)} · ${formatBytes(0)} on the wire`);
   });
 });
 

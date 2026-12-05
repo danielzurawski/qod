@@ -111,7 +111,8 @@ std::string Consumer(const std::string &run, int64_t exchange, int64_t partition
 }
 
 std::string Send(const std::string &run, int64_t exchange, int64_t partitions, int64_t rows) {
-	return "SELECT exchange, \"partition\", sum(rows)::BIGINT FROM system.main.qod_exchange_send((SELECT i::BIGINT AS "
+	return "SELECT exchange, \"partition\", sum(rows)::BIGINT, sum(wire)::BIGINT FROM "
+	       "system.main.qod_exchange_send((SELECT i::BIGINT AS "
 	       "c0, 'v' || i::VARCHAR AS c1, (i % " +
 	       std::to_string(partitions) + ")::BIGINT AS p FROM range(" + std::to_string(rows) + ") t(i)), " +
 	       Quoted(run) + ", [" + std::to_string(exchange) + "]) GROUP BY ALL ORDER BY ALL";
@@ -160,14 +161,15 @@ std::vector<std::pair<std::string, std::string>> ReadHashGolden(const std::strin
 }
 
 //! Records every stream a sender hands it, per partition, and the codecs it was asked to compress them with, and
-//! acknowledges it.
+//! acknowledges it, saying it put one byte on the wire per row.
 class RecordingTransport : public qod::ExchangeTransport {
 public:
-	void Send(duckdb::ClientContext &, const std::string &, const std::string &, int64_t partition,
-	          duckdb::ColumnDataCollection &rows, qod::ExchangeCodec codec) override {
+	int64_t Send(duckdb::ClientContext &, const std::string &, const std::string &, int64_t partition,
+	             duckdb::ColumnDataCollection &rows, qod::ExchangeCodec codec) override {
 		std::lock_guard<std::mutex> lock(mutex_);
 		streams_[partition].push_back(static_cast<int64_t>(rows.Count()));
 		codecs_.insert(codec);
+		return static_cast<int64_t>(rows.Count());
 	}
 	std::map<int64_t, std::vector<int64_t>> Streams() {
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -188,9 +190,10 @@ private:
 class ThrowingTransport : public qod::ExchangeTransport {
 public:
 	std::function<void()> Throw;
-	void Send(duckdb::ClientContext &, const std::string &, const std::string &, int64_t,
-	          duckdb::ColumnDataCollection &, qod::ExchangeCodec) override {
+	int64_t Send(duckdb::ClientContext &, const std::string &, const std::string &, int64_t,
+	             duckdb::ColumnDataCollection &, qod::ExchangeCodec) override {
 		Throw();
+		throw std::logic_error("Throw returned");
 	}
 };
 
@@ -348,6 +351,8 @@ int main(int argc, char **argv) {
 	auto sent = ExpectOk(user, Send(kRun, 1, 2, 1000), "a send to its own node");
 	Expect(sent.rows.size() == 2 && sent.rows[0][2] == "500" && sent.rows[1][2] == "500",
 	       "the send answers each partition's rows");
+	Expect(sent.rows.size() == 2 && sent.rows[0][3] == "0" && sent.rows[1][3] == "0",
+	       "rows a node delivers to itself put nothing on the wire");
 	Expect(Held(system) == "1 2", "the run holds the two partitions its send filled: " + Held(system));
 	auto send_failed = std::string(qod::kExchangeSendFailed) + ": " + kNodeA + ": QoD: exchange credential refused: ";
 	Install(user,
@@ -523,12 +528,17 @@ int main(int argc, char **argv) {
 	ExpectOk(plain, "SET threads = 1", "one sending thread");
 	Install(user, Producer(kFlushRun, 1, 256, {Target(kOtherNode, all, unchecked)}), "a producer of 256 partitions");
 	auto flushed = ExpectOk(user,
-	                        "SELECT sum(rows)::BIGINT, count(*) FROM system.main.qod_exchange_send((SELECT i::BIGINT "
-	                        "AS c0, repeat('v', 40) AS c1, (i % 256)::BIGINT AS p FROM range(1572864) t(i)), " +
+	                        "SELECT sum(rows)::BIGINT, count(*), sum(wire)::BIGINT FROM system.main.qod_exchange_send(("
+	                        "SELECT i::BIGINT AS c0, repeat('v', 40) AS c1, (i % 256)::BIGINT AS p FROM "
+	                        "range(1572864) t(i)), " +
 	                            Quoted(kFlushRun) + ", [1])",
 	                        "a send of 6144 rows to each of 256 partitions");
 	Expect(flushed.rows.size() == 1 && flushed.rows[0][0] == "1572864" && flushed.rows[0][1] == "256",
 	       "one sending thread answers every partition once with its rows");
+	// The transport says one byte per row: every stream of every flush counts.
+	Expect(flushed.rows.size() == 1 && flushed.rows[0][2] == "1572864",
+	       "the send answers the wire bytes of every stream it made: " +
+	           (flushed.rows.empty() ? std::string("no row") : flushed.rows[0][2]));
 	ExpectOk(plain, "RESET threads", "the node's threads again");
 	auto streams = transport->Streams();
 	bool bounded = streams.size() == 256;
@@ -561,7 +571,10 @@ int main(int argc, char **argv) {
 			to.push_back(Target(kNodeA, {1}, CredentialText(kCodecRun, 1, {1})));
 		}
 		Install(user, Producer(kCodecRun, 1, 2, to, "u-1", named.first), "a producer compressing with " + named.first);
-		ExpectOk(user, Send(kCodecRun, 1, 2, 100), "a send compressing with " + named.first);
+		auto codec_sent = ExpectOk(user, Send(kCodecRun, 1, 2, 100), "a send compressing with " + named.first);
+		Expect(codec_sent.rows.size() == 2 && codec_sent.rows[0][3] == "50" &&
+		           codec_sent.rows[1][3] == (self ? "0" : "50"),
+		       "a send answers the wire bytes of its streams to another node, none for its own: " + named.first);
 		auto streams = recording->Streams();
 		Expect(recording->Codecs() == std::set<qod::ExchangeCodec> {named.second},
 		       "every stream to another node carries the directive's codec: " + named.first);
