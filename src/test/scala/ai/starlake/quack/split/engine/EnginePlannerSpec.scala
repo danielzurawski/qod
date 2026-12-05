@@ -33,7 +33,10 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     val g      = graph(b.build(summed(b, joined, big.cols(2))))
     val stage  = holding(g, joined.op)
     stage.tasks shouldBe 8
-    stage.reads.find(_.op == small.op).flatMap(_.cut) shouldBe None
+    stage.reads.exists(r => r.op == small.op && r.cut.isEmpty) shouldBe true
+    read(g, stage).exists(e =>
+      e.kind == ExchangeKind.Broadcast && g.stage(e.from).ops.exists(_.op == small.op)
+    ) shouldBe false
 
   it should "broadcast a small table's needed columns rather than read its files in every task" in:
     // big and big3 join on columns neither is cut on: both are hashed into more partitions than
