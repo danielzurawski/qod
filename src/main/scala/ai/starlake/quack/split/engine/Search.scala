@@ -160,10 +160,20 @@ final class Search(
   private def asSingle(a: Alt): Alt =
     a.copy(dist = Dist.Single, work = a.work + a.replicated, replicated = 0)
 
-  /** `a` closed into an exchange of `b` bytes of the given kind. */
-  private def move(a: Alt, b: Double, kind: ExchangeKind, keys: List[ExchangeKey], p: Int): Alt =
+  /** `a` closed into an exchange of `b` bytes of the given kind. A partitioned move places its rows
+    * by `placement` (by default a hash of `keys`); a range move sends by `cut`.
+    */
+  private def move(
+      a: Alt,
+      b: Double,
+      kind: ExchangeKind,
+      keys: List[ExchangeKey],
+      p: Int,
+      cut: Option[ExchangeCut] = None,
+      placement: Option[Placement] = None
+  ): Alt =
     val tasks = tasksOf(a.dist)
-    val plan  = PNode.Move(kind, keys, if kind.partitioned then p else 1, tasks, a.plan)
+    val plan  = PNode.Move(kind, keys, if kind.partitioned then p else 1, tasks, a.plan, cut)
     kind match
       case ExchangeKind.Gather =>
         Alt(Dist.Single, total(a) + transferSec(b), b, 0, plan)
@@ -171,7 +181,7 @@ final class Search(
         Alt(Dist.Replicated, total(a) + transferSec(b), 0, b, plan)
       case ExchangeKind.Hash | ExchangeKind.Range =>
         Alt(
-          Dist.Spread(p, hashPlacement(keys)),
+          Dist.Spread(p, placement.getOrElse(hashPlacement(keys))),
           total(a) + transferSec(b / nodes),
           b / p * math.ceil(p.toDouble / nodes),
           0,
@@ -224,9 +234,9 @@ final class Search(
 
   /** `other`'s rows moved into the ranges `kept` sits in, when `kept` is spread by a range cut on
     * one side of a plain pair of `pairs` (`leftSide`: `kept` is the join's left input): each row to
-    * the task whose range holds its value of the pair's other column, NULLs to the first. Priced as
-    * a hash move into as many partitions. None for a CTE reference, a cast pair, or a column of
-    * another type than the cut's.
+    * the task whose range holds its value of the pair's other column, NULLs to the first. Priced by
+    * [[move]] as a hash move into as many partitions. None for a CTE reference, a cast pair, or a
+    * column of another type than the cut's.
     */
   private def rangeMoved(
       kept: Alt,
@@ -243,21 +253,14 @@ final class Search(
           col = if leftSide then pair.right else pair.left
           if typeOf(col) == spec.typeName
           moved <- cheapest(table(other.id).map { a =>
-            val b    = bytes(other)
-            val plan = PNode.Move(
+            move(
+              a,
+              bytes(other),
               ExchangeKind.Range,
               List(ExchangeKey(col, spec.typeName)),
               t,
-              tasksOf(a.dist),
-              a.plan,
-              Some(ExchangeCut(spec.typeName, spec.ranges))
-            )
-            Alt(
-              Dist.Spread(t, Placement.Range(family, Set(col))),
-              total(a) + transferSec(b / nodes),
-              b / t * math.ceil(t.toDouble / nodes),
-              0,
-              plan
+              cut = Some(ExchangeCut(spec.typeName, spec.ranges)),
+              placement = Some(Placement.Range(family, Set(col)))
             )
           })
         yield moved
@@ -301,7 +304,9 @@ final class Search(
       kind match
         case ExchangeKind.Gather    => Alt(Dist.Single, transferSec(b), b, 0, plan)
         case ExchangeKind.Broadcast => Alt(Dist.Replicated, transferSec(b), 0, b, plan)
-        case ExchangeKind.Hash | ExchangeKind.Range =>
+        case ExchangeKind.Range     =>
+          sys.error(s"a CTE reference (op ${ref.id}) is never read through a range exchange")
+        case ExchangeKind.Hash =>
           Alt(
             Dist.Spread(p, hashPlacement(keys)),
             transferSec(b / nodes),
