@@ -182,6 +182,24 @@ object DifferentialQueries:
     "o_totalprice > 400000"
   )
 
+  /** q03's shape: orders meets customer on its customer key, then lineitem on the order key, which
+    * makes a range move likely (orders moved into lineitem's order key ranges).
+    */
+  private val LineitemOrdersCustomer = Source(
+    "lineitem JOIN orders ON l_orderkey = o_orderkey JOIN customer ON o_custkey = c_custkey",
+    List("c_nationkey", "l_suppkey", "o_shippriority"),
+    List("c_mktsegment", "l_shipmode", "o_orderstatus"),
+    List("l_extendedprice", "l_discount", "o_totalprice"),
+    List("o_orderdate", "l_shipdate"),
+    List(
+      "c_mktsegment = 'BUILDING'",
+      "o_orderdate < DATE '1995-03-15'",
+      "l_shipdate > DATE '1995-03-15'"
+    ),
+    List("l_orderkey", "l_linenumber"),
+    "o_totalprice > 400000"
+  )
+
   private val Sources: List[Source] = List(
     Lineitem,
     Orders,
@@ -194,7 +212,8 @@ object DifferentialQueries:
     PartsuppSupplier,
     CustomerRegion,
     ThreeWay,
-    OrdersLeftLineitem
+    OrdersLeftLineitem,
+    LineitemOrdersCustomer
   )
 
   /** `count` queries from `seed`: the families in turn, every draw from one generator. */
