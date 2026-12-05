@@ -172,6 +172,28 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
     )
   }
 
+  "a range exchange" should "pin its readers' tasks and give each partition one node, as a hash does" in {
+    val cut = ExchangeCut(
+      "BIGINT",
+      Vector(RangeSpec(None, Some("5"), nulls = true), RangeSpec(Some("5"), None, nulls = false))
+    )
+    val g = StageGraph(
+      List(
+        Stage(0, 0, 1, List(StageOp(0, OpMode.Whole)), List(StageRead(0, None)), Nil, List(0)),
+        Stage(1, 1, 2, List(StageOp(1, OpMode.Whole)), Nil, List(StageInput(0, 1, 0)), List(1)),
+        Stage(2, 2, 1, List(StageOp(2, OpMode.Whole)), Nil, List(StageInput(1, 2, 0)), Nil)
+      ),
+      List(
+        Exchange(0, ExchangeKind.Range, 0, List(ExchangeKey(0, "BIGINT")), 2, List(1), Some(cut)),
+        Exchange(1, ExchangeKind.Gather, 1, Nil, 1, List(2))
+      ),
+      2
+    )
+    val s = Schedule(g, 2)
+    s.pins(1) shouldBe Vector(Some(Schedule.owner(0, 2)), Some(Schedule.owner(1, 2)))
+    s.receivers(0) shouldBe List(0, 1).groupBy(Schedule.owner(_, 2)).toList.sortBy(_._1)
+  }
+
   "RunNode.address" should "bracket an IPv6 host" in {
     RunNode.address("10.0.0.1", 21901) shouldBe "10.0.0.1:21901"
     RunNode.address("fd00::3", 21901) shouldBe "[fd00::3]:21901"

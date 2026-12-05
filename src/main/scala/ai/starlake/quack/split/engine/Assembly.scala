@@ -49,16 +49,16 @@ object Assembly:
           case PNode.Read(get, cut) =>
             ops += StageOp(get, OpMode.Whole)
             reads += StageRead(get, cut.map(_.spec))
-          case PNode.Move(kind, keys, partitions, belowTasks, below) =>
+          case PNode.Move(kind, keys, partitions, belowTasks, below, cut) =>
             val (op, slot) = parent.getOrElse(sys.error("an exchange with no operator above it"))
             val from       = stage(below, belowTasks)
-            inputs += StageInput(exchange(kind, from, keys, partitions), op, slot)
+            inputs += StageInput(exchange(kind, from, keys, partitions, cut), op, slot)
           case PNode.CteRead(ref, cteId, kind, keys, partitions) =>
             val d    = ctes(cteId)
             val from = cteStages.getOrElseUpdate(cteId, stage(d.alt.plan, d.tasks))
             val ex   = cteExchange.getOrElseUpdate(
               (cteId, kind, keys, partitions),
-              exchange(kind, from, keys, partitions)
+              exchange(kind, from, keys, partitions, None)
             )
             ops += StageOp(ref, OpMode.Whole)
             inputs += StageInput(ex, ref, 0)
@@ -81,10 +81,11 @@ object Assembly:
         kind: ExchangeKind,
         from: Int,
         keys: List[ExchangeKey],
-        partitions: Int
+        partitions: Int,
+        cut: Option[ExchangeCut]
     ): Int =
       val id = exchanges.size
-      exchanges += Exchange(id, kind, from, keys, partitions, Nil)
+      exchanges += Exchange(id, kind, from, keys, partitions, Nil, cut)
       id
 
     private def rootOf(plan: PNode): Int =

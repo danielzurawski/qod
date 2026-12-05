@@ -88,8 +88,9 @@ final case class RunState(
   def senders(e: Int, p: Int): List[(Int, Long)] =
     sent.collect { case ((`e`, `p`, n), rows) => n -> rows }.toList.sortBy(_._1)
 
-  /** What task `t` of stage `s` reads: each exchange it reads once, partition `t` of a hash
-    * exchange and the one partition of a broadcast or a gather, with the nodes that sent there.
+  /** What task `t` of stage `s` reads: each exchange it reads once, partition `t` of a hash or
+    * range exchange and the one partition of a broadcast or a gather, with the nodes that sent
+    * there.
     */
   def reads(s: Int, t: Int): List[(Int, Int, List[(Int, Long)])] =
     graph
@@ -99,7 +100,7 @@ final case class RunState(
       .distinct
       .sorted
       .map { e =>
-        val p = if graph.exchange(e).kind == ExchangeKind.Hash then t else 0
+        val p = if graph.exchange(e).kind.partitioned then t else 0
         (e, p, senders(e, p))
       }
 

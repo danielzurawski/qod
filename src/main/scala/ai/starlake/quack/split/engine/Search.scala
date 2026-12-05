@@ -10,7 +10,14 @@ import scala.collection.mutable
 enum PNode:
   case Op(op: Int, mode: OpMode, children: List[PNode])
   case Read(get: Int, cut: Option[LeafCut])
-  case Move(kind: ExchangeKind, keys: List[ExchangeKey], partitions: Int, tasks: Int, below: PNode)
+  case Move(
+      kind: ExchangeKind,
+      keys: List[ExchangeKey],
+      partitions: Int,
+      tasks: Int,
+      below: PNode,
+      cut: Option[ExchangeCut] = None
+  )
   case CteRead(ref: Int, cteId: Int, kind: ExchangeKind, keys: List[ExchangeKey], partitions: Int)
 
 /** One way to build a subtree: where its rows are, the seconds of the stages it closed, the bytes
@@ -156,13 +163,13 @@ final class Search(
   /** `a` closed into an exchange of `b` bytes of the given kind. */
   private def move(a: Alt, b: Double, kind: ExchangeKind, keys: List[ExchangeKey], p: Int): Alt =
     val tasks = tasksOf(a.dist)
-    val plan  = PNode.Move(kind, keys, if kind == ExchangeKind.Hash then p else 1, tasks, a.plan)
+    val plan  = PNode.Move(kind, keys, if kind.partitioned then p else 1, tasks, a.plan)
     kind match
       case ExchangeKind.Gather =>
         Alt(Dist.Single, total(a) + transferSec(b), b, 0, plan)
       case ExchangeKind.Broadcast =>
         Alt(Dist.Replicated, total(a) + transferSec(b), 0, b, plan)
-      case ExchangeKind.Hash =>
+      case ExchangeKind.Hash | ExchangeKind.Range =>
         Alt(
           Dist.Spread(p, hashPlacement(keys)),
           total(a) + transferSec(b / nodes),
@@ -244,12 +251,12 @@ final class Search(
       keys.flatMap(k => position.get(k.col).map(i => k.copy(col = definition.output(i))))
     Option.when(defKeys.size == keys.size) {
       val plan =
-        PNode.CteRead(ref.id, cteId, kind, defKeys, if kind == ExchangeKind.Hash then p else 1)
+        PNode.CteRead(ref.id, cteId, kind, defKeys, if kind.partitioned then p else 1)
       val b = bytes(ref)
       kind match
         case ExchangeKind.Gather    => Alt(Dist.Single, transferSec(b), b, 0, plan)
         case ExchangeKind.Broadcast => Alt(Dist.Replicated, transferSec(b), 0, b, plan)
-        case ExchangeKind.Hash      =>
+        case ExchangeKind.Hash | ExchangeKind.Range =>
           Alt(
             Dist.Spread(p, hashPlacement(keys)),
             transferSec(b / nodes),

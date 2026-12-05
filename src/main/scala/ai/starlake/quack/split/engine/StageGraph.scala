@@ -15,13 +15,20 @@ object OpMode:
   def of(wire: String): Option[OpMode] = values.find(_.wire == wire)
 
 /** How an exchange moves rows: a hash exchange sends each row to one partition by a hash of its
-  * keys; a broadcast sends every row to every task of each reader; a gather sends every row to the
-  * one task of each reader.
+  * keys; a range exchange to the partition whose range of a cut holds its key (the task of the
+  * readers' cut read holding that value); a broadcast sends every row to every task of each reader;
+  * a gather sends every row to the one task of each reader.
   */
 enum ExchangeKind(val wire: String):
   case Hash      extends ExchangeKind("hash")
+  case Range     extends ExchangeKind("range")
   case Broadcast extends ExchangeKind("broadcast")
   case Gather    extends ExchangeKind("gather")
+
+  /** Partitioned: partition p goes to task p of each reader, every reader running one task per
+    * partition.
+    */
+  def partitioned: Boolean = this == Hash || this == Range
 
 object ExchangeKind:
   def of(wire: String): Option[ExchangeKind] = values.find(_.wire == wire)
@@ -37,6 +44,11 @@ final case class RangeSpec(lo: Option[String], hi: Option[String], nulls: Boolea
 
 /** A leaf read by range: task i reads `ranges(i)` of `column`, whose DuckDB type is `typeName`. */
 final case class CutSpec(column: String, typeName: String, ranges: Vector[RangeSpec])
+
+/** The cut a range exchange sends by: task i of each reader receives the rows whose key lies in
+  * `ranges(i)`, the key compared as `typeName`, as a cut read of the same family reads the column.
+  */
+final case class ExchangeCut(typeName: String, ranges: Vector[RangeSpec])
 
 /** A get the stage reads itself: by range, or whole by every task when `cut` is None. */
 final case class StageRead(op: Int, cut: Option[CutSpec])
@@ -65,9 +77,10 @@ final case class Stage(
   */
 final case class ExchangeKey(col: Int, typeName: String)
 
-/** An exchange from stage `from` to the stages `readers`. A hash exchange has `partitions`
+/** An exchange from stage `from` to the stages `readers`. A hash or range exchange has `partitions`
   * partitions and every reader stage as many tasks, task p reading partition p; a broadcast and a
-  * gather have one partition, read whole by every task of each reader.
+  * gather have one partition, read whole by every task of each reader. A range exchange alone
+  * carries `cut`, one range per partition.
   */
 final case class Exchange(
     id: Int,
@@ -75,7 +88,8 @@ final case class Exchange(
     from: Int,
     keys: List[ExchangeKey],
     partitions: Int,
-    readers: List[Int]
+    readers: List[Int],
+    cut: Option[ExchangeCut] = None
 )
 
 /** The planner's answer (format version 1): stages in graph order, producers before their readers,
@@ -112,6 +126,10 @@ object StageGraph:
   given Encoder[CutSpec] =
     Encoder.forProduct3("column", "type", "ranges")(c => (c.column, c.typeName, c.ranges))
   given Decoder[CutSpec] = Decoder.forProduct3("column", "type", "ranges")(CutSpec.apply)
+
+  given Encoder[ExchangeCut] =
+    Encoder.forProduct2("type", "ranges")(c => (c.typeName, c.ranges))
+  given Decoder[ExchangeCut] = Decoder.forProduct2("type", "ranges")(ExchangeCut.apply)
 
   given Encoder[StageRead] = Encoder.forProduct2("op", "cut")(r => (r.op, r.cut))
   given Decoder[StageRead] = Decoder.forProduct2("op", "cut")(StageRead.apply)
@@ -150,7 +168,8 @@ object StageGraph:
       "from"       -> e.from.asJson,
       "keys"       -> e.keys.asJson,
       "partitions" -> e.partitions.asJson,
-      "readers"    -> e.readers.asJson
+      "readers"    -> e.readers.asJson,
+      "cut"        -> e.cut.asJson
     )
   }
   given Decoder[Exchange] = Decoder.instance { c =>
@@ -164,7 +183,8 @@ object StageGraph:
       keys       <- c.get[List[ExchangeKey]]("keys")
       partitions <- c.get[Int]("partitions")
       readers    <- c.get[List[Int]]("readers")
-    yield Exchange(id, kind, from, keys, partitions, readers)
+      cut        <- c.get[Option[ExchangeCut]]("cut")
+    yield Exchange(id, kind, from, keys, partitions, readers, cut)
   }
 
   given Encoder[StageGraph] = Encoder.instance { g =>
@@ -281,14 +301,20 @@ object StageGraph:
             s"exchange ${e.id} has a reader that is not a later stage"
           case e if e.readers.exists(r => !g.stages(r).inputs.exists(_.exchange == e.id)) =>
             s"exchange ${e.id} lists a reader that does not read it"
-          case e if e.kind == ExchangeKind.Hash && (e.keys.isEmpty || e.partitions < 1) =>
-            s"hash exchange ${e.id} has no keys or no partitions"
-          case e if e.kind != ExchangeKind.Hash && (e.keys.nonEmpty || e.partitions != 1) =>
+          case e if e.kind.partitioned && (e.keys.isEmpty || e.partitions < 1) =>
+            s"${e.kind.wire} exchange ${e.id} has no keys or no partitions"
+          case e if !e.kind.partitioned && (e.keys.nonEmpty || e.partitions != 1) =>
             s"${e.kind.wire} exchange ${e.id} has keys or more than one partition"
-          case e
-              if e.kind == ExchangeKind.Hash && e.readers
-                .exists(g.stages(_).tasks != e.partitions) =>
-            s"hash exchange ${e.id} has a reader whose task count is not its partitions"
+          case e if e.kind == ExchangeKind.Range && (e.keys.size != 1 || e.cut.isEmpty) =>
+            s"range exchange ${e.id} has not one key and a cut"
+          case e if e.kind == ExchangeKind.Range && !rangesOk(e.cut.get.ranges, e.partitions) =>
+            s"range exchange ${e.id} has ranges that are not its ${e.partitions} partitions' contiguous ranges"
+          case e if e.kind == ExchangeKind.Range && e.keys.head.typeName != e.cut.get.typeName =>
+            s"range exchange ${e.id} keys a type other than its cut's"
+          case e if e.kind != ExchangeKind.Range && e.cut.nonEmpty =>
+            s"${e.kind.wire} exchange ${e.id} has a cut"
+          case e if e.kind.partitioned && e.readers.exists(g.stages(_).tasks != e.partitions) =>
+            s"${e.kind.wire} exchange ${e.id} has a reader whose task count is not its partitions"
           case e if e.kind == ExchangeKind.Gather && e.readers.exists(g.stages(_).tasks != 1) =>
             s"gather exchange ${e.id} has a reader of more than one task"
           case e if e.kind == ExchangeKind.Broadcast && e.readers.forall(g.stages(_).tasks == 1) =>
