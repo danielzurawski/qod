@@ -172,6 +172,10 @@ final class Search(
       cut: Option[ExchangeCut] = None,
       placement: Option[Placement] = None
   ): Alt =
+    require(
+      kind != ExchangeKind.Range || (cut.isDefined && placement.isDefined),
+      "a range move needs its cut and placement"
+    )
     val tasks = tasksOf(a.dist)
     val plan  = PNode.Move(kind, keys, if kind.partitioned then p else 1, tasks, a.plan, cut)
     kind match

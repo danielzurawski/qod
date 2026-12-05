@@ -221,6 +221,11 @@ object StageGraph:
     val n                   = g.stages.size
     def stageOk(id: Int)    = id >= 0 && id < n
     def exchangeOk(id: Int) = id >= 0 && id < g.exchanges.size
+    // The first reader stage of a range exchange that holds no cut read on its ranges.
+    object NoCutReader:
+      def unapply(e: Exchange): Option[Int] =
+        if e.kind != ExchangeKind.Range then None
+        else e.readers.find(r => !readsCut(g.stages(r), e))
     // Each check is a thunk, run in order, so a later one may assume what an earlier one checked.
     val checks: List[() => Option[String]] = List(
       () =>
@@ -313,9 +318,7 @@ object StageGraph:
             s"range exchange ${e.id} keys a type other than its cut's"
           // A range exchange's rows meet the cut side's only in a reader that reads a get by the
           // very ranges it sends by: the reader's task i reads range i, and receives partition i.
-          case e
-              if e.kind == ExchangeKind.Range && e.readers.exists(r => !readsCut(g.stages(r), e)) =>
-            val r = e.readers.find(r => !readsCut(g.stages(r), e)).get
+          case e @ NoCutReader(r) =>
             s"range exchange ${e.id} reader stage $r has no cut read on its ranges"
           case e if e.kind != ExchangeKind.Range && e.cut.nonEmpty =>
             s"${e.kind.wire} exchange ${e.id} has a cut"
