@@ -1154,9 +1154,9 @@ int TestMain() {
 	       "a whole stream is appended, and no cut stream appended a row");
 
 	// ---- the message bound: an admitted sender's message past it is refused; the exchange's own sender splits a
-	// batch past it and fails the send of a row past it cleanly. An admitted stream is not held to the stream
-	// window: its messages, each larger than the window, arrive whole, 80 MB of them on one stream. These streams are
-	// not compressed, so that each message is as large as its rows (the bound holds a compressed message's wire size).
+	// batch past it and fails the send of a row past it cleanly, on its uncompressed size whatever the codec. An
+	// admitted stream is not held to the stream window: its messages, each larger than the window, arrive whole, 80 MB
+	// of them on one stream, sent uncompressed so that its messages are that large on the wire.
 	Open(b, run2, {{8, {0}, {a.id}}, {9, {0}, {a.id}}, {10, {0}, {a.id}}, {11, {0}, {a.id}}});
 	auto wide = TransportSend(local, b, Credential(b, a.id, {run2, 11, {0}}), 0,
 	                          "SELECT i::BIGINT AS c0, repeat('x', 40000) AS c1 FROM range(2000) t(i)",
@@ -1167,12 +1167,10 @@ int TestMain() {
 	          "larger than max", "an admitted sender's message past the bound");
 	ExpectIncomplete(b, run2, 10, 0, {{a.id, 1}}, "a partition whose only message was past the bound");
 	auto split = TransportSend(local, b, Credential(b, a.id, {run2, 8, {0}}), 0,
-	                           "SELECT i::BIGINT AS c0, repeat('x', 40000) AS c1 FROM range(2048) t(i)",
-	                           qod::ExchangeCodec::NONE);
+	                           "SELECT i::BIGINT AS c0, repeat('x', 40000) AS c1 FROM range(2048) t(i)");
 	Expect(split.empty(), "a batch past the message bound is sent: " + split);
 	ExpectRead(b, run2, 8, 0, {{a.id, 2048}}, Expected(0, 2048, 1, 0), "a batch past the message bound");
-	Install(a, "u", ProducerHandle(a, run2, 9, 1, {To(b, a, run2, 9, {0})}, "none"),
-	        "a producer of a row past the bound");
+	Install(a, "u", ProducerHandle(a, run2, 9, 1, {To(b, a, run2, 9, {0})}), "a producer of a row past the bound");
 	auto past = Sql(a, "u",
 	                "SELECT * FROM system.main.qod_exchange_send((SELECT 0::BIGINT AS c0, repeat('x', " +
 	                    std::to_string(qod::kMaxExchangeMessageBytes) + ") AS c1, 0::BIGINT AS p), " + Quoted(run2) +
@@ -1185,26 +1183,37 @@ int TestMain() {
 	// ---- compressed streams: each codec's stream arrives whole and reads back as sent.
 	Open(b, run2, {{14, {0}, {a.id}}, {15, {0}, {a.id}}, {16, {0}, {a.id}}});
 	int64_t compressed = 14;
-	for (auto codec : {qod::ExchangeCodec::LZ4, qod::ExchangeCodec::ZSTD, qod::ExchangeCodec::NONE}) {
-		auto name = std::to_string(static_cast<int>(codec));
+	for (auto &named : std::vector<std::pair<std::string, qod::ExchangeCodec>> {
+	         {"lz4", qod::ExchangeCodec::LZ4}, {"zstd", qod::ExchangeCodec::ZSTD}, {"none", qod::ExchangeCodec::NONE}}) {
 		auto sent = TransportSend(local, b, Credential(b, a.id, {run2, compressed, {0}}), 0,
-		                          "SELECT i::BIGINT AS c0, repeat('x', 1000) AS c1 FROM range(2000) t(i)", codec);
-		Expect(sent.empty(), "a stream compressed with codec " + name + " is sent: " + sent);
+		                          "SELECT i::BIGINT AS c0, repeat('x', 1000) AS c1 FROM range(2000) t(i)",
+		                          named.second);
+		Expect(sent.empty(), "a stream compressed with " + named.first + " is sent: " + sent);
 		ExpectRead(b, run2, compressed, 0, {{a.id, 2000}}, Expected(0, 2000, 1, 0),
-		           "a stream compressed with codec " + name);
+		           "a stream compressed with " + named.first);
 		compressed++;
 	}
-	// The directive's codec reaches the wire through qod_exchange_send: the row an uncompressed stream could not
-	// carry above goes as one LZ4 message well under the bound.
-	Open(b, run2, {{17, {0}, {a.id}}});
-	Install(a, "u", ProducerHandle(a, run2, 17, 1, {To(b, a, run2, 17, {0})}, "lz4"),
-	        "a producer of that row, compressed");
-	auto carried = Sql(a, "u",
-	                   "SELECT * FROM system.main.qod_exchange_send((SELECT 0::BIGINT AS c0, repeat('x', " +
-	                       std::to_string(qod::kMaxExchangeMessageBytes) + ") AS c1, 0::BIGINT AS p), " + Quoted(run2) +
-	                       ", [17])");
-	Expect(carried.error.empty(), "a compressed row past the uncompressed bound is sent: " + carried.error);
-	ExpectRead(b, run2, 17, 0, {{a.id, 1}}, Expected(0, 1, 1, 0), "a compressed row past the uncompressed bound");
+	// A row past the bound uncompressed fails its send under every codec, however small it compresses: the receiver
+	// allocates each message's uncompressed size.
+	Open(b, run2, {{17, {0}, {a.id}}, {18, {0}, {a.id}}});
+	int64_t bounded = 17;
+	for (std::string codec : {"lz4", "zstd"}) {
+		Install(a, "u", ProducerHandle(a, run2, bounded, 1, {To(b, a, run2, bounded, {0})}, codec),
+		        "a producer of a row past the bound, compressed with " + codec);
+		auto refused = Sql(a, "u",
+		                   "SELECT * FROM system.main.qod_exchange_send((SELECT 0::BIGINT AS c0, repeat('x', " +
+		                       std::to_string(qod::kMaxExchangeMessageBytes) + ") AS c1, 0::BIGINT AS p), " +
+		                       Quoted(run2) + ", [" + std::to_string(bounded) + "])");
+		Expect(refused.error.find(std::string(qod::kExchangeSendFailed) + ": " + b.id + ": a row takes ") !=
+		               std::string::npos &&
+		           refused.error.find(" bytes, past the exchange's bound of 67108864 bytes per message") !=
+		               std::string::npos,
+		       "a row past the uncompressed bound fails its send under " + codec + ": " +
+		           (refused.error.empty() ? "it was sent" : refused.error));
+		ExpectIncomplete(b, run2, bounded, 0, {{a.id, 1}},
+		                 "a partition whose only row was past the uncompressed bound under " + codec);
+		bounded++;
+	}
 
 	// ---- a receiver that restarts holds no run: its partitions read incomplete, streams to it are refused.
 	const std::string run3 = "44444444444444444444444444444444";

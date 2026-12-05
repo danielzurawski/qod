@@ -14,6 +14,7 @@
 #include <arrow/flight/client.h>
 #include <arrow/flight/server.h>
 #include <arrow/flight/server_middleware.h>
+#include <arrow/ipc/writer.h>
 #include <arrow/record_batch.h>
 #include <arrow/util/compression.h>
 #include <grpc/impl/channel_arg_names.h>
@@ -513,10 +514,23 @@ public:
 	}
 
 private:
-	//! Writes `batch`, in halves while a half is past the client's write limit. A single row past it is not
-	//! written: `past` is then its message's size.
+	//! Writes `batch`, in halves while a half is past the client's write limit, on its uncompressed IPC message
+	//! (which the receiver allocates whatever the codec) or on its wire message. A single row past either is not
+	//! written: `past` is then that message's size.
 	static arrow::Status WriteBounded(flight::FlightStreamWriter &writer, const arrow::RecordBatch &batch,
 	                                  int64_t &past) {
+		int64_t uncompressed = 0;
+		auto sized = arrow::ipc::GetRecordBatchSize(batch, &uncompressed);
+		if (!sized.ok()) {
+			return sized;
+		}
+		if (uncompressed > kMaxExchangeMessageBytes - kFlightDataFramingBytes) {
+			if (batch.num_rows() <= 1) {
+				past = uncompressed;
+				return arrow::Status::Invalid("a row past the exchange's message bound");
+			}
+			return WriteHalves(writer, batch, past);
+		}
 		auto status = writer.WriteRecordBatch(batch);
 		auto too_large = flight::FlightWriteSizeStatusDetail::UnwrapStatus(status);
 		if (!too_large) {
@@ -526,6 +540,11 @@ private:
 			past = too_large->actual();
 			return status;
 		}
+		return WriteHalves(writer, batch, past);
+	}
+
+	static arrow::Status WriteHalves(flight::FlightStreamWriter &writer, const arrow::RecordBatch &batch,
+	                                 int64_t &past) {
 		auto half = batch.num_rows() / 2;
 		auto first = WriteBounded(writer, *batch.Slice(0, half), past);
 		if (!first.ok()) {
