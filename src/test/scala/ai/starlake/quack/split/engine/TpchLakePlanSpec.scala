@@ -129,9 +129,27 @@ class TpchLakePlanSpec extends AnyFlatSpec with Matchers:
         EngineConfig(),
         BenchmarkNodes
       )
-    val g                   = d.plan.getOrElse(fail("q05 not planned")).plan.graph
-    def readsOf(stage: Int) =
-      g.stage(stage).reads.map(r => s"${r.op}:${r.cut.fold("whole")(_.column)}").mkString(",")
+    val g = d.plan.getOrElse(fail("q05 not planned")).plan.graph
+    // Each get's table by its operator id, as the facts name it.
+    val tables: Map[Int, String] = parse(facts)
+      .fold(e => throw e, identity)
+      .hcursor
+      .downField("operators")
+      .focus
+      .flatMap(_.asArray)
+      .getOrElse(Vector.empty)
+      .flatMap { op =>
+        val c = op.hcursor
+        for
+          id    <- c.get[Int]("id").toOption
+          _     <- c.get[String]("type").toOption.filter(_ == "get")
+          table <- c.get[String]("table").toOption
+        yield id -> table
+      }
+      .toMap
+    def table(r: StageRead): String = tables.getOrElse(r.op, s"op ${r.op}")
+    def readsOf(stage: Int)         =
+      g.stage(stage).reads.map(r => s"${table(r)}:${r.cut.fold("whole")(_.column)}").mkString(",")
     val shown = g.exchanges
       .map(e =>
         s"${e.id} ${e.kind.wire} from=${e.from} keys=${e.keys.map(_.col).mkString(",")} " +
@@ -139,14 +157,18 @@ class TpchLakePlanSpec extends AnyFlatSpec with Matchers:
       )
       .mkString("\n")
     withClue(s"q05's exchanges:\n$shown\n") {
-      g.exchanges.map(_.kind) should contain(ExchangeKind.Broadcast)
+      val broadcasts = g.exchanges.filter(_.kind == ExchangeKind.Broadcast)
+      broadcasts should not be empty
+      all(broadcasts.map(e => g.stage(e.from).reads.map(table))) should contain("supplier")
       g.exchanges.map(_.kind) should contain(ExchangeKind.Range)
-      val lineitemStages =
-        g.stages.filter(_.reads.exists(_.cut.exists(_.column == "l_orderkey"))).map(_.id).toSet
+      val lineitemStages = g.stages
+        .filter(
+          _.reads.exists(r => table(r) == "lineitem" && r.cut.exists(_.column == "l_orderkey"))
+        )
+        .map(_.id)
+        .toSet
       lineitemStages should not be empty
-      g.exchanges
-        .filter(e => lineitemStages(e.from))
-        .map(_.kind) should not contain ExchangeKind.Hash
+      all(g.exchanges.filter(e => lineitemStages(e.from)).map(_.kind)) shouldBe ExchangeKind.Gather
     }
   }
 
