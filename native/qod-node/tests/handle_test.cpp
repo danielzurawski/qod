@@ -6,6 +6,7 @@
 #include "crypto.hpp"
 #include "handle.hpp"
 #include "json.hpp"
+#include "test_handles.hpp"
 
 #include <fstream>
 #include <functional>
@@ -321,7 +322,9 @@ int main(int argc, char **argv) {
 		return Payload(kNode, kNow + 60000, "\"acme\"", ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"",
 		               ",\"readOnly\":[]", ",\"task\":\"stage\"" + stage);
 	};
-	const std::string kClock = "\"clock\":{\"calendar\":\"gregorian\",\"start\":1761200000000000,\"timeZone\":\"Europe/Paris\"},";
+	// The clock and the codec every directive below carries.
+	const std::string kClock = "\"clock\":{\"calendar\":\"gregorian\",\"start\":1761200000000000,\"timeZone\":\"Europe/Paris\"},"
+	                           "\"compression\":\"lz4\",";
 	auto directed = qod::VerifyHandle(
 	    Sign(stage_task(",\"stage\":{" + kClock + "\"run\":\"" + kRun +
 	                    "\",\"sends\":[{\"exchange\":2,\"partitions\":8}],\"reads\":[{\"exchange\":0,"
@@ -358,7 +361,8 @@ int main(int argc, char **argv) {
 		return "{" + kClock + "\"run\":\"" + run + "\",\"sends\":" + sends + ",\"reads\":" + reads + "}";
 	};
 	auto timed = [&](const std::string &clock) {
-		return "{\"clock\":" + clock + ",\"run\":\"" + kRun + "\",\"sends\":[{\"exchange\":0,\"partitions\":1}],\"reads\":[]}";
+		return "{\"clock\":" + clock + ",\"compression\":\"lz4\",\"run\":\"" + kRun +
+		       "\",\"sends\":[{\"exchange\":0,\"partitions\":1}],\"reads\":[]}";
 	};
 	Expect(qod::VerifyHandle(Sign(stage_task(",\"stage\":" +
 	                                         timed("{\"calendar\":\"\",\"start\":0,\"timeZone\":\"\"}"))),
@@ -414,6 +418,38 @@ int main(int argc, char **argv) {
 	              "\"reads\" is missing", "a directive without reads");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":[]")), kKey, kNode, kNow); }, "stage",
 	              "a directive that is no object");
+
+	// ---- node protocol 14: the directive names how its sends compress, lz4, zstd or none, and nothing else
+	for (auto &named : std::vector<std::pair<std::string, qod::ExchangeCodec>> {
+	         {"lz4", qod::ExchangeCodec::LZ4}, {"zstd", qod::ExchangeCodec::ZSTD}, {"none", qod::ExchangeCodec::NONE}}) {
+		auto handle = qod::VerifyHandle(Sign(stage_task(",\"stage\":" +
+		                                                qod_test::StageDirectiveJson(kRun, {{0, 1}}, {},
+		                                                                             qod_test::DefaultStageClock(),
+		                                                                             named.first))),
+		                                kKey, kNode, kNow);
+		Expect(handle.stage.codec == named.second && qod::ExchangeCodecOf(named.first) == named.second,
+		       "a directive compressing with " + named.first);
+	}
+	for (std::string other : {"gzip", "LZ4", ""}) {
+		auto directive = qod_test::StageDirectiveJson(kRun, {{0, 1}}, {}, qod_test::DefaultStageClock(), other);
+		ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":" + directive)), kKey, kNode, kNow); },
+		              "bad stage directive: compression", "a directive naming another codec: '" + other + "'");
+	}
+	const std::string kCodecMember = "\"compression\":\"lz4\",";
+	auto uncompressed = qod_test::StageDirectiveJson(kRun, {{0, 1}}, {});
+	auto member = uncompressed.find(kCodecMember);
+	Expect(member != std::string::npos, "the canonical directive carries its codec");
+	uncompressed.erase(member, kCodecMember.size());
+	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":" + uncompressed)), kKey, kNode, kNow); },
+	              "bad stage directive: compression", "a directive without its codec");
+	auto numbered = qod_test::StageDirectiveJson(kRun, {{0, 1}}, {});
+	numbered.replace(numbered.find("\"lz4\""), 5, "4");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":" + numbered)), kKey, kNode, kNow); },
+	              "bad stage directive: compression", "a codec that is no string");
+	ExpectRefused([] { qod::ExchangeCodecOf("gzip"); }, "unknown exchange codec", "ExchangeCodecOf of another codec");
+	qod::StageDirective zstd;
+	zstd.codec = qod::ExchangeCodec::ZSTD;
+	Expect(qod::StageDirective {} != zstd, "two directives differing in their codec differ");
 
 	// ---- a send's receivers (plan 4): every partition owned once, or by several on a one-partition exchange
 	auto target = [](const std::string &node, const std::string &address, const std::string &partitions) {

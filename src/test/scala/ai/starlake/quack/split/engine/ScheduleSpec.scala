@@ -1,6 +1,7 @@
 package ai.starlake.quack.split.engine
 
 import ai.starlake.quack.edge.authz.{
+  ExchangeCompression,
   ExchangeOpening,
   ExchangeTokens,
   NodeHandles,
@@ -129,7 +130,15 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
       ExchangeTokens.credential(NodeHandles.nodeKey(Secret, r), r, s, run, e, p, expires)
 
   "Directives" should "open each receiving node with every exchange it receives, and only those" in {
-    val d = new Directives(Schedule(Q01, 3), Nodes, Run, Clock, 1761200300000L, Signer)
+    val d = new Directives(
+      Schedule(Q01, 3),
+      Nodes,
+      Run,
+      Clock,
+      1761200300000L,
+      Signer,
+      ExchangeCompression.Lz4
+    )
     d.receiving shouldBe List(0, 1, 2)
     val opening = Schedule(Q01, 3)
       .openings(1)
@@ -141,8 +150,9 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
 
   it should "write each task's sends with a credential per receiver, and its reads with each node's rows" in {
     val sched = Schedule(Q01, 3)
-    val d     = new Directives(sched, Nodes, Run, Clock, 1761200300000L, Signer)
-    val leaf  = d.task(0, 0, 2, RunState.start(sched))
+    val d     =
+      new Directives(sched, Nodes, Run, Clock, 1761200300000L, Signer, ExchangeCompression.Lz4)
+    val leaf = d.task(0, 0, 2, RunState.start(sched))
     leaf.reads shouldBe Nil
     leaf.sends.map(_.exchange) shouldBe List(0)
     leaf.sends.head.to.map(_.node) shouldBe List("n-0", "n-1", "n-2")
@@ -168,8 +178,13 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
       Clock,
       Run,
       Nil,
-      List(StageReceive(1, 0, List(StageSender("n-1", 3L))))
+      List(StageReceive(1, 0, List(StageSender("n-1", 3L)))),
+      ExchangeCompression.Lz4
     )
+    leaf.compression shouldBe ExchangeCompression.Lz4
+    new Directives(sched, Nodes, Run, Clock, 1761200300000L, Signer, ExchangeCompression.Zstd)
+      .task(0, 0, 2, RunState.start(sched))
+      .compression shouldBe ExchangeCompression.Zstd
   }
 
   "a range exchange" should "pin its readers' tasks and give each partition one node, as a hash does" in {

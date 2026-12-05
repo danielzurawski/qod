@@ -335,12 +335,13 @@ qod::StageTarget To(const Child &receiver, const Child &sender, const std::strin
 }
 
 std::string ProducerHandle(const Child &node, const std::string &run, int64_t exchange, int64_t partitions,
-                           const std::vector<qod::StageTarget> &to) {
+                           const std::vector<qod::StageTarget> &to, const std::string &compression = "lz4") {
 	qod::StageSend send;
 	send.exchange = exchange;
 	send.partitions = partitions;
 	send.targets = to;
-	return HandleFor(node, "u-1", false, "stage", qod_test::StageDirectiveWithTargets(run, {send}, {}));
+	return HandleFor(node, "u-1", false, "stage",
+	                 qod_test::StageDirectiveWithTargets(run, {send}, {}, qod_test::DefaultStageClock(), compression));
 }
 
 //! A consumer of partition `partition` of `exchange`, counting each sending node's rows as `senders` says.
@@ -425,12 +426,13 @@ struct LocalRows {
 	}
 };
 
-//! A stream sent from the parent with the node's own transport: its error text, empty when taken.
+//! A stream sent from the parent with the node's own transport, compressed with `codec`: its error text, empty when
+//! taken.
 std::string TransportSend(LocalRows &local, const Child &receiver, const std::string &credential, int64_t partition,
-                          const std::string &sql) {
+                          const std::string &sql, qod::ExchangeCodec codec = qod::ExchangeCodec::LZ4) {
 	auto rows = local.Rows(sql);
 	try {
-		qod::MakeFlightTransport()->Send(*local.con.context, receiver.Address(), credential, partition, *rows);
+		qod::MakeFlightTransport()->Send(*local.con.context, receiver.Address(), credential, partition, *rows, codec);
 		return "";
 	} catch (std::exception &error) {
 		return error.what();
@@ -655,7 +657,8 @@ WedgedSend SendToWedged(bool read_all, int64_t lifetime_ms, int64_t interrupt_ms
 	std::thread sender([&] {
 		std::string error;
 		try {
-			qod::MakeFlightTransport()->Send(*local.con.context, server.Address(), text, 0, *rows);
+			qod::MakeFlightTransport()->Send(*local.con.context, server.Address(), text, 0, *rows,
+			                                 qod::ExchangeCodec::LZ4);
 		} catch (duckdb::InterruptException &) {
 			error = "interrupted";
 		} catch (std::exception &failure) {
@@ -1152,20 +1155,24 @@ int TestMain() {
 
 	// ---- the message bound: an admitted sender's message past it is refused; the exchange's own sender splits a
 	// batch past it and fails the send of a row past it cleanly. An admitted stream is not held to the stream
-	// window: its messages, each larger than the window, arrive whole, 80 MB of them on one stream.
+	// window: its messages, each larger than the window, arrive whole, 80 MB of them on one stream. These streams are
+	// not compressed, so that each message is as large as its rows (the bound holds a compressed message's wire size).
 	Open(b, run2, {{8, {0}, {a.id}}, {9, {0}, {a.id}}, {10, {0}, {a.id}}, {11, {0}, {a.id}}});
 	auto wide = TransportSend(local, b, Credential(b, a.id, {run2, 11, {0}}), 0,
-	                          "SELECT i::BIGINT AS c0, repeat('x', 40000) AS c1 FROM range(2000) t(i)");
+	                          "SELECT i::BIGINT AS c0, repeat('x', 40000) AS c1 FROM range(2000) t(i)",
+	                          qod::ExchangeCodec::NONE);
 	Expect(wide.empty(), "80 MB on one admitted stream are sent: " + wide);
 	ExpectRead(b, run2, 11, 0, {{a.id, 2000}}, Expected(0, 2000, 1, 0), "80 MB on one admitted stream");
 	ExpectRaw(RawLarge(b, Credential(b, a.id, {run2, 10, {0}}), qod::kMaxExchangeMessageBytes + 1024),
 	          "larger than max", "an admitted sender's message past the bound");
 	ExpectIncomplete(b, run2, 10, 0, {{a.id, 1}}, "a partition whose only message was past the bound");
 	auto split = TransportSend(local, b, Credential(b, a.id, {run2, 8, {0}}), 0,
-	                           "SELECT i::BIGINT AS c0, repeat('x', 40000) AS c1 FROM range(2048) t(i)");
+	                           "SELECT i::BIGINT AS c0, repeat('x', 40000) AS c1 FROM range(2048) t(i)",
+	                           qod::ExchangeCodec::NONE);
 	Expect(split.empty(), "a batch past the message bound is sent: " + split);
 	ExpectRead(b, run2, 8, 0, {{a.id, 2048}}, Expected(0, 2048, 1, 0), "a batch past the message bound");
-	Install(a, "u", ProducerHandle(a, run2, 9, 1, {To(b, a, run2, 9, {0})}), "a producer of a row past the bound");
+	Install(a, "u", ProducerHandle(a, run2, 9, 1, {To(b, a, run2, 9, {0})}, "none"),
+	        "a producer of a row past the bound");
 	auto past = Sql(a, "u",
 	                "SELECT * FROM system.main.qod_exchange_send((SELECT 0::BIGINT AS c0, repeat('x', " +
 	                    std::to_string(qod::kMaxExchangeMessageBytes) + ") AS c1, 0::BIGINT AS p), " + Quoted(run2) +
@@ -1174,6 +1181,30 @@ int TestMain() {
 	           past.error.find(" bytes, past the exchange's bound of 67108864 bytes per message") != std::string::npos,
 	       "a row past the message bound fails its send: " + (past.error.empty() ? "it was sent" : past.error));
 	ExpectIncomplete(b, run2, 9, 0, {{a.id, 1}}, "a partition whose only row was past the bound");
+
+	// ---- compressed streams: each codec's stream arrives whole and reads back as sent.
+	Open(b, run2, {{14, {0}, {a.id}}, {15, {0}, {a.id}}, {16, {0}, {a.id}}});
+	int64_t compressed = 14;
+	for (auto codec : {qod::ExchangeCodec::LZ4, qod::ExchangeCodec::ZSTD, qod::ExchangeCodec::NONE}) {
+		auto name = std::to_string(static_cast<int>(codec));
+		auto sent = TransportSend(local, b, Credential(b, a.id, {run2, compressed, {0}}), 0,
+		                          "SELECT i::BIGINT AS c0, repeat('x', 1000) AS c1 FROM range(2000) t(i)", codec);
+		Expect(sent.empty(), "a stream compressed with codec " + name + " is sent: " + sent);
+		ExpectRead(b, run2, compressed, 0, {{a.id, 2000}}, Expected(0, 2000, 1, 0),
+		           "a stream compressed with codec " + name);
+		compressed++;
+	}
+	// The directive's codec reaches the wire through qod_exchange_send: the row an uncompressed stream could not
+	// carry above goes as one LZ4 message well under the bound.
+	Open(b, run2, {{17, {0}, {a.id}}});
+	Install(a, "u", ProducerHandle(a, run2, 17, 1, {To(b, a, run2, 17, {0})}, "lz4"),
+	        "a producer of that row, compressed");
+	auto carried = Sql(a, "u",
+	                   "SELECT * FROM system.main.qod_exchange_send((SELECT 0::BIGINT AS c0, repeat('x', " +
+	                       std::to_string(qod::kMaxExchangeMessageBytes) + ") AS c1, 0::BIGINT AS p), " + Quoted(run2) +
+	                       ", [17])");
+	Expect(carried.error.empty(), "a compressed row past the uncompressed bound is sent: " + carried.error);
+	ExpectRead(b, run2, 17, 0, {{a.id, 1}}, Expected(0, 1, 1, 0), "a compressed row past the uncompressed bound");
 
 	// ---- a receiver that restarts holds no run: its partitions read incomplete, streams to it are refused.
 	const std::string run3 = "44444444444444444444444444444444";

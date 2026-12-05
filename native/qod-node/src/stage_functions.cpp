@@ -78,6 +78,9 @@ struct SendBindData : public TableFunctionData {
 	std::vector<std::vector<StageTarget>> targets;
 	vector<LogicalType> row_types;
 	std::shared_ptr<ExchangeNode> exchange;
+	//! How the streams to other nodes are compressed, from the directive; rows this node delivers to itself never
+	//! are.
+	ExchangeCodec codec = ExchangeCodec::LZ4;
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto copy = make_uniq<SendBindData>();
@@ -87,12 +90,14 @@ struct SendBindData : public TableFunctionData {
 		copy->targets = targets;
 		copy->row_types = row_types;
 		copy->exchange = exchange;
+		copy->codec = codec;
 		return std::move(copy);
 	}
 	bool Equals(const FunctionData &other_p) const override {
 		auto &other = other_p.Cast<SendBindData>();
 		return run == other.run && exchanges == other.exchanges && partitions == other.partitions &&
-		       targets == other.targets && row_types == other.row_types && exchange == other.exchange;
+		       targets == other.targets && row_types == other.row_types && exchange == other.exchange &&
+		       codec == other.codec;
 	}
 };
 
@@ -148,6 +153,7 @@ unique_ptr<FunctionData> SendBind(ClientContext &context, TableFunctionBindInput
 		if (!DirectiveFor(context, *info.authz, info.exchange->Store(), data->run, directive)) {
 			throw PermissionException(StageFunctionRefusal(kExchangeSendFunction));
 		}
+		data->codec = directive.codec;
 		for (auto exchange : data->exchanges) {
 			const StageSend *found = nullptr;
 			for (auto &send : directive.sends) {
@@ -226,7 +232,8 @@ struct SendGlobalState : public GlobalTableFunctionState {
 };
 
 //! Delivers `rows` of partition `partition` of exchange `e` to each node owning it: over the transport to
-//! another node, through this node's own admission to itself (last, as that moves the rows).
+//! another node, compressed with the directive's codec, through this node's own admission to itself (last, as that
+//! moves the rows), uncompressed.
 void Deliver(ClientContext &context, const SendBindData &data, idx_t e, int64_t partition,
              ColumnDataCollection &rows) {
 	auto &node = *data.exchange;
@@ -246,7 +253,7 @@ void Deliver(ClientContext &context, const SendBindData &data, idx_t e, int64_t 
 		// A cancel (or DuckDB's own statement deadline) stays an interrupt, never a failed send, which a run reruns;
 		// a DuckDB exception's what() is its JSON, so its raw message goes after the prefix.
 		try {
-			transport->Send(context, target.address, target.credential, partition, rows);
+			transport->Send(context, target.address, target.credential, partition, rows, data.codec);
 		} catch (InterruptException &) {
 			throw;
 		} catch (Exception &error) {

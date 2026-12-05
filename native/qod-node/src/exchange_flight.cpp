@@ -15,6 +15,7 @@
 #include <arrow/flight/server.h>
 #include <arrow/flight/server_middleware.h>
 #include <arrow/record_batch.h>
+#include <arrow/util/compression.h>
 #include <grpc/impl/channel_arg_names.h>
 #include <grpcpp/client_context.h>
 #include <grpcpp/server_builder.h>
@@ -415,7 +416,7 @@ private:
 class FlightTransport : public ExchangeTransport {
 public:
 	void Send(duckdb::ClientContext &context, const std::string &address, const std::string &credential,
-	          int64_t partition, duckdb::ColumnDataCollection &rows) override {
+	          int64_t partition, duckdb::ColumnDataCollection &rows, ExchangeCodec codec) override {
 		auto client = ClientFor(address);
 		ArrowRowWriter writer(context, rows.Types());
 		SchemaGuard exported;
@@ -427,6 +428,11 @@ public:
 		flight::FlightCallOptions call;
 		call.headers.emplace_back(kExchangeCredentialHeader, credential);
 		call.headers.emplace_back(kExchangePartitionHeader, std::to_string(partition));
+		// Arrow IPC body compression of every record batch; the receiver's reader decompresses whatever it reads.
+		if (codec != ExchangeCodec::NONE) {
+			auto compression = codec == ExchangeCodec::ZSTD ? arrow::Compression::ZSTD : arrow::Compression::LZ4_FRAME;
+			call.write_options.codec = std::shared_ptr<arrow::util::Codec>(Check(arrow::util::Codec::Create(compression)));
+		}
 		// The stream ends by the credential's expiry (the run's) at the latest, whatever the receiver does.
 		auto expires = CredentialExpiry(credential);
 		auto now = std::chrono::duration_cast<std::chrono::milliseconds>(

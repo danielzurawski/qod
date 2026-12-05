@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds what qod-node's exchange links on Linux and macOS (the distributed SELECT engine's Flight exchange):
 # Apache Arrow C++ with Flight, static, every dependency of Arrow's own bundled build (gRPC, Protocol
-# Buffers, Abseil, c-ares, RE2, zlib) built from Arrow's pinned sources, and OpenSSL, static, which gRPC
-# needs. Installs into <prefix>; qod-node's CMake finds it with -DQOD_NODE_ARROW_HOME=<prefix>.
+# Buffers, Abseil, c-ares, RE2) built from Arrow's pinned sources, with zlib, LZ4 and ZSTD (bundled, static)
+# for Arrow IPC body compression, and OpenSSL, static, which gRPC needs. Installs into <prefix>; qod-node's CMake finds it with -DQOD_NODE_ARROW_HOME=<prefix>.
 #
 #   build-arrow-flight.sh <prefix>
 #
@@ -154,6 +154,8 @@ cmake -S "$work/apache-arrow-$ARROW_VERSION/cpp" -B "$work/arrow-build" \
   -DARROW_SIMD_LEVEL=NONE \
   -DARROW_RUNTIME_SIMD_LEVEL=NONE \
   -DARROW_WITH_ZLIB=ON \
+  -DARROW_WITH_LZ4=ON \
+  -DARROW_WITH_ZSTD=ON \
   -DARROW_OPENSSL_USE_SHARED=OFF \
   -DOPENSSL_ROOT_DIR="$prefix/openssl" \
   -DOPENSSL_USE_STATIC_LIBS=ON \

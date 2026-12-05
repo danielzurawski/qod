@@ -1337,7 +1337,7 @@ final case class SplitConfig(
   require(gateTimeoutMs >= 1 && gateTimeoutMs <= 60000, "split: gateTimeoutMs must be in 1..60000")
 
 /** Tuning of the distributed SELECT engine (design: distributed SELECT engine, "Planner" and
-  * "Run"): the planner's bounds and the run's time limit.
+  * "Run"): the planner's bounds, the run's time limit and how exchange streams are compressed.
   */
 final case class EngineConfig(
     @field @ConfigField(
@@ -1367,7 +1367,13 @@ final case class EngineConfig(
           "first byte the statement runs on one node, after it the statement fails. Every " +
           "exchange text the run signs expires then."
     )
-    runTimeoutSec: Int = 3600
+    runTimeoutSec: Int = 3600,
+    @field @ConfigField(
+      envVar = "QOD_ENGINE_EXCHANGE_COMPRESSION",
+      description =
+        "How a node compresses the rows it streams to another: lz4 (the default), zstd or none."
+    )
+    exchangeCompression: String = "lz4"
 ):
   require(maxStages >= 2, "engine: maxStages must be >= 2")
   require(maxWorkers >= 2 && maxWorkers <= 256, "engine: maxWorkers must be in 2..256")
@@ -1377,8 +1383,15 @@ final case class EngineConfig(
     runTimeoutSec >= 1 && runTimeoutSec <= EngineConfig.MaxRunTimeoutSec,
     s"engine: runTimeoutSec must be in 1..${EngineConfig.MaxRunTimeoutSec}"
   )
+  require(
+    EngineConfig.Compressions(exchangeCompression),
+    "engine: exchangeCompression must be lz4, zstd or none"
+  )
 
 object EngineConfig:
+
+  /** The exchange compressions a node knows (qod-node `ExchangeCodecOf`). */
+  val Compressions: Set[String] = Set("lz4", "zstd", "none")
 
   /** The longest run timeout: a run's exchange texts expire at its start plus the timeout, and a
     * node refuses one that expires more than 24 hours ahead (the exchange texts' format 1).
