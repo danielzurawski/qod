@@ -158,7 +158,7 @@ StageDirective ReadStageDirective(const JsonValue &stage) {
 	} catch (std::invalid_argument &) {
 		throw bad("compression");
 	}
-	auto &sends =stage.Get("sends", JsonValue::Kind::ARRAY).array;
+	auto &sends = stage.Get("sends", JsonValue::Kind::ARRAY).array;
 	auto &reads = stage.Get("reads", JsonValue::Kind::ARRAY).array;
 	if (sends.empty() && reads.empty()) {
 		throw bad("nothing to send or read");

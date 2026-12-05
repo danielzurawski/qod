@@ -89,6 +89,10 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
       EngineConfig(exchangeCompression = c).exchangeCompression shouldBe c
     )
 
+  it should "accept exactly the compressions a stage directive names" in:
+    EngineConfig.Compressions shouldBe
+      ai.starlake.quack.edge.authz.ExchangeCompression.values.map(_.wire).toSet
+
   it should "name each setting's variable as application.conf reads it" in:
     val conf = scala.io.Source.fromResource("application.conf").mkString
     List(
