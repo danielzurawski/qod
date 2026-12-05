@@ -53,7 +53,7 @@ const std::string kCtx(64, 'c');
 std::string Payload(const std::string &node = kNode, int64_t exp = kNow + 60000, const std::string &tenant = "\"acme\"",
                     const std::string &members = ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"",
                     const std::string &read_only = ",\"readOnly\":[]", const std::string &task = ",\"task\":\"\"") {
-	return std::string("{\"v\":11,\"node\":\"") + node +
+	return std::string("{\"v\":12,\"node\":\"") + node +
 		   "\",\"replica\":\"http://10.0.0.1:20900\",\"principal\":{\"id\":\"u-1\",\"name\":\"alice\",\"tenant\":" +
 		   tenant + ",\"superuser\":false,\"system\":false},\"pool\":\"acme/acme_db/bi\",\"policyVersion\":42" +
 		   members + task + read_only + ",\"policyBundle\":\"\",\"rowPolicies\":[],\"columnPolicies\":[],\"nonce\":\"" + kNonce +
@@ -255,47 +255,52 @@ int main(int argc, char **argv) {
 	ExpectRefused([&] { qod::VerifyHandle("!!" + good.substr(good.find('.')), kKey, kNode, kNow); }, "payload",
 	              "bad base64");
 	auto no_principal =
-		std::string("{\"v\":11,\"node\":\"") + kNode +
+		std::string("{\"v\":12,\"node\":\"") + kNode +
 		"\",\"replica\":\"r\",\"pool\":\"p\",\"policyVersion\":1,\"ctx\":\"" + kCtx +
 		"\",\"creds\":\"\",\"path\":\"\",\"task\":\"\",\"readOnly\":[],\"policyBundle\":\"\",\"rowPolicies\":[],\"columnPolicies\":[],\"nonce\":\"" +
 		kNonce + "\",\"exp\":" + std::to_string(kNow + 1000) + "}";
 	ExpectRefused([&] { qod::VerifyHandle(Sign(no_principal), kKey, kNode, kNow); }, "principal", "no principal");
 	auto future = Payload();
-	future.replace(future.find("\"v\":11"), 6, "\"v\":12");
-	ExpectRefused([&] { qod::VerifyHandle(Sign(future), kKey, kNode, kNow); }, "version", "future version 12");
+	future.replace(future.find("\"v\":12"), 6, "\"v\":13");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(future), kKey, kNode, kNow); }, "version", "future version 13");
 	for (auto version : {"5", "6", "7", "8"}) {
 		auto old = Payload();
-		old.replace(old.find("\"v\":11"), 6, std::string("\"v\":") + version);
+		old.replace(old.find("\"v\":12"), 6, std::string("\"v\":") + version);
 		ExpectRefused([&] { qod::VerifyHandle(Sign(old), kKey, kNode, kNow); }, "version", "a handle of a node without the filename refusal");
 	}
 	auto v4 = Payload();
-	v4.replace(v4.find("\"v\":11"), 6, "\"v\":4");
+	v4.replace(v4.find("\"v\":12"), 6, "\"v\":4");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(v4), kKey, kNode, kNow); }, "version", "version 4 without native RLS");
 	// Version 3 is node protocol 5's, whose nodes describe a DuckLake read at an earlier snapshot under
 	// the name it had then (review M1): a node of this build refuses it, and such a node refuses a version 4
 	// handle.
 	auto v3 = Payload();
-	v3.replace(v3.find("\"v\":11"), 6, "\"v\":3");
+	v3.replace(v3.find("\"v\":12"), 6, "\"v\":3");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(v3), kKey, kNode, kNow); }, "version", "version 3");
 	// Version 2 is the handle of node protocols 3 and 4, which do not read readOnly: a node of this build
 	// refuses it, and a node of those protocols refuses a version 3 handle, the probe's included, so it
 	// stays unroutable. Version 1 is node protocol 2's, whose nodes enforce nothing in the engine.
 	auto v2 = Payload();
-	v2.replace(v2.find("\"v\":11"), 6, "\"v\":2");
+	v2.replace(v2.find("\"v\":12"), 6, "\"v\":2");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(v2), kKey, kNode, kNow); }, "version", "version 2");
 	auto v1 = Payload();
-	v1.replace(v1.find("\"v\":11"), 6, "\"v\":1");
+	v1.replace(v1.find("\"v\":12"), 6, "\"v\":1");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(v1), kKey, kNode, kNow); }, "version", "version 1");
 	// Version 9 is node protocol 11's, whose nodes ignore a task and would run a planning call as an
 	// ordinary statement: a node of this build refuses it.
 	auto v9 = Payload();
-	v9.replace(v9.find("\"v\":11"), 6, "\"v\":9");
+	v9.replace(v9.find("\"v\":12"), 6, "\"v\":9");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(v9), kKey, kNode, kNow); }, "version", "version 9, without a task");
 	// Version 10 is node protocol 12's, whose nodes run plan E's planning call and attach __qod_split at start: a
 	// node of this build refuses it.
 	auto v10 = Payload();
-	v10.replace(v10.find("\"v\":11"), 6, "\"v\":10");
+	v10.replace(v10.find("\"v\":12"), 6, "\"v\":10");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(v10), kKey, kNode, kNow); }, "version", "version 10, with a planning call");
+	// Version 11 is node protocol 13's, whose nodes refuse range exchanges and directives naming a compression: a
+	// node of this build refuses it.
+	auto v11 = Payload();
+	v11.replace(v11.find("\"v\":12"), 6, "\"v\":11");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(v11), kKey, kNode, kNow); }, "version", "version 11, without range exchanges");
 
 	// ---- node protocol 12: every handle carries its task, "", "facts" or "stage"; protocol 13 reads no "plan"
 	auto plain = qod::VerifyHandle(Sign(Payload()), kKey, kNode, kNow);
@@ -590,14 +595,14 @@ int main(int argc, char **argv) {
 
 	// Run without the golden file, the cross-language checks would be skipped and the run still pass.
 	if (argc < 2) {
-		std::cerr << "FAIL: no golden file: run handle_test with the path of tests/golden/handle-v11.txt" << std::endl;
+		std::cerr << "FAIL: no golden file: run handle_test with the path of tests/golden/handle-v12.txt" << std::endl;
 		failures++;
 	} else {
 		VerifyGolden(argv[1]);
 	}
 
 	// ---- node protocol 3: every handle carries the session's authorization context digest
-	auto without_ctx = std::string("{\"v\":11,\"node\":\"") + kNode +
+	auto without_ctx = std::string("{\"v\":12,\"node\":\"") + kNode +
 					   "\",\"replica\":\"http://10.0.0.1:20900\",\"principal\":{\"id\":\"u-1\",\"name\":\"alice\","
 					   "\"tenant\":\"acme\",\"superuser\":false,\"system\":false},\"pool\":\"acme/acme_db/bi\","
 					   "\"policyVersion\":42,\"creds\":\"\",\"path\":\"\",\"task\":\"\",\"readOnly\":[],\"policyBundle\":\"\","

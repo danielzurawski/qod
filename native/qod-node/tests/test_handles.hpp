@@ -177,7 +177,7 @@ inline std::string MintWith(const MintSpec &spec) {
 		    {"schema", qod::JsonString(p.schema)}, {"table", qod::JsonString(p.table)},
 		    {"column", qod::JsonString(p.column)}, {"action", qod::JsonString(p.action)}, {"sql", qod::JsonString(p.sql)}}));
 	}
-	auto payload = std::string("{\"v\":11,\"node\":\"") + spec.node + "\",\"replica\":\"" + spec.replica +
+	auto payload = std::string("{\"v\":12,\"node\":\"") + spec.node + "\",\"replica\":\"" + spec.replica +
 				   "\",\"principal\":{\"id\":\"" + spec.principal_id + "\",\"name\":\"" + spec.principal_id +
 				   "\",\"tenant\":" + (spec.superuser ? "null" : "\"acme\"") +
 				   ",\"superuser\":" + (spec.superuser ? "true" : "false") +

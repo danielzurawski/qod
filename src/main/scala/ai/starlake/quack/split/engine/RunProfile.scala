@@ -35,7 +35,9 @@ final case class ProfileStage(
 
 /** An exchange of the run: `bytes` its producers produced (as DuckDB held them), `wireBytes` the
   * bytes of those that went to another node as they crossed the wire, after compression (rows a
-  * node delivered to itself count none); None in a profile recorded without them.
+  * node delivered to itself count none); None in a profile recorded without them. `wireBytes` is
+  * summed over every stream: a partition sent to several nodes counts once per node, so `wireBytes`
+  * can exceed `bytes`.
   */
 final case class ProfileExchange(
     id: Int,

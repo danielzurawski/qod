@@ -21,7 +21,8 @@ export interface ProfileExchange {
   /** The bytes its producers produced, uncompressed. */
   bytes: number;
   /** The bytes of those that crossed the wire to another node, after compression; absent from profiles
-   * recorded without them. */
+   * recorded without them. Summed over every stream: a partition sent to several nodes counts once per
+   * node, so it can exceed `bytes`. */
   wireBytes?: number;
 }
 export interface ProfileRange { lo?: string; hi?: string; nulls: boolean }
