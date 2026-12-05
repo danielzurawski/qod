@@ -187,13 +187,19 @@ final class Search(
           case _               => move(a, bytes(c), ExchangeKind.Gather, Nil, 1)
       })
 
-  /** `c`'s rows in every task: already, or broadcast when under the broadcast limit. */
-  private def replicated(c: FactOp): Option[Alt] =
-    table(c.id).filter(_.dist == Dist.Replicated).sortBy(total).headOption.orElse {
+  /** Every way to have `c`'s rows in every task: its cheapest alternative already in every task (a
+    * small get read whole by each task), and a broadcast exchange of its rows when they are under
+    * the broadcast limit. The join prices each: a table read whole is read once per task, which a
+    * stage of more tasks than nodes pays several times per node, where a broadcast sends only the
+    * columns the plan needs, once.
+    */
+  private def replicated(c: FactOp): List[Alt] =
+    val already   = table(c.id).filter(_.dist == Dist.Replicated).sortBy(total).headOption
+    val broadcast =
       if bytes(c) > settings.broadcastMaxBytes then None
       else if isCteRef(c) then cteRead(c, ExchangeKind.Broadcast, Nil, 1)
       else cheapest(table(c.id).map(a => move(a, bytes(c), ExchangeKind.Broadcast, Nil, 1)))
-    }
+    already.toList ++ broadcast.toList
 
   /** `c`'s rows hashed on `keys` into `p` partitions: already, or through a hash exchange. */
   private def hashed(c: FactOp, keys: List[ExchangeKey], p: Int): Option[Alt] =
@@ -469,9 +475,9 @@ final class Search(
         }
         leftKept ++ rightKept
     val broadcastRight =
-      if repRight then replicated(r).toList.flatMap(b => la.flatMap(combine(_, b))) else Nil
+      if repRight then replicated(r).flatMap(b => la.flatMap(combine(_, b))) else Nil
     val broadcastLeft =
-      if repLeft then replicated(l).toList.flatMap(a => ra.flatMap(combine(a, _))) else Nil
+      if repLeft then replicated(l).flatMap(a => ra.flatMap(combine(a, _))) else Nil
     val gathered = (single(l), single(r)) match
       case (Some(a), Some(b)) => combine(a, b).toList
       case _                  => Nil

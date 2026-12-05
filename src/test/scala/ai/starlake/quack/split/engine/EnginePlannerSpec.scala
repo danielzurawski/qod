@@ -35,6 +35,24 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     stage.tasks shouldBe 8
     stage.reads.find(_.op == small.op).flatMap(_.cut) shouldBe None
 
+  it should "broadcast a small table's needed columns rather than read its files in every task" in:
+    // big and big3 join on columns neither is cut on: both are hashed into more partitions than
+    // nodes, so a table read whole in every task is read several times per node. wide's files
+    // hold 800 MiB; the join needs 8 MB of them.
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val big3   = b.get("big3", Big3Cols, BigRows)
+    val first  = b.join("inner", big, big3, List(big.cols(1) -> big3.cols(1)), BigRows)
+    val wide   = b.get("wide", List("id" -> "BIGINT"), WideRows)
+    val joined = b.join("inner", first, wide, List(big.cols(3) -> wide.cols(0)), BigRows)
+    val g      = graph(b.build(summed(b, joined, big.cols(2))))
+    val stage  = holding(g, joined.op)
+    stage.tasks should be > 8
+    stage.reads.find(_.op == wide.op) shouldBe None
+    read(g, stage).exists(e =>
+      e.kind == ExchangeKind.Broadcast && g.stage(e.from).ops.exists(_.op == wide.op)
+    ) shouldBe true
+
   it should "never put the side an outer join keeps whole in every task" in:
     def joinStage(joinType: String): (StageGraph, Stage, Node) =
       val b      = new FactsBuilder
@@ -1098,6 +1116,7 @@ object EnginePlannerSpec:
 
   val BigRows   = 200000000L
   val SmallRows = 100000L
+  val WideRows  = 1000000L
 
   val BigCols   = List("k" -> "BIGINT", "g" -> "BIGINT", "v" -> "DECIMAL(15,2)", "x" -> "BIGINT")
   val Big2Cols  = List("k" -> "BIGINT", "w" -> "DECIMAL(15,2)")
@@ -1113,7 +1132,8 @@ object EnginePlannerSpec:
     * 10 MiB in one file; then a small table of numbers (a DOUBLE and a DECIMAL), a table of 8 GiB
     * with an INTEGER key written in order of another column, two tables of 8 GiB with a collated
     * text column, written in order of their number, and two of 8 GiB with a DOUBLE and a VARCHAR
-    * column (orders written in order of its key, lineitem in no order).
+    * column (orders written in order of its key, lineitem in no order), and a table of 800 MiB in
+    * one file whose one BIGINT column a join needs (`wide`).
     */
   val Catalog: FakeCatalog = new FakeCatalog(
     List(
@@ -1206,6 +1226,15 @@ object EnginePlannerSpec:
         List("s" -> "varchar", "q" -> "decimal(15,2)"),
         None,
         BigRows
+      ),
+      FakeCatalog.Table(
+        "wide",
+        WideRows,
+        1,
+        800 * Mib,
+        List("id" -> "int64", "blob" -> "varchar"),
+        Some("id"),
+        WideRows
       )
     )
   )
