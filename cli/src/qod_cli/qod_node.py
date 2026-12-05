@@ -1,8 +1,8 @@
 """qod-node, the process every quack node runs (native/qod-node in the quack-on-demand repo).
 
 `qod fleet join` runs its node through the bundled spawn script, which starts qod-node. This package
-bundles qod-node for Linux and macOS (x86_64, aarch64) beside that script: the binaries the manager
-jar carries (scripts/release/refresh-qod-node-binaries.sh copies them here, and
+bundles qod-node for Linux (x86_64, aarch64) and Apple Silicon macOS beside that script: the
+binaries the manager jar carries (scripts/release/refresh-qod-node-binaries.sh copies them here, and
 tests/test_qod_node_bundle.py fails until it has). Each links libduckdb dynamically and finds it
 through its relative rpath, ../lib, so it is installed as <cache>/qod-node/<sha12>/bin/qod-node
 beside a `lib` link to the pinned libduckdb the CLI provisions; <sha12> names the content, so a
@@ -21,7 +21,6 @@ _PLATFORMS = {
     ("linux", "amd64"): "linux-x86_64",
     ("linux", "aarch64"): "linux-aarch64",
     ("linux", "arm64"): "linux-aarch64",
-    ("darwin", "x86_64"): "osx-x86_64",
     ("darwin", "arm64"): "osx-aarch64",
     ("darwin", "aarch64"): "osx-aarch64",
 }
@@ -62,8 +61,9 @@ def install(cache_dir: Path, lib_dir: Path, os_name: str = sys.platform, arch: s
     src = bundled(plat) if plat else None
     if src is None:
         raise RuntimeError(
-            f"this qod bundles no qod-node for {plat or os_name}: it has them for Linux and macOS "
-            "(x86_64, aarch64). Pass --qod-node-bin with a qod-node built for this machine."
+            f"this qod bundles no qod-node for {plat or os_name}: it has them for Linux "
+            "(x86_64, aarch64) and Apple Silicon macOS. Pass --qod-node-bin with a qod-node built "
+            "for this machine."
         )
     data = src.read_bytes()
     digest = hashlib.sha256(data).hexdigest()

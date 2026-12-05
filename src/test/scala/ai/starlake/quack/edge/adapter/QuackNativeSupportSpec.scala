@@ -99,6 +99,49 @@ class QuackNativeSupportSpec extends AnyFlatSpec with Matchers:
     msg should include("libquackwire/binaries/")
   }
 
+  it should "refuse an Intel Mac before loading anything, pointing at Docker" in {
+    var invoked = false
+    val got     = QuackNativeSupport.bootCheck(
+      bundled = true,
+      load = () => invoked = true,
+      osName = "Mac OS X",
+      osArch = "x86_64",
+      appleSilicon = false
+    )
+    got shouldBe Left(QuackNativeSupport.IntelMacUnsupported)
+    invoked shouldBe false
+    QuackNativeSupport.IntelMacUnsupported should include("Docker")
+  }
+
+  it should "tell an x86_64 JVM on Apple Silicon (Rosetta) to use an arm64 JVM" in {
+    val got = QuackNativeSupport.bootCheck(
+      bundled = false,
+      osName = "Mac OS X",
+      osArch = "x86_64",
+      appleSilicon = true
+    )
+    got shouldBe Left(QuackNativeSupport.RosettaJvm)
+    QuackNativeSupport.RosettaJvm should include("arm64 JVM")
+  }
+
+  it should "ask whether the host is Apple Silicon only for an x86_64 Mac" in {
+    def asked: Boolean = fail("asked whether the host is Apple Silicon")
+    QuackNativeSupport.bootCheck(
+      bundled = true,
+      load = () => (),
+      osName = "Mac OS X",
+      osArch = "aarch64",
+      appleSilicon = asked
+    ) shouldBe Right(())
+    QuackNativeSupport.bootCheck(
+      bundled = true,
+      load = () => (),
+      osName = "Linux",
+      osArch = "amd64",
+      appleSilicon = asked
+    ) shouldBe Right(())
+  }
+
   "QuackNativeSupport.probe" should "report nothing when the load succeeds" in {
     QuackNativeSupport.probe(() => ()) shouldBe None
   }

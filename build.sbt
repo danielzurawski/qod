@@ -136,7 +136,6 @@ lazy val root = (project in file("."))
       val mandatory = Seq(
         "linux-x86_64"  -> "libquackwire.so",
         "linux-aarch64" -> "libquackwire.so",
-        "osx-x86_64"    -> "libquackwire.dylib",
         "osx-aarch64"   -> "libquackwire.dylib"
       )
       val optional = Seq("windows-x86_64" -> "quackwire.dll", "windows-aarch64" -> "quackwire.dll")
@@ -167,7 +166,7 @@ lazy val root = (project in file("."))
     Compile / resourceGenerators += Def.task {
       val srcRoot   = baseDirectory.value / "native" / "qod-node" / "binaries"
       val outRoot   = (Compile / resourceManaged).value / "qod-node"
-      val platforms = Seq("linux-x86_64", "linux-aarch64", "osx-x86_64", "osx-aarch64")
+      val platforms = Seq("linux-x86_64", "linux-aarch64", "osx-aarch64")
       val binaries  = platforms.filter(p => (srcRoot / p / "qod-node").exists).map { p =>
         val out = outRoot / p / "qod-node"
         IO.copyFile(srcRoot / p / "qod-node", out)

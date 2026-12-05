@@ -14,7 +14,7 @@
 # grep and sed; expects the repo root as the current directory.
 
 # The platforms the manager jar bundles a qod-node for (build.sbt). Windows is a release asset.
-QOD_NODE_UNIX_PLATFORMS=(linux-x86_64 linux-aarch64 osx-x86_64 osx-aarch64)
+QOD_NODE_UNIX_PLATFORMS=(linux-x86_64 linux-aarch64 osx-aarch64)
 
 # The node protocol the sources compile in (QodNodeBinarySpec pins QodNodeBinary.Protocol to it).
 qod_node_pin_protocol() {

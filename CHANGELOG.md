@@ -20,6 +20,12 @@
 
 ### Breaking
 
+- **Intel Macs (osx-x86_64) are no longer supported.** No libquackwire, qod-node or embedded
+  Postgres is built for them any more. On an Intel Mac, `qod start`, `qod serve`, `qod fleet join`,
+  `scripts/run-jar.sh` and the manager jar refuse at once, before any download, and point to the
+  Docker image, which keeps working there; every `qod` command that talks to a manager elsewhere
+  keeps working. An x86_64 Python or JVM under Rosetta on Apple Silicon reads as an Intel Mac and is
+  told to use an arm64 one.
 - **Row policies take PostgreSQL's syntax and are named.** `CREATE ROW POLICY <name> ON
   <table> [FOR ALL | SELECT] TO <role> USING (...)` creates one; `ALTER ROW POLICY <name> ON <table>`
   changes its role or predicate or (`RENAME TO`) its name; `DROP ROW POLICY <name> ON <table>` drops

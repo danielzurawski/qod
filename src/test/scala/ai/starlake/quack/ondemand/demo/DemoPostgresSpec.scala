@@ -64,7 +64,6 @@ class DemoPostgresSpec extends AnyFlatSpec with Matchers:
   private val demoPgBinaries = List(
     "postgres-linux-x86_64.txz",
     "postgres-linux-arm_64.txz",
-    "postgres-darwin-x86_64.txz",
     "postgres-darwin-arm_64.txz",
     "postgres-windows-x86_64.txz"
   )
@@ -74,6 +73,11 @@ class DemoPostgresSpec extends AnyFlatSpec with Matchers:
     demoPgBinaries.foreach: name =>
       withClue(s"$name: "):
         java.util.Collections.list(loader.getResources(name)).size shouldBe 1
+  }
+
+  it should "carry no embedded Postgres binary for Intel Macs, which are not supported" in {
+    val loader = classOf[DemoPostgres].getClassLoader
+    java.util.Collections.list(loader.getResources("postgres-darwin-x86_64.txz")).size shouldBe 0
   }
 
   // The arm64 artifacts carry an explicit version pin while the amd64 ones arrive transitively with

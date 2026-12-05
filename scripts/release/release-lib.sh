@@ -124,7 +124,6 @@ verify_quackwire_binaries() {
   local mandatory=(
     "linux-x86_64:libquackwire.so"
     "linux-aarch64:libquackwire.so"
-    "osx-x86_64:libquackwire.dylib"
     "osx-aarch64:libquackwire.dylib"
   )
   local entry plat file missing=()

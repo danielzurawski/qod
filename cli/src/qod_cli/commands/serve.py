@@ -56,7 +56,7 @@ from ..serve_provision import (
 )
 from ..serve_target import TargetError, composed_db_name
 from ..serve_target import resolve as resolve_target
-from ._launch import _exec, warn_on_static_api_key, resolve_jar, resolve_java
+from ._launch import _exec, refuse_unsupported_host, warn_on_static_api_key, resolve_jar, resolve_java
 from . import _starflow
 from .. import demo_s3
 from .demo import run_demo
@@ -693,6 +693,7 @@ def serve(
 
     Running against your own Postgres instead? Use qod start.
     """
+    refuse_unsupported_host()
     try:
         from .. import __version__
         from ..launcher import newer_release_hint

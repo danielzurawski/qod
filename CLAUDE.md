@@ -727,7 +727,9 @@ spawn as `QOD_NODE_BIN`. Where no manager starts the node, the same protocol che
 QOD_NODE_PROTOCOL` (both pinned to `QOD_NODE_PROTOCOL`).
 
 Vendoring follows libquackwire: `native/qod-node/binaries/<platform>/qod-node` for linux-x86_64,
-linux-aarch64, osx-x86_64 and osx-aarch64, with `.sha256` companions and a `VERSION` stamp,
+linux-aarch64 and osx-aarch64 (Intel Macs are not supported: `qod start` / `serve` / `fleet join`,
+`run-jar.sh` and `QuackNativeSupport.bootCheck` refuse them, and an x86_64 Python or JVM under
+Rosetta, pointing to Docker or an arm64 runtime), with `.sha256` companions and a `VERSION` stamp,
 refreshed by `scripts/release/refresh-qod-node-binaries.sh` (the host's cmake build plus the
 artifacts of a green `qod-node` CI run of HEAD; `FETCH_CI=0` for the host alone; a Linux host takes its
 own platform from CI, whose manylinux_2_28 build holds both natives to the glibc floor of

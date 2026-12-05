@@ -106,6 +106,17 @@ set -euo pipefail
 # (AI_AGENT, CLAUDECODE) is set and stdout is not a terminal; pin the normal output format.
 export DUCKDB_AGENT_MODE=0
 
+# Intel Macs are not supported: no osx-x86_64 native is shipped. On Apple Silicon a shell running
+# under Rosetta reports x86_64 too, and needs an arm64 shell instead.
+if [[ "$(uname -s)" == Darwin && "$(uname -m)" == x86_64 ]]; then
+  if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then
+    echo "ERROR: this shell runs under Rosetta (x86_64): run run-jar.sh from an arm64 shell (arch -arm64 /bin/bash)." >&2
+  else
+    echo "ERROR: Intel Macs are not supported: run QoD in Docker (scripts/docker/run-docker-compose.sh, or the starlakeai/quack-on-demand image), or point the qod CLI at a manager running elsewhere." >&2
+  fi
+  exit 1
+fi
+
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DISTRIB_DIR="$REPO_DIR/distrib"
 
