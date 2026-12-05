@@ -296,8 +296,8 @@ int main(int argc, char **argv) {
 	auto v10 = Payload();
 	v10.replace(v10.find("\"v\":12"), 6, "\"v\":10");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(v10), kKey, kNode, kNow); }, "version", "version 10, with a planning call");
-	// Version 11 is node protocol 13's, whose nodes refuse range exchanges and directives naming a compression: a
-	// node of this build refuses it.
+	// Version 11 is node protocol 13's, whose nodes refuse range exchanges, ignore a directive's compression and
+	// answer no wire column: a node of this build refuses it.
 	auto v11 = Payload();
 	v11.replace(v11.find("\"v\":12"), 6, "\"v\":11");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(v11), kKey, kNode, kNow); }, "version", "version 11, without range exchanges");

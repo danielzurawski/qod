@@ -82,10 +82,11 @@ object NodeHandles:
     * Version 11 is node protocol 13's: no planning call, no `__qod_split` catalog attached at a
     * node's start, and no catalog whose name starts with `__qod_` named by any principal but the
     * system one, so a protocol 12 node, which attaches that catalog and lets a superuser attach
-    * another under the prefix, never serves. Version 12 is node protocol 14's: a stage directive
-    * names its compression and a stage graph may hold range exchanges, which a protocol 13 node
-    * refuses, so such a node never serves. This keeps an older node unhealthy and never routed to
-    * on every backend (Kubernetes pods and fleet servers are not checked by
+    * another under the prefix, never serves. Version 12 is node protocol 14's: a stage graph may
+    * hold range exchanges and a stage directive names its compression, and a protocol 13 node
+    * refuses range exchanges, ignores a directive's compression and answers no wire column, so such
+    * a node never serves. This keeps an older node unhealthy and never routed to on every backend
+    * (Kubernetes pods and fleet servers are not checked by
     * [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
     */
   val Version: Int = 12

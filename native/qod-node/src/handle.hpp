@@ -200,9 +200,9 @@ struct Handle {
 //! ordinary statement (the whole query, on the coordinator) never serves. Version 11 is protocol 13's:
 //! no planning call, no `__qod_split` catalog attached at start, and no catalog whose name starts with
 //! `__qod_` named by any principal but the system one, so a node that still attaches that catalog, or
-//! lets a superuser attach one, never serves. Version 12 is protocol 14's: a stage directive names its
-//! compression and a stage graph may hold range exchanges, which a protocol 13 node refuses, so such a node
-//! never serves.
+//! lets a superuser attach one, never serves. Version 12 is protocol 14's: a stage graph may hold range
+//! exchanges and a stage directive names its compression, and a protocol 13 node refuses range exchanges,
+//! ignores a directive's compression and answers no wire column, so such a node never serves.
 constexpr int64_t kHandleVersion = 12;
 
 //! How far ahead of this node's clock a handle may expire: the manager mints them for 60 s, and the
