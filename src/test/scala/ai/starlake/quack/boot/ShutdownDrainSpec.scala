@@ -61,8 +61,8 @@ class ShutdownDrainSpec extends AnyFlatSpec with Matchers:
       )
     import TestPostgres.{pgHost, pgPass, pgPort, pgUser}
     val url    = s"jdbc:postgresql://$pgHost:$pgPort/postgres"
-    val leader = new HaCoordinator(url, pgUser, pgPass, 1.second, Map.empty)
-    val other  = new HaCoordinator(url, pgUser, pgPass, 1.second, Map.empty)
+    val leader = new HaCoordinator(url, pgUser, pgPass, 1.second, Map.empty, () => ())
+    val other  = new HaCoordinator(url, pgUser, pgPass, 1.second, Map.empty, () => ())
     try
       leader.tickNow()
       other.tickNow()
