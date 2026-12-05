@@ -120,6 +120,9 @@
 
 ### Changed
 
+- **The console's pages take the whole width beside the sidebar.** They were held to 1280 px and
+  centered, which left empty margins on a wide screen while tables and stage graphs scrolled.
+  Quick Connect keeps its own 960 px column.
 - **HA refuses to boot with `QOD_LEADER_RETRY_SEC` outside 1 to 60 seconds.** The HA lock
   sessions' timeouts are multiples of it (see Fixed), and 0 left them without one.
 - **HA needs PostgreSQL 14 or later for the control plane.** The coordinator's heartbeat deadline
