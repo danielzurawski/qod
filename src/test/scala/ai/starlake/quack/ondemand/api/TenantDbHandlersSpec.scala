@@ -11,8 +11,9 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import sttp.model.StatusCode
 
-/** Unit-tests the REST surface added for `qodstate_tenant_db` against
-  * an in-memory supervisor (no Postgres needed). */
+/** Unit-tests the REST surface added for `qodstate_tenant_db` against an in-memory supervisor (no
+  * Postgres needed).
+  */
 class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
 
   private def freshHandlers(): TenantDbHandlers =
@@ -35,7 +36,8 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
     (sup, new TenantDbHandlers(sup, requireEncryption = false))
 
   /** Same fixture as [[freshHandlers]] but with `managedEnabled = true`, for the arms of
-    * `validateManagedStorage` that only fire once the deployment-level gate is open. */
+    * `validateManagedStorage` that only fire once the deployment-level gate is open.
+    */
   private def freshHandlersManaged(): TenantDbHandlers =
     val sup = new PoolSupervisor(
       new StubQuackBackend(),
@@ -51,82 +53,149 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
     ): cats.effect.IO[Either[String, Unit]] =
       cats.effect.IO.pure(Left("tenant-db quota reached (2)"))
 
-  "TenantDbHandlers.createTenantDb" should
-    "compose `${tenant}_${name}` and return the persisted row" in:
+  "TenantDbHandlers.createTenantDb" should "compose `${tenant}_${name}` and return the persisted row" in:
     val h   = freshHandlers()
-    val out = h.createTenantDb(TenantDbRequest(
-      tenant    = "acme",
-      name      = "prod",
-      kind      = "ducklake",
-      metastore = Map(
-        "pgHost"     -> "h",
-        "pgPort"     -> "0",
-        "pgUser"     -> "u",
-        "pgPassword" -> "secret",
-        "dbName"     -> "ignored",
-        "schemaName" -> "main"
-      ),
-      dataPath  = "/data/acme_prod"
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "prod",
+          kind = "ducklake",
+          metastore = Map(
+            "pgHost"     -> "h",
+            "pgPort"     -> "0",
+            "pgUser"     -> "u",
+            "pgPassword" -> "secret",
+            "dbName"     -> "ignored",
+            "schemaName" -> "main"
+          ),
+          dataPath = "/data/acme_prod"
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isRight shouldBe true
     val td = out.toOption.get
-    td.tenant   shouldBe "acme"
-    td.name     shouldBe "acme_prod"
-    td.kind     shouldBe "ducklake"
+    td.tenant shouldBe "acme"
+    td.name shouldBe "acme_prod"
+    td.kind shouldBe "ducklake"
     td.dataPath shouldBe "/data/acme_prod"
     // pgPassword must be stripped on the response surface.
     td.metastore.contains("pgPassword") shouldBe false
-    td.metastore("schemaName")          shouldBe "main"
+    td.metastore("schemaName") shouldBe "main"
 
   it should "reject when tenant + name are empty (400)" in:
-    val h = freshHandlers()
-    val out = h.createTenantDb(TenantDbRequest(
-      tenant = "", name = "", kind = "memory", metastore = Map.empty, dataPath = ""
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
+    val h   = freshHandlers()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "",
+          name = "",
+          kind = "memory",
+          metastore = Map.empty,
+          dataPath = ""
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isLeft shouldBe true
     out.swap.toOption.get._1.code shouldBe 400
 
   it should "404 when the tenant doesn't exist" in:
-    val h = freshHandlers()
-    val out = h.createTenantDb(TenantDbRequest(
-      tenant = "ghost", name = "prod", kind = "memory", metastore = Map.empty, dataPath = ""
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
+    val h   = freshHandlers()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "ghost",
+          name = "prod",
+          kind = "memory",
+          metastore = Map.empty,
+          dataPath = ""
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isLeft shouldBe true
     out.swap.toOption.get._1.code shouldBe 404
 
   it should "409 on a duplicate (tenant, name) pair" in:
     val h = freshHandlers()
-    h.createTenantDb(TenantDbRequest(
-      tenant = "acme", name = "prod", kind = "memory", metastore = Map.empty, dataPath = ""
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
-    val again = h.createTenantDb(TenantDbRequest(
-      tenant = "acme", name = "prod", kind = "memory", metastore = Map.empty, dataPath = ""
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
+    h.createTenantDb(
+      TenantDbRequest(
+        tenant = "acme",
+        name = "prod",
+        kind = "memory",
+        metastore = Map.empty,
+        dataPath = ""
+      ),
+      None
+    )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    val again = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "prod",
+          kind = "memory",
+          metastore = Map.empty,
+          dataPath = ""
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     again.isLeft shouldBe true
     again.swap.toOption.get._1.code shouldBe 409
 
   "TenantDbHandlers.listTenantDbs" should "return the tenant's databases under the new wire field" in:
     val h = freshHandlers()
-    h.createTenantDb(TenantDbRequest(
-      tenant = "acme", name = "prod",  kind = "memory", metastore = Map.empty, dataPath = ""
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
-    h.createTenantDb(TenantDbRequest(
-      tenant = "acme", name = "stage", kind = "memory", metastore = Map.empty, dataPath = ""
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
-    val out = h.listTenantDbs("acme", None)(_ => SessionScope.Superuser).unsafeRunSync().toOption.get
+    h.createTenantDb(
+      TenantDbRequest(
+        tenant = "acme",
+        name = "prod",
+        kind = "memory",
+        metastore = Map.empty,
+        dataPath = ""
+      ),
+      None
+    )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    h.createTenantDb(
+      TenantDbRequest(
+        tenant = "acme",
+        name = "stage",
+        kind = "memory",
+        metastore = Map.empty,
+        dataPath = ""
+      ),
+      None
+    )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    val out =
+      h.listTenantDbs("acme", None)(_ => SessionScope.Superuser).unsafeRunSync().toOption.get
     out.tenantDbs.map(_.name).sorted shouldBe List("acme_prod", "acme_stage")
 
   it should "return an empty list for an unknown tenant" in:
-    val h = freshHandlers()
-    val out = h.listTenantDbs("ghost", None)(_ => SessionScope.Superuser).unsafeRunSync().toOption.get
+    val h   = freshHandlers()
+    val out =
+      h.listTenantDbs("ghost", None)(_ => SessionScope.Superuser).unsafeRunSync().toOption.get
     out.tenantDbs shouldBe Nil
 
   "TenantDbHandlers.deleteTenantDb" should "remove a database with no pools" in:
     val h = freshHandlers()
-    h.createTenantDb(TenantDbRequest(
-      tenant = "acme", name = "prod", kind = "memory", metastore = Map.empty, dataPath = ""
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
-    h.deleteTenantDb(TenantDbOpRequest("acme", "acme_prod"), None)(_ => SessionScope.Superuser).unsafeRunSync().isRight shouldBe true
+    h.createTenantDb(
+      TenantDbRequest(
+        tenant = "acme",
+        name = "prod",
+        kind = "memory",
+        metastore = Map.empty,
+        dataPath = ""
+      ),
+      None
+    )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    h.deleteTenantDb(TenantDbOpRequest("acme", "acme_prod"), None)(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+      .isRight shouldBe true
     h.listTenantDbs("acme", None)(_ => SessionScope.Superuser)
       .unsafeRunSync()
       .toOption
@@ -134,114 +203,157 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
       .tenantDbs shouldBe Nil
 
   it should "404 when the database doesn't exist" in:
-    val h = freshHandlers()
-    val out = h.deleteTenantDb(TenantDbOpRequest("acme", "acme_ghost"), None)(_ => SessionScope.Superuser).unsafeRunSync()
+    val h   = freshHandlers()
+    val out = h
+      .deleteTenantDb(TenantDbOpRequest("acme", "acme_ghost"), None)(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isLeft shouldBe true
     out.swap.toOption.get._1.code shouldBe 404
 
-  "TenantDbHandlers.createTenantDb (kind=memory)" should
-    "accept empty metastore and empty dataPath" in:
-    val h = freshHandlers()
-    val out = h.createTenantDb(TenantDbRequest(
-      tenant    = "acme",
-      name      = "mem",
-      kind      = "memory",
-      metastore = Map.empty,
-      dataPath  = ""
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
+  "TenantDbHandlers.createTenantDb (kind=memory)" should "accept empty metastore and empty dataPath" in:
+    val h   = freshHandlers()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "mem",
+          kind = "memory",
+          metastore = Map.empty,
+          dataPath = ""
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isRight shouldBe true
     val td = out.toOption.get
     td.kind shouldBe "memory"
 
   it should "reject non-empty metastore violation (kind=memory + non-empty metastore)" in:
-    val h = freshHandlers()
-    val out = h.createTenantDb(TenantDbRequest(
-      tenant    = "acme",
-      name      = "bad",
-      kind      = "memory",
-      metastore = Map("dbName" -> "tpch"),
-      dataPath  = ""
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
+    val h   = freshHandlers()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "bad",
+          kind = "memory",
+          metastore = Map("dbName" -> "tpch"),
+          dataPath = ""
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isLeft shouldBe true
     out.swap.toOption.get._1.code shouldBe 400
     out.swap.toOption.get._2.message should include("empty metastore")
 
   it should "accept kind=memory with a remote dataPath as the object-store scope" in:
-    val h = freshHandlers()
-    val out = h.createTenantDb(TenantDbRequest(
-      tenant      = "acme",
-      name        = "remote",
-      kind        = "memory",
-      metastore   = Map.empty,
-      dataPath    = "s3://bucket/sales/",
-      objectStore = Map("s3_access_key_id" -> "AK", "s3_secret_access_key" -> "SK")
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
+    val h   = freshHandlers()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "remote",
+          kind = "memory",
+          metastore = Map.empty,
+          dataPath = "s3://bucket/sales/",
+          objectStore = Map("s3_access_key_id" -> "AK", "s3_secret_access_key" -> "SK")
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isRight shouldBe true
     out.toOption.get.dataPath shouldBe "s3://bucket/sales/"
 
   it should "still reject a non-empty metastore on kind=memory" in:
-    val h = freshHandlers()
-    val out = h.createTenantDb(TenantDbRequest(
-      tenant    = "acme",
-      name      = "bad2",
-      kind      = "memory",
-      metastore = Map("dbName" -> "x"),
-      dataPath  = "s3://bucket/sales/"
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
+    val h   = freshHandlers()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "bad2",
+          kind = "memory",
+          metastore = Map("dbName" -> "x"),
+          dataPath = "s3://bucket/sales/"
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isLeft shouldBe true
     out.swap.toOption.get._2.message should include("empty metastore")
 
   it should "still reject an injection-unsafe dataPath on kind=memory" in:
-    val h = freshHandlers()
-    val out = h.createTenantDb(TenantDbRequest(
-      tenant    = "acme",
-      name      = "bad3",
-      kind      = "memory",
-      metastore = Map.empty,
-      dataPath  = "s3://bucket/x'; DROP TABLE t; --"
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
+    val h   = freshHandlers()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "bad3",
+          kind = "memory",
+          metastore = Map.empty,
+          dataPath = "s3://bucket/x'; DROP TABLE t; --"
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isLeft shouldBe true
     out.swap.toOption.get._1.code shouldBe 400
 
-  "TenantDbHandlers.createTenantDb (kind=duckdb-file)" should
-    "round-trip metastore + dataPath" in:
-    val h = freshHandlers()
-    val out = h.createTenantDb(TenantDbRequest(
-      tenant    = "acme",
-      name      = "file",
-      kind      = "duckdb-file",
-      metastore = Map("dbName" -> "mydata", "schemaName" -> "main"),
-      dataPath  = "/tmp/foo.duckdb"
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
+  "TenantDbHandlers.createTenantDb (kind=duckdb-file)" should "round-trip metastore + dataPath" in:
+    val h   = freshHandlers()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "file",
+          kind = "duckdb-file",
+          metastore = Map("dbName" -> "mydata", "schemaName" -> "main"),
+          dataPath = "/tmp/foo.duckdb"
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isRight shouldBe true
     val td = out.toOption.get
     td.kind shouldBe "duckdb-file"
     td.metastore("dbName") shouldBe "mydata"
 
   it should "reject unknown kind string with 400" in:
-    val h = freshHandlers()
-    val out = h.createTenantDb(TenantDbRequest(
-      tenant = "acme", name = "bad", kind = "postgres", metastore = Map.empty, dataPath = ""
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
+    val h   = freshHandlers()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "bad",
+          kind = "postgres",
+          metastore = Map.empty,
+          dataPath = ""
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isLeft shouldBe true
     out.swap.toOption.get._1.code shouldBe 400
     out.swap.toOption.get._2.message should include("unknown TenantDbKind")
 
-  "TenantDbHandlers.createTenantDb (defaults overrides)" should
-    "round-trip defaultDatabase and defaultSchema on the response" in:
-    val h = freshHandlers()
-    val out = h.createTenantDb(TenantDbRequest(
-      tenant          = "acme",
-      name            = "mem2",
-      kind            = "memory",
-      metastore       = Map.empty,
-      dataPath        = "",
-      defaultDatabase = Some("memory"),
-      defaultSchema   = Some("public")
-    ), None)(_ => SessionScope.Superuser).unsafeRunSync()
+  "TenantDbHandlers.createTenantDb (defaults overrides)" should "round-trip defaultDatabase and defaultSchema on the response" in:
+    val h   = freshHandlers()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "mem2",
+          kind = "memory",
+          metastore = Map.empty,
+          dataPath = "",
+          defaultDatabase = Some("memory"),
+          defaultSchema = Some("public")
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     val td = out.toOption.get
     td.defaultDatabase shouldBe Some("memory")
-    td.defaultSchema   shouldBe Some("public")
+    td.defaultSchema shouldBe Some("public")
 
   private val notPlainNames = List("sales reporting", "a.b", "a;b", "a'b", "a\"b", "1abc")
 
@@ -249,124 +361,203 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
     val h = freshHandlers()
     for bad <- notPlainNames do
       withClue(s"defaultSchema '$bad': ") {
-        val out = h.createTenantDb(
-          TenantDbRequest(tenant = "acme", name = "memb", kind = "memory", defaultSchema = Some(bad)),
-          None
-        )(_ => SessionScope.Superuser).unsafeRunSync()
+        val out = h
+          .createTenantDb(
+            TenantDbRequest(
+              tenant = "acme",
+              name = "memb",
+              kind = "memory",
+              defaultSchema = Some(bad)
+            ),
+            None
+          )(_ => SessionScope.Superuser)
+          .unsafeRunSync()
         out.left.map(_._1.code) shouldBe Left(400)
       }
       withClue(s"defaultDatabase '$bad': ") {
-        val out = h.createTenantDb(
-          TenantDbRequest(tenant = "acme", name = "memb", kind = "memory", defaultDatabase = Some(bad)),
-          None
-        )(_ => SessionScope.Superuser).unsafeRunSync()
+        val out = h
+          .createTenantDb(
+            TenantDbRequest(
+              tenant = "acme",
+              name = "memb",
+              kind = "memory",
+              defaultDatabase = Some(bad)
+            ),
+            None
+          )(_ => SessionScope.Superuser)
+          .unsafeRunSync()
         out.left.map(_._1.code) shouldBe Left(400)
       }
 
   "TenantDbHandlers.update" should "refuse a defaultSchema that is not a plain identifier" in:
     val h = freshHandlers()
-    h.createTenantDb(TenantDbRequest(tenant = "acme", name = "memc", kind = "memory"), None)(
-      _ => SessionScope.Superuser
+    h.createTenantDb(TenantDbRequest(tenant = "acme", name = "memc", kind = "memory"), None)(_ =>
+      SessionScope.Superuser
     ).unsafeRunSync()
     for bad <- notPlainNames do
       withClue(s"defaultSchema '$bad': ") {
-        val out = h.update(
-          UpdateTenantDbRequest("acme", "acme_memc", defaultSchema = Some(bad)),
-          None
-        )(_ => SessionScope.Superuser).unsafeRunSync()
+        val out = h
+          .update(
+            UpdateTenantDbRequest("acme", "acme_memc", defaultSchema = Some(bad)),
+            None
+          )(_ => SessionScope.Superuser)
+          .unsafeRunSync()
         out.left.map(_._1.code) shouldBe Left(400)
       }
 
   it should "still clear a defaultSchema with an empty value" in:
     val h = freshHandlers()
     h.createTenantDb(
-      TenantDbRequest(tenant = "acme", name = "memd", kind = "memory", defaultSchema = Some("public")),
+      TenantDbRequest(
+        tenant = "acme",
+        name = "memd",
+        kind = "memory",
+        defaultSchema = Some("public")
+      ),
       None
-    )(_ => SessionScope.Superuser).unsafeRunSync()
-    val out = h.update(UpdateTenantDbRequest("acme", "acme_memd", defaultSchema = Some("")), None)(
-      _ => SessionScope.Superuser
-    ).unsafeRunSync()
+    )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    val out = h
+      .update(UpdateTenantDbRequest("acme", "acme_memd", defaultSchema = Some("")), None)(_ =>
+        SessionScope.Superuser
+      )
+      .unsafeRunSync()
     out.toOption.get.db.defaultSchema shouldBe None
 
   "TenantDbHandlers.createTenantDb (initSql)" should "round-trip initSql on the response" in:
-    val h = freshHandlers()
-    val out = h.createTenantDb(
-      TenantDbRequest(tenant = "acme", name = "mem3", kind = "memory", initSql = "SET threads = 4;"),
-      None
-    )(_ => SessionScope.Superuser).unsafeRunSync()
+    val h   = freshHandlers()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "mem3",
+          kind = "memory",
+          initSql = "SET threads = 4;"
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.toOption.get.initSql shouldBe "SET threads = 4;"
 
   "TenantDbHandlers.update" should "set and clear initSql (migrated from setInitSql)" in:
     val h = freshHandlers()
-    h.createTenantDb(TenantDbRequest(tenant = "acme", name = "mem4", kind = "memory"), None)(_ => SessionScope.Superuser).unsafeRunSync()
-    val set = h.update(
-      UpdateTenantDbRequest("acme", "acme_mem4", initSql = Some("SET memory_limit = '1GB';")),
-      None
-    )(_ => SessionScope.Superuser).unsafeRunSync()
+    h.createTenantDb(TenantDbRequest(tenant = "acme", name = "mem4", kind = "memory"), None)(_ =>
+      SessionScope.Superuser
+    ).unsafeRunSync()
+    val set = h
+      .update(
+        UpdateTenantDbRequest("acme", "acme_mem4", initSql = Some("SET memory_limit = '1GB';")),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     set.toOption.get.db.initSql shouldBe "SET memory_limit = '1GB';"
-    val cleared = h.update(UpdateTenantDbRequest("acme", "acme_mem4", initSql = Some("")), None)(_ => SessionScope.Superuser).unsafeRunSync()
+    val cleared = h
+      .update(UpdateTenantDbRequest("acme", "acme_mem4", initSql = Some("")), None)(_ =>
+        SessionScope.Superuser
+      )
+      .unsafeRunSync()
     cleared.toOption.get.db.initSql shouldBe ""
 
   it should "404 on unknown db and 403 for a foreign tenant session" in:
     val h = freshHandlers()
-    h.update(UpdateTenantDbRequest("acme", "acme_nope", initSql = Some("x")), None)(_ => SessionScope.Superuser).unsafeRunSync().left.toOption.get._1 shouldBe StatusCode.NotFound
+    h.update(UpdateTenantDbRequest("acme", "acme_nope", initSql = Some("x")), None)(_ =>
+      SessionScope.Superuser
+    ).unsafeRunSync()
+      .left
+      .toOption
+      .get
+      ._1 shouldBe StatusCode.NotFound
     val foreign: SessionScope.Resolver =
       _ => SessionScope(superuser = false, manageableTenants = Set("globex"))
-    h.createTenantDb(TenantDbRequest(tenant = "acme", name = "mem5", kind = "memory"), None)(_ => SessionScope.Superuser).unsafeRunSync()
+    h.createTenantDb(TenantDbRequest(tenant = "acme", name = "mem5", kind = "memory"), None)(_ =>
+      SessionScope.Superuser
+    ).unsafeRunSync()
     h.update(UpdateTenantDbRequest("acme", "acme_mem5", initSql = Some("x")), Some("tok"))(
       foreign
-    ).unsafeRunSync().left.toOption.get._1 shouldBe StatusCode.Forbidden
+    ).unsafeRunSync()
+      .left
+      .toOption
+      .get
+      ._1 shouldBe StatusCode.Forbidden
 
   it should "never echo pgPassword and preserve it across an untouched-map update" in:
     val h = freshHandlers()
     h.createTenantDb(
-      TenantDbRequest(tenant = "acme", name = "pg1", kind = "duckdb-file",
+      TenantDbRequest(
+        tenant = "acme",
+        name = "pg1",
+        kind = "duckdb-file",
         metastore = Map("pgPassword" -> "s3cret", "schemaName" -> "main", "dbName" -> "pg1"),
-        dataPath = "/tmp/pg1.duckdb"),
+        dataPath = "/tmp/pg1.duckdb"
+      ),
       None
-    )(_ => SessionScope.Superuser).unsafeRunSync()
-    val out = h.update(
-      UpdateTenantDbRequest("acme", "acme_pg1", defaultSchema = Some("s2")), None
-    )(_ => SessionScope.Superuser).unsafeRunSync().toOption.get
-    out.db.metastore.contains("pgPassword") shouldBe false        // redacted in response
+    )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    val out = h
+      .update(
+        UpdateTenantDbRequest("acme", "acme_pg1", defaultSchema = Some("s2")),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+      .toOption
+      .get
+    out.db.metastore.contains("pgPassword") shouldBe false // redacted in response
     // preserved in store: verified via a follow-up update replacing the map without the key
-    val out2 = h.update(
-      UpdateTenantDbRequest("acme", "acme_pg1", metastore = Some(Map("schemaName" -> "s3", "dbName" -> "pg1"))), None
-    )(_ => SessionScope.Superuser).unsafeRunSync().toOption.get
+    val out2 = h
+      .update(
+        UpdateTenantDbRequest(
+          "acme",
+          "acme_pg1",
+          metastore = Some(Map("schemaName" -> "s3", "dbName" -> "pg1"))
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+      .toOption
+      .get
     out2.db.metastore.contains("pgPassword") shouldBe false
     // supervisor-level preservation is pinned by PoolSupervisorSpec; here we pin non-echo
 
   it should "reject an update whose objectStore value contains ';' (400, names the key)" in:
     val h = freshHandlers()
-    h.createTenantDb(TenantDbRequest(tenant = "acme", name = "os3", kind = "memory"), None)(_ => SessionScope.Superuser).unsafeRunSync()
-    val out = h.update(
-      UpdateTenantDbRequest(
-        "acme",
-        "acme_os3",
-        objectStore = Some(Map("azure_account_key" -> "key;BlobEndpoint=https://evil"))
-      ),
-      None
-    )(_ => SessionScope.Superuser).unsafeRunSync()
+    h.createTenantDb(TenantDbRequest(tenant = "acme", name = "os3", kind = "memory"), None)(_ =>
+      SessionScope.Superuser
+    ).unsafeRunSync()
+    val out = h
+      .update(
+        UpdateTenantDbRequest(
+          "acme",
+          "acme_os3",
+          objectStore = Some(Map("azure_account_key" -> "key;BlobEndpoint=https://evil"))
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isLeft shouldBe true
     val (code, err) = out.swap.toOption.get
     code shouldBe StatusCode.BadRequest
     err.message should include("azure_account_key")
 
   it should "never echo s3_secret_access_key while keeping s3_access_key_id" in:
-    val h = freshHandlers()
-    val created = h.createTenantDb(
-      TenantDbRequest(
-        tenant      = "acme",
-        name        = "os1",
-        kind        = "memory",
-        objectStore = Map("s3_access_key_id" -> "k", "s3_secret_access_key" -> "sk")
-      ),
-      None
-    )(_ => SessionScope.Superuser).unsafeRunSync().toOption.get
+    val h       = freshHandlers()
+    val created = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "os1",
+          kind = "memory",
+          objectStore = Map("s3_access_key_id" -> "k", "s3_secret_access_key" -> "sk")
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+      .toOption
+      .get
     created.objectStore.get("s3_access_key_id") shouldBe Some("k")
     created.objectStore.contains("s3_secret_access_key") shouldBe false
     created.metastore.contains("pgPassword") shouldBe false
-    val listed = h.listTenantDbs("acme", None)(_ => SessionScope.Superuser)
+    val listed = h
+      .listTenantDbs("acme", None)(_ => SessionScope.Superuser)
       .unsafeRunSync()
       .toOption
       .get
@@ -377,16 +568,18 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
     listed.objectStore.contains("s3_secret_access_key") shouldBe false
 
   it should "reject an objectStore value containing ';' (400, names the key)" in:
-    val h = freshHandlers()
-    val out = h.createTenantDb(
-      TenantDbRequest(
-        tenant      = "acme",
-        name        = "os2",
-        kind        = "memory",
-        objectStore = Map("azure_account" -> "acct;BlobEndpoint=https://evil")
-      ),
-      None
-    )(_ => SessionScope.Superuser).unsafeRunSync()
+    val h   = freshHandlers()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "os2",
+          kind = "memory",
+          objectStore = Map("azure_account" -> "acct;BlobEndpoint=https://evil")
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isLeft shouldBe true
     val (code, err) = out.swap.toOption.get
     code shouldBe StatusCode.BadRequest
@@ -394,8 +587,14 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
     err.message should include(";")
 
   it should "report effectiveDataPath and a None tableCount for memory kind" in:
-    val h = freshHandlers()
-    val td = h.createTenantDb(TenantDbRequest(tenant = "acme", name = "mem6", kind = "memory"), None)(_ => SessionScope.Superuser).unsafeRunSync().toOption.get
+    val h  = freshHandlers()
+    val td = h
+      .createTenantDb(TenantDbRequest(tenant = "acme", name = "mem6", kind = "memory"), None)(_ =>
+        SessionScope.Superuser
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
     td.tableCount shouldBe None
     td.effectiveDataPath shouldBe ""
 
@@ -408,19 +607,26 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
       catalog = Some(new CatalogHandlers((_, _) => null, sup, store)),
       requireEncryption = false
     )
-    val td = h.createTenantDb(TenantDbRequest(tenant = "acme", name = "mem7", kind = "memory"), None)(_ => SessionScope.Superuser).unsafeRunSync().toOption.get
+    val td = h
+      .createTenantDb(TenantDbRequest(tenant = "acme", name = "mem7", kind = "memory"), None)(_ =>
+        SessionScope.Superuser
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
     td.tableCount shouldBe Some(TenantDbHandlers.UnknownTableCount)
 
-  "TenantDbHandlers.createTenantDb (mutation gates)" should
-    "map a gate refusal to 429 quota_exceeded for tenant sessions" in:
+  "TenantDbHandlers.createTenantDb (mutation gates)" should "map a gate refusal to 429 quota_exceeded for tenant sessions" in:
     val (sup, h) = freshHandlersWithSupervisor()
     sup.setMutationGates(List(denyingGate)).unsafeRunSync()
     val tenantAdminScopeOf: SessionScope.Resolver =
       _ => SessionScope(superuser = false, manageableTenants = Set("acme"))
-    val out = h.createTenantDb(
-      TenantDbRequest(tenant = "acme", name = "gated", kind = "memory"),
-      Some("tenant-admin-key")
-    )(tenantAdminScopeOf).unsafeRunSync()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(tenant = "acme", name = "gated", kind = "memory"),
+        Some("tenant-admin-key")
+      )(tenantAdminScopeOf)
+      .unsafeRunSync()
     out match
       case Left((code, err)) =>
         code shouldBe StatusCode.TooManyRequests
@@ -431,19 +637,22 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
     val (sup, h) = freshHandlersWithSupervisor()
     sup.setMutationGates(List(denyingGate)).unsafeRunSync()
     val superuserScopeOf: SessionScope.Resolver = _ => SessionScope.Superuser
-    val out = h.createTenantDb(
-      TenantDbRequest(tenant = "acme", name = "gated2", kind = "memory"),
-      Some("root-key")
-    )(superuserScopeOf).unsafeRunSync()
+    val out                                     = h
+      .createTenantDb(
+        TenantDbRequest(tenant = "acme", name = "gated2", kind = "memory"),
+        Some("root-key")
+      )(superuserScopeOf)
+      .unsafeRunSync()
     out.isRight shouldBe true
 
-  "TenantDbHandlers.createTenantDb (managedStorage validation)" should
-    "reject managedStorage=true when managed storage is disabled on this deployment (400 invalid)" in:
-    val h = freshHandlers()
-    val out = h.createTenantDb(
-      TenantDbRequest(tenant = "acme", name = "mgd1", kind = "ducklake", managedStorage = true),
-      None
-    )(_ => SessionScope.Superuser).unsafeRunSync()
+  "TenantDbHandlers.createTenantDb (managedStorage validation)" should "reject managedStorage=true when managed storage is disabled on this deployment (400 invalid)" in:
+    val h   = freshHandlers()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(tenant = "acme", name = "mgd1", kind = "ducklake", managedStorage = true),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isLeft shouldBe true
     val (code, err) = out.swap.toOption.get
     code shouldBe StatusCode.BadRequest
@@ -451,17 +660,19 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
     err.message should include("QOD_MANAGED_STORE_ENABLED")
 
   it should "reject managedStorage=true combined with a non-empty dataPath (400 invalid, one intent per call)" in:
-    val h = freshHandlersManaged()
-    val out = h.createTenantDb(
-      TenantDbRequest(
-        tenant         = "acme",
-        name           = "mgd2",
-        kind           = "ducklake",
-        managedStorage = true,
-        dataPath       = "/data/acme_mgd2"
-      ),
-      None
-    )(_ => SessionScope.Superuser).unsafeRunSync()
+    val h   = freshHandlersManaged()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "mgd2",
+          kind = "ducklake",
+          managedStorage = true,
+          dataPath = "/data/acme_mgd2"
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isLeft shouldBe true
     val (code, err) = out.swap.toOption.get
     code shouldBe StatusCode.BadRequest
@@ -469,17 +680,19 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
     err.message should include("one intent per call")
 
   it should "reject managedStorage=true combined with a non-empty objectStore (400 invalid)" in:
-    val h = freshHandlersManaged()
-    val out = h.createTenantDb(
-      TenantDbRequest(
-        tenant         = "acme",
-        name           = "mgd3",
-        kind           = "ducklake",
-        managedStorage = true,
-        objectStore    = Map("s3_access_key_id" -> "k")
-      ),
-      None
-    )(_ => SessionScope.Superuser).unsafeRunSync()
+    val h   = freshHandlersManaged()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "mgd3",
+          kind = "ducklake",
+          managedStorage = true,
+          objectStore = Map("s3_access_key_id" -> "k")
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isLeft shouldBe true
     val (code, err) = out.swap.toOption.get
     code shouldBe StatusCode.BadRequest
@@ -487,24 +700,27 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
     err.message should include("one intent per call")
 
   it should "reject managedStorage=true with kind=memory (400 invalid, names ducklake)" in:
-    val h = freshHandlersManaged()
-    val out = h.createTenantDb(
-      TenantDbRequest(tenant = "acme", name = "mgd4", kind = "memory", managedStorage = true),
-      None
-    )(_ => SessionScope.Superuser).unsafeRunSync()
+    val h   = freshHandlersManaged()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(tenant = "acme", name = "mgd4", kind = "memory", managedStorage = true),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isLeft shouldBe true
     val (code, err) = out.swap.toOption.get
     code shouldBe StatusCode.BadRequest
     err.error shouldBe "invalid"
     err.message should include("ducklake")
 
-  it should "reject an unparseable kind with invalid_kind, even with managedStorage=true " +
-    "(the managed arm must not swallow the kind check)" in:
-    val h = freshHandlersManaged()
-    val out = h.createTenantDb(
-      TenantDbRequest(tenant = "acme", name = "mgd5", kind = "garbage", managedStorage = true),
-      None
-    )(_ => SessionScope.Superuser).unsafeRunSync()
+  it should "reject an unparseable kind with invalid_kind, even with managedStorage=true (the managed arm must not swallow the kind check)" in:
+    val h   = freshHandlersManaged()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(tenant = "acme", name = "mgd5", kind = "garbage", managedStorage = true),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isLeft shouldBe true
     val (code, err) = out.swap.toOption.get
     code shouldBe StatusCode.BadRequest
@@ -535,11 +751,12 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
       new InMemoryControlPlaneStore(),
       defaultMetastore = Map.empty
     )
-    new TenantDbHandlers(sup, requireEncryption = false).metastoreDefaults(None)(_ => SessionScope.Superuser).unsafeRunSync() shouldBe
+    new TenantDbHandlers(sup, requireEncryption = false)
+      .metastoreDefaults(None)(_ => SessionScope.Superuser)
+      .unsafeRunSync() shouldBe
       Right(MetastoreDefaultsResponse())
 
-  "TenantDbHandlers.createTenantDb" should
-    "accept a sparse ducklake metastore when the supervisor has defaults" in:
+  "TenantDbHandlers.createTenantDb" should "accept a sparse ducklake metastore when the supervisor has defaults" in:
     val sup = new PoolSupervisor(
       new StubQuackBackend(),
       new NodeLoadTracker,
@@ -555,15 +772,17 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
     )
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     val h   = new TenantDbHandlers(sup, requireEncryption = false)
-    val out = h.createTenantDb(
-      TenantDbRequest(
-        tenant   = "acme",
-        name     = "prod",
-        kind     = "ducklake",
-        dataPath = "/data/acme_prod"
-      ),
-      None
-    )(_ => SessionScope.Superuser).unsafeRunSync()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "prod",
+          kind = "ducklake",
+          dataPath = "/data/acme_prod"
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isRight shouldBe true
     // Response metastore is the sparse stored row (dbName only), password-free.
     out.toOption.get.metastore shouldBe Map("dbName" -> "acme_prod")
@@ -579,8 +798,12 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
   )
 
   private val managedMeta = Map(
-    "pgHost" -> "h", "pgPort" -> "0", "pgUser" -> "u",
-    "pgPassword" -> "s", "dbName" -> "ignored", "schemaName" -> "main"
+    "pgHost"     -> "h",
+    "pgPort"     -> "0",
+    "pgUser"     -> "u",
+    "pgPassword" -> "s",
+    "dbName"     -> "ignored",
+    "schemaName" -> "main"
   )
 
   private val TenantAdmin = SessionScope(superuser = false, manageableTenants = Set("acme"))
@@ -600,12 +823,17 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
     (sup, new TenantDbHandlers(sup, managedEnabled = true, requireEncryption = false))
 
   private def createManaged(h: TenantDbHandlers, scope: SessionScope): TenantDbResponse =
-    val out = h.createTenantDb(
-      TenantDbRequest(
-        tenant = "acme", name = "sales", kind = "ducklake", managedStorage = true
-      ),
-      None
-    )(_ => scope).unsafeRunSync()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "sales",
+          kind = "ducklake",
+          managedStorage = true
+        ),
+        None
+      )(_ => scope)
+      .unsafeRunSync()
     out.fold(e => fail(s"managed create refused: $e"), identity)
 
   /** Nothing of the operator's bucket, endpoint or key in `shown`. */
@@ -621,8 +849,14 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
     created.dataPath should fullyMatch regex "s3://managed-storage/acme_sales-[0-9a-f]{8}/"
     created.objectStore shouldBe empty
     leakFree(created)
-    val listed = h.listTenantDbs("acme", None)(_ => TenantAdmin).unsafeRunSync().toOption.get
-      .tenantDbs.find(_.name == "acme_sales").get
+    val listed = h
+      .listTenantDbs("acme", None)(_ => TenantAdmin)
+      .unsafeRunSync()
+      .toOption
+      .get
+      .tenantDbs
+      .find(_.name == "acme_sales")
+      .get
     listed.dataPath shouldBe created.dataPath
     listed.effectiveDataPath should (be("") or startWith("s3://managed-storage/acme_sales-"))
     listed.objectStore shouldBe empty
@@ -631,8 +865,14 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
   it should "show a superuser the real bucket and the operator's store, secret withheld" in:
     val h      = managedHandlers()
     val tdId   = createManaged(h, SessionScope.Superuser).id
-    val listed = h.listTenantDbs("acme", None)(_ => SessionScope.Superuser).unsafeRunSync()
-      .toOption.get.tenantDbs.find(_.id == tdId).get
+    val listed = h
+      .listTenantDbs("acme", None)(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+      .toOption
+      .get
+      .tenantDbs
+      .find(_.id == tdId)
+      .get
     listed.dataPath should fullyMatch regex "s3://qod-managed/acme_sales-[0-9a-f]{8}/"
     listed.objectStore("s3_access_key_id") shouldBe "AKOPERATOR"
     listed.objectStore("s3_endpoint") shouldBe "http://127.0.0.1:19000"
@@ -640,17 +880,27 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
 
   it should "leave a tenant's own bucket and store as they are" in:
     val h   = managedHandlers()
-    val out = h.createTenantDb(
-      TenantDbRequest(
-        tenant = "acme", name = "own", kind = "ducklake",
-        dataPath = "s3://qod-managed-tenant/own/",
-        objectStore = Map("s3_access_key_id" -> "AKTENANT", "s3_secret_access_key" -> "SKT")
-      ),
-      None
-    )(_ => SessionScope.Superuser).unsafeRunSync()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "own",
+          kind = "ducklake",
+          dataPath = "s3://qod-managed-tenant/own/",
+          objectStore = Map("s3_access_key_id" -> "AKTENANT", "s3_secret_access_key" -> "SKT")
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     out.isRight shouldBe true
-    val listed = h.listTenantDbs("acme", None)(_ => TenantAdmin).unsafeRunSync().toOption.get
-      .tenantDbs.find(_.name == "acme_own").get
+    val listed = h
+      .listTenantDbs("acme", None)(_ => TenantAdmin)
+      .unsafeRunSync()
+      .toOption
+      .get
+      .tenantDbs
+      .find(_.name == "acme_own")
+      .get
     listed.dataPath shouldBe "s3://qod-managed-tenant/own/"
     listed.objectStore("s3_access_key_id") shouldBe "AKTENANT"
 
@@ -663,18 +913,27 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
   private def legacyRow(h: TenantDbHandlers): TenantDbResponse =
     h.createTenantDb(
       TenantDbRequest(
-        tenant = "acme", name = "legacy", kind = "ducklake",
+        tenant = "acme",
+        name = "legacy",
+        kind = "ducklake",
         metastore = Map("dataPath" -> legacyPath),
         dataPath = legacyPath,
         objectStore = Map("s3_access_key_id" -> "AKTENANT", "s3_secret_access_key" -> "SKT"),
         initSql = legacySql
       ),
       None
-    )(_ => SessionScope.Superuser).unsafeRunSync().fold(e => fail(s"create refused: $e"), identity)
+    )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+      .fold(e => fail(s"create refused: $e"), identity)
 
   private def shownToAdmin(h: TenantDbHandlers): TenantDbResponse =
-    h.listTenantDbs("acme", None)(_ => TenantAdmin).unsafeRunSync().toOption.get
-      .tenantDbs.find(_.name == "acme_legacy").get
+    h.listTenantDbs("acme", None)(_ => TenantAdmin)
+      .unsafeRunSync()
+      .toOption
+      .get
+      .tenantDbs
+      .find(_.name == "acme_legacy")
+      .get
 
   it should "show a tenant admin the row's metastore and initSql masked" in:
     val h = managedHandlers()
@@ -688,27 +947,45 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
   it should "show a tenant admin the initSql a tenant wrote as written, a correct guess like a wrong one" in:
     val (sup, h) = managedPair()
     for (guess, name) <- List("s3://qod-managed/x" -> "own1", "s3://not-it-at/x" -> "own2") do
-      sup.createTenantDb(
-        "acme", name, TenantDbKind.InMemory, Map.empty, "",
-        initSql = s"SELECT count(*) FROM '$guess'", initSqlTrusted = false, writerTrusted = false
-      ).unsafeRunSync().fold(e => fail(s"create refused: $e"), identity)
-      val shown = h.listTenantDbs("acme", None)(_ => TenantAdmin).unsafeRunSync().toOption.get
-        .tenantDbs.find(_.name == s"acme_$name").get
+      sup
+        .createTenantDb(
+          "acme",
+          name,
+          TenantDbKind.InMemory,
+          Map.empty,
+          "",
+          initSql = s"SELECT count(*) FROM '$guess'",
+          initSqlTrusted = false,
+          writerTrusted = false
+        )
+        .unsafeRunSync()
+        .fold(e => fail(s"create refused: $e"), identity)
+      val shown = h
+        .listTenantDbs("acme", None)(_ => TenantAdmin)
+        .unsafeRunSync()
+        .toOption
+        .get
+        .tenantDbs
+        .find(_.name == s"acme_$name")
+        .get
       withClue(guess)(shown.initSql shouldBe s"SELECT count(*) FROM '$guess'")
 
   it should "keep the real values when a tenant admin sends the shown ones back" in:
     val (sup, h) = managedPair()
     legacyRow(h)
     val shown = shownToAdmin(h)
-    val out   = h.update(
-      UpdateTenantDbRequest(
-        tenant = "acme", name = "acme_legacy",
-        metastore = Some(shown.metastore),
-        initSql = Some(shown.initSql),
-        defaultSchema = Some("main")
-      ),
-      None
-    )(_ => TenantAdmin).unsafeRunSync()
+    val out   = h
+      .update(
+        UpdateTenantDbRequest(
+          tenant = "acme",
+          name = "acme_legacy",
+          metastore = Some(shown.metastore),
+          initSql = Some(shown.initSql),
+          defaultSchema = Some("main")
+        ),
+        None
+      )(_ => TenantAdmin)
+      .unsafeRunSync()
     withClue(out)(out.isRight shouldBe true)
     val stored = sup.findTenantDb("acme", "acme_legacy").get
     stored.metastore("dataPath") shouldBe legacyPath
@@ -718,13 +995,16 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
     val (sup, h) = managedPair()
     legacyRow(h)
     val shown = shownToAdmin(h)
-    val out   = h.update(
-      UpdateTenantDbRequest(
-        tenant = "acme", name = "acme_legacy",
-        initSql = Some(shown.initSql + "; SET threads = 4")
-      ),
-      None
-    )(_ => TenantAdmin).unsafeRunSync()
+    val out   = h
+      .update(
+        UpdateTenantDbRequest(
+          tenant = "acme",
+          name = "acme_legacy",
+          initSql = Some(shown.initSql + "; SET threads = 4")
+        ),
+        None
+      )(_ => TenantAdmin)
+      .unsafeRunSync()
     out.left.toOption.map(_._1) shouldBe Some(StatusCode.BadRequest)
     out.left.toOption.get._2.error shouldBe "masked_location"
     out.left.toOption.get._2.message should include("s3://managed-storage")
@@ -732,24 +1012,31 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
 
   it should "refuse a tenant admin's create naming the display bucket" in:
     val h   = managedHandlers()
-    val out = h.createTenantDb(
-      TenantDbRequest(
-        tenant = "acme", name = "copy", kind = "ducklake",
-        initSql = "SELECT * FROM 's3://managed-storage/acme_legacy-0123abcd/x.parquet'"
-      ),
-      None
-    )(_ => TenantAdmin).unsafeRunSync()
+    val out = h
+      .createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "copy",
+          kind = "ducklake",
+          initSql = "SELECT * FROM 's3://managed-storage/acme_legacy-0123abcd/x.parquet'"
+        ),
+        None
+      )(_ => TenantAdmin)
+      .unsafeRunSync()
     out.left.toOption.map(_._1) shouldBe Some(StatusCode.BadRequest)
     out.left.toOption.get._2.error shouldBe "masked_location"
 
   it should "let a superuser write the display bucket" in:
     val h = managedHandlers()
     legacyRow(h)
-    val out = h.update(
-      UpdateTenantDbRequest(
-        tenant = "acme", name = "acme_legacy",
-        initSql = Some("SELECT 's3://managed-storage/x'")
-      ),
-      None
-    )(_ => SessionScope.Superuser).unsafeRunSync()
+    val out = h
+      .update(
+        UpdateTenantDbRequest(
+          tenant = "acme",
+          name = "acme_legacy",
+          initSql = Some("SELECT 's3://managed-storage/x'")
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
     withClue(out)(out.isRight shouldBe true)
