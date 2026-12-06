@@ -113,6 +113,15 @@ object FleetErrors:
     retryable = false
   )
 
+  val invalidTokenSha256: Err = err(
+    StatusCode.BadRequest,
+    "invalid_token_sha256",
+    "node.tokenSha256 is not 64 lowercase hex characters",
+    Map.empty,
+    List(upgradeQod),
+    retryable = false
+  )
+
   def invalidStartedAt(value: String): Err = err(
     StatusCode.BadRequest,
     "invalid_started_at",

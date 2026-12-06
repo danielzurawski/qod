@@ -206,13 +206,26 @@ final class PoolSupervisor(
     */
   private val tenantDbsVersion = new java.util.concurrent.atomic.AtomicLong(0L)
 
-  private def putTenantDbRow(td: TenantDb): Unit =
+  /** Held by every change of a [[tenantDbs]] row, by every write to the DuckLake init plan and
+    * retry holds ([[plannedDuckLakeInit]], [[retryingDuckLakeInit]], through the state methods that
+    * check it is held) and by [[initDuckLake]] while it checks that the row is still the one it
+    * initialized and records the outcome, so no init's outcome lands on a row that changed after
+    * the check.
+    */
+  private val tenantDbRowLock = new Object
+
+  private def putTenantDbRow(td: TenantDb): Unit = tenantDbRowLock.synchronized {
     tenantDbs.put(td.id, td)
     tenantDbsVersion.incrementAndGet()
+    ()
+  }
 
-  private def removeTenantDbRow(id: String): Unit =
+  /** Removes a row, and with it any retry hold on it: no init can serve a row that is gone. */
+  private def removeTenantDbRow(id: String): Unit = tenantDbRowLock.synchronized {
     tenantDbs.remove(id)
     tenantDbsVersion.incrementAndGet()
+    releaseRetry(id)
+  }
   private val poolRows = TrieMap.empty[String, Pool] // id -> Pool
 
   // Runtime cache keyed by the natural PoolKey for fast routing.
@@ -279,11 +292,13 @@ final class PoolSupervisor(
   // successful resolution and by deleteTenantDb; in-memory only.
   private val federationFailed = TrieMap.empty[String, String]
 
-  // tenant-db.id -> the CatalogLockTimeoutException message of its last DuckLake init: a table
-  // lock on the catalog was not granted in time (a long read or an open transaction on a node).
-  // Transient, so unlike dataPathBlocked it never skips the tenant-db's pools: reconcileLoop just
-  // re-runs the init before each pass until it succeeds. Cleared by that success and by
-  // deleteTenantDb; in-memory only, like dataPathBlocked (the next boot re-runs every init anyway).
+  // tenant-db.id -> the CatalogLockTimeoutException message of its last DuckLake init (the one
+  // createTenantDb runs, or [[initDuckLake]]'s for the row's current input): a table lock on the
+  // catalog was not granted in time (a long read or an open transaction on a node). Transient, so
+  // unlike dataPathBlocked it never skips the tenant-db's pools: reconcileLoop just re-runs the
+  // init before each pass until it succeeds. Cleared by that success, by a failure of another kind
+  // (whose own delay then governs the retries), by deleteTenantDb and by a restore that no longer
+  // holds the row; in-memory only, like dataPathBlocked (the next boot re-runs every init anyway).
   private val duckLakeInitPending = TrieMap.empty[String, String]
 
   // tenant-db.id -> its last DuckLake init's failure of any other kind (the catalog's Postgres
@@ -294,6 +309,101 @@ final class PoolSupervisor(
   // passes with a growing delay ([[PoolSupervisor.InitFailure]]). Cleared by a successful init and
   // by deleteTenantDb; in-memory only.
   private val duckLakeInitFailed = TrieMap.empty[String, PoolSupervisor.InitFailure]
+
+  // tenant-db.id -> the digest of what this process last initialized its catalog with
+  // ([[PoolSupervisor.initDigest]] of [[initInputOf]]), recorded by a successful init. A planned
+  // pass ([[planDuckLakeInit]]) skips a row whose input is unchanged, so a new leadership term does
+  // not initialize every catalog again; a new row, a changed one and one whose last init failed,
+  // timed out or was refused are attempted again. A digest, so no second copy of the row's secrets
+  // is kept. Dropped by any init that does not succeed, by deleteTenantDb and by a restore that no
+  // longer holds the row; in-memory only.
+  private val duckLakeInitializedAs = TrieMap.empty[String, String]
+
+  // The tenant-db ids the current DuckLake init pass still owes an attempt, in pass order
+  // ([[planDuckLakeInit]]). reconcile() holds back these databases' pools until their own init has
+  // run, and only them; an id leaves once an init was attempted with its row's current input,
+  // whatever the outcome. An init whose row changed while it ran puts its id back at the end of
+  // the plan ([[initPlanned]]). Both happen under [[tenantDbRowLock]], in the same step as the
+  // check of the row and the record of the outcome ([[initDuckLake]]).
+  private val plannedDuckLakeInit =
+    new java.util.concurrent.atomic.AtomicReference[List[String]](Nil)
+
+  // The tenant-db ids whose DuckLake init retry ([[retryPendingDuckLakeInitAt]]) runs, or ran for
+  // an earlier row and so still owes an init of the current one. reconcile() holds back their pools
+  // as it does a planned database's. An id leaves, under [[tenantDbRowLock]], once an init of its
+  // row's current input has run, whatever the outcome, or once its row is gone or no longer one
+  // the init serves; in-memory only.
+  private val retryingDuckLakeInit = TrieMap.empty[String, Unit]
+
+  // One lock per tenant-db id, held by each DuckLake init attempt ([[initPlanned]], one
+  // [[retryCurrent]] round) from its read of the row to the end of its settle step, so attempts
+  // for one database never overlap. An attempt that ends with an init of the row's current input
+  // may therefore release the database's hold whoever placed it, since no other attempt for it is
+  // running then. A retry round waits for the lock and places its hold again when it starts; a
+  // planned attempt never waits: finding the lock taken, it leaves the database to the retry that
+  // holds it ([[initPlanned]]). Kept for the life of the process (a lock per id ever attempted).
+  private val initAttemptLocks =
+    TrieMap.empty[String, java.util.concurrent.locks.ReentrantLock]
+
+  private def initAttemptLock(id: String): java.util.concurrent.locks.ReentrantLock =
+    initAttemptLocks.getOrElseUpdate(id, new java.util.concurrent.locks.ReentrantLock())
+
+  /** True while an init attempt for `id` waits for another to end ([[initAttemptLocks]]). */
+  private[ondemand] def initAttemptWaitingForTest(id: String): Boolean =
+    initAttemptLocks.get(id).exists(_.hasQueuedThreads)
+
+  private def withInitAttempt[A](id: String)(body: => A): A =
+    val lock = initAttemptLock(id)
+    lock.lock()
+    try body
+    finally lock.unlock()
+
+  // The state methods of the plan and the retry holds: every write to either goes through one of
+  // them, under [[tenantDbRowLock]], so it is ordered with every row change and every settle step.
+  private def requireRowLock(what: String): Unit =
+    if !Thread.holdsLock(tenantDbRowLock) then
+      throw new IllegalStateException(s"$what outside the tenant-db row lock")
+
+  private def replacePlan(ids: List[String]): Unit =
+    requireRowLock("a DuckLake init plan replaced")
+    plannedDuckLakeInit.set(ids)
+
+  private def dequeuePlanned(id: String): Unit =
+    requireRowLock("a DuckLake init plan entry removed")
+    plannedDuckLakeInit.updateAndGet(_.filterNot(_ == id))
+    ()
+
+  private def requeuePlanned(id: String): Unit =
+    requireRowLock("a DuckLake init plan entry moved")
+    plannedDuckLakeInit.updateAndGet(ids => ids.filterNot(_ == id) :+ id)
+    ()
+
+  private def holdRetry(id: String): Unit =
+    requireRowLock("a DuckLake init retry hold placed")
+    retryingDuckLakeInit.put(id, ())
+    ()
+
+  private def releaseRetry(id: String): Unit =
+    requireRowLock("a DuckLake init retry hold released")
+    retryingDuckLakeInit.remove(id)
+    ()
+
+  // Test-only seam: run by [[initDuckLake]] right after it recorded an outcome, under
+  // [[tenantDbRowLock]], before the plan or the retry is settled.
+  @volatile private[ondemand] var afterInitRecordForTest: String => Unit = _ => ()
+
+  // Test-only seam: run by [[initPlanned]], when it leaves a database to a running retry, between
+  // placing the retry hold and removing the id from the plan, under [[tenantDbRowLock]].
+  @volatile private[ondemand] var betweenHoldAndDequeueForTest: String => Unit = _ => ()
+
+  // Test-only seams: run by [[updateTenantDb]] right before and right after it writes the row to
+  // the cache (and clears the row's block), outside [[tenantDbRowLock]].
+  @volatile private[ondemand] var beforeUpdateRowWriteForTest: String => Unit = _ => ()
+  @volatile private[ondemand] var afterUpdateRowWriteForTest: String => Unit  = _ => ()
+
+  /** Runs `body` holding [[tenantDbRowLock]], as a row change does (tests only). */
+  private[ondemand] def withTenantDbRowLockForTest[A](body: => A): A =
+    tenantDbRowLock.synchronized(body)
 
   /** Module-contributed veto hooks (quota policy). Set once by Main after moduleStart; empty in
     * zero-module boots and in every existing test, so default behavior is unchanged.
@@ -816,6 +926,10 @@ final class PoolSupervisor(
   private def blockOf(td: TenantDb): Option[PoolSupervisor.BlockReason] =
     localFilesBlock(td).orElse(azureAccountBlock(td)).orElse(dataPathBlocked.get(td.id))
 
+  /** The id of `key`'s tenant-db, when the pool has a persisted row. */
+  private def tenantDbIdOf(key: PoolKey): Option[String] =
+    poolIdByKey.get(key).flatMap(poolRows.get).map(_.tenantDbId)
+
   /** True when `key`'s tenant-db is blocked ([[blockOf]]). False when the pool has no persisted row
     * (InMemory-only test pools): such a pool never wrote to the store, so it can't race a boot-time
     * DuckLakeInitializer failure.
@@ -945,12 +1059,17 @@ final class PoolSupervisor(
     * cache swap and publish, so it never swaps the caches to a snapshot read before a local commit
     * while that commit's refresh publishes the newer version over them. Not fair: a mutation nested
     * in another gets its permit at once even while a restore waits, so a waiting restore never
-    * deadlocks a mutation that already holds one.
+    * deadlocks a mutation that already holds one. A restore queued for it holds back new outermost
+    * mutations instead ([[restoreQueue]]).
     */
   private val versionsLock =
     new java.util.concurrent.Semaphore(PoolSupervisor.VersionsLockPermits, false)
 
-  /** How many [[mutation]]s of this supervisor the current thread is inside. */
+  /** How many [[mutation]]s of this supervisor the current thread is inside, which is how many
+    * permits of [[versionsLock]] its mutations hold. A restore takes every permit at depth 0 and
+    * must never call a mutation (so a restore hook must not start one): that mutation would wait
+    * for a permit the restore itself holds.
+    */
   private val mutationDepth: ThreadLocal[Int] = ThreadLocal.withInitial(() => 0)
 
   /** A [[restore]] was skipped (the lock not had in time) or deferred (asked for inside a
@@ -958,17 +1077,97 @@ final class PoolSupervisor(
     */
   private val restoreOwed = new java.util.concurrent.atomic.AtomicBoolean(false)
 
-  /** `body` as one local mutation, holding one permit of [[versionsLock]]. Once the outermost
-    * mutation of this thread has given its permit back, it runs a [[restore]] still owed.
+  /** Writer preference for the restore: while a restore waits for every permit of [[versionsLock]]
+    * ([[restoresQueued]] > 0), a new outermost mutation (depth 0 on its thread) waits before it
+    * takes its permit, so mutations that overlap one another cannot keep a permit held at every
+    * instant of the restore's wait (they did: the semaphore lets each new one in ahead of the
+    * queued restore). A nested mutation (depth > 0) never waits here and still gets its permit at
+    * once, ahead of the restore.
+    *
+    * The preference only helps while running mutations come and go: a restore gets every permit
+    * when they overlap without a gap, never while one mutation holds its permit for the whole wait
+    * (a slow `createTenantDb`). So a restore that times out suspends it ([[preferenceSuspended]]):
+    * new outermost mutations pass as before, rather than stall every local write for the whole wait
+    * of each restore attempted meanwhile (the NOTIFY handlers, the snapshot refresh, the leader
+    * duties). It is re-armed once every outermost mutation already admitted when that restore timed
+    * out has ended ([[suspendedThrough]]), whatever was admitted since: the one that outlasted the
+    * wait is among them, and short writes that keep overlapping after it, as on a busy leader, must
+    * not keep it off. Another restore timing out during the suspension keeps that cutoff, for the
+    * same reason. A restore that had every permit, or a mutation that sees the lock fully free,
+    * re-arms it too. A long mutation admitted during the suspension and still running at the re-arm
+    * holds new mutations back for one restore's wait at most: that restore times out behind it and
+    * suspends the preference again, through it.
+    *
+    * It cannot deadlock. A thread that waits here holds no permit of this supervisor (its depth is
+    * 0, and the depth counts every permit the thread holds), so the queued restore, which waits for
+    * permits only, never waits for it; a thread that holds a permit (depth > 0) never waits here,
+    * and the restore runs only once that thread gave its permit back; and a restore never queues on
+    * a thread holding a permit ([[tryRestore]] defers it there). The wait is also bounded: a
+    * restore stays queued at most [[PoolSupervisor.RestoreLockWaitMs]] (then it is skipped and
+    * owed, and dequeues), so even a permit holder that waits for a mutation it started on another
+    * thread holds that mutation back for no longer than one restore's wait, as the restore cannot
+    * have every permit while the holder keeps its own. What it adds over the semaphore alone is the
+    * wait before the permit, never a cycle: while a restore runs, a new mutation already waited for
+    * it, at the semaphore.
+    */
+  private val restoreQueue    = new java.util.concurrent.locks.ReentrantLock()
+  private val restoreDequeued = restoreQueue.newCondition()
+
+  /** The restores waiting for every permit of [[versionsLock]], guarded by [[restoreQueue]]. */
+  private var restoresQueued = 0
+
+  /** The writer preference is off ([[restoreQueue]]): a restore timed out, and some outermost
+    * mutation admitted before the first such timeout ([[suspendedThrough]]) is still running.
+    * Written under [[restoreQueue]].
+    */
+  @volatile private var preferenceSuspended = false
+
+  /** The admission number of each outermost mutation, in order, taken as it passes the gate,
+    * guarded by [[restoreQueue]].
+    */
+  private var admitSeq = 0L
+
+  /** The admission numbers of the outermost mutations running now, guarded by [[restoreQueue]]. */
+  private val admittedRunning = new java.util.TreeSet[java.lang.Long]()
+
+  /** [[admitSeq]] when the current suspension began (the first restore to time out while the
+    * preference was armed): it ends once no outermost mutation numbered up to it runs any more.
+    * Guarded by [[restoreQueue]].
+    */
+  private var suspendedThrough = 0L
+
+  /** The restore order: every [[restoreMark]] and every restore's read of the store take the next
+    * value, so comparing two of them says which came first in this process (monotonic, never the
+    * wall clock).
+    */
+  private val restoreClock = new java.util.concurrent.atomic.AtomicLong(0L)
+
+  /** The [[restoreClock]] value of the latest completed restore's read of the store, whatever ran
+    * it (the leader duties, a NOTIFY, the snapshot refresh, an owed restore).
+    */
+  private val restoredAt = new java.util.concurrent.atomic.AtomicLong(0L)
+
+  /** `body` as one local mutation, holding one permit of [[versionsLock]]. An outermost one first
+    * lets a queued restore in ([[restoreQueue]]). Once the outermost mutation of this thread has
+    * given its permit back, it runs a [[restore]] still owed if the lock is then free. While
+    * another mutation still holds a permit, it leaves the restore owed to that one, which checks it
+    * when it gives its own back (a restore holding every permit read the store after this one's
+    * writes): the owed restore never waits behind a running mutation on this thread.
     */
   private def mutation[A](body: => A): A =
+    // Deliberately not atomic with the acquire: a restore that queues in between lets this one
+    // mutation in first, which is harmless (the restore waits for it, as for any running one).
+    // Nested mutations take no admission number: only the outermost one's end can re-arm.
+    val admitted = if mutationDepth.get() == 0 then admitOutermost() else 0L
     versionsLock.acquireUninterruptibly()
     mutationDepth.set(mutationDepth.get() + 1)
     try body
     finally
       mutationDepth.set(mutationDepth.get() - 1)
       versionsLock.release()
-      if mutationDepth.get() == 0 && restoreOwed.compareAndSet(true, false) then
+      val free = versionsLock.availablePermits() == PoolSupervisor.VersionsLockPermits
+      if admitted > 0L || (free && preferenceSuspended) then outermostEnded(admitted, free)
+      if free && mutationDepth.get() == 0 && restoreOwed.compareAndSet(true, false) then
         try restore()
         catch
           case scala.util.control.NonFatal(e) =>
@@ -977,35 +1176,105 @@ final class PoolSupervisor(
               e
             )
 
+  /** Waits, uninterruptibly like the permit itself, while a restore is queued ([[restoreQueue]])
+    * and the preference is not suspended, then takes the next admission number ([[admitSeq]]),
+    * under the same lock, so a restore timing out sees every mutation admitted before it.
+    */
+  private def admitOutermost(): Long =
+    restoreQueue.lock()
+    try
+      while restoresQueued > 0 && !preferenceSuspended do restoreDequeued.awaitUninterruptibly()
+      admitSeq += 1
+      admittedRunning.add(admitSeq)
+      admitSeq
+    finally restoreQueue.unlock()
+
+  /** An outermost mutation numbered `admitted` ended (0: none, a nested one that saw the lock
+    * free): re-arms the preference once no mutation admitted by [[suspendedThrough]] runs, or the
+    * lock was `free`.
+    */
+  private def outermostEnded(admitted: Long, free: Boolean): Unit =
+    restoreQueue.lock()
+    try
+      if admitted > 0L then admittedRunning.remove(admitted)
+      if preferenceSuspended && (free || admittedRunning.isEmpty ||
+          admittedRunning.first() > suspendedThrough)
+      then preferenceSuspended = false
+    finally restoreQueue.unlock()
+
+  private def queueRestore(): Unit =
+    restoreQueue.lock()
+    try restoresQueued += 1
+    finally restoreQueue.unlock()
+
+  /** `held`: whether the restore had every permit, which re-arms the preference. One that timed out
+    * lets every mutation waiting at it go and, unless the preference is already suspended, suspends
+    * it through the mutations admitted so far ([[suspendedThrough]]). A timeout during a suspension
+    * keeps its cutoff: moving it past the mutations admitted since would let finite writes that
+    * keep overlapping, each admitted before the next timeout, keep it off for good.
+    */
+  private def dequeueRestore(held: Boolean): Unit =
+    restoreQueue.lock()
+    try
+      restoresQueued -= 1
+      if held then preferenceSuspended = false
+      else if !preferenceSuspended then
+        preferenceSuspended = true
+        suspendedThrough = admitSeq
+      if restoresQueued == 0 || !held then restoreDequeued.signalAll()
+    finally restoreQueue.unlock()
+
+  /** Test-only seam: the restores waiting for the versions lock. */
+  private[ondemand] def restoresQueuedForTest: Int =
+    restoreQueue.lock()
+    try restoresQueued
+    finally restoreQueue.unlock()
+
+  /** Test-only seam: whether the writer preference is suspended. */
+  private[ondemand] def preferenceSuspendedForTest: Boolean = preferenceSuspended
+
+  /** Test-only seam: `body` as one local mutation of this supervisor, on the calling thread. */
+  private[ondemand] def mutationForTest[A](body: => A): A = mutation(body)
+
   /** Rebuild every cache from the store, under every permit of [[versionsLock]], and never without
     * them (amendment A7): a restore never publishes a version over caches a local mutation is still
     * changing. Asked for on a thread inside a mutation of this supervisor (a failing nested
     * mutation's recovery, a NOTIFY handled on the writer's thread), it is deferred to the moment
-    * the outermost one gives its permit back, which waiting here would deadlock. One that cannot
-    * have every permit within [[PoolSupervisor.RestoreLockWaitMs]] (a local mutation running that
-    * long) is skipped with a WARN: the next NOTIFY, snapshot refresh or local mutation runs it. A
-    * stall is bounded, never a hang.
+    * the outermost one gives its permit back, which waiting here would deadlock. While it waits, no
+    * new outermost mutation starts, unless an earlier restore timed out and an outermost mutation
+    * admitted before the first timeout of the current suspension still runs ([[restoreQueue]]; a
+    * restore that times out during the suspension keeps that cutoff). One that cannot have every
+    * permit within [[PoolSupervisor.RestoreLockWaitMs]] (a local mutation running that long) is
+    * skipped with a WARN: the next NOTIFY, snapshot refresh or local mutation runs it. A stall is
+    * bounded, never a hang.
     */
-  def restore(): Unit =
+  def restore(): Unit = tryRestore(): Unit
+
+  /** [[restore]], answering whether it ran now: false when it was deferred or skipped and is owed.
+    */
+  def tryRestore(): Boolean =
     if mutationDepth.get() > 0 then
       restoreOwed.set(true)
       logger.debug("restore: asked for inside a local mutation; runs once it is done")
+      false
     else
-      val all  = PoolSupervisor.VersionsLockPermits
-      val held =
-        try
-          versionsLock.tryAcquire(
-            all,
-            PoolSupervisor.RestoreLockWaitMs,
-            java.util.concurrent.TimeUnit.MILLISECONDS
-          )
-        catch
-          case _: InterruptedException =>
-            Thread.currentThread().interrupt()
-            false
+      val all = PoolSupervisor.VersionsLockPermits
+      queueRestore()
+      var held = false
+      try
+        held = versionsLock.tryAcquire(
+          all,
+          PoolSupervisor.RestoreLockWaitMs,
+          java.util.concurrent.TimeUnit.MILLISECONDS
+        )
+      catch
+        case _: InterruptedException =>
+          Thread.currentThread().interrupt()
+      finally dequeueRestore(held)
       if held then
         try restoreUnlocked()
         finally versionsLock.release(all)
+        true
       else
         restoreOwed.set(true)
         logger.warn(
@@ -1013,6 +1282,27 @@ final class PoolSupervisor(
             s"${PoolSupervisor.RestoreLockWaitMs} ms; skipped, the next NOTIFY, snapshot refresh " +
             "or local mutation runs it"
         )
+        false
+
+  /** A point in the restore order ([[restoreClock]]): a restore whose read of the store comes later
+    * reflects every store write completed before this call. The leader duties take one once their
+    * bootstrap step, which writes the store outside the versions lock, has completed.
+    */
+  def restoreMark(): Long = restoreClock.incrementAndGet()
+
+  /** Whether a restore that read the store after `mark` ([[restoreMark]]) has completed, whatever
+    * ran it.
+    */
+  def restoredSince(mark: Long): Boolean = restoredAt.get() > mark
+
+  /** The caches hold the store as it was at `mark` or later: true when a restore that read the
+    * store after `mark` has completed (another path's counts), else after this call's own
+    * [[tryRestore]] ran, or another path's completed while it waited. False when none did, and the
+    * restore is owed. A caller that must act on a complete cache (the leader duties) retries on
+    * false.
+    */
+  def tryRestoreSince(mark: Long): Boolean =
+    restoredSince(mark) || tryRestore() || restoredSince(mark)
 
   /** Run at the end of every [[restore]], in registration order, a failing one logged and the rest
     * still run: caches kept outside the supervisor that a peer's write can make stale, which the
@@ -1025,6 +1315,8 @@ final class PoolSupervisor(
   def onRestore(hook: () => Unit): Unit = restoreHooks.add(hook)
 
   private def restoreUnlocked(): Unit =
+    // Taken before the first read: this restore reflects every store write completed before it.
+    val readAt = restoreClock.incrementAndGet()
     // Read before the snapshot and published once the caches are rebuilt: a version (and a
     // credential digest) must never vouch for state older than itself. A peer's commit between the
     // reads would otherwise publish its new version over the deny sets, ACL modes and grants of
@@ -1075,6 +1367,10 @@ final class PoolSupervisor(
     dataPathBlocked.keys.toList.filterNot(snapTenantDbIds).foreach(dataPathBlocked.remove)
     duckLakeInitPending.keys.toList.filterNot(snapTenantDbIds).foreach(duckLakeInitPending.remove)
     duckLakeInitFailed.keys.toList.filterNot(snapTenantDbIds).foreach(duckLakeInitFailed.remove)
+    // Retry holds on the removed rows went with them (removeTenantDbRow).
+    duckLakeInitializedAs.keys.toList
+      .filterNot(snapTenantDbIds)
+      .foreach(duckLakeInitializedAs.remove)
     federationFailed.keys.toList.filterNot(snapTenantDbIds).foreach(federationFailed.remove)
 
     snap.tenants.foreach(t => tenants.put(t.id, t))
@@ -1209,6 +1505,7 @@ final class PoolSupervisor(
         case scala.util.control.NonFatal(e) =>
           logger.warn(s"restore: a restore hook failed: ${e.getMessage}", e)
     }
+    restoredAt.accumulateAndGet(readAt, math.max)
 
   /** Wraps a mutator body so a failure after the store write leaves the caches consistent with the
     * store instead of half-applied. All caches (`tenants`, `tenantDbs`, `poolRows`, `pools`,
@@ -1254,40 +1551,225 @@ final class PoolSupervisor(
       else t.getMessage
     logger.warn(s"$wrapper[$op]: mutation failed, caches rebuilt from store: $why")
 
-  /** Initialize the DuckLake catalog for every `kind=ducklake` tenant-db, one controlled session
-    * per tenant-db so concurrent node ATTACHes don't race on the `ducklake_metadata` CREATE TABLE.
-    * Idempotent. Runs after [[restore]] (tenant-dbs cache populated) and BEFORE [[reconcile]]
-    * (nodes find a ready catalog); the YAML import path persists tenant-dbs without per-row
-    * bootstrap.
+  /** Initialize the DuckLake catalog for every `kind=ducklake` tenant-db that needs it, one
+    * controlled session per tenant-db so concurrent node ATTACHes don't race on the
+    * `ducklake_metadata` CREATE TABLE: [[planDuckLakeInit]], then [[runPlannedDuckLakeInit]].
+    * Idempotent. Runs after [[restore]] (tenant-dbs cache populated). [[reconcile]] holds back the
+    * pools of each planned database until its own init was attempted, so nodes find a ready catalog
+    * while other databases are reconciled meanwhile; the YAML import path persists tenant-dbs
+    * without per-row bootstrap.
     */
-  def ensureDuckLakeInitialized(): IO[Unit] = IO.blocking {
-    tenantDbs.values.toList.foreach { td =>
-      // Not a row no node may serve: a new catalog would record its local path for good.
-      if td.kind == TenantDbKind.DuckLake && localFilesBlock(td).isEmpty then
-        initDuckLake(td, "ensureDuckLakeInitialized")
+  def ensureDuckLakeInitialized(): IO[Unit] =
+    planDuckLakeInit() *> runPlannedDuckLakeInit(inTerm = () => true)
+
+  /** Plans a DuckLake init pass: every DuckLake tenant-db a node may serve, except one this process
+    * already initialized with the same input ([[duckLakeInitializedAs]]) whose init has not failed,
+    * timed out or been refused since. Ordered by name. Until [[runPlannedDuckLakeInit]] has
+    * attempted a planned database, [[reconcile]] holds back its pools and
+    * [[retryPendingDuckLakeInit]] leaves it to the pass; every other database is reconciled
+    * meanwhile. A plan replaces the previous one. It reads only the cache, so it is quick: the
+    * leader's prerequisites end with it ([[ai.starlake.quack.boot.LeaderDuties]]).
+    */
+  def planDuckLakeInit(): IO[Unit] = IO.delay {
+    tenantDbRowLock.synchronized {
+      val owed = tenantDbs.values.toList
+        .filter(td => needsDuckLakeInit(td) && !initializedAsNow(td))
+        .sortBy(td => (td.name, td.id))
+        .map(_.id)
+      replacePlan(owed)
     }
   }
 
-  /** Re-run the DuckLake init of every tenant-db whose last one hit a catalog lock timeout (see
-    * [[duckLakeInitPending]]). Run by [[reconcileLoop]] before each pass, so behind the same leader
-    * gate as reconcile; a no-op when nothing is pending.
+  /** Attempts the planned DuckLake inits ([[planDuckLakeInit]]) one database at a time, each its
+    * own blocking step, and releases each database's pools to [[reconcile]] once its own init was
+    * attempted, whether it succeeded or not. Run again after a failure, it attempts only what the
+    * plan still owes. `inTerm` is read before each database, and again right before each init
+    * ([[initPlannedLocked]], which may have waited for [[tenantDbRowLock]]): the leader's run hands
+    * its term check ([[ai.starlake.quack.boot.LeaderDuty]]), so a replica demoted during the pass
+    * starts no further init and leaves the rest planned (its reconcile is closed, and the next term
+    * plans again); a caller outside the leader duties hands `() => true`.
+    *
+    * The plan is read again before each database, so a database whose row changed while its init
+    * ran, which [[initPlanned]] puts back at the end of the plan, is attempted again in the same
+    * pass with its current row. Each such attempt follows a change of the row's init input, so the
+    * pass does not loop on its own; `inTerm` still ends it.
     */
-  def retryPendingDuckLakeInit(): IO[Unit] =
-    IO.blocking(retryPendingDuckLakeInitAt(System.currentTimeMillis()))
+  def runPlannedDuckLakeInit(inTerm: () => Boolean): IO[Unit] =
+    IO.defer(plannedDuckLakeInit.get() match
+      case Nil             => IO.unit
+      case ids @ (id :: _) =>
+        if inTerm() then IO.blocking(initPlanned(id, inTerm)) *> runPlannedDuckLakeInit(inTerm)
+        else
+          IO.delay(
+            logger.info(
+              s"ha: the leadership term ended; the DuckLake init pass stops with ${ids.size} " +
+                "database(s) not attempted"
+            )
+          ))
 
-  /** [[retryPendingDuckLakeInit]] at `nowMs`: every lock-timed-out init, and every failed one
-    * ([[duckLakeInitFailed]]) whose delay has passed.
+  /** The tenant-db ids the current init pass still owes an attempt. */
+  private[ondemand] def plannedDuckLakeInitForTest: List[String] = plannedDuckLakeInit.get()
+
+  /** One planned database's init. Its id then leaves the plan, unless the row changed while the
+    * init ran ([[initDuckLake]] dropped the outcome): the id then goes to the end of the plan, so
+    * its pools stay held until an init of its current row has run. The check of the row, the record
+    * of the outcome and the id's removal or move are one step under [[tenantDbRowLock]], so no row
+    * change lands between them. A row deleted, or no longer one the init serves, leaves the plan
+    * without an init. When recording the outcome throws, the id stays in the plan, its pools held,
+    * and the exception ends the pass: the leader duties run the pass again on the next tick.
+    *
+    * When a retry of the same database is running (one an earlier term started:
+    * [[initAttemptLocks]] is taken), this attempt does not wait for it and runs no init: in one
+    * step under [[tenantDbRowLock]] the id leaves the plan and the database gets a retry hold
+    * (unless its row is gone or no longer one the init serves), so its pools stay held whether or
+    * not that retry has placed its own yet. The retry runs until an init of the current row has
+    * run, which ends the hold; a hold left after that retry's last settle is ended by the next
+    * retry's init. So a planned attempt never ends a retry's hold while that retry runs.
+    *
+    * `inTerm` is read again right before the init, after the row is read under [[tenantDbRowLock]]
+    * (which it may have waited for): when the term ended, no init runs and the id stays planned,
+    * for the next term's plan.
     */
-  private[ondemand] def retryPendingDuckLakeInitAt(nowMs: Long): Unit =
-    val due = duckLakeInitPending.keys.toList ++
-      duckLakeInitFailed.collect { case (id, f) if f.nextAttemptMs <= nowMs => id }
-    due.distinct.foreach { id =>
-      tenantDbs.get(id) match
-        case Some(td) => initDuckLake(td, "retryPendingDuckLakeInit", nowMs)
-        case None     =>
-          duckLakeInitPending.remove(id)
-          duckLakeInitFailed.remove(id)
+  private def initPlanned(id: String, inTerm: () => Boolean): Unit =
+    val lock = initAttemptLock(id)
+    if lock.tryLock() then
+      try initPlannedLocked(id, inTerm)
+      finally lock.unlock()
+    else
+      val name = tenantDbRowLock.synchronized {
+        // The hold first, then the plan entry goes: see reconcilePartition's order rule.
+        val td = tenantDbs.get(id).filter(needsDuckLakeInit)
+        td.foreach(_ => holdRetry(id))
+        betweenHoldAndDequeueForTest(id)
+        dequeuePlanned(id)
+        td.map(_.name)
+      }
+      name.foreach(n =>
+        logger.info(
+          s"ensureDuckLakeInitialized: tenant-db '$n' has a DuckLake init retry running; its " +
+            "pools stay held until that retry has initialized its current configuration"
+        )
+      )
+
+  private def initPlannedLocked(id: String, inTerm: () => Boolean): Unit =
+    val row = tenantDbRowLock.synchronized {
+      val td = tenantDbs.get(id).filter(needsDuckLakeInit)
+      if td.isEmpty then dequeuePlanned(id)
+      td
     }
+    row match
+      case None => ()
+      // Read again right before the init: the row lock above may have been waited for. The id
+      // stays planned; the pass reads the term again and stops.
+      case Some(_) if !inTerm() => ()
+      case Some(td)             =>
+        initDuckLake(
+          td,
+          "ensureDuckLakeInitialized",
+          System.currentTimeMillis(),
+          settled = current => if current then dequeuePlanned(id) else requeuePlanned(id)
+        )
+        ()
+
+  /** A row the DuckLake init serves: a DuckLake row a node may serve (not one blocked for a local
+    * path: a new catalog would record that path for good).
+    */
+  private def needsDuckLakeInit(td: TenantDb): Boolean =
+    td.kind == TenantDbKind.DuckLake && localFilesBlock(td).isEmpty
+
+  /** True when this process's last init of `td` succeeded with exactly the input it would hand the
+    * initializer now, and no failure, lock timeout or refusal was recorded for it since.
+    */
+  private def initializedAsNow(td: TenantDb): Boolean =
+    !dataPathBlocked.contains(td.id) && !duckLakeInitPending.contains(td.id) &&
+      !duckLakeInitFailed.contains(td.id) &&
+      duckLakeInitializedAs
+        .get(td.id)
+        .exists(done => Try(PoolSupervisor.initDigest(initInputOf(td))).toOption.contains(done))
+
+  /** What [[initDuckLake]] hands the DuckLake initializer for `td`: its effective metastore, its
+    * encryption flag and whether its catalog is on the default server. The init-once key is built
+    * from exactly this, so any change that would change the init runs it again.
+    */
+  private def initInputOf(td: TenantDb): PoolSupervisor.InitInput =
+    PoolSupervisor.InitInput(
+      effectiveMetastoreFor(td),
+      td.encrypted,
+      TenantDb.onDefaultServer(td.metastore, defaultMetastore)
+    )
+
+  /** Re-run the DuckLake init of every tenant-db whose last one hit a catalog lock timeout (see
+    * [[duckLakeInitPending]]). Run by [[reconcileLoop]] before each pass, behind the same leader
+    * gate as reconcile, and handed that `gate`, which it reads again before each attempt; a no-op
+    * when nothing is pending.
+    */
+  def retryPendingDuckLakeInit(gate: () => Boolean): IO[Unit] =
+    IO.blocking(retryPendingDuckLakeInitAt(System.currentTimeMillis(), gate))
+
+  /** [[retryPendingDuckLakeInit]] at `nowMs`: every lock-timed-out init, every failed one
+    * ([[duckLakeInitFailed]]) whose delay has passed and every retry that has not settled
+    * ([[retryingDuckLakeInit]]), except those the current pass still owes
+    * ([[plannedDuckLakeInit]]), which it attempts itself. Each one is [[retryCurrent]].
+    */
+  private[ondemand] def retryPendingDuckLakeInitAt(nowMs: Long, gate: () => Boolean): Unit =
+    val planned = plannedDuckLakeInit.get().toSet
+    val due     = duckLakeInitPending.keys.toList ++
+      duckLakeInitFailed.collect { case (id, f) if f.nextAttemptMs <= nowMs => id } ++
+      retryingDuckLakeInit.keys.toList
+    due.distinct.filterNot(planned).foreach(retryCurrent(_, nowMs, gate))
+
+  /** One database's retry, held ([[retryingDuckLakeInit]]) from before its init starts until an
+    * init of its row's current input has run. A row deleted, or no longer one the init serves (its
+    * path became local with local files off, say), is not initialized: its pending mark, failure
+    * and hold go. A retry whose row changed while it ran records nothing ([[initDuckLake]]) and
+    * runs again at once with the current row, as many times as the row changes, so the database is
+    * never left to a later call (or stranded once the term's init pass has finished) with its pools
+    * released on a configuration no init has seen. When recording an outcome throws, the hold stays
+    * and the exception propagates: the reconcile loop's next pass retries it.
+    *
+    * `gate` (the reconcile loop's leader gate) is read before each attempt, again once the attempt
+    * holds the database's attempt lock (it may have waited for another attempt there), and again
+    * right before the init, after the row is read under [[tenantDbRowLock]] (which it may have
+    * waited for too): a replica that may no longer lead runs no catalog operation, and leaves what
+    * is still owed (the hold, the pending mark or failure) as it is, to the next call its gate
+    * opens or to the next term's planned pass. Each attempt waits for any other attempt for the
+    * same database to end ([[initAttemptLocks]]).
+    */
+  @scala.annotation.tailrec
+  private def retryCurrent(id: String, nowMs: Long, gate: () => Boolean): Unit =
+    val rerun =
+      if !gate() then leftOwed(id)
+      else
+        withInitAttempt(id) {
+          if !gate() then leftOwed(id)
+          else
+            val row = tenantDbRowLock.synchronized {
+              val td = tenantDbs.get(id).filter(needsDuckLakeInit)
+              if td.isEmpty then
+                duckLakeInitPending.remove(id)
+                duckLakeInitFailed.remove(id)
+                releaseRetry(id)
+              else holdRetry(id)
+              td
+            }
+            row match
+              case None => false
+              // Read again right before the init: the row lock above may have been waited for.
+              case Some(_) if !gate() => leftOwed(id)
+              case Some(td)           =>
+                !initDuckLake(td, "retryPendingDuckLakeInit", nowMs, settled = _ => ())
+        }
+    if rerun then retryCurrent(id, nowMs, gate)
+
+  /** A retry its gate stopped: nothing changes, and no further round runs (false). */
+  private def leftOwed(id: String): Boolean =
+    if retryingDuckLakeInit.contains(id) then
+      logger.info(
+        s"retryPendingDuckLakeInit: this replica may no longer lead; tenant-db " +
+          s"'${tenantDbs.get(id).map(_.name).getOrElse(id)}' stays owed a DuckLake init of its " +
+          "current configuration, its pools held"
+      )
+    false
 
   /** Records a failed DuckLake init of `td` (see [[duckLakeInitFailed]]) and logs it at ERROR, the
     * default level, when its message is new: a repeat of the same failure stays quiet.
@@ -1307,25 +1789,84 @@ final class PoolSupervisor(
           s"passes, next in ${failure.delayMs / 1000}s."
       )
 
-  /** One tenant-db's DuckLake init with its outcome recorded. Never throws: one bad tenant-db must
-    * not abort the loop over the others, nor boot.
+  /** `td`'s init input as [[initDuckLake]] compares it: the digest, or None when the input cannot
+    * be built.
+    */
+  private def initDigestOf(td: TenantDb): Option[String] =
+    Try(PoolSupervisor.initDigest(initInputOf(td))).toOption
+
+  /** One tenant-db's DuckLake init with its outcome recorded. The init's own failure never throws:
+    * one bad tenant-db must not abort the loop over the others, nor boot.
+    *
+    * The outcome (success, block, lock timeout, failure) is recorded only when the row this process
+    * holds for `td.id` still has the input the init ran with (compared by
+    * [[PoolSupervisor.initDigest]], under [[tenantDbRowLock]]). An init that finished for an
+    * earlier row (its data path moved while it ran, say) records nothing: neither a success that
+    * would clear the newer row's hold or block, nor a block, a pending mark or a failure that would
+    * hold back the newer row. False then, so the caller attempts the current row again.
+    *
+    * `settled` is the caller's part of the same step: run under [[tenantDbRowLock]] right after the
+    * check and the record, with whether the row still has the input the init ran with (read again
+    * after the record), so a caller's plan or hold moves with the outcome and no row change lands
+    * in between. An init of the current input ends the database's retry hold
+    * ([[retryingDuckLakeInit]]). When the record throws, neither runs and the exception propagates.
     */
   private def initDuckLake(
       td: TenantDb,
       ctx: String,
-      nowMs: Long = System.currentTimeMillis()
-  ): Unit =
-    try
-      duckLakeInitializer(
-        effectiveMetastoreFor(td),
-        td.encrypted,
-        TenantDb.onDefaultServer(td.metastore, defaultMetastore)
-      )
-      dataPathBlocked.remove(td.id)
-      duckLakeInitPending.remove(td.id)
-      duckLakeInitFailed.remove(td.id)
-    catch
-      case t: DuckLakeInitializer.PreInitMismatchException =>
+      nowMs: Long,
+      settled: Boolean => Unit
+  ): Boolean =
+    duckLakeInitializedAs.remove(td.id)
+    val ran                = initDigestOf(td)
+    def isCurrent: Boolean =
+      tenantDbs.get(td.id).filter(needsDuckLakeInit).map(initDigestOf).contains(ran)
+    def settle(record: => Unit): Boolean =
+      val current = tenantDbRowLock.synchronized {
+        val ranOnCurrent = isCurrent
+        if ranOnCurrent then
+          record
+          afterInitRecordForTest(td.id)
+        // Read again, by the row as it stands at the step's end. No record writes a cached row,
+        // so this differs from `ranOnCurrent` only if a record changed the row (as the test
+        // seam can); the outcome is then recorded and the database stays owed its current row.
+        val stillCurrent = ranOnCurrent && isCurrent
+        if stillCurrent then releaseRetry(td.id)
+        settled(stillCurrent)
+        (ranOnCurrent, stillCurrent)
+      }
+      current match
+        case (_, true)     => ()
+        case (true, false) =>
+          logger.info(
+            s"$ctx: tenant-db '${td.name}' changed as its DuckLake init's outcome was recorded; " +
+              "that outcome stays recorded and the database stays owed an init of its current " +
+              "configuration"
+          )
+        case (false, _) =>
+          logger.info(
+            s"$ctx: tenant-db '${td.name}' changed while its DuckLake init ran; that init's " +
+              "outcome is dropped and the database stays owed an init of its current configuration"
+          )
+      current._2
+    // The init alone is guarded, so that nothing a record does is ever read as the init's failure.
+    val outcome: Either[Throwable, PoolSupervisor.InitInput] =
+      try
+        val input = initInputOf(td)
+        duckLakeInitializer(input.metastore, input.encrypted, input.onDefaultServer)
+        Right(input)
+      catch case t: Throwable => Left(t)
+    outcome match
+      case Right(_) =>
+        settle {
+          dataPathBlocked.remove(td.id)
+          duckLakeInitPending.remove(td.id)
+          duckLakeInitFailed.remove(td.id)
+          // The digest computed before the init, never recomputed here: a record must not throw.
+          // With none, the row is not remembered as initialized and the next term plans it again.
+          ran.foreach(d => duckLakeInitializedAs.put(td.id, d))
+        }
+      case Left(t: DuckLakeInitializer.PreInitMismatchException) =>
         // Not transient: every future node spawn hits the same DuckDB DATA_PATH or encryption
         // error, so log loudly and block this tenant-db's pools from reconcile()'s spawns (see
         // isDataPathBlocked). The boot banner and the pool status report it too.
@@ -1340,27 +1881,79 @@ final class PoolSupervisor(
               m.recorded
             )
           case other => PoolSupervisor.BlockReason(other.getMessage, Nil)
-        dataPathBlocked.put(td.id, block)
-        logger.error(s"$ctx: '${td.name}' pools not started: ${block.sentence}")
-      case t: DuckLakeInitializer.CatalogLockTimeoutException =>
+        settle {
+          dataPathBlocked.put(td.id, block)
+          logger.error(s"$ctx: '${td.name}' pools not started: ${block.sentence}")
+        }
+      case Left(t: DuckLakeInitializer.CatalogLockTimeoutException) =>
         // Transient: the lock holder is a read or a transaction that ends. Retry later rather than
         // block anything; the bounded wait already happened inside the initializer.
-        duckLakeInitPending.put(td.id, t.getMessage)
-        duckLakeInitFailed.remove(td.id)
-        logger.warn(s"$ctx: tenant-db '${td.name}': ${t.getMessage}")
-      case t: Throwable =>
+        settle {
+          duckLakeInitPending.put(td.id, t.getMessage)
+          duckLakeInitFailed.remove(td.id)
+          logger.warn(s"$ctx: tenant-db '${td.name}': ${t.getMessage}")
+        }
+      case Left(t) =>
         // A node spawn creates a catalog that does not exist yet, but never migrates one, and runs
         // none of the guards: reported and retried rather than left at a WARN the default log
-        // level hides.
-        recordInitFailure(td, ctx, t, nowMs)
+        // level hides. The failure's own delay governs the retry from now on, so a pending mark
+        // left by an earlier attempt goes.
+        settle {
+          duckLakeInitPending.remove(td.id)
+          recordInitFailure(td, ctx, t, nowMs)
+        }
+
+  /** One reconcile pass's pools: `blocked` (their database is blocked, [[isDataPathBlocked]] as
+    * `blockedNow` reads it), `waiting` (their database's DuckLake init is still owed by the current
+    * pass, [[plannedDuckLakeInit]], or by a retry, [[retryingDuckLakeInit]]) and `runnable` (the
+    * rest).
+    *
+    * The plan and the retry holds are read FIRST, before any block. An init writes its block
+    * ([[initDuckLake]]) before its id leaves the plan ([[initPlanned]]) or its hold, so a database
+    * read as still owed is held, and one read as no longer owed has its block, if any, already
+    * written when the block is read. Read the other way round, a pass could read a database as
+    * unblocked, its init could then block it and leave the plan, and the pass would start the pools
+    * of a database refused for good (an encryption mismatch attaches silently).
+    *
+    * The plan is read before the holds, and neither read takes [[tenantDbRowLock]]. So the one move
+    * between them, from the plan to a hold ([[initPlanned]] leaving a database to a running retry),
+    * places the hold before the plan entry goes: a pass that read the entry holds the pools, and
+    * one that did not reads the holds after the hold was placed. Removed first, a pass reading
+    * between the two writes would see neither and start the pools. No step may move a database from
+    * a hold to the plan: whatever the order of its two writes, a pass could read the plan before
+    * the entry is placed and the holds after the hold is gone, and see neither.
+    */
+  private[ondemand] def reconcilePartition(
+      blockedNow: PoolKey => Boolean
+  ): PoolSupervisor.ReconcilePartition =
+    val owedInit             = plannedDuckLakeInit.get().toSet ++ retryingDuckLakeInit.keySet
+    val (blocked, unblocked) = pools.toList.partition { case (key, _) => blockedNow(key) }
+    val (waiting, runnable)  = unblocked.partition { case (key, _) =>
+      owedInit.nonEmpty && tenantDbIdOf(key).exists(owedInit)
+    }
+    PoolSupervisor.ReconcilePartition(blocked, waiting, runnable)
 
   /** Re-check every persisted node; respawn dead ones. */
   def reconcile(): IO[Unit] = IO.defer {
     // A dataPath-blocked tenant-db must not have its pools' spawns retried every pass (that
     // reproduces the per-node DATA_PATH noise this guard eliminates). Skip those pools; the guard
-    // only re-runs at boot/create/update, never per tick.
-    val (blocked, runnable) = pools.toList.partition { case (key, _) => isDataPathBlocked(key) }
-    val skipLog             = blocked
+    // only re-runs at boot/create/update, never per tick. The pools of a database the current
+    // DuckLake init pass has not reached yet wait for it (a dataPath or encryption refusal would
+    // block them); every other pool is reconciled now.
+    val PoolSupervisor.ReconcilePartition(blocked, waiting, runnable) =
+      reconcilePartition(isDataPathBlocked)
+    val waitLog = waiting
+      .groupBy { case (key, _) => key.tenantDb }
+      .toList
+      .foldLeft(IO.unit) { case (acc, (tenantDbName, ps)) =>
+        acc *> IO.delay(
+          logger.info(
+            s"reconcile: holding ${ps.size} pool(s) of tenant-db '$tenantDbName' until its " +
+              "DuckLake init has run"
+          )
+        )
+      }
+    val skipLog = blocked
       .groupBy { case (key, _) => key.tenantDb }
       .toList
       .foldLeft(IO.unit) { case (acc, (tenantDbName, ps)) =>
@@ -1376,7 +1969,7 @@ final class PoolSupervisor(
         s"reconcile: checking ${runnable.size} pool(s), " +
           s"${runnable.map(_._2.nodes.size).sum} node(s)"
       )
-    ) *> skipLog *>
+    ) *> skipLog *> waitLog *>
       backend.reservePorts(pools.values.toList.flatMap(_.nodes)).handleErrorWith { t =>
         IO.delay(logger.warn(s"reconcile: reserving leftover node ports failed: ${t.getMessage}"))
       } *>
@@ -1406,15 +1999,19 @@ final class PoolSupervisor(
     * manager is up is respawned on the next tick. A throwing tick is logged and swallowed so one
     * bad pass doesn't kill the loop. Started as a cancelable fiber by `Main`; cancellation is
     * normal shutdown. Drained pools (zero distribution) are left alone. Each pass first retries the
-    * DuckLake inits a catalog lock timeout left pending ([[retryPendingDuckLakeInit]]).
+    * DuckLake inits a catalog lock timeout left pending ([[retryPendingDuckLakeInit]]). `gate` is
+    * read at the start of each pass, not once, so an HA replica starts reconciling on the first
+    * tick after it may lead and stops on the first tick after it may not.
     */
   def reconcileLoop(
       interval: scala.concurrent.duration.FiniteDuration,
       gate: () => Boolean = () => true
   ): IO[Unit] =
-    ((if gate() then retryPendingDuckLakeInit() *> reconcile() else IO.unit).handleErrorWith { t =>
-      IO.delay(logger.warn(s"reconcile loop: pass failed, continuing: ${t.getMessage}"))
-    } *> IO.sleep(interval)).foreverM.void
+    (IO
+      .defer(if gate() then retryPendingDuckLakeInit(gate) *> reconcile() else IO.unit)
+      .handleErrorWith { t =>
+        IO.delay(logger.warn(s"reconcile loop: pass failed, continuing: ${t.getMessage}"))
+      } *> IO.sleep(interval)).foreverM.void
 
   /** A pool whose lock another holder has (a teardown draining it) is skipped this pass: the next
     * pass takes it again ([[lockFor]]).
@@ -1697,6 +2294,58 @@ final class PoolSupervisor(
   private def stopNodeEmitting(key: PoolKey, nodeId: String, reason: String): IO[Unit] =
     backend.stop(key, nodeId) <*
       IO(events.emit(ManagerEvent.NodeStopped(key.tenant, key.tenantDb, key.pool, nodeId, reason)))
+
+  /** Writes the node row of a node a start returned, and answers whether it was written. A fleet
+    * claim released meanwhile (an orphan release, a drain) gets no row: its server stops the node,
+    * so the node leaves the pool cache (this very node: same id and token, never a later start of
+    * the slot) and the tracker, and reconcile starts the slot again. A caller that puts the cache
+    * after publishing leaves a refused node out itself.
+    *
+    * Every caller holds the pool's lock from the start to this write (createPool, scale, reconcile,
+    * resumePool, restartNode), and so does [[setMaxConcurrent]], so no set lands between them: the
+    * row carries the max concurrency the node was started with.
+    */
+  private def publishNode(n: RunningNode, poolId: String): IO[Boolean] =
+    IO.blocking(store.publishNode(n, poolId)).flatTap { written =>
+      if written then IO.unit
+      else
+        IO.delay {
+          logger.warn(
+            s"fleet: ${n.nodeId} lost its claim on ${n.serverName.getOrElse("?")} before its node " +
+              "row was written; reconcile starts it again"
+          )
+          dropFromCache(n)
+        }
+    }
+
+  /** [[publishNode]] of each node in turn, the next one published whatever became of the one
+    * before; the nodes whose row was written, in order.
+    */
+  private def publishAll(nodes: List[RunningNode], poolId: String): IO[List[RunningNode]] =
+    nodes.foldLeft(IO.pure(List.empty[RunningNode])) { (acc, n) =>
+      acc.flatMap(kept =>
+        publishNode(n, poolId).map(written => if written then kept :+ n else kept)
+      )
+    }
+
+  /** Removes this very node (same id and token) from its pool's cache, and its tracker entry with
+    * it; a later start of the slot, under another token, is left alone.
+    */
+  private def dropFromCache(n: RunningNode): Unit =
+    pools.get(n.poolKey).foreach { state =>
+      val left = state.nodes.filterNot(c => c.nodeId == n.nodeId && c.token == n.token)
+      if left.size != state.nodes.size then
+        pools.put(n.poolKey, state.copy(nodes = left))
+        tracker.remove(n.nodeId)
+    }
+
+  /** Reconcile's end for a node whose new claim went before its row was written (the publication of
+    * its respawn, or of its relocated row, was refused): no server holds the slot any more, so its
+    * stale row and tracker entry go and the pass leaves it out, as for a node no server holds when
+    * none is free. The pass's fill then claims the slot afresh.
+    */
+  private def forgetUnclaimed(n: RunningNode): IO[Unit] =
+    IO.blocking(store.deleteNode(n.nodeId)) *> IO.delay(tracker.remove(n.nodeId))
 
   /** [[stopNodeEmitting]] that degrades a backend failure to a loud warn instead of raising:
     * teardown paths must never let a dead pod (or an apiserver blip) block registry cleanup. The
@@ -1991,8 +2640,8 @@ final class PoolSupervisor(
                   backend.located(n).flatMap { at =>
                     // Live elsewhere than its row says (a fleet claim whose row write was lost):
                     // rewrite the row, and route to where the node actually runs.
-                    val rewrite =
-                      if at eq n then IO.unit
+                    val rewrite: IO[Boolean] =
+                      if at eq n then IO.pure(true)
                       else
                         IO.delay(
                           logger.warn(
@@ -2002,8 +2651,12 @@ final class PoolSupervisor(
                           )
                         ) *> poolIdByKey
                           .get(key)
-                          .fold(IO.unit)(pid => IO.blocking(store.upsertNode(at, pid)))
-                    rewrite *> backend.adopt(at).as((kept :+ at, noFree, stranded, best))
+                          .fold(IO.pure(true))(pid => publishNode(at, pid))
+                    rewrite.ifM(
+                      backend.adopt(at).as((kept :+ at, noFree, stranded, best)),
+                      // Its claim went before the rewrite: its server stops it.
+                      forgetUnclaimed(n).as((kept, noFree, stranded, best))
+                    )
                   }
                 else
                   // A row another runtime wrote says where it came from, so the log tells a
@@ -2092,8 +2745,11 @@ final class PoolSupervisor(
                              else IO.unit)
                         poolIdByKey.get(key) match
                           case Some(pid) =>
-                            IO.blocking(store.upsertNode(fresh, pid)) *>
-                              restore.as((kept :+ fresh, noFree, stranded, best))
+                            publishNode(fresh, pid).ifM(
+                              restore.as((kept :+ fresh, noFree, stranded, best)),
+                              // Its claim went before the publication: its server stops it.
+                              forgetUnclaimed(n).as((kept, noFree, stranded, best))
+                            )
                           case None =>
                             restore.as((kept :+ fresh, noFree, stranded, best))
                     }
@@ -2128,12 +2784,9 @@ final class PoolSupervisor(
                         fresh.maxConcurrentPerNode
                       )
                     }
-                    spawnAll(key, specs, seed = best).flatTap { added =>
-                      poolIdByKey.get(key).fold(IO.unit) { pid =>
-                        added.foldLeft(IO.unit)((acc, n) =>
-                          acc *> IO.blocking(store.upsertNode(n, pid))
-                        )
-                      }
+                    // Only the published nodes join the pool: a refused one's slot stays missing.
+                    spawnAll(key, specs, seed = best).flatMap { added =>
+                      poolIdByKey.get(key).fold(IO.pure(added))(pid => publishAll(added, pid))
                     }
                   }
               fillIO.flatMap { added =>
@@ -2189,9 +2842,9 @@ final class PoolSupervisor(
           )
           poolIdByKey.get(key) match
             case Some(pid) =>
-              running
-                .foldLeft(IO.unit)((acc, n) => acc *> IO.blocking(store.upsertNode(n, pid)))
-                .map { _ => publish.topologyChanged(); updated }
+              publishAll(running, pid).map { published =>
+                publish.topologyChanged(); updated.copy(nodes = published)
+              }
             case None =>
               IO.delay { publish.topologyChanged(); updated }
         }
@@ -3182,23 +3835,31 @@ final class PoolSupervisor(
                                     )
                                     Left(SupervisorError.Internal(t.getMessage))
                                   case t: Throwable =>
-                                    t match
-                                      case _: DuckLakeInitializer.CatalogLockTimeoutException =>
-                                        logger.warn(
-                                          s"createTenantDb: DuckLake pre-init for '$full' " +
-                                            s"failed; retried later. Cause: ${t.getMessage}"
-                                        )
-                                        duckLakeInitPending.put(td.id, t.getMessage)
-                                      case _ =>
-                                        recordInitFailure(
-                                          td,
-                                          "createTenantDb",
-                                          t,
-                                          System.currentTimeMillis()
-                                        )
                                     store.upsertTenantDb(td)
-                                    recordManagedPrefix()
-                                    putTenantDbRow(td)
+                                    // The row is committed: the row and its pending mark or
+                                    // failure go to the cache in one step (a retry drops the
+                                    // mark of a row it does not find cached), even when the
+                                    // managed prefix write then fails, whose error the create
+                                    // still answers.
+                                    try recordManagedPrefix()
+                                    finally
+                                      tenantDbRowLock.synchronized {
+                                        putTenantDbRow(td)
+                                        t match
+                                          case _: DuckLakeInitializer.CatalogLockTimeoutException =>
+                                            logger.warn(
+                                              s"createTenantDb: DuckLake pre-init for '$full' " +
+                                                s"failed; retried later. Cause: ${t.getMessage}"
+                                            )
+                                            duckLakeInitPending.put(td.id, t.getMessage)
+                                          case _ =>
+                                            recordInitFailure(
+                                              td,
+                                              "createTenantDb",
+                                              t,
+                                              System.currentTimeMillis()
+                                            )
+                                      }
                                     dataFoldersChanged()
                                     publish.topologyChanged()
                                     events.emit(ManagerEvent.TenantDbCreated(tenantName, td.name))
@@ -3308,6 +3969,8 @@ final class PoolSupervisor(
                   dataPathBlocked.remove(td.id)
                   duckLakeInitPending.remove(td.id)
                   duckLakeInitFailed.remove(td.id)
+                  duckLakeInitializedAs.remove(td.id)
+                  // Its retry hold went with the row (removeTenantDbRow).
                   federationFailed.remove(td.id)
                   try onTenantDbDeleted(tn, tenantDbName)
                   catch case _: Throwable => ()
@@ -3482,24 +4145,31 @@ final class PoolSupervisor(
                 )
               )
             else {
-              val nodeAffecting =
-                merged.metastore != td.metastore ||
-                  merged.objectStore != td.objectStore ||
-                  merged.initSql != td.initSql ||
-                  merged.initSqlTrusted != td.initSqlTrusted
+              val nodeAffecting = PoolSupervisor.nodeAffectingChange(td, merged)
               // The one IO mutator that changes a decision input (the data-folder deny set): its
               // store block holds a permit of the versions lock, as every withCacheRecovery body.
               val refresh = withCacheRecoveryIO("updateTenantDb") {
                 IO.blocking(mutation {
                   store.upsertTenantDb(merged)
-                  putTenantDbRow(merged)
-                  if merged.metastore != td.metastore || merged.dataPath != td.dataPath ||
-                    merged.objectStore != td.objectStore
-                  then dataFoldersChanged()
                   // Node-affecting edit is the documented remediation for a boot-time
                   // DataPathMismatchException, so clear any block rather than skipping this
                   // tenant-db's pools forever. Optimistic: a wrong fix re-blocks on the next boot.
-                  if nodeAffecting then dataPathBlocked.remove(merged.id)
+                  // Cleared in one step with the row write, under the row lock, so the block an
+                  // init of the new row records afterwards stands.
+                  // Decided against the row in the cache when the new one replaces it, not the one
+                  // read before the update: a concurrent update may have published this very row
+                  // already, and an init of it recorded its block since.
+                  beforeUpdateRowWriteForTest(merged.id)
+                  tenantDbRowLock.synchronized {
+                    val changesNodes =
+                      tenantDbs.get(merged.id).forall(PoolSupervisor.nodeAffectingChange(_, merged))
+                    putTenantDbRow(merged)
+                    if changesNodes then dataPathBlocked.remove(merged.id)
+                  }
+                  afterUpdateRowWriteForTest(merged.id)
+                  if merged.metastore != td.metastore || merged.dataPath != td.dataPath ||
+                    merged.objectStore != td.objectStore
+                  then dataFoldersChanged()
                   // Unlocked read-modify-write; self-heals via restore()/NOTIFY.
                   pools.foreach { case (key, state) =>
                     if key.tenant == tenantName.toLowerCase(
@@ -3784,15 +4454,13 @@ final class PoolSupervisor(
                   spawnIO
                     .flatMap { running =>
                       pools.put(key, preState.copy(nodes = running))
-                      running
-                        .foldLeft(IO.unit)((acc, n) =>
-                          acc *> IO.blocking(store.upsertNode(n, poolEntity.id))
-                        )
-                        .map { _ =>
-                          publish.topologyChanged()
-                          events.emit(ManagerEvent.PoolCreated(key.tenant, key.tenantDb, key.pool))
-                        }
-                        .as(running)
+                      // A refused node left the cache in its publication: the pool lists only
+                      // the published ones, and reconcile starts the missing slot.
+                      publishAll(running, poolEntity.id).map { published =>
+                        publish.topologyChanged()
+                        events.emit(ManagerEvent.PoolCreated(key.tenant, key.tenantDb, key.pool))
+                        published
+                      }
                     }
                 }
               }
@@ -4002,20 +4670,44 @@ final class PoolSupervisor(
       }
     }
 
-  def setMaxConcurrent(key: PoolKey, nodeId: String, max: Int): IO[Option[RunningNode]] =
-    pools.get(key).flatMap(s => s.nodes.find(_.nodeId == nodeId)) match
-      case None    => IO.pure(None)
-      case Some(n) =>
-        withCacheRecoveryIO("setMaxConcurrent") {
-          val u        = n.copy(maxConcurrent = max)
-          val state    = pools(key)
-          val newNodes = state.nodes.map(x => if x.nodeId == nodeId then u else x)
-          pools.put(key, state.copy(nodes = newNodes))
-          poolIdByKey.get(key) match
-            case Some(pid) =>
-              IO.blocking(store.upsertNode(u, pid)).map { _ => publish.topologyChanged(); Some(u) }
-            case None => IO.delay { publish.topologyChanged(); Some(u) }
-        }
+  /** Sets one node's max concurrent statements, in its row and then in the pool cache. It runs
+    * under the pool's lock, as a pool's create, scale, reconcile pass, restart, resume, suspend and
+    * delete do, so it is ordered against them and against their node publications: it waits for the
+    * lock, which a restart, a scale or a reconcile pass holds for a node's whole start (up to the
+    * backend's startup timeout), and then applies to the node the pool holds by then (a restart's
+    * replacement included). NotFound, with nothing changed, when the pool cache holds no such node,
+    * or when the node has no row (a start not recorded yet, or a node removed meanwhile, as a peer
+    * replica's cache can still show).
+    */
+  def setMaxConcurrent(
+      key: PoolKey,
+      nodeId: String,
+      max: Int
+  ): IO[Either[SupervisorError, RunningNode]] =
+    locks.withLock(key)(IO.blocking {
+      withCacheRecovery("setMaxConcurrent") {
+        pools.get(key).flatMap(_.nodes.find(_.nodeId == nodeId)) match
+          case None    => Left(SupervisorError.NotFound(s"node $nodeId not found in $key"))
+          case Some(n) =>
+            if !store.setNodeMaxConcurrent(nodeId, max) then
+              Left(
+                SupervisorError.NotFound(
+                  s"node $nodeId in $key has no node row (not recorded yet, or removed); " +
+                    "nothing was changed"
+                )
+              )
+            else
+              val u = n.copy(maxConcurrent = max)
+              pools.get(key).foreach { state =>
+                pools.put(
+                  key,
+                  state.copy(nodes = state.nodes.map(x => if x.nodeId == nodeId then u else x))
+                )
+              }
+              publish.topologyChanged()
+              Right(u)
+      }
+    })
 
   def scale(
       key: PoolKey,
@@ -4025,6 +4717,19 @@ final class PoolSupervisor(
       gateBypass: Boolean = false,
       reason: String = "manual",
       onBusy: PoolSupervisor.OnBusy = PoolSupervisor.OnBusy.Wait
+  ): IO[List[RunningNode]] =
+    scaleWith(key, targetSize, newDist, force, gateBypass, reason, onBusy, stops = false)
+
+  /** [[scale]], or with `stops` [[stopPool]]'s scale to zero ([[scaleUnlocked]]). */
+  private def scaleWith(
+      key: PoolKey,
+      targetSize: Int,
+      newDist: RoleDistribution,
+      force: Boolean,
+      gateBypass: Boolean,
+      reason: String,
+      onBusy: PoolSupervisor.OnBusy,
+      stops: Boolean
   ): IO[List[RunningNode]] =
     require(newDist.isValidFor(targetSize), "role distribution does not sum to targetSize")
     val st    = get(key)
@@ -4046,7 +4751,11 @@ final class PoolSupervisor(
         IO.raiseError(new ai.starlake.quack.spi.QuotaExceededException(reason))
       case Right(()) =>
         lockFor(key, onBusy) {
-          withCacheRecoveryIO("scale")(scaleUnlocked(key, targetSize, newDist, force))
+          // Deferred: the pool state is read once the lock is held, never before, so a restart or a
+          // max concurrency set that held the lock first is not put back by this scale.
+          withCacheRecoveryIO("scale")(
+            IO.defer(scaleUnlocked(key, targetSize, newDist, force, stops))
+          )
         }
           .flatTap { nodes =>
             IO(
@@ -4058,110 +4767,221 @@ final class PoolSupervisor(
           }
     }
 
+  /** The scale, under the pool's lock. The pool is read from the store here, never from this
+    * replica's cache alone ([[storedPool]]): under HA the cache can lag a peer's scale, suspend or
+    * disable whose restore has not landed here. `stops` is [[stopPool]]'s: a pool the store holds
+    * suspended is then stopped as such ([[stopSuspended]]), where any other scale of one is
+    * refused.
+    */
   private def scaleUnlocked(
       key: PoolKey,
       targetSize: Int,
       newDist: RoleDistribution,
-      force: Boolean
+      force: Boolean,
+      stops: Boolean
   ): IO[List[RunningNode]] =
     pools.get(key) match
-      case None => IO.raiseError(new NoSuchElementException(s"pool not found: $key"))
-      case Some(state) if state.suspended =>
-        // Scaling a hibernated pool would spawn nodes while suspended stays true, and the next
-        // reconcile heal pass would drain them right back. The REST handler pre-checks and 409s;
-        // this raise covers non-REST callers.
-        IO.raiseError(
-          new IllegalStateException(s"pool $key is suspended; resume it before scaling")
-        )
-      case Some(state) =>
-        val poolId = poolIdByKey.getOrElse(key, "")
-
-        // Reconcile per role against the ACTUAL roles of the running nodes, never a positional slice
-        // of `newDist.asRoleList` (which is ordered [WriteOnly, ReadOnly, Dual], so a positional
-        // diff mis-assigns roles). Per-role diffing also lets one operation both add and remove
-        // (e.g. swap a ReadOnly for a WriteOnly at constant size). Counts read by name via
-        // `newDist.countFor`.
-
-        // Surplus nodes of each over-provisioned role (newest first), and the deficit roles to spawn.
-        val toRemove: List[RunningNode] = RoleDistribution.spawnOrder.flatMap { role =>
-          val have   = state.nodes.filter(_.role == role)
-          val excess = have.size - newDist.countFor(role)
-          if excess > 0 then have.takeRight(excess) else Nil
-        }
-        val rolesToAdd: List[Role] = RoleDistribution.spawnOrder.flatMap { role =>
-          List.fill((newDist.countFor(role) - state.nodes.count(_.role == role)).max(0))(role)
-        }
-        // A new node could only start and fail: refused before any node stops, nothing written. A
-        // scale that starts none still goes through.
-        val localFilesOff = if rolesToAdd.isEmpty then None else localFilesRefusal(key)
-        val azureOff      = if rolesToAdd.isEmpty then None else azureAccountRefusal(key)
-
-        if localFilesOff.isDefined then
-          IO.raiseError(new PoolSupervisor.LocalFilesOff(localFilesOff.getOrElse("")))
-        else if azureOff.isDefined then
-          IO.raiseError(new PoolSupervisor.AzureAccountRequired(azureOff.getOrElse("")))
-        else if toRemove.isEmpty && rolesToAdd.isEmpty then
-          if newDist == state.distribution then IO.pure(state.nodes)
-          else
-            // No node moves, but the target changed: pending slots (fleet) were added or dropped.
-            // Persist it, or a stop / scale-down of pending slots is lost and the next reconcile
-            // spawns them back once a server frees up.
-            IO.blocking {
-              pools.put(key, state.copy(distribution = newDist))
-              updatePoolEntityDist(key, newDist, newDist.total)
-              publish.topologyChanged()
-              state.nodes
-            }
-        else
-          // Fresh ids start above the current high-water mark (highest present index, never below
-          // the node count) so they never collide with survivors during a mixed add/remove, nor
-          // with a live node left above a dropped mid-index row. Scaling clears authored cohorts
-          // (updatePoolEntityDist below), so new nodes spawn placement-less by design.
-          val baseIndex = MissingSlots.nextIndexBase(state.nodes)
-          // A pure scale-DOWN adds no node, so it must not pay a federation round trip inside the
-          // advisory lock; the cached state is only ever handed to specFromState when something
-          // actually spawns.
-          val spawnStateIO: IO[PoolState] =
-            if rolesToAdd.isEmpty then IO.pure(state) else stateWithFreshBlob(key, state)
-          val survivors = state.nodes.filterNot(n => toRemove.exists(_.nodeId == n.nodeId))
-
-          val stopRemoved =
-            if force then
-              toRemove.foldLeft(IO.unit)((acc, n) =>
-                acc *> stopNodeBestEffort(key, n.nodeId, "scale-down")
+      case None         => IO.raiseError(new NoSuchElementException(s"pool not found: $key"))
+      case Some(cached) =>
+        IO.blocking(storedPool(key, cached)).flatMap {
+          case None =>
+            // A peer deleted the pool: its row is gone.
+            IO.raiseError(new NoSuchElementException(s"pool not found: $key"))
+          case Some(stored) if stored.state.suspended =>
+            if stops then stopSuspended(key, stored).as(Nil)
+            else
+              // Scaling a hibernated pool would spawn nodes while suspended stays true, and the
+              // next reconcile heal pass would drain them right back. The REST handler pre-checks
+              // the cache; this raise covers other callers and a cache that missed the suspend,
+              // which the handler answers with the same 409.
+              IO.raiseError(
+                new PoolSupervisor.PoolSuspended(PoolSupervisor.poolSuspendedMessage(key))
               )
-            else drainAndStop(key, toRemove, waitForHolds = true)
-          val deleteRemoved =
-            // Drop both the store row and the tracker entry now the node is stopped. setDraining
-            // (force=false above) created the entry; without this remove it lingers in snapshotAll
-            // with draining=true forever.
-            toRemove.foldLeft(IO.unit) { (acc, n) =>
-              acc *> IO.blocking(store.deleteNode(n.nodeId)) *> IO.delay(tracker.remove(n.nodeId))
-            }
+          case Some(stored) =>
+            // A cached node with no row is gone (a peer removed it): it leaves the cache and the
+            // tracker, as a restore would drop it.
+            IO.delay {
+              val ids  = stored.state.nodes.iterator.map(_.nodeId).toSet
+              val gone = cached.nodes.filterNot(n => ids.contains(n.nodeId))
+              if gone.nonEmpty then
+                pools.put(key, cached.copy(nodes = cached.nodes.filterNot(gone.contains)))
+                gone.foreach(n => tracker.remove(n.nodeId))
+            } *> scaleNodes(key, stored, newDist, force)
+        }
 
-          stopRemoved *> deleteRemoved *> spawnStateIO.flatMap { spawnState =>
-            val specs = rolesToAdd.zipWithIndex.map { case (role, i) =>
-              specFromState(
-                key,
-                spawnState,
-                PoolSupervisor.nodeId(key, baseIndex + i + 1),
-                role,
-                NodePlacement.empty,
-                spawnState.maxConcurrentPerNode
+  /** A pool as [[storedPool]] reads it: its row, None for a pool this replica holds no row id for,
+    * and its state with that row's target and flags and the nodes its node rows name.
+    */
+  private final case class StoredPool(row: Option[Pool], state: PoolState)
+
+  /** The pool as the store holds it now: its row (its distribution, size, suspended and disabled
+    * flags) and its node rows, over `cached` for the rest. Read under the pool's lock, in a
+    * blocking context, so a scale diffs and persists against what the store holds, never against
+    * this replica's cache: the nodes a peer's scale started, the target it set, a peer's suspend or
+    * disable. None when the pool's row is gone; `cached` as it is for a pool with no row id.
+    */
+  private def storedPool(key: PoolKey, cached: PoolState): Option[StoredPool] =
+    poolIdByKey.get(key) match
+      case None         => Some(StoredPool(None, cached))
+      case Some(poolId) =>
+        poolRows
+          .get(poolId)
+          .flatMap(p => store.listPools(p.tenantDbId).find(_.id == poolId))
+          .map { row =>
+            // No node row is trusted as none, unlike reconcile's fallback to the cache: under HA
+            // an empty row set means a peer scaled the pool to zero, deliberately.
+            StoredPool(
+              Some(row),
+              cached.copy(
+                nodes = store.listNodes(poolId),
+                distribution = row.distribution,
+                disabled = row.disabled,
+                suspended = row.suspended
               )
-            }
-            spawnAll(key, specs)
-              .map(survivors ++ _)
-              .flatMap { combined =>
-                pools.put(key, spawnState.copy(nodes = combined, distribution = newDist))
-                updatePoolEntityDist(key, newDist, newDist.total)
-                val added = combined.drop(survivors.size)
-                (if poolId.nonEmpty then
-                   added
-                     .foldLeft(IO.unit)((acc, n) => acc *> IO.blocking(store.upsertNode(n, poolId)))
-                 else IO.unit).map { _ => publish.topologyChanged(); combined }
-              }
+            )
           }
+
+  /** [[stopPool]] of a pool the store holds suspended: no node runs, so its distribution is zeroed
+    * and the flag cleared, persisted from the row just read, so that it stays down instead of
+    * auto-waking on the next query.
+    */
+  private def stopSuspended(key: PoolKey, stored: StoredPool): IO[Unit] =
+    stored.row match
+      case None    => IO.unit
+      case Some(p) =>
+        val zero    = RoleDistribution(0, 0, 0)
+        val updated = p.copy(size = 0, distribution = zero, cohorts = Nil, suspended = false)
+        IO.blocking {
+          store.upsertPool(updated)
+          poolRows.put(updated.id, updated)
+          pools.put(
+            key,
+            stored.state.copy(nodes = Nil, distribution = zero, suspended = false)
+          )
+          publish.topologyChanged()
+        }
+
+  /** Persists `dist` as the pool's target, from `row`, the row [[storedPool]] read under the lock,
+    * never from the cached [[poolRows]] entry: a peer's write since this replica's last restore (a
+    * disable, say) is kept. Scale changes the distribution out from under any cohort plan, so
+    * cohorts are cleared whenever a scale writes the target (a scale to the stored target with no
+    * node to move writes nothing and keeps them); recreate with cohorts is the supported way to
+    * change placement after the fact. Nothing for a pool with no row.
+    */
+  private def persistTarget(row: Option[Pool], dist: RoleDistribution): Unit =
+    row.foreach { p =>
+      val updated = p.copy(size = dist.total, distribution = dist, cohorts = Nil)
+      store.upsertPool(updated)
+      poolRows.put(updated.id, updated)
+    }
+
+  /** [[scaleUnlocked]] of a pool that is not suspended, as [[storedPool]] read it: the nodes its
+    * rows name are diffed against `newDist`, and the target is compared with and persisted over its
+    * row.
+    */
+  private def scaleNodes(
+      key: PoolKey,
+      stored: StoredPool,
+      newDist: RoleDistribution,
+      force: Boolean
+  ): IO[List[RunningNode]] =
+    val state  = stored.state
+    val poolId = poolIdByKey.getOrElse(key, "")
+
+    // Reconcile per role against the ACTUAL roles of the running nodes, never a positional slice
+    // of `newDist.asRoleList` (which is ordered [WriteOnly, ReadOnly, Dual], so a positional
+    // diff mis-assigns roles). Per-role diffing also lets one operation both add and remove
+    // (e.g. swap a ReadOnly for a WriteOnly at constant size). Counts read by name via
+    // `newDist.countFor`.
+
+    // Surplus nodes of each over-provisioned role (highest slot index first), and the deficit
+    // roles to spawn. Ordered by the index the id ends with, never by the id as text, where `--10`
+    // sorts before `--9`.
+    val toRemove: List[RunningNode] = RoleDistribution.spawnOrder.flatMap { role =>
+      val have = state.nodes
+        .filter(_.role == role)
+        .sortBy(n => MissingSlots.indexOf(n.nodeId).getOrElse(0))
+      val excess = have.size - newDist.countFor(role)
+      if excess > 0 then have.takeRight(excess) else Nil
+    }
+    val rolesToAdd: List[Role] = RoleDistribution.spawnOrder.flatMap { role =>
+      List.fill((newDist.countFor(role) - state.nodes.count(_.role == role)).max(0))(role)
+    }
+    // A new node could only start and fail: refused before any node stops, nothing written. A
+    // scale that starts none still goes through.
+    val localFilesOff = if rolesToAdd.isEmpty then None else localFilesRefusal(key)
+    val azureOff      = if rolesToAdd.isEmpty then None else azureAccountRefusal(key)
+
+    if localFilesOff.isDefined then
+      IO.raiseError(new PoolSupervisor.LocalFilesOff(localFilesOff.getOrElse("")))
+    else if azureOff.isDefined then
+      IO.raiseError(new PoolSupervisor.AzureAccountRequired(azureOff.getOrElse("")))
+    else if toRemove.isEmpty && rolesToAdd.isEmpty then
+      if newDist == state.distribution then
+        // Nothing to move or persist: the stored target is the one asked for. The cache takes the
+        // pool as the store holds it.
+        IO.delay { pools.put(key, state); state.nodes }
+      else
+        // No node moves, but the target changed: pending slots (fleet) were added or dropped.
+        // Persist it, or a stop / scale-down of pending slots is lost and the next reconcile
+        // spawns them back once a server frees up.
+        IO.blocking {
+          pools.put(key, state.copy(distribution = newDist))
+          persistTarget(stored.row, newDist)
+          publish.topologyChanged()
+          state.nodes
+        }
+    else
+      // Fresh ids start above the current high-water mark (highest present index, never below
+      // the node count) so they never collide with survivors during a mixed add/remove, nor
+      // with a live node left above a dropped mid-index row. Scaling clears authored cohorts
+      // (persistTarget below), so new nodes spawn placement-less by design.
+      val baseIndex = MissingSlots.nextIndexBase(state.nodes)
+      // A pure scale-DOWN adds no node, so it must not pay a federation round trip inside the
+      // advisory lock; the cached state is only ever handed to specFromState when something
+      // actually spawns.
+      val spawnStateIO: IO[PoolState] =
+        if rolesToAdd.isEmpty then IO.pure(state) else stateWithFreshBlob(key, state)
+      val survivors = state.nodes.filterNot(n => toRemove.exists(_.nodeId == n.nodeId))
+
+      val stopRemoved =
+        if force then
+          toRemove.foldLeft(IO.unit)((acc, n) =>
+            acc *> stopNodeBestEffort(key, n.nodeId, "scale-down")
+          )
+        else drainAndStop(key, toRemove, waitForHolds = true)
+      val deleteRemoved =
+        // Drop both the store row and the tracker entry now the node is stopped. setDraining
+        // (force=false above) created the entry; without this remove it lingers in snapshotAll
+        // with draining=true forever.
+        toRemove.foldLeft(IO.unit) { (acc, n) =>
+          acc *> IO.blocking(store.deleteNode(n.nodeId)) *> IO.delay(tracker.remove(n.nodeId))
+        }
+
+      stopRemoved *> deleteRemoved *> spawnStateIO.flatMap { spawnState =>
+        val specs = rolesToAdd.zipWithIndex.map { case (role, i) =>
+          specFromState(
+            key,
+            spawnState,
+            PoolSupervisor.nodeId(key, baseIndex + i + 1),
+            role,
+            NodePlacement.empty,
+            spawnState.maxConcurrentPerNode
+          )
+        }
+        spawnAll(key, specs)
+          .map(survivors ++ _)
+          .flatMap { combined =>
+            pools.put(key, spawnState.copy(nodes = combined, distribution = newDist))
+            persistTarget(stored.row, newDist)
+            val added = combined.drop(survivors.size)
+            // A refused node left the cache in its publication, and the answer too.
+            (if poolId.nonEmpty then publishAll(added, poolId) else IO.pure(added)).map {
+              published =>
+                publish.topologyChanged(); survivors ++ published
+            }
+          }
+      }
 
   /** Stop every node but KEEP the pool registered: the row survives and in-memory state stays with
     * empty nodes + zero distribution, so the pool is scaled to 0 and stays drained across a restart
@@ -4171,34 +4991,29 @@ final class PoolSupervisor(
     * cleared, so it stays down instead of auto-waking on the next query.
     */
   def stopPool(key: PoolKey, force: Boolean): IO[Unit] =
+    val zero           = RoleDistribution(0, 0, 0)
     val work: IO[Unit] = pools.get(key) match
       case None                   => IO.unit
       case Some(s) if s.suspended =>
-        // A suspended pool has no nodes, so scale(0) would early-return without persisting the
-        // zeroed distribution: it stays non-zero and suspended stays true, so the next query
-        // auto-wakes a pool the operator stopped. Persist the stopPool contract directly: zero the
-        // distribution AND clear the flag. Re-checked under the lock in case a resume raced the
-        // unlocked read above (then the plain scale-to-zero path applies).
+        // A suspended pool has no nodes: its stop is persisted under the lock, as the store then
+        // holds it ([[scaleUnlocked]] with `stops`), distribution zeroed and flag cleared, so it
+        // stays down instead of auto-waking on the next query. A pool a resume woke meanwhile is
+        // scaled to zero instead.
         locks.withLock(key)(withCacheRecoveryIO("stopPool")(IO.defer {
-          pools.get(key) match
-            case None                            => IO.unit
-            case Some(state) if !state.suspended =>
-              scaleUnlocked(key, 0, RoleDistribution(0, 0, 0), force).void
-            case Some(state) =>
-              val zero = RoleDistribution(0, 0, 0)
-              poolIdByKey.get(key).flatMap(poolRows.get) match
-                case None    => IO.unit
-                case Some(p) =>
-                  val updated =
-                    p.copy(size = 0, distribution = zero, cohorts = Nil, suspended = false)
-                  IO.blocking {
-                    store.upsertPool(updated)
-                    poolRows.put(updated.id, updated)
-                    pools.put(key, state.copy(nodes = Nil, distribution = zero, suspended = false))
-                    publish.topologyChanged()
-                  }
+          if pools.contains(key) then scaleUnlocked(key, 0, zero, force, stops = true).void
+          else IO.unit
         }))
-      case Some(_) => scale(key, 0, RoleDistribution(0, 0, 0), force).void
+      case Some(_) =>
+        scaleWith(
+          key,
+          0,
+          zero,
+          force,
+          gateBypass = false,
+          reason = "manual",
+          onBusy = PoolSupervisor.OnBusy.Wait,
+          stops = true
+        ).void
     work.flatTap(_ => IO(onPoolTeardown(key)))
 
   /** Scale-to-zero: set suspended=true, then drain-stop every node while KEEPING the persisted
@@ -4298,7 +5113,9 @@ final class PoolSupervisor(
   def deletePool(key: PoolKey, force: Boolean): IO[Unit] =
     locks
       .withLock(key) {
-        withCacheRecoveryIO("deletePool")(deletePoolUnlocked(key, force))
+        // Deferred: the nodes to stop are read once the lock is held, so a node a scale or a
+        // restart started meanwhile is stopped too.
+        withCacheRecoveryIO("deletePool")(IO.defer(deletePoolUnlocked(key, force)))
       }
       .flatTap(_ => IO(onPoolTeardown(key)))
 
@@ -4306,35 +5123,57 @@ final class PoolSupervisor(
     pools.get(key) match
       case None        => IO.unit
       case Some(state) =>
-        val stopAll =
-          if force then
-            state.nodes.foldLeft(IO.unit)((acc, n) =>
-              acc *> stopNodeBestEffort(key, n.nodeId, "pool-delete")
-            )
-          else drainAndStop(key, state.nodes, waitForHolds = true)
-        stopAll *>
-          state.nodes.foldLeft(IO.unit)((acc, n) =>
-            // Store row and tracker entry both go now the node is stopped, so a drained-then-deleted
-            // node leaves nothing behind in snapshotAll.
-            acc *> IO.blocking(store.deleteNode(n.nodeId)) *> IO.delay(tracker.remove(n.nodeId))
-          ) *>
-          IO.blocking {
-            poolIdByKey.get(key).foreach { pid =>
-              // Sweep DB-side rows the in-memory state never saw (crash orphans from a
-              // failed teardown) so the pool-row delete can't hit the FK RESTRICT. A
-              // stray row backed by a live pod loses its row without a stop; reconcile
-              // or a manual sweep reaps the pod.
-              store.deleteNodesForPool(pid)
-              store.deletePool(pid)
-              poolRows.remove(pid)
-            }
-            pools.remove(key)
-            pendingReasons.remove(key)
-            poolIdByKey.remove(key)
-            leaderSkips.keys.filter(_._2 == key).foreach(leaderSkips.remove)
-            publish.topologyChanged()
-            events.emit(ManagerEvent.PoolDeleted(key.tenant, key.tenantDb, key.pool))
-          }
+        // Every node a row of the pool names, read under the lock, and every cached node no row
+        // names: under HA this replica's cache can miss a node a peer started (a scale whose
+        // restore has not landed here), and deleting that node's row without a stop would leave
+        // it running, holding its fleet assignment, with nothing left to find it.
+        IO.blocking(rowsAndCached(key, state.nodes)).flatMap { nodes =>
+          // A node only a row names has no load in this replica's tracker, so the drain reads it
+          // as idle and stops it at once: like every drain, it waits for this replica's statements
+          // only.
+          val stopAll =
+            if force then
+              nodes.foldLeft(IO.unit)((acc, n) =>
+                acc *> stopNodeBestEffort(key, n.nodeId, "pool-delete")
+              )
+            else drainAndStop(key, nodes, waitForHolds = true)
+          stopAll *> deletePoolRows(key, nodes)
+        }
+
+  /** The pool's node rows (the authoritative list) followed by each node of `cached` that no row
+    * names, by node id. Reads the store: call it under the pool's lock, in a blocking context.
+    */
+  private def rowsAndCached(key: PoolKey, cached: List[RunningNode]): List[RunningNode] =
+    val rows = poolIdByKey.get(key).map(store.listNodes).getOrElse(Nil)
+    val ids  = rows.iterator.map(_.nodeId).toSet
+    rows ++ cached.filterNot(n => ids.contains(n.nodeId))
+
+  /** [[deletePool]]'s end, once every node is stopped: the node rows, the pool row and every cache
+    * entry of the pool.
+    */
+  private def deletePoolRows(key: PoolKey, nodes: List[RunningNode]): IO[Unit] =
+    nodes.foldLeft(IO.unit)((acc, n) =>
+      // Store row and tracker entry both go now the node is stopped, so a drained-then-deleted
+      // node leaves nothing behind in snapshotAll.
+      acc *> IO.blocking(store.deleteNode(n.nodeId)) *> IO.delay(tracker.remove(n.nodeId))
+    ) *>
+      IO.blocking {
+        poolIdByKey.get(key).foreach { pid =>
+          // Sweep any row the read under the lock did not return, so the pool-row delete can't
+          // hit the FK RESTRICT. Every node row is written under the pool's lock, so none is
+          // expected; one that is loses its row without a stop, and reconcile or a manual sweep
+          // reaps its node.
+          store.deleteNodesForPool(pid)
+          store.deletePool(pid)
+          poolRows.remove(pid)
+        }
+        pools.remove(key)
+        pendingReasons.remove(key)
+        poolIdByKey.remove(key)
+        leaderSkips.keys.filter(_._2 == key).foreach(leaderSkips.remove)
+        publish.topologyChanged()
+        events.emit(ManagerEvent.PoolDeleted(key.tenant, key.tenantDb, key.pool))
+      }
 
   /** Drain `nodes`, then stop them: mark them all draining at once, wait until none has work left,
     * then stop each. A scale-down passes only the nodes it removes, so the others keep serving; a
@@ -4407,6 +5246,13 @@ final class PoolSupervisor(
   /** Operator restart of a single node: stop it (in-flight statements fail to their clients),
     * respawn through reconcile's NodeSpec path, clear any quarantine so the fresh node is routable,
     * broadcast. Left(message) when pool or node is unknown.
+    *
+    * A fleet replacement whose claim went before its row was written (the publication was refused,
+    * see [[publishNode]], which logs the one WARN) is [[SupervisorError.ClaimLost]]: the pool
+    * cache, the row and its quarantine flag stay as they were, the stopped node's tracker entry
+    * keeps the quarantine and reads unhealthy (nothing answers at its address any more), and no
+    * topology change is published. Reconcile then finds the node dead and respawns it as for any
+    * lost claim, re-applying the quarantine as it does for a crash.
     */
   def restartNode(key: PoolKey, nodeId: String): IO[Either[SupervisorError, Unit]] =
     locks.withLock(key) {
@@ -4425,24 +5271,60 @@ final class PoolSupervisor(
               case None =>
                 IO.pure(Left(SupervisorError.NotFound(s"node $nodeId not found in $key")))
               case Some(n) =>
+                // Read before the stop clears the entry: a refused publication puts it back.
+                val wasQuarantined = tracker.snapshot(n.nodeId).quarantined
                 for
+                  // The replacement takes the max concurrency of the node's row: a set a peer
+                  // replica committed may not have reached this replica's cache yet.
+                  rowMax <- IO.blocking(
+                    poolIdByKey
+                      .get(key)
+                      .flatMap(pid => store.listNodes(pid).find(_.nodeId == nodeId))
+                      .map(_.maxConcurrent)
+                  )
                   _          <- stopNodeEmitting(key, n.nodeId, "respawn")
                   _          <- IO.delay(tracker.remove(n.nodeId))
                   spawnState <- stateWithFreshBlob(key, state)
-                  fresh      <- startNodeEmitting(key, respawnSpec(key, spawnState, n))
-                  _          <- poolIdByKey.get(key) match
-                    case Some(pid) => IO.blocking(store.upsertNode(fresh, pid))
-                    case None      => IO.unit
-                  _ <- IO.blocking(store.setNodeQuarantined(nodeId, false))
-                  _ <- IO.delay {
-                    tracker.setQuarantined(nodeId, false)
-                    val updated = spawnState.copy(
-                      nodes = spawnState.nodes.map(x => if x.nodeId == nodeId then fresh else x)
-                    )
-                    pools.put(key, updated)
-                    publish.topologyChanged()
-                  }
-                yield Right(())
+                  fresh      <- startNodeEmitting(
+                    key,
+                    respawnSpec(key, spawnState, rowMax.fold(n)(m => n.copy(maxConcurrent = m)))
+                  )
+                  published <- poolIdByKey.get(key) match
+                    case Some(pid) => publishNode(fresh, pid)
+                    case None      => IO.pure(true)
+                  result <-
+                    if published then
+                      IO.blocking(store.setNodeQuarantined(nodeId, false)) *>
+                        IO.delay {
+                          tracker.setQuarantined(nodeId, false)
+                          val updated = spawnState.copy(
+                            nodes =
+                              spawnState.nodes.map(x => if x.nodeId == nodeId then fresh else x)
+                          )
+                          pools.put(key, updated)
+                          publish.topologyChanged()
+                        }.as[Either[SupervisorError, Unit]](Right(()))
+                    else
+                      // The cache and the row still name the stopped node; reconcile respawns
+                      // it. Its tracker entry says what holds now: the quarantine it had, and
+                      // nothing answering where it ran, so it is not routed to meanwhile.
+                      IO.delay {
+                        tracker.setQuarantined(nodeId, wasQuarantined)
+                        tracker.setUnhealthy(
+                          nodeId,
+                          NodeUnhealthy.unreachable(n.host, n.port),
+                          System.currentTimeMillis()
+                        )
+                      }.as[Either[SupervisorError, Unit]](
+                        Left(
+                          SupervisorError.ClaimLost(
+                            s"restart of $nodeId in $key: its replacement lost its fleet claim " +
+                              "before it was recorded; the node is stopped, any quarantine is " +
+                              "kept for now, and reconcile starts it again; retry the restart"
+                          )
+                        )
+                      )
+                yield result
         }
       }
     }
@@ -6119,16 +7001,16 @@ final class PoolSupervisor(
 
   private def newId(prefix: String): String = ai.starlake.quack.model.Names.newSurrogateId(prefix)
 
-  private def updatePoolEntityDist(key: PoolKey, dist: RoleDistribution, size: Int): Unit =
-    poolIdByKey.get(key).flatMap(poolRows.get).foreach { p =>
-      // Scale changes the distribution out from under any cohort plan, so clear cohorts; recreate
-      // with cohorts is the supported way to change placement after the fact.
-      val updated = p.copy(size = size, distribution = dist, cohorts = Nil)
-      store.upsertPool(updated)
-      poolRows.put(updated.id, updated)
-    }
-
 object PoolSupervisor:
+
+  /** Whether `after` changes what `before`'s nodes run with: its metastore, its object store, its
+    * initSql or the trust of that initSql.
+    */
+  def nodeAffectingChange(before: TenantDb, after: TenantDb): Boolean =
+    after.metastore != before.metastore ||
+      after.objectStore != before.objectStore ||
+      after.initSql != before.initSql ||
+      after.initSqlTrusted != before.initSqlTrusted
 
   /** Why a tenant-db's pools are not started: what disagrees, and the operator's ways out, most
     * likely first (none when the reason carries its own, as an encryption mismatch does).
@@ -6149,6 +7031,17 @@ object PoolSupervisor:
     * started. `reason` is the block's sentence.
     */
   final class AzureAccountRequired(reason: String) extends RuntimeException(reason)
+
+  val PoolSuspendedCode: String = "pool_suspended"
+
+  def poolSuspendedMessage(key: PoolKey): String =
+    s"pool $key is suspended; resume it before scaling"
+
+  /** A scale of a pool whose stored row is suspended, a peer's suspend included that this replica's
+    * cache has not seen yet: nothing was started or persisted. REST answers it `409
+    * pool_suspended`, as for a cache that shows the suspend.
+    */
+  final class PoolSuspended(reason: String) extends RuntimeException(reason)
 
   val TenantDisabledCode: String = "tenant_disabled"
 
@@ -6197,6 +7090,42 @@ object PoolSupervisor:
   object StartupProblem:
     enum Kind:
       case Blocked, Federation, InitFailed
+
+  /** The pools of one reconcile pass, by what the pass does with them
+    * ([[PoolSupervisor.reconcilePartition]]).
+    */
+  private[ondemand] final case class ReconcilePartition(
+      blocked: List[(PoolKey, PoolState)],
+      waiting: List[(PoolKey, PoolState)],
+      runnable: List[(PoolKey, PoolState)]
+  )
+
+  /** What the DuckLake initializer is handed for one tenant-db: its effective metastore (which
+    * holds the catalog password, so `toString` names no value), its encryption flag and whether its
+    * catalog is on the default server.
+    */
+  private[ondemand] final case class InitInput(
+      metastore: Map[String, String],
+      encrypted: Boolean,
+      onDefaultServer: Boolean
+  ):
+    override def toString: String =
+      s"InitInput(keys=${metastore.keys.toList.sorted.mkString(",")}, encrypted=$encrypted, " +
+        s"onDefaultServer=$onDefaultServer)"
+
+  /** A SHA-256 digest of `input`, every entry length-prefixed so that no two inputs encode alike:
+    * what [[PoolSupervisor]] remembers of a successful init, rather than the secrets themselves.
+    */
+  private[ondemand] def initDigest(input: InitInput): String =
+    def field(s: String): String = s"${s.length}:$s"
+    val text                     = input.metastore.toList.sorted
+      .map { case (k, v) => field(k) + field(v) }
+      .mkString("m", "", s"e${input.encrypted}d${input.onDefaultServer}")
+    java.security.MessageDigest
+      .getInstance("SHA-256")
+      .digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      .map(b => f"${b & 0xff}%02x")
+      .mkString
 
   /** A tenant-db's last failed DuckLake init (not a lock timeout, not a refusal): its message, when
     * the next attempt is due, the delay that led there and how many attempts in a row failed with

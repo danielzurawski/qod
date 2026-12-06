@@ -367,7 +367,9 @@ final case class FleetNodeReportDto(
     pid: Option[Long],
     error: Option[String],
     startedAt: Option[String],
-    action: Option[String] = None
+    action: Option[String] = None,
+    // Hex SHA-256 of the token of the assignment this report is about.
+    tokenSha256: Option[String] = None
 )
 final case class FleetHeartbeatRequest(
     name: String,

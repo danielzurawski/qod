@@ -22,6 +22,9 @@ import scala.util.{Failure, Success, Try}
   *     [[DuckLakeInitializer.CatalogLockTimeoutException]], which proves the `lock_timeout` on the
   *     initializer's connstr reaches every metadata connection DuckLake opens.
   *   - A 1.0 catalog (a 1.5.x install) is migrated once and stamped.
+  *   - An init whose catalog's init lock another session holds (a node mid-spawn, another manager's
+  *     init) gives up after [[DuckLakeInitializer.CatalogLockTimeoutMs]] with the same retry-later
+  *     error instead of waiting for the holder.
   */
 class DuckLakeInitializerLockTimeoutSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
 
@@ -89,7 +92,9 @@ class DuckLakeInitializerLockTimeoutSpec extends AnyFlatSpec with Matchers with 
     (msg.contains("extension") && msg.contains("not found"))
 
   private def init(meta: Map[String, String]): Unit =
-    Try(DuckLakeInitializer.initBlocking(meta, encrypted = false, createMissingDatabase = true)) match
+    Try(
+      DuckLakeInitializer.initBlocking(meta, encrypted = false, createMissingDatabase = true)
+    ) match
       case Success(_)                            => ()
       case Failure(t) if extensionUnavailable(t) =>
         cancel(s"DuckDB extensions unavailable (${t.getMessage}); skipping")
@@ -220,7 +225,7 @@ class DuckLakeInitializerLockTimeoutSpec extends AnyFlatSpec with Matchers with 
     val attempt            = Future(
       Try(DuckLakeInitializer.initBlocking(meta, encrypted = false, createMissingDatabase = true))
     )
-    val outcome            =
+    val outcome =
       try Await.result(attempt, 90.seconds)
       finally
         // Release before asserting, so a regression that hangs still lets the init finish.
@@ -265,4 +270,66 @@ class DuckLakeInitializerLockTimeoutSpec extends AnyFlatSpec with Matchers with 
     resetDdlLog(db)
     init(meta)
     alterCount(db) shouldBe 0
+  }
+
+  /** Whether a session of `db` waits on an advisory lock (the initializer's `pg_advisory_lock`),
+    * read from the server's own lock table.
+    */
+  private def advisoryWaiter(watch: Connection, db: String): Boolean =
+    val st = watch.prepareStatement(
+      "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database " +
+        "WHERE l.locktype = 'advisory' AND NOT l.granted AND d.datname = ?"
+    )
+    try
+      st.setString(1, db)
+      val rs = st.executeQuery()
+      try
+        rs.next()
+        rs.getInt(1) > 0
+      finally rs.close()
+    finally st.close()
+
+  it should "give up on an init lock another session holds with a retry-later error" in {
+    val db   = freshDb()
+    val meta = metastoreFor(db)
+    init(meta)
+
+    // The holder: a node inside its spawn's locked ATTACH, or another manager's init stuck on
+    // this catalog's server. Advisory locks are per database, so it holds the key in `db`.
+    val holder = connect(db)
+    exec(holder, s"SELECT pg_advisory_lock(hashtext('qod-ducklake-init:$db'))")
+    val watch              = connect("postgres")
+    given ExecutionContext = ExecutionContext.global
+    val started            = System.nanoTime()
+    val attempt            = Future(
+      Try(DuckLakeInitializer.initBlocking(meta, encrypted = false, createMissingDatabase = true))
+    )
+    var sawWaiter = false
+    val outcome   =
+      try
+        // The init reaches the lock (bounded poll on the server's lock table), then must end on
+        // its own while the lock is still held. Before the fix it waited for the holder, so the
+        // bounded Await below failed with a TimeoutException.
+        val deadline = System.nanoTime() + 60.seconds.toNanos
+        while !sawWaiter && !attempt.isCompleted && System.nanoTime() < deadline do
+          sawWaiter = advisoryWaiter(watch, db)
+          if !sawWaiter then Thread.sleep(50)
+        Try(Await.result(attempt, 60.seconds))
+      finally
+        // Release before asserting, so a regression that waits still lets the init finish.
+        exec(holder, s"SELECT pg_advisory_unlock(hashtext('qod-ducklake-init:$db'))")
+        holder.close()
+        watch.close()
+    val elapsedMs = (System.nanoTime() - started) / 1000000
+    sawWaiter shouldBe true
+    outcome match
+      case Success(Failure(e: DuckLakeInitializer.CatalogLockTimeoutException)) =>
+        e.getMessage should include(db)
+        e.getMessage should include("retried")
+      case other => fail(s"expected CatalogLockTimeoutException, got $other")
+    elapsedMs should be >= (DuckLakeInitializer.CatalogLockTimeoutMs - 500).toLong
+    elapsedMs should be < 30000L
+
+    // The holder left: the retry goes through.
+    init(meta)
   }

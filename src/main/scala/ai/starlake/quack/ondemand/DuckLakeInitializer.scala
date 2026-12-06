@@ -40,8 +40,14 @@ import java.sql.DriverManager
   * catalog needs it (older than [[LatestDuckLakeVersion]], or at that dev version but last migrated
   * by another engine build, recorded in `qod_meta.ducklake_migration` inside the catalog's own
   * database). A current catalog attaches with no DDL at all. Every metadata statement waits at most
-  * [[CatalogLockTimeoutMs]] for a table lock ([[initializerConnstr]]); past it the init fails with
-  * [[CatalogLockTimeoutException]], which the supervisor retries rather than blocking on.
+  * [[CatalogLockTimeoutMs]] for a table lock ([[initializerConnstr]]), and so does the init lock
+  * ([[boundLockWaits]]); past it the init fails with [[CatalogLockTimeoutException]], which the
+  * supervisor retries rather than blocking on. Every connection to the catalog's Postgres has a
+  * connect bound and keepalive, and every JDBC one a login and a socket bound
+  * ([[catalogJdbcProperties]]), so an unreachable server, or one that stops answering a JDBC
+  * connection, fails the init instead of holding it. The ATTACH's libpq connection has no answer
+  * bound of its own: keepalive finds a peer that vanished, and its lock waits are bounded, but a
+  * live server that never answers one of its statements holds the init.
   *
   * Pure JVM - no `duckdb` CLI on the manager host required (the duckdb JDBC driver ships its own
   * embedded engine), no shell-out, no extra script in the image.
@@ -161,39 +167,45 @@ object DuckLakeInitializer extends LazyLogging:
         // catalog. See issue #3.
         val pgUrl =
           s"jdbc:postgresql://$pgHost:$pgPort/${java.net.URLEncoder.encode(dbName, "UTF-8")}"
-        val pgConn = DriverManager.getConnection(pgUrl, pgUser, pgPassword)
+        val pgConn = openCatalogJdbc(pgUrl, pgUser, pgPassword)
         try
-          // Two installations (e.g. a dev checkout and the `qod` launcher) can end up
-          // sharing the same control-plane Postgres. When that happens this manager's
-          // effective dataPath for `dbName` no longer matches what the OTHER installation
-          // already recorded in this tenant-db's own `ducklake_metadata`, and the ATTACH
-          // below would fail per-node with DuckDB's raw DATA_PATH mismatch error -- once
-          // per spawn attempt, forever. Catch it here instead, before the lock and the
-          // ATTACH, with one clear message naming the fix.
-          guardDataPath(pgConn, dbName, dataPath)
-          guardEncryption(pgConn, dbName, encrypted)
+          // Every lock this connection waits for (the init lock below, the catalog tables the
+          // guards and the plan read, the stamp's DDL) is bounded like the ATTACH's.
+          boundLockWaits(pgConn)
+          val (state, plan) = mapLockTimeout(dbName, "the init lock or a catalog table lock") {
+            // Two installations (e.g. a dev checkout and the `qod` launcher) can end up
+            // sharing the same control-plane Postgres. When that happens this manager's
+            // effective dataPath for `dbName` no longer matches what the OTHER installation
+            // already recorded in this tenant-db's own `ducklake_metadata`, and the ATTACH
+            // below would fail per-node with DuckDB's raw DATA_PATH mismatch error -- once
+            // per spawn attempt, forever. Catch it here instead, before the lock and the
+            // ATTACH, with one clear message naming the fix.
+            guardDataPath(pgConn, dbName, dataPath)
+            guardEncryption(pgConn, dbName, encrypted)
 
-          val lockStmt = pgConn.prepareStatement(
-            "SELECT pg_advisory_lock(hashtext(?))"
-          )
-          try
-            lockStmt.setString(1, s"qod-ducklake-init:$dbName")
-            lockStmt.execute()
-          finally
-            try lockStmt.close()
-            catch case _: Throwable => ()
+            val lockStmt = pgConn.prepareStatement(
+              "SELECT pg_advisory_lock(hashtext(?))"
+            )
+            try
+              lockStmt.setString(1, s"qod-ducklake-init:$dbName")
+              lockStmt.execute()
+            finally
+              try lockStmt.close()
+              catch case _: Throwable => ()
 
-          // Decided under the lock: every other writer of this catalog (initializers, node
-          // spawns) holds the same lock around its ATTACH, so what is read here is what the
-          // ATTACH below will find.
-          val state = readCatalogState(pgConn)
-          val plan  = migrationPlan(
-            state.version,
-            state.established,
-            state.schema.flatMap(readMigrationStamp(pgConn, _)),
-            build,
-            LatestDuckLakeVersion
-          )
+            // Decided under the lock: every other writer of this catalog (initializers, node
+            // spawns) holds the same lock around its ATTACH, so what is read here is what the
+            // ATTACH below will find.
+            val state = readCatalogState(pgConn)
+            val plan  = migrationPlan(
+              state.version,
+              state.established,
+              state.schema.flatMap(readMigrationStamp(pgConn, _)),
+              build,
+              LatestDuckLakeVersion
+            )
+            (state, plan)
+          }
           val attach =
             attachSql(connstr, dbName, dataPath, encrypted, plan == MigrationPlan.Migrate)
           if plan == MigrationPlan.Migrate then
@@ -281,7 +293,7 @@ object DuckLakeInitializer extends LazyLogging:
     val adminDb  = sys.env.getOrElse("PG_ADMIN_DB", "postgres")
     val adminUrl =
       s"jdbc:postgresql://$pgHost:$pgPort/${java.net.URLEncoder.encode(adminDb, "UTF-8")}"
-    val adminConn = DriverManager.getConnection(adminUrl, pgUser, pgPassword)
+    val adminConn = openCatalogJdbc(adminUrl, pgUser, pgPassword)
     try
       // pg_database lookup uses a PreparedStatement bind so we never
       // SQL-format `dbName` -- which is operator-controlled today but
@@ -324,7 +336,7 @@ object DuckLakeInitializer extends LazyLogging:
       dbName: String
   ): Unit =
     val url = s"jdbc:postgresql://$pgHost:$pgPort/${java.net.URLEncoder.encode(dbName, "UTF-8")}"
-    try DriverManager.getConnection(url, pgUser, pgPassword).close()
+    try openCatalogJdbc(url, pgUser, pgPassword).close()
     catch
       case t: java.sql.SQLException if t.getSQLState == "3D000" =>
         throw CatalogDatabaseMissingException(
@@ -443,17 +455,101 @@ object DuckLakeInitializer extends LazyLogging:
     */
   val LatestDuckLakeVersion: String = "1.1"
 
-  /** Postgres `lock_timeout`, in ms, on the initializer's catalog connection only (never on a
-    * node's). Bounds how long one migration DDL statement waits behind an open read of the table it
-    * alters, and so how long every later reader of that table queues behind the pending ACCESS
-    * EXCLUSIVE. Past it the init fails with [[CatalogLockTimeoutException]] and is retried later.
+  /** Postgres `lock_timeout`, in ms, on the initializer's catalog connections only (never on a
+    * node's): the ATTACH's ([[initializerConnstr]]) and the side connection that takes the init
+    * lock ([[boundLockWaits]]). Bounds how long one migration DDL statement waits behind an open
+    * read of the table it alters, and so how long every later reader of that table queues behind
+    * the pending ACCESS EXCLUSIVE, and how long the init waits for the init lock another process
+    * holds. Past it the init fails with [[CatalogLockTimeoutException]] and is retried later.
     */
   val CatalogLockTimeoutMs: Int = 5000
 
+  /** TCP connect bound, in seconds, on every connection the initializer opens to a catalog's
+    * Postgres (its JDBC ones and the ATTACH's libpq one). pgjdbc's own default, made explicit, and
+    * libpq's `connect_timeout` (unbounded by default).
+    */
+  val CatalogConnectTimeoutSec: Int = 10
+
+  /** Bound, in seconds, on a JDBC connection's whole connect and authentication (pgjdbc's
+    * `loginTimeout`, unbounded by default): a server that accepts the socket but never answers the
+    * startup cannot hold the init.
+    */
+  val CatalogLoginTimeoutSec: Int = 20
+
+  /** Bound, in seconds, on one wait for a server answer on the initializer's JDBC connections
+    * (pgjdbc's `socketTimeout`, unbounded by default). It must exceed the longest statement those
+    * connections run. On the side connection every lock wait is bounded by [[CatalogLockTimeoutMs]]
+    * ([[boundLockWaits]]) and the rest are catalog lookups and the stamp's small writes; the admin
+    * connection's longest statement is `CREATE DATABASE`, which copies the template database (and
+    * checkpoints before Postgres 15). 60 s is twelve times the lock bound: a slow but live server
+    * finishes inside it, a hung one fails the init, which the supervisor retries later. An idle
+    * connection is not timed (the side connection idles while the ATTACH runs).
+    */
+  val CatalogSocketTimeoutSec: Int = 60
+
+  /** libpq keepalive settings on the ATTACH's catalog connection, whose statements no client-side
+    * timeout bounds: a peer that vanished while the ATTACH waited is found after about
+    * `idle + interval * count` = 60 s instead of the kernel's default of over two hours. (pgjdbc
+    * only switches keepalive on, at the OS defaults: `tcpKeepAlive`.)
+    */
+  val CatalogKeepaliveIdleSec: Int     = 30
+  val CatalogKeepaliveIntervalSec: Int = 10
+  val CatalogKeepaliveCount: Int       = 3
+
+  /** The pgjdbc properties of every JDBC connection the initializer opens to a catalog's Postgres
+    * (the side connection that takes the init lock, the admin connection that creates a missing
+    * catalog database, the probe that a catalog database exists): the login plus
+    * [[CatalogConnectTimeoutSec]], [[CatalogLoginTimeoutSec]], [[CatalogSocketTimeoutSec]] and TCP
+    * keepalive, so none of these JDBC connections waits on an unreachable or hung server without
+    * bound (the ATTACH's libpq connection is bounded only by connect, keepalive and lock waits).
+    */
+  private[ondemand] def catalogJdbcProperties(
+      user: String,
+      password: String
+  ): java.util.Properties =
+    val props = new java.util.Properties()
+    props.setProperty("user", user)
+    props.setProperty("password", password)
+    props.setProperty("connectTimeout", CatalogConnectTimeoutSec.toString)
+    props.setProperty("loginTimeout", CatalogLoginTimeoutSec.toString)
+    props.setProperty("socketTimeout", CatalogSocketTimeoutSec.toString)
+    props.setProperty("tcpKeepAlive", "true")
+    props
+
+  private def openCatalogJdbc(url: String, user: String, password: String): java.sql.Connection =
+    DriverManager.getConnection(url, catalogJdbcProperties(user, password))
+
+  /** The statement [[boundLockWaits]] runs: session-wide, so it bounds every lock wait of the side
+    * connection, the init's advisory lock included (`lock_timeout` applies to advisory locks).
+    */
+  private[ondemand] val LockWaitBoundSql: String = s"SET lock_timeout = $CatalogLockTimeoutMs"
+
+  private def boundLockWaits(pgConn: java.sql.Connection): Unit =
+    val st = pgConn.createStatement()
+    try st.execute(LockWaitBoundSql)
+    finally st.close()
+
+  /** Runs `body` on the side connection, turning a lock wait that [[boundLockWaits]] cut off into
+    * the retry-later [[CatalogLockTimeoutException]]. Only an SQLException is read, so a guard's
+    * mismatch, whatever its text, keeps its own type.
+    */
+  private def mapLockTimeout[A](dbName: String, what: String)(body: => A): A =
+    try body
+    catch
+      case t: java.sql.SQLException if isLockTimeout(t) =>
+        throw CatalogLockTimeoutException(
+          s"DuckLake catalog '$dbName': $what was not granted within $CatalogLockTimeoutMs ms " +
+            "(a node's spawn, another manager's init, a long-running read or an open transaction " +
+            "holds it); the init is retried on the next reconcile pass",
+          t
+        )
+
   /** The initializer's DuckLake attach path: [[CatalogPgSecret.connstr]] plus a libpq `options`
     * keyword setting [[CatalogLockTimeoutMs]] on every metadata connection DuckLake opens through
-    * it. Nodes keep the plain connstr: a node's attach runs no DDL, and a lock timeout there would
-    * only turn a slow read into a failed one.
+    * it, and libpq's `connect_timeout` and keepalive keywords ([[CatalogConnectTimeoutSec]],
+    * [[CatalogKeepaliveIdleSec]]), so the ATTACH can neither wait on an unreachable server nor sit
+    * on a dead peer's socket. Nodes keep the plain connstr: a node's attach runs no DDL, and a lock
+    * timeout there would only turn a slow read into a failed one.
     */
   private[ondemand] def initializerConnstr(
       host: String,
@@ -462,7 +558,12 @@ object DuckLakeInitializer extends LazyLogging:
       user: String
   ): String =
     CatalogPgSecret.connstr(host, port, dbName, user) +
-      s" options=${libpqValue(s"-c lock_timeout=$CatalogLockTimeoutMs")}"
+      s" options=${libpqValue(s"-c lock_timeout=$CatalogLockTimeoutMs")}" +
+      s" connect_timeout=${libpqValue(CatalogConnectTimeoutSec.toString)}" +
+      s" keepalives=${libpqValue("1")}" +
+      s" keepalives_idle=${libpqValue(CatalogKeepaliveIdleSec.toString)}" +
+      s" keepalives_interval=${libpqValue(CatalogKeepaliveIntervalSec.toString)}" +
+      s" keepalives_count=${libpqValue(CatalogKeepaliveCount.toString)}"
 
   /** What one initializer ATTACH has to do to a catalog. */
   private[ondemand] enum MigrationPlan:
@@ -633,10 +734,11 @@ object DuckLakeInitializer extends LazyLogging:
         state == "55P03" || msg.contains("lock timeout") || msg.contains("55p03")
       }
 
-  /** The initializer could not get a catalog table lock within [[CatalogLockTimeoutMs]]. Transient
-    * by construction (the holder is a read or a transaction that ends), so unlike a
-    * [[PreInitMismatchException]] it never blocks the tenant-db: `PoolSupervisor` logs it at WARN
-    * and retries the init on its next reconcile pass.
+  /** The initializer could not get a catalog table lock, or the catalog's init lock, within
+    * [[CatalogLockTimeoutMs]]. Transient by construction (the holder is a read, a transaction, a
+    * node's spawn or another init, each of which ends), so unlike a [[PreInitMismatchException]] it
+    * never blocks the tenant-db: `PoolSupervisor` logs it at WARN and retries the init on its next
+    * reconcile pass.
     */
   final case class CatalogLockTimeoutException(message: String, cause: Throwable)
       extends RuntimeException(message, cause)

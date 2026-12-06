@@ -819,7 +819,9 @@ case "$kind" in
     INIT_SQL+="ATTACH 'host=$pgHost port=$pgPort dbname=$dbName user=$pgUser' AS qod_init_pg (TYPE postgres, SECRET qod_catalog_pg);"$'\n'
     INIT_SQL+="SELECT * FROM postgres_query('qod_init_pg', 'SELECT pg_advisory_lock(hashtext(''qod-ducklake-init:$dbName''))');"$'\n'
     INIT_SQL+="ATTACH 'ducklake:postgres:host=$pgHost port=$pgPort dbname=$dbName user=$pgUser' AS \"$catalogAlias\""$'\n'
-    # Nodes attach as-is: the manager's DuckLakeInitializer migrates older catalogs once per boot.
+    # Nodes attach as-is: the manager's DuckLakeInitializer migrates older catalogs when it
+    # initializes them, which the leader does once per process for each database, again only when
+    # the database's row changed or its last init did not succeed.
     if [[ "${encrypted:-}" == "true" ]]; then
       INIT_SQL+="  (DATA_PATH '$data_path_sql', ENCRYPTED$DATA_PATH_OVERRIDE, METADATA_PARAMETERS MAP {'SECRET': 'qod_catalog_pg'});"$'\n'
     else

@@ -288,7 +288,11 @@ final case class HaConfig(
     leaderRetrySec: Int = 3,
     @field @ConfigField(
       envVar = "QOD_TOPOLOGY_REFRESH_SEC",
-      description = "Seconds between snapshot-refresh fallback passes in HA mode."
+      description =
+        "Seconds between HA refresh ticks: the snapshot-refresh fallback pass, and the retry of " +
+          "the leader duties the current term has not completed (every 10 consecutive failed " +
+          "ticks of their prerequisites log an ERROR). Winning the leader lock wakes the loop at " +
+          "once, so a promotion does not wait for a tick."
     )
     topologyRefreshSec: Int = 30
 )
@@ -727,7 +731,9 @@ final case class ManagerConfig(
       envVar = "QOD_RECONCILE_INTERVAL_SEC",
       description =
         "Seconds between supervisor reconcile passes that respawn dead nodes. 0 disables the " +
-          "periodic loop (reconcile still runs once at boot)."
+          "periodic loop: a single manager then reconciles once at boot, and an HA leader once " +
+          "per leadership term, as a leader duty after the DuckLake inits and discovery, so a " +
+          "failing discovery holds that reconcile back until a later refresh tick."
     )
     reconcileIntervalSec: Int,
     ha: HaConfig = HaConfig(),

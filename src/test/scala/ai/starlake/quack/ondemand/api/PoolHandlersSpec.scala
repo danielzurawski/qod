@@ -219,6 +219,30 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._1) shouldBe Some(StatusCode.Conflict)
     out.left.toOption.map(_._2.error) shouldBe Some("pool_suspended")
 
+  it should "return 409 pool_suspended on a pool whose stored row a peer suspended" in:
+    // The cache still shows the pool running, as on a replica that has not restored a peer's
+    // suspend: the handler's pre-check passes, and the supervisor's refusal is the same 409.
+    val tracker = new NodeLoadTracker
+    val store   = new InMemoryControlPlaneStore()
+    val sup     = new PoolSupervisor(stubBackend, tracker, store)
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    sup
+      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+      .unsafeRunSync()
+    val h = new PoolHandlers(sup, tracker)
+    h.createPool(req(), None)(_ => SessionScope.Superuser).unsafeRunSync().isRight shouldBe true
+    val row = store.snapshot().pools.find(_.name == "sales").get
+    store.upsertPool(row.copy(suspended = true))
+    sup.get(PoolKey("acme", "acme_default", "sales")).get.suspended shouldBe false
+    val out = h
+      .scalePool(scaleReq(targetSize = 3, dist = RoleDistribution(0, 2, 1)), None)(_ =>
+        SessionScope.Superuser
+      )
+      .unsafeRunSync()
+    out.left.toOption.map(_._1) shouldBe Some(StatusCode.Conflict)
+    out.left.toOption.map(_._2.error) shouldBe Some("pool_suspended")
+    store.snapshot().pools.find(_.name == "sales").get.distribution.total shouldBe 2
+
   "stopPool" should "stop a known pool but keep it (scaled to 0)" in:
     val h = freshHandlers
     h.createPool(req(size = 1, dist = RoleDistribution(0, 0, 1)), None)(_ => SessionScope.Superuser)

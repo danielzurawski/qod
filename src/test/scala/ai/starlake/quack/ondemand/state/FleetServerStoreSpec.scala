@@ -1,6 +1,15 @@
 package ai.starlake.quack.ondemand.state
 
-import ai.starlake.quack.model.PoolKey
+import ai.starlake.quack.model.{
+  Pool,
+  PoolKey,
+  Role,
+  RoleDistribution,
+  RunningNode,
+  Tenant,
+  TenantDb,
+  TenantDbKind
+}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -8,6 +17,8 @@ import org.scalatest.matchers.should.Matchers
 import java.nio.file.{Files, Paths}
 import java.time.Instant
 import java.util.concurrent.{CountDownLatch, Executors}
+import scala.concurrent.duration.DurationInt
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.util.Try
 
 /** Test harness over one store: `backdate` moves a server's last heartbeat into the past. */
@@ -20,6 +31,15 @@ trait FleetStoreHarness:
 
   /** Clears an approved server's source binding, as the 0042 upgrade leaves pre-existing rows. */
   def unbind(name: String): Unit
+
+  /** Writes a node row for `nodeId`, as a supervisor does once a start returns. */
+  def trackNode(nodeId: String): Unit
+
+  /** Publishes `n` through the control-plane store this fleet store fences (its publishNode). */
+  def publishNode(n: RunningNode): Boolean
+
+  /** Whether the control-plane store holds a node row for `nodeId`. */
+  def nodeRowExists(nodeId: String): Boolean
 
 trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
 
@@ -60,7 +80,71 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
       ""
     )
 
+  /** A started fleet node of the pool acme/db/bi, as a start returns it for `claim`. */
+  def startedNode(nodeId: String, server: Option[String], token: String): RunningNode =
+    RunningNode(
+      nodeId = nodeId,
+      poolKey = PoolKey("acme", "db", "bi"),
+      role = Role.Dual,
+      host = "10.0.0.1",
+      port = 21900,
+      token = token,
+      pid = None,
+      podName = None,
+      startedAt = Instant.parse("2026-01-01T00:00:00Z"),
+      serverName = server
+    )
+
   def storeBehaviour(withStore: (FleetStoreHarness => Unit) => Unit): Unit =
+
+    it should "publishNode write a fleet node's row only while its server holds the node's claim" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val token = s.claim(assignment("n1"), 30, None).toOption.get.assignment.get.token
+        // Another token is another start of the slot: not this node's claim.
+        h.publishNode(startedNode("n1", Some("a"), "another")) shouldBe false
+        h.nodeRowExists("n1") shouldBe false
+        h.publishNode(startedNode("n1", Some("a"), token)) shouldBe true
+        h.nodeRowExists("n1") shouldBe true
+      }
+
+    it should "publishNode write nothing for a claim a drain released before the publication" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val token = s.claim(assignment("n1"), 30, None).toOption.get.assignment.get.token
+        s.drainServer("a") shouldBe Some("n1")
+        h.publishNode(startedNode("n1", Some("a"), token)) shouldBe false
+        h.nodeRowExists("n1") shouldBe false
+      }
+
+    it should "publishNode write nothing for a claim an orphan release cleared" in withStore { h =>
+      val s = h.store
+      s.recordHeartbeat(hb("a"))
+      val row   = s.claim(assignment("n1"), 30, None).toOption.get
+      val claim = FleetClaim.of(row).get
+      h.backdateClaim("a", 120)
+      s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe true
+      h.publishNode(startedNode("n1", Some("a"), claim.token)) shouldBe false
+      h.nodeRowExists("n1") shouldBe false
+    }
+
+    it should "releaseOrphanClaim keep a claim whose node publishNode wrote" in withStore { h =>
+      val s = h.store
+      s.recordHeartbeat(hb("a"))
+      val row   = s.claim(assignment("n1"), 30, None).toOption.get
+      val claim = FleetClaim.of(row).get
+      h.publishNode(startedNode("n1", Some("a"), claim.token)) shouldBe true
+      h.backdateClaim("a", 120)
+      s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
+      s.get("a").get.assignedNodeId shouldBe Some("n1")
+    }
+
+    it should "publishNode write a node with no server name without any claim" in withStore { h =>
+      h.publishNode(startedNode("n1", None, "tok")) shouldBe true
+      h.nodeRowExists("n1") shouldBe true
+    }
 
     it should "insert on the first heartbeat and update afterwards, silentSeconds from the store clock" in withStore {
       h =>
@@ -267,6 +351,254 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
       )
       s.release("n1") shouldBe None
     }
+
+    it should "releaseClaim release only the claim it names" in withStore { h =>
+      val s = h.store
+      s.recordHeartbeat(hb("a"))
+      val first = FleetClaim.of(s.claim(assignment("n1"), 30, None).toOption.get).get
+      // Replaced in place: the same server and node id, a new claim.
+      val second = FleetClaim
+        .of(
+          s.claimReplacing(assignment("n1").copy(token = "tok-2"), 30, None).toOption.get
+        )
+        .get
+      second.server shouldBe first.server
+      s.releaseClaim(first) shouldBe false
+      s.get("a").get.assignedNodeId shouldBe Some("n1")
+      s.releaseClaim(second) shouldBe true
+      s.get("a").get.assignedNodeId shouldBe None
+    }
+
+    it should "releaseClaim leave a claim made after the server was removed and joined again" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val before = s.claim(assignment("n1"), 30, None).toOption.get
+        s.release("n1")
+        s.delete("a") shouldBe true
+        s.recordHeartbeat(hb("a"))
+        val after = s.claim(assignment("n1").copy(token = "tok-2"), 30, None).toOption.get
+        // The epoch restarts with the new row, so (server, node id, epoch) repeats.
+        after.assignmentEpoch shouldBe before.assignmentEpoch
+        s.releaseClaim(FleetClaim.of(before).get) shouldBe false
+        s.get("a").get.assignedNodeId shouldBe Some("n1")
+      }
+
+    it should "releaseOrphanClaim release an expired claim only while its node is not running" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val row   = s.claim(assignment("n1"), 30, None).toOption.get
+        val claim = FleetClaim.of(row).get
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
+        h.backdateClaim("a", 120)
+        s.recordHeartbeat(
+          hb(
+            "a",
+            node = NodeReport(row.assignmentEpoch, Some("n1"), "running", Some(1L), None, None)
+          )
+        )
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
+        s.get("a").get.assignedNodeId shouldBe Some("n1")
+        s.recordHeartbeat(
+          hb("a", node = NodeReport(row.assignmentEpoch, Some("n1"), "starting", None, None, None))
+        )
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe true
+        s.get("a").get.assignedNodeId shouldBe None
+      }
+
+    it should "store the token digest of the latest report" in
+      withStore { h =>
+        val s      = h.store
+        val digest = FleetClaim.tokenSha256("tok")
+        s.recordHeartbeat(hb("a"))
+        s.get("a").get.nodeTokenSha256 shouldBe None
+        s.recordHeartbeat(
+          hb(
+            "a",
+            node =
+              NodeReport(1, Some("n1"), "running", None, None, None, tokenSha256 = Some(digest))
+          )
+        )
+        s.get("a").get.nodeTokenSha256 shouldBe Some(digest)
+      }
+
+    it should "releaseOrphanClaim keep an expired claim whose node a node row tracks" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val row   = s.claim(assignment("n1"), 30, None).toOption.get
+        val claim = FleetClaim.of(row).get
+        h.backdateClaim("a", 120)
+        s.recordHeartbeat(
+          hb("a", node = NodeReport(row.assignmentEpoch, Some("n1"), "failed", None, None, None))
+        )
+        h.trackNode("n1")
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
+        s.get("a").get.assignedNodeId shouldBe Some("n1")
+      }
+
+    // A maintenance or merge node has no node row: only the report about its own claim protects
+    // it. A late `stopped` about the previous claim on the server must not read as this one's.
+    it should "releaseOrphanClaim keep a claim whose stored report names an earlier claim" in
+      withStore { h =>
+        val s                 = h.store
+        def digest(t: String) = Some(FleetClaim.tokenSha256(t))
+        s.recordHeartbeat(hb("a"))
+        val rowA   = s.claim(assignment("n1").copy(token = "tok-a"), 30, None).toOption.get
+        val claimA = FleetClaim.of(rowA).get
+        val epochA = rowA.assignmentEpoch
+        def reportA(state: String) =
+          NodeReport(epochA, Some("n1"), state, None, None, None, tokenSha256 = digest("tok-a"))
+        s.recordHeartbeat(hb("a", node = reportA("running")))
+        s.recordHeartbeat(hb("a", node = reportA("stopped")))
+        s.releaseClaim(claimA) shouldBe true
+        val rowB   = s.claim(assignment("n2").copy(token = "tok-b"), 30, None).toOption.get
+        val claimB = FleetClaim.of(rowB).get
+        def reportB(state: String) = NodeReport(
+          rowB.assignmentEpoch,
+          Some("n2"),
+          state,
+          Some(7L),
+          None,
+          None,
+          tokenSha256 = digest("tok-b")
+        )
+        s.recordHeartbeat(hb("a", node = reportB("running")))
+        // A's stop confirmation, sent before B's report and recorded after it.
+        s.recordHeartbeat(hb("a", node = reportA("stopped")))
+        s.get("a").get.nodeState shouldBe "stopped"
+        h.backdateClaim("a", 120)
+        s.releaseOrphanClaim(claimB, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
+        s.get("a").get.assignedNodeId shouldBe Some("n2")
+        // B's own failure is about B: the claim goes.
+        s.recordHeartbeat(hb("a", node = reportB("failed")))
+        s.releaseOrphanClaim(claimB, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe true
+        s.get("a").get.assignedNodeId shouldBe None
+      }
+
+    // A server reports `none` until its join process has run a node. A `none` recorded before the
+    // claim (a heartbeat whose transaction began before it) says nothing about the claim; one
+    // recorded after it, once the claim is past its startup window, says the server runs nothing.
+    it should "releaseOrphanClaim judge a `none` report only when recorded after the claim" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val claim = FleetClaim.of(s.claim(assignment("n1"), 30, None).toOption.get).get
+        h.backdateClaim("a", 120)
+        h.backdate("a", 200)
+        s.get("a").get.nodeState shouldBe "none"
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
+        s.get("a").get.assignedNodeId shouldBe Some("n1")
+        s.recordHeartbeat(hb("a"))
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe true
+        s.get("a").get.assignedNodeId shouldBe None
+      }
+
+    // Liveness bound: a report about another claim keeps a claim only while its server lives. Past
+    // the silence at which the fleet calls a server dead, the claim goes whatever the report says.
+    it should "releaseOrphanClaim release a foreign-report claim once its server is dead" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val row   = s.claim(assignment("n1").copy(token = "tok-b"), 30, None).toOption.get
+        val claim = FleetClaim.of(row).get
+        h.backdateClaim("a", 120)
+        s.recordHeartbeat(
+          hb(
+            "a",
+            node = NodeReport(
+              row.assignmentEpoch - 1,
+              Some("n0"),
+              "stopped",
+              None,
+              None,
+              None,
+              tokenSha256 = Some(FleetClaim.tokenSha256("tok-old"))
+            )
+          )
+        )
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
+        h.backdate("a", 700)
+        s.get("a").get.nodeTokenSha256 shouldBe Some(FleetClaim.tokenSha256("tok-old"))
+        // A fleet that never calls a server dead (reassignAfterSec = -1) keeps it.
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = None) shouldBe false
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(800)) shouldBe false
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe true
+        s.get("a").get.assignedNodeId shouldBe None
+      }
+
+    it should "releaseOrphanClaim release a claim on a server silent since before it once dead" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val claim = FleetClaim.of(s.claim(assignment("n1"), 30, None).toOption.get).get
+        h.backdateClaim("a", 120)
+        h.backdate("a", 300)
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
+        h.backdate("a", 700)
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe true
+        s.get("a").get.assignedNodeId shouldBe None
+      }
+
+    it should "releaseOrphanClaim keep a running claim on a server not yet dead" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val row   = s.claim(assignment("n1"), 30, None).toOption.get
+        val claim = FleetClaim.of(row).get
+        h.backdateClaim("a", 120)
+        s.recordHeartbeat(
+          hb(
+            "a",
+            node = NodeReport(
+              row.assignmentEpoch,
+              Some("n1"),
+              "running",
+              Some(1L),
+              None,
+              None,
+              tokenSha256 = Some(FleetClaim.tokenSha256("tok"))
+            )
+          )
+        )
+        h.backdate("a", 500)
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe false
+        s.get("a").get.assignedNodeId shouldBe Some("n1")
+      }
+
+    // A join process of an earlier release sends no digest: its report is judged as before, by
+    // its state alone.
+    it should "releaseOrphanClaim judge a report without a digest by its state alone" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        val row   = s.claim(assignment("n1"), 30, None).toOption.get
+        val claim = FleetClaim.of(row).get
+        h.backdateClaim("a", 120)
+        s.recordHeartbeat(
+          hb(
+            "a",
+            node = NodeReport(row.assignmentEpoch - 1, Some("n0"), "stopped", None, None, None)
+          )
+        )
+        s.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600)) shouldBe true
+        s.get("a").get.assignedNodeId shouldBe None
+      }
+
+    it should "drainServer mark the server unschedulable and release what it holds" in
+      withStore { h =>
+        val s = h.store
+        s.recordHeartbeat(hb("a"))
+        s.recordHeartbeat(hb("b", host = "10.0.0.2", source = Some("10.0.0.2")))
+        s.claim(assignment("n1"), 30, None).map(_.name) shouldBe Right("a")
+        s.drainServer("a") shouldBe Some("n1")
+        s.get("a").map(r => (r.unschedulable, r.assignedNodeId)) shouldBe Some((true, None))
+        s.claim(assignment("n1").copy(token = "tok-2"), 30, None).map(_.name) shouldBe Right("b")
+        s.drainServer("a") shouldBe None
+        s.get("b").get.assignedNodeId shouldBe Some("n1")
+        s.drainServer("ghost") shouldBe None
+      }
 
     it should "claimReplacing release the old holder only when a replacement exists" in withStore {
       h =>
@@ -770,15 +1102,31 @@ class HeartbeatSpec extends AnyFlatSpec with Matchers:
       )
     }
 
+  // The join process sends this digest (fleet_join._token_sha256) and the start compares it with
+  // its own claim's: both sides are held to these constants, and cli/tests/test_fleet_join.py pins
+  // the same ones, so neither side can change its encoding alone.
+  "FleetClaim.tokenSha256" should "be the lowercase hex SHA-256 of the token's UTF-8 bytes" in {
+    FleetClaim.tokenSha256("tok") shouldBe
+      "1a7674eb4ee78df7e1ac439a93c3fa8e3c945784d4dec9fd8e3011738b2f1d62"
+    FleetClaim.tokenSha256("t\u00f6k") shouldBe
+      "2c0edbabf162720a9136d3705445464cb3d57b313c967ee52616084ec8a7e31d"
+  }
+
 class InMemoryFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetServerStoreBehaviour:
   private def withMem(test: FleetStoreHarness => Unit): Unit =
     var now = Instant.parse("2026-09-25T10:00:00Z")
     val mem = new InMemoryFleetServerStore(clock = () => now)
+    val cp  = new InMemoryControlPlaneStore()
+    cp.fenceFleetNodesWith(mem)
     test(new FleetStoreHarness:
       def store: FleetServerStore                          = mem
       def backdate(name: String, seconds: Long): Unit      = mem.backdate(name, seconds)
       def backdateClaim(name: String, seconds: Long): Unit = mem.backdateClaim(name, seconds)
-      def unbind(name: String): Unit                       = mem.unbind(name))
+      def unbind(name: String): Unit                       = mem.unbind(name)
+      def trackNode(nodeId: String): Unit                  =
+        cp.upsertNode(startedNode(nodeId, None, "tok"), "acme-db-bi")
+      def publishNode(n: RunningNode): Boolean   = cp.publishNode(n, "acme-db-bi")
+      def nodeRowExists(nodeId: String): Boolean = cp.nodeExists(nodeId))
   "InMemoryFleetServerStore" should behave like storeBehaviour(withMem)
 
 class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetServerStoreBehaviour:
@@ -803,7 +1151,10 @@ class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
       def backdate(name: String, seconds: Long): Unit =
         TestPostgres.psql(
           dbName,
-          s"UPDATE qodstate_fleet_heartbeat SET last_heartbeat_at = now() - interval '$seconds seconds' WHERE name = '$name'; " +
+          // The digest stays the stored report's: its stamp moves with the heartbeat's.
+          s"UPDATE qodstate_fleet_heartbeat SET last_heartbeat_at = now() - interval '$seconds seconds', " +
+            s"node_token_sha256_at = CASE WHEN node_token_sha256_at = last_heartbeat_at " +
+            s"THEN now() - interval '$seconds seconds' ELSE node_token_sha256_at END WHERE name = '$name'; " +
             s"UPDATE qodstate_fleet_server SET joined_at = joined_at - interval '$seconds seconds' WHERE name = '$name'"
         )
       def backdateClaim(name: String, seconds: Long): Unit =
@@ -815,10 +1166,401 @@ class PostgresFleetServerStoreSpec extends AnyFlatSpec with Matchers with FleetS
         TestPostgres.psql(
           dbName,
           s"UPDATE qodstate_fleet_server SET approved_source = NULL WHERE name = '$name'"
-        ))
+        )
+      // The pool acme/db/bi a node row hangs on (each upsert leaves an existing row as it is).
+      private def seedPool(): Unit =
+        pg.upsertTenant(Tenant(id = "acme"))
+        pg.upsertTenantDb(
+          TenantDb(
+            id = "acme-db",
+            tenantId = "acme",
+            name = "db",
+            kind = TenantDbKind.DuckLake,
+            metastore = Map("pgHost" -> "h", "schemaName" -> "main"),
+            dataPath = "/data/acme"
+          )
+        )
+        pg.upsertPool(
+          Pool(
+            id = "acme-db-bi",
+            tenantId = "acme",
+            tenantDbId = "acme-db",
+            name = "bi",
+            size = 1,
+            distribution = RoleDistribution(0, 0, 1)
+          )
+        )
+      def trackNode(nodeId: String): Unit =
+        seedPool()
+        pg.upsertNode(startedNode(nodeId, None, "tok"), "acme-db-bi")
+      def publishNode(n: RunningNode): Boolean =
+        seedPool()
+        pg.publishNode(n, "acme-db-bi")
+      def nodeRowExists(nodeId: String): Boolean = pg.nodeExists(nodeId))
   }
 
   "PostgresControlPlaneStore as FleetServerStore" should behave like storeBehaviour(withFresh)
+
+  it should "not answer a digest that a heartbeat of an earlier release left behind" in withDb {
+    (pg, _, dbName) =>
+      pg.recordHeartbeat(hb("a"))
+      val row    = pg.claim(assignment("n1"), 30, None).toOption.get
+      val digest = FleetClaim.tokenSha256("tok")
+      pg.recordHeartbeat(
+        hb(
+          "a",
+          node = NodeReport(
+            row.assignmentEpoch,
+            Some("n1"),
+            "running",
+            Some(1L),
+            None,
+            None,
+            tokenSha256 = Some(digest)
+          )
+        )
+      )
+      pg.get("a").get.nodeTokenSha256 shouldBe Some(digest)
+      // The heartbeat upsert of a manager that predates the digest column, as it runs today.
+      TestPostgres.psql(
+        dbName,
+        """INSERT INTO qodstate_fleet_heartbeat
+          |  (name, last_heartbeat_at, qod_version, os, duckdb_version, cpus, memory_bytes,
+          |   node_state, node_error, node_pid, node_started_at, source_addr, node_action)
+          |VALUES ('a', now(), '0.9.7', 'linux', '1.5.5', 16, 1, 'running', NULL, 2, NULL,
+          |  '10.0.0.1', NULL)
+          |ON CONFLICT (name) DO UPDATE SET
+          |  last_heartbeat_at = now(), qod_version = EXCLUDED.qod_version, os = EXCLUDED.os,
+          |  duckdb_version = EXCLUDED.duckdb_version, cpus = EXCLUDED.cpus,
+          |  memory_bytes = EXCLUDED.memory_bytes, node_state = EXCLUDED.node_state,
+          |  node_error = EXCLUDED.node_error, node_pid = EXCLUDED.node_pid,
+          |  node_started_at = EXCLUDED.node_started_at, source_addr = EXCLUDED.source_addr,
+          |  node_action = EXCLUDED.node_action""".stripMargin.replace('\n', ' ')
+      )
+      val after = pg.get("a").get
+      (after.nodeState, after.nodePid, after.nodeTokenSha256) shouldBe ("running", Some(2L), None)
+  }
+
+  it should "not write the node row of a claim an orphan release clears while it waits" in withDb {
+    (pg, url, _) =>
+      pg.upsertTenant(Tenant(id = "acme"))
+      pg.upsertTenantDb(
+        TenantDb(
+          id = "acme-db",
+          tenantId = "acme",
+          name = "db",
+          kind = TenantDbKind.DuckLake,
+          metastore = Map("pgHost" -> "h", "schemaName" -> "main"),
+          dataPath = "/data/acme"
+        )
+      )
+      pg.upsertPool(
+        Pool(
+          id = "acme-db-bi",
+          tenantId = "acme",
+          tenantDbId = "acme-db",
+          name = "bi",
+          size = 1,
+          distribution = RoleDistribution(0, 0, 1)
+        )
+      )
+      pg.recordHeartbeat(hb("a"))
+      val row  = pg.claim(assignment("n1"), 30, None).toOption.get
+      val node = RunningNode(
+        nodeId = "n1",
+        poolKey = PoolKey("acme", "db", "bi"),
+        role = Role.Dual,
+        host = "10.0.0.1",
+        port = 21900,
+        token = row.assignment.get.token,
+        pid = None,
+        podName = None,
+        startedAt = Instant.parse("2026-01-01T00:00:00Z"),
+        serverName = Some("a")
+      )
+      // A second connection does what the orphan release does: it locks the server row, reads no
+      // node row, and only then clears the claim and commits. The publication runs in between:
+      // the release commits only once Postgres shows the publisher waiting for the row lock, so a
+      // publication that checked the claim without locking the row would answer before the wait
+      // and fail the test every run, whatever the JVM's warmth.
+      val release =
+        java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      try
+        release.setAutoCommit(false)
+        val st = release.createStatement()
+        st.executeQuery("SELECT 1 FROM qodstate_fleet_server WHERE name = 'a' FOR UPDATE").close()
+        val seen = st.executeQuery("SELECT count(*) FROM qodstate_node WHERE node_id = 'n1'")
+        seen.next(); seen.getInt(1) shouldBe 0; seen.close()
+        val publishing =
+          Future(pg.publishNode(node, "acme-db-bi"))(using ExecutionContext.global)
+        awaitRowLockWaiter(url, "FROM qodstate_fleet_server WHERE")
+        st.executeUpdate(
+          "UPDATE qodstate_fleet_server SET assigned_node_id = NULL, assignment = NULL, " +
+            "claimed_at = NULL, assignment_epoch = assignment_epoch + 1 WHERE name = 'a'"
+        )
+        release.commit()
+        Await.result(publishing, 30.seconds) shouldBe false
+      finally release.close()
+      pg.nodeExists("n1") shouldBe false
+  }
+
+  // The stale-`none` window on the database itself: a heartbeat whose transaction begins before a
+  // claim and commits after it stores a `none` the server sent before it could know the claim.
+  // Ordered on Postgres's own lock wait: the heartbeat waits for the heartbeat row a second
+  // connection holds, the claim lands, then the holder lets the heartbeat commit.
+  it should "keep a claim whose stored `none` comes from a heartbeat begun before the claim" in
+    withDb { (pg, url, _) =>
+      pg.recordHeartbeat(hb("a"))
+      val holder =
+        java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      val pool = Executors.newSingleThreadExecutor()
+      try
+        holder.setAutoCommit(false)
+        val st = holder.createStatement()
+        st.executeQuery("SELECT 1 FROM qodstate_fleet_heartbeat WHERE name = 'a' FOR UPDATE")
+          .close()
+        val late = pool.submit(() => pg.recordHeartbeat(hb("a")))
+        awaitRowLockWaiter(url, "qodstate_fleet_heartbeat")
+        val claim = FleetClaim.of(pg.claim(assignment("n1"), 30, None).toOption.get).get
+        holder.commit()
+        late.get(30, java.util.concurrent.TimeUnit.SECONDS) shouldBe HeartbeatOutcome.Updated
+        pg.get("a").get.nodeState shouldBe "none"
+        pg.releaseOrphanClaim(claim, olderThanSec = 0, deadAfterSec = Some(600)) shouldBe false
+        pg.get("a").get.assignedNodeId shouldBe Some("n1")
+        // A `none` begun after the claim says the server runs nothing.
+        pg.recordHeartbeat(hb("a"))
+        pg.releaseOrphanClaim(claim, olderThanSec = 0, deadAfterSec = Some(600)) shouldBe true
+      finally
+        holder.close()
+        pool.shutdownNow()
+    }
+
+  /** Waits until a session of the database at `url` whose statement contains `statement` waits for
+    * a row lock (a `transactionid` or `tuple` lock not granted); fails the calling test after
+    * `timeoutMs`.
+    */
+  private def awaitRowLockWaiter(url: String, statement: String, timeoutMs: Long = 10000): Unit =
+    awaitLockWaiter(url, Seq("transactionid", "tuple"), statement, timeoutMs)
+
+  /** Waits until a session of the database at `url` whose statement contains `statement` waits for
+    * a lock of one of `lockTypes` (`pg_locks` joined to `pg_stat_activity` by pid, limited to this
+    * database: a `transactionid` lock records none); fails the calling test after `timeoutMs`.
+    */
+  private def awaitLockWaiter(
+      url: String,
+      lockTypes: Seq[String],
+      statement: String,
+      timeoutMs: Long
+  ): Unit =
+    val deadline = System.nanoTime() + timeoutMs * 1000000L
+    val c = java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
+    try
+      def waiting(): Boolean =
+        val ps = c.prepareStatement(
+          "SELECT count(*) FROM pg_locks w JOIN pg_stat_activity a ON a.pid = w.pid " +
+            "WHERE NOT w.granted AND w.locktype = ANY(?) " +
+            "AND a.datname = current_database() AND strpos(a.query, ?) > 0"
+        )
+        try
+          ps.setArray(1, c.createArrayOf("text", lockTypes.toArray[AnyRef]))
+          ps.setString(2, statement)
+          val rs = ps.executeQuery()
+          try { rs.next(); rs.getInt(1) > 0 }
+          finally rs.close()
+        finally ps.close()
+      while !waiting() do
+        if System.nanoTime() > deadline then
+          fail(
+            s"no session running '$statement' waited for a ${lockTypes.mkString(" or ")} lock " +
+              s"in $timeoutMs ms"
+          )
+        Thread.sleep(20)
+    finally c.close()
+
+  it should "write the node row of a claim its server still holds" in withDb { (pg, _, _) =>
+    pg.upsertTenant(Tenant(id = "acme"))
+    pg.upsertTenantDb(
+      TenantDb(
+        id = "acme-db",
+        tenantId = "acme",
+        name = "db",
+        kind = TenantDbKind.DuckLake,
+        metastore = Map("pgHost" -> "h", "schemaName" -> "main"),
+        dataPath = "/data/acme"
+      )
+    )
+    pg.upsertPool(
+      Pool(
+        id = "acme-db-bi",
+        tenantId = "acme",
+        tenantDbId = "acme-db",
+        name = "bi",
+        size = 1,
+        distribution = RoleDistribution(0, 0, 1)
+      )
+    )
+    pg.recordHeartbeat(hb("a"))
+    val row  = pg.claim(assignment("n1"), 30, None).toOption.get
+    val node = RunningNode(
+      nodeId = "n1",
+      poolKey = PoolKey("acme", "db", "bi"),
+      role = Role.Dual,
+      host = "10.0.0.1",
+      port = 21900,
+      token = row.assignment.get.token,
+      pid = None,
+      podName = None,
+      startedAt = Instant.parse("2026-01-01T00:00:00Z"),
+      serverName = Some("a")
+    )
+    pg.publishNode(node.copy(token = "another"), "acme-db-bi") shouldBe false
+    pg.nodeExists("n1") shouldBe false
+    pg.publishNode(node, "acme-db-bi") shouldBe true
+    pg.nodeExists("n1") shouldBe true
+  }
+
+  // The orphan release locks the server row, then the heartbeat row, the order a heartbeat writes
+  // them. Ordered on Postgres's own lock waits: a report the server is still writing holds the
+  // heartbeat row, so the release waits for it while holding the server row, and a heartbeat that
+  // changes labels (it writes the server row first) waits for the release in turn. The release
+  // then judges the report that committed, not the one before it.
+  it should "releaseOrphanClaim hold the server row while it waits for a report being written" in
+    withDb { (pg, url, dbName) =>
+      pg.recordHeartbeat(hb("a"))
+      val row                   = pg.claim(assignment("n1"), 30, None).toOption.get
+      val claim                 = FleetClaim.of(row).get
+      val digest                = FleetClaim.tokenSha256(claim.token)
+      def report(state: String) =
+        hb(
+          "a",
+          node = NodeReport(
+            row.assignmentEpoch,
+            Some("n1"),
+            state,
+            None,
+            None,
+            None,
+            tokenSha256 = Some(digest)
+          )
+        )
+      def release(): Boolean =
+        pg.releaseOrphanClaim(claim, olderThanSec = 60, deadAfterSec = Some(600))
+      // The server reports the claim starting, and the claim is past the startup timeout: on its
+      // own, that report releases it (the control at the end).
+      pg.recordHeartbeat(report("starting"))
+      TestPostgres.psql(
+        dbName,
+        "UPDATE qodstate_fleet_server SET claimed_at = claimed_at - interval '120 seconds' " +
+          "WHERE name = 'a'"
+      )
+      val reporter =
+        java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      val pool = Executors.newFixedThreadPool(2)
+      try
+        reporter.setAutoCommit(false)
+        // The server's next report, `running`, written by its heartbeat but not committed yet.
+        reporter
+          .createStatement()
+          .executeUpdate(
+            "UPDATE qodstate_fleet_heartbeat SET node_state = 'running', " +
+              s"last_heartbeat_at = now(), node_token_sha256 = '$digest', " +
+              "node_token_sha256_at = now() WHERE name = 'a'"
+          )
+        val releasing = pool.submit(() => release())
+        awaitRowLockWaiter(url, "FROM qodstate_fleet_heartbeat h JOIN qodstate_fleet_server s")
+        // The release holds the server row by now: a heartbeat changing the labels waits for it.
+        val relabel = pool.submit(() =>
+          pg.recordHeartbeat(report("running").copy(labels = Some(Map("zone" -> "eu"))))
+        )
+        awaitRowLockWaiter(url, "SET labels")
+        reporter.commit()
+        releasing.get(30, java.util.concurrent.TimeUnit.SECONDS) shouldBe false
+        relabel.get(30, java.util.concurrent.TimeUnit.SECONDS) shouldBe HeartbeatOutcome.Updated
+      finally
+        reporter.close()
+        pool.shutdownNow()
+      pg.get("a").get.assignedNodeId shouldBe Some("n1")
+      pg.get("a").get.labels shouldBe Map("zone" -> "eu")
+      // The control: once the server reports the claim failed, the same release lets it go.
+      pg.recordHeartbeat(report("failed"))
+      release() shouldBe true
+    }
+
+  // The drain reads the server row under its lock. A claim holding that row when the drain
+  // arrives (a claim takes it FOR UPDATE SKIP LOCKED) lands first, and the drain then releases
+  // it, so no node is left on a drained server.
+  it should "drainServer release an assignment a claim makes while the drain waits for the row" in
+    withDb { (pg, url, _) =>
+      pg.recordHeartbeat(hb("a"))
+      val claimer =
+        java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      val pool = Executors.newSingleThreadExecutor()
+      try
+        claimer.setAutoCommit(false)
+        val st = claimer.createStatement()
+        st.executeQuery("SELECT 1 FROM qodstate_fleet_server WHERE name = 'a' FOR UPDATE").close()
+        val draining = pool.submit(() => pg.drainServer("a"))
+        awaitRowLockWaiter(url, "SELECT assigned_node_id FROM qodstate_fleet_server")
+        st.executeUpdate(
+          "UPDATE qodstate_fleet_server SET assigned_node_id = 'n-late', claimed_at = now(), " +
+            "assignment_epoch = assignment_epoch + 1 WHERE name = 'a'"
+        )
+        claimer.commit()
+        draining.get(30, java.util.concurrent.TimeUnit.SECONDS) shouldBe Some("n-late")
+      finally
+        claimer.close()
+        pool.shutdownNow()
+      val drained = pg.get("a").get
+      (drained.unschedulable, drained.assignedNodeId) shouldBe (true, None)
+    }
+
+  // The drain flips the server and releases its claim in one transaction, under the row's lock:
+  // an undrain waits for both, so a claim made after it is one the drain can no longer release.
+  // A gate in the test database holds the drain between its flip and its release: a trigger makes
+  // the release wait for an advisory lock the test holds.
+  it should "drainServer commit its flip with its release, while an undrain waits for both" in
+    withDb { (pg, url, dbName) =>
+      pg.recordHeartbeat(hb("a"))
+      pg.claim(assignment("n1"), 30, None).map(_.name) shouldBe Right("a")
+      TestPostgres.psql(
+        dbName,
+        """CREATE FUNCTION qod_test_release_gate() RETURNS trigger LANGUAGE plpgsql AS $$
+          |BEGIN
+          |  IF OLD.assigned_node_id IS NOT NULL AND NEW.assigned_node_id IS NULL THEN
+          |    PERFORM pg_advisory_xact_lock(4242);
+          |  END IF;
+          |  RETURN NEW;
+          |END $$;
+          |CREATE TRIGGER qod_test_release_gate BEFORE UPDATE ON qodstate_fleet_server
+          |  FOR EACH ROW EXECUTE FUNCTION qod_test_release_gate()""".stripMargin
+      )
+      val gate =
+        java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      val pool = Executors.newFixedThreadPool(2)
+      try
+        gate.createStatement().execute("SELECT pg_advisory_lock(4242)")
+        val draining = pool.submit(() => pg.drainServer("a"))
+        awaitLockWaiter(url, Seq("advisory"), "SET assigned_node_id = NULL", 10000)
+        // The drain has flipped the row and waits inside its release: nothing of it is committed.
+        val during = pg.get("a").get
+        (during.unschedulable, during.assignedNodeId) shouldBe (false, Some("n1"))
+        // No claim lands in between: the drain holds the row, which a claim skips (SKIP LOCKED),
+        // so it answers at once, and misses.
+        pool
+          .submit(() => pg.claim(assignment("n-between"), 30, None))
+          .get(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe Left(ClaimMiss.NoneFree)
+        val undraining = pool.submit(() => pg.setUnschedulable("a", false))
+        awaitRowLockWaiter(url, "SET unschedulable")
+        gate.createStatement().execute("SELECT pg_advisory_unlock(4242)")
+        draining.get(30, java.util.concurrent.TimeUnit.SECONDS) shouldBe Some("n1")
+        undraining.get(30, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+      finally
+        gate.close()
+        pool.shutdownNow()
+      pg.claim(assignment("n-after"), 30, None).map(_.name) shouldBe Right("a")
+      val after = pg.get("a").get
+      (after.unschedulable, after.assignedNodeId) shouldBe (false, Some("n-after"))
+    }
 
   it should "answer NoneFree, not NoneFits, when the only fitting server is locked by a concurrent claim" in withDb {
     (pg, url, _) =>

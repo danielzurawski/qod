@@ -9,6 +9,7 @@ docs/superpowers/specs/2026-09-25-fleet-backend-design.md.
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import math
 import os
@@ -291,6 +292,12 @@ def _identity(assignment: dict) -> tuple:
     return assignment["epoch"], assignment["nodeId"], assignment["token"]
 
 
+def _token_sha256(assignment: dict) -> str:
+    """Names the assignment a report is about without sending its token back: the manager compares
+    it with the token of the claim it waits for."""
+    return hashlib.sha256(str(assignment["token"]).encode()).hexdigest()
+
+
 def _error_of(r) -> str:
     """The manager's JSON error code and message (`address_change_refused: ...`), so a
     mis-addressed or mis-tokened join process is diagnosable from its log; the raw body otherwise."""
@@ -568,7 +575,8 @@ class FleetMember:
             n.state, n.error = "failed", n.exit_error()
         if n.state != "starting":
             n.drop_secrets()
-        return {"assignmentEpoch": n.assignment["epoch"], "nodeId": n.assignment["nodeId"], "state": n.state,
+        return {"assignmentEpoch": n.assignment["epoch"], "nodeId": n.assignment["nodeId"],
+                "tokenSha256": _token_sha256(n.assignment), "state": n.state,
                 "pid": n.proc.pid if alive else None, "error": n.error[-ERROR_REPORT_CHARS:] if n.error else None,
                 "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(n.wall_started_at)),
                 "action": node_failure_action(n.error, n.assignment["port"]) if n.state == "failed" else None}
@@ -712,7 +720,7 @@ class FleetMember:
         self.pidfile.unlink(missing_ok=True)
         n.drop_secrets()
         self.last_report = {"assignmentEpoch": n.assignment["epoch"], "nodeId": n.assignment["nodeId"],
-                            "state": "stopped", "pid": None, "error": None, "startedAt": None, "action": None}
+                            "tokenSha256": _token_sha256(n.assignment), "state": "stopped", "pid": None, "error": None, "startedAt": None, "action": None}
         self.node = None
 
     # ---- reconciliation ----

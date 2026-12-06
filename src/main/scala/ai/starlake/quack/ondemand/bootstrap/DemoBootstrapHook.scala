@@ -7,6 +7,7 @@ import cats.effect.IO
 import com.typesafe.scalalogging.LazyLogging
 import io.circe.yaml.v12.parser
 
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.util.Try
 
 /** Reads the bundled (or operator-provided) demo manifest pointed at by `QOD_BOOTSTRAP_YAML` and
@@ -20,7 +21,14 @@ object DemoBootstrapHook extends LazyLogging:
 
   private val EnvKey = "QOD_BOOTSTRAP_YAML"
 
-  /** Runs the hook. Always succeeds: failure paths log and return Unit.
+  /** How long the import waits for the tenant table: past it the bootstrap fails, and the leader
+    * duty retries it on the next HA refresh tick.
+    */
+  val LockTimeout: FiniteDuration = 5.seconds
+
+  /** Runs the hook. A manifest that cannot be read, parsed or imported is logged and the hook
+    * returns Unit; a store failure, a wait for the tenant table past `lockTimeout` included, is
+    * raised, so the leader duty fails and runs again on the next tick.
     *
     * @param env
     *   env-var reader (e.g. `sys.env.get`)
@@ -36,13 +44,16 @@ object DemoBootstrapHook extends LazyLogging:
     *   like any other import, so it is gated by the same policy; with the knob on, a demo manifest
     *   full of plaintext databases logs its refusals and the manager boots without them, rather
     *   than quietly seeding the one thing the knob exists to prevent.
+    * @param lockTimeout
+    *   how long an import into a store that looks empty waits for other tenant writes
     */
   def run(
       env: String => Option[String],
       readFile: String => Try[String],
       store: ControlPlaneStore,
       fedStore: Option[FederatedSourceStore] = None,
-      requireEncryption: Boolean
+      requireEncryption: Boolean,
+      lockTimeout: FiniteDuration = LockTimeout
   ): IO[Unit] = IO.blocking {
     env(EnvKey) match
       case None =>
@@ -56,7 +67,7 @@ object DemoBootstrapHook extends LazyLogging:
               case Left(parseErr) =>
                 logger.warn(s"bootstrap: failed to parse manifest '$path': ${parseErr.getMessage}")
               case Right(manifest) =>
-                applyIfFresh(manifest, store, fedStore, path, requireEncryption)
+                applyIfFresh(manifest, store, fedStore, path, requireEncryption, lockTimeout)
   }
 
   private def applyIfFresh(
@@ -64,23 +75,26 @@ object DemoBootstrapHook extends LazyLogging:
       store: ControlPlaneStore,
       fedStore: Option[FederatedSourceStore],
       path: String,
-      requireEncryption: Boolean
+      requireEncryption: Boolean,
+      lockTimeout: FiniteDuration
   ): Unit =
-    val existingCount = store.listTenants().size
-    if existingCount > 0 then
-      // Any tenant already present means this store is not a fresh boot,
-      // whether or not those tenants happen to be demo-named. The importer's
-      // delete-then-upsert semantics would otherwise wipe REST-API-added
-      // sibling rows under a non-demo tenant on every restart.
-      logger.info(
-        s"bootstrap: $existingCount tenant(s) already present in store, " +
-          s"skipping demo bootstrap import of '$path'"
-      )
-    else
-      ManifestImporter.apply(manifest, store, fedStore, requireEncryption) match
-        case Left(errs) =>
-          errs.foreach(e => logger.warn(s"bootstrap: import error: $e"))
-        case Right(()) =>
+    // Any tenant already present means this store is not a fresh boot, whether or not those
+    // tenants happen to be demo-named: the importer's delete-then-upsert semantics would otherwise
+    // wipe REST-API-added sibling rows under a non-demo tenant. The check and the import are one
+    // transaction that keeps other tenants from being created meanwhile, so a leader that runs
+    // this on promotion while another replica serves REST never imports over its writes.
+    try
+      store.whenNoTenants(lockTimeout) {
+        ManifestImporter.apply(manifest, store, fedStore, requireEncryption) match
+          case Left(errs) => throw BootstrapRefused(errs)
+          case Right(())  => ()
+      } match
+        case None =>
+          logger.info(
+            s"bootstrap: ${store.listTenants().size} tenant(s) already present in store, " +
+              s"skipping demo bootstrap import of '$path'"
+          )
+        case Some(()) =>
           val fedCount = manifest.tenants.flatMap(_.tenantDbs).map(_.federatedSources.size).sum
           logger.info(
             s"bootstrap: imported manifest from '$path' " +
@@ -88,3 +102,9 @@ object DemoBootstrapHook extends LazyLogging:
               s"groups=${manifest.groups.size}, users=${manifest.users.size}, " +
               s"federatedSources=$fedCount)"
           )
+    catch
+      case BootstrapRefused(errs) =>
+        errs.foreach(e => logger.warn(s"bootstrap: import error: $e"))
+
+  /** Thrown out of the import's transaction to roll back every row it wrote. */
+  private final case class BootstrapRefused(errs: List[String]) extends RuntimeException

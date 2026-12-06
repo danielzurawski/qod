@@ -1,9 +1,13 @@
 package ai.starlake.quack.ondemand.ha
 
+import ai.starlake.quack.boot.{LeaderDuties, LeaderDutiesRunner, LeaderDuty, LeaderWake}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
+import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
 
 class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
@@ -11,8 +15,11 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
   import TestPostgres.{pgHost, pgPass, pgPort, pgUser}
   private val url = s"jdbc:postgresql://$pgHost:$pgPort/postgres"
 
-  private def coordinator(handlers: Map[String, String => Unit] = Map.empty) =
-    new HaCoordinator(url, pgUser, pgPass, 1.second, handlers)
+  private def coordinator(
+      handlers: Map[String, String => Unit] = Map.empty,
+      onAcquired: () => Unit = () => ()
+  ) =
+    new HaCoordinator(url, pgUser, pgPass, 1.second, handlers, onAcquired)
 
   private def requirePg(): Unit =
     if !TestPostgres.reachable then
@@ -82,6 +89,92 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
       eventuallyLeader(c)
     finally c.close()
   }
+
+  it should "hold no term while it follows and a new term each time it wins the lock" in {
+    requirePg()
+    val a = coordinator(); val b = coordinator()
+    try
+      a.tickNow(); b.tickNow()
+      val (leader, follower) = if a.isLeader then (a, b) else (b, a)
+      follower.leaderTerm shouldBe None
+      val first = leader.leaderTerm
+      first should not be empty
+      follower.close()
+      // Only the session holding the leader lock: other suites may run coordinators on this server.
+      val admin = java.sql.DriverManager.getConnection(url, pgUser, pgPass)
+      try
+        val st = admin.prepareStatement(
+          "SELECT pg_terminate_backend(l.pid) FROM pg_locks l " +
+            "WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 AND l.database = " +
+            "(SELECT oid FROM pg_database WHERE datname = current_database()) " +
+            "AND l.objid = (hashtext('qod-manager-leader')::bigint & 4294967295)::oid"
+        )
+        st.executeQuery()
+      finally admin.close()
+      // the next tick hits the dead socket and demotes; a later one wins the lock again
+      val deadline = System.nanoTime() + 10_000_000_000L
+      while leader.leaderTerm.forall(first.contains) && System.nanoTime() < deadline do
+        leader.tickNow(); Thread.sleep(100)
+      withClue("a new leadership term within 10 s: ")(
+        leader.leaderTerm.exists(t => first.exists(t > _)) shouldBe true
+      )
+    finally { a.close(); b.close() }
+  }
+
+  it should "call its leadership listener on the tick that wins the lock, and only then" in {
+    requirePg()
+    val wonA = new AtomicInteger
+    val wonB = new AtomicInteger
+    val a    = coordinator(onAcquired = () => wonA.incrementAndGet(): Unit)
+    val b    = coordinator(onAcquired = () => wonB.incrementAndGet(): Unit)
+    try
+      a.tickNow(); b.tickNow()
+      val (leader, wonL, wonF) = if a.isLeader then (a, wonA, wonB) else (b, wonB, wonA)
+      (wonL.get, wonF.get) shouldBe (1, 0)
+      leader.tickNow() // still the leader: no new term, no call
+      (wonL.get, wonF.get) shouldBe (1, 0)
+    finally { a.close(); b.close() }
+  }
+
+  it should "start a promoted replica's leader duties without waiting for the refresh period" in {
+    requirePg()
+    val holder = coordinator()
+    val wake   = new LeaderWake
+    val b      = coordinator(onAcquired = () => wake.signal())
+    try
+      holder.tickNow()
+      holder.isLeader shouldBe true
+      b.tickNow()
+      b.isLeader shouldBe false
+      val runner = LeaderDutiesRunner.highlyAvailable(() => b.leaderTerm, wake)
+      val ran    = new AtomicInteger
+      val ticks  = new AtomicInteger
+      val duties = LeaderDuties(
+        prerequisites = List(LeaderDuty.of("prerequisites", IO(ran.incrementAndGet()).void)),
+        afterPrerequisites = Nil
+      )
+      runner
+        // An hour between ticks: the duties can only run this test's way, through the wake.
+        .refreshLoop(duties = duties, refresh = IO(ticks.incrementAndGet()).void, period = 1.hour)
+        .background
+        .use(_ =>
+          IO.blocking {
+            awaitUntil("the follower's first tick")(ticks.get >= 1)
+            ran.get shouldBe 0
+            holder.close() // the leader goes; Postgres frees its lock at once
+            eventuallyLeader(b)
+            awaitUntil("the promoted replica's duties")(ran.get == 1)
+            runner.reconcileMayRun shouldBe true
+          }
+        )
+        .unsafeRunSync()
+    finally { holder.close(); b.close() }
+  }
+
+  private def awaitUntil(what: String)(cond: => Boolean): Unit =
+    val deadline = System.nanoTime() + 10_000_000_000L
+    while !cond && System.nanoTime() < deadline do Thread.sleep(5)
+    withClue(s"waited 10 s for $what: ")(cond shouldBe true)
 
   it should "never resurrect after close()" in {
     requirePg()

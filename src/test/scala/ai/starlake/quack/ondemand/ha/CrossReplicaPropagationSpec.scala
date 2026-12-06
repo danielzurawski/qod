@@ -51,7 +51,8 @@ class CrossReplicaPropagationSpec extends AnyFlatSpec with Matchers:
         handlers = Map(
           "qod_topology" -> (_ => supB.restore()),
           "qod_rbac"     -> (_ => supB.restore())
-        )
+        ),
+        onAcquired = () => ()
       )
       try
         coordB.tickNow() // connect + LISTEN before A mutates

@@ -41,4 +41,11 @@ object SupervisorErrorHttp:
       Some(StatusCode.Conflict -> ErrorResponse("name_taken", m))
     case SupervisorError.PolicyExists(m) =>
       Some(StatusCode.Conflict -> ErrorResponse("policy_exists", m))
+    case SupervisorError.ClaimLost(m) =>
+      Some(
+        StatusCode.ServiceUnavailable -> ErrorResponse(ClaimLostCode, m, retryable = Some(true))
+      )
     case _ => None
+
+  /** A node restart's replacement lost its fleet claim before it was recorded: retry. */
+  val ClaimLostCode: String = "claim_lost"

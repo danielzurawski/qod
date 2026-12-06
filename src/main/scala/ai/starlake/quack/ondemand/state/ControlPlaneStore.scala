@@ -18,6 +18,8 @@ import ai.starlake.quack.model.{
   UserS3Credential
 }
 
+import scala.concurrent.duration.FiniteDuration
+
 /** Per-entity persistence for the normalized control plane (`qodstate_tenant`,
   * `qodstate_tenant_db`, `qodstate_pool`, `qodstate_node`) plus the RBAC graph (`qodstate_user`,
   * `qodstate_role`, `qodstate_role_permission`, `qodstate_group`, the
@@ -204,6 +206,24 @@ trait ControlPlaneStore:
     * row, so the FK to `qodstate_pool.id` is supplied explicitly by the caller.
     */
   def upsertNode(n: RunningNode, poolId: String): Unit
+
+  /** [[upsertNode]] for a node a start returned. A fleet node (`serverName` set) is written only
+    * while its server still holds its claim (server, node id, token), judged under that server
+    * row's lock in the same transaction as the write: an orphan release holding the lock is waited
+    * for, and once it has released the claim nothing is written. False when nothing was written. A
+    * node with no `serverName` (the local and Kubernetes runtimes) is written as [[upsertNode]]
+    * writes it. Abstract, like [[setNodeMaxConcurrent]], so that no store or wrapper can inherit a
+    * write that skips the claim check (Scala 3's `export` does not forward an override of a
+    * concrete member).
+    */
+  def publishNode(n: RunningNode, poolId: String): Boolean
+
+  /** Sets the max concurrency of the node row `nodeId` and nothing else. It never writes a row: a
+    * node with no row gets none here (its publication writes the value it was started with). False
+    * when no row matched.
+    */
+  def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean
+
   def listNodes(poolId: String): List[RunningNode]
   def deleteNode(nodeId: String): Unit
 
@@ -489,6 +509,14 @@ trait ControlPlaneStore:
     * must say so in its own implementation rather than inherit a silent no-op.
     */
   def atomically[A](f: => A): A
+
+  /** Runs `f` as one [[atomically]] transaction only while the store holds no tenant, and answers
+    * None without running it otherwise. No other transaction can create a tenant until `f` commits,
+    * so the emptiness `f` relies on still holds when its writes land. A store that already holds a
+    * tenant answers None without taking that lock; waits for the lock and inside `f` are bounded by
+    * `lockTimeout`, past which it throws.
+    */
+  def whenNoTenants[A](lockTimeout: FiniteDuration)(f: => A): Option[A]
 
   /** Takes the snapshot-pin lock of (tenant, tenantDb), blocking while another holder has it, until
     * the returned handle is closed. Maintenance's expiry holds it from reading the pinned snapshots

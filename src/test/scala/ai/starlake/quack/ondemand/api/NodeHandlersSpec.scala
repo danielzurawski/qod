@@ -16,6 +16,8 @@ import ai.starlake.quack.ondemand.ha.StateChangePublisher
 import ai.starlake.quack.ondemand.runtime.QuackBackend
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
 import ai.starlake.quack.ondemand.state.{ControlPlaneStore, InMemoryControlPlaneStore}
+import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
+import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
@@ -136,6 +138,46 @@ class NodeHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._1) shouldBe Some(StatusCode.NotFound)
     out.left.toOption.map(_._2.error) shouldBe Some("not_found")
 
+  it should "answer 503 claim_lost, retryable, when the replacement's row is refused" in:
+    // A store that refuses every publication once armed: the replacement's fleet claim went
+    // before its row was written.
+    final class RefusingStore extends InMemoryControlPlaneStore:
+      @volatile var refuse: Boolean                                     = false
+      override def publishNode(n: RunningNode, poolId: String): Boolean =
+        !refuse && super.publishNode(n, poolId)
+    val store   = new RefusingStore
+    val tracker = new NodeLoadTracker
+    val sup     = new PoolSupervisor(new StubQuackBackend(), tracker, store)
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    sup
+      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+      .unsafeRunSync()
+    sup
+      .createPool(PoolKey("acme", "acme_default", "sales"), RoleDistribution(0, 0, 1))
+      .unsafeRunSync()
+    val telemetry = new RecordingTelemetryStore
+    val h         = new NodeHandlers(
+      sup,
+      tracker,
+      store,
+      StateChangePublisher.noop,
+      audit = new AuditRecorder(telemetry, _ => None)
+    )
+    val nodeId = sup.list().head.nodes.head.nodeId
+    store.refuse = true
+    val out = h
+      .restartNode(NodeOpRequest("acme", "acme_default", "sales", nodeId), None)(_ =>
+        SessionScope.Superuser
+      )
+      .unsafeRunSync()
+    out.left.toOption.map(_._1) shouldBe Some(StatusCode.ServiceUnavailable)
+    out.left.toOption.map(_._2.error) shouldBe Some("claim_lost")
+    out.left.toOption.flatMap(_._2.retryable) shouldBe Some(true)
+    // The node was stopped, so the restart is audited, as an error.
+    telemetry.events.toList.map(e => (e.action, e.target, e.outcome, e.detail)) shouldBe List(
+      (AuditActions.NodeRestart, Some(nodeId), "error", Map("reason" -> "claim_lost"))
+    )
+
   "quarantineNode" should "map a raised store error to 502, not a bodyless 500" in:
     val backend = new StubQuackBackend()
     val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
@@ -165,18 +207,41 @@ class NodeHandlersSpec extends AnyFlatSpec with Matchers:
     // Store-first ordering: the in-memory flag must not have been flipped.
     tracker.snapshot(nodeId).quarantined shouldBe false
 
-  "setMaxConcurrent" should "map a raised store error to 502, not a bodyless 500" in:
+  "setMaxConcurrent" should "answer 404 not_found, changing nothing, for a node with no row" in:
+    val store = new InMemoryControlPlaneStore()
+    val sup   = new PoolSupervisor(new StubQuackBackend(), new NodeLoadTracker, store)
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    sup
+      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+      .unsafeRunSync()
+    val key = PoolKey("acme", "acme_default", "sales")
+    sup.createPool(key, RoleDistribution(0, 0, 1), maxConcurrentPerNode = 2).unsafeRunSync()
+    val nodeId = sup.get(key).get.nodes.head.nodeId
+    // The pool cache holds it, its row is gone (not recorded yet, or removed meanwhile).
+    store.deleteNode(nodeId)
+    val h   = new NodeHandlers(sup, new NodeLoadTracker, store, StateChangePublisher.noop)
+    val out = h
+      .setMaxConcurrent(SetMaxConcurrentRequest("acme", "acme_default", "sales", nodeId, 7), None)(
+        _ => SessionScope.Superuser
+      )
+      .unsafeRunSync()
+    out.left.toOption.map(_._1) shouldBe Some(StatusCode.NotFound)
+    out.left.toOption.map(_._2.error) shouldBe Some("not_found")
+    out.left.toOption.map(_._2.message).get should include("has no node row")
+    sup.get(key).get.nodes.map(_.maxConcurrent) shouldBe List(2)
+
+  it should "map a raised store error to 502, not a bodyless 500" in:
     val backend = new StubQuackBackend()
     val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
-    // Supervisor-side store raises on the node upsert once armed (post pool creation).
+    // Supervisor-side store raises on the node write once armed (post pool creation).
     // Named class: an anonymous instance widens to ControlPlaneStore, hiding the flag.
     final class FailingUpsertStore extends ControlPlaneStore:
       val inner = new InMemoryControlPlaneStore()
-      export inner.{upsertNode as _, *}
-      @volatile var failUpsertNode                         = false
-      def upsertNode(n: RunningNode, poolId: String): Unit =
-        if failUpsertNode then throw new RuntimeException("pg down")
-        else inner.upsertNode(n, poolId)
+      export inner.{setNodeMaxConcurrent as _, *}
+      @volatile var failNodeWrite                                 = false
+      def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean =
+        if failNodeWrite then throw new RuntimeException("pg down")
+        else inner.setNodeMaxConcurrent(nodeId, max)
     val failingStore = new FailingUpsertStore
     val sup          = new PoolSupervisor(backend, tracker, failingStore)
     sup.createTenant(Tenant("acme")).unsafeRunSync()
@@ -186,7 +251,7 @@ class NodeHandlersSpec extends AnyFlatSpec with Matchers:
     sup
       .createPool(PoolKey("acme", "acme_default", "sales"), RoleDistribution(0, 0, 1))
       .unsafeRunSync()
-    failingStore.failUpsertNode = true
+    failingStore.failNodeWrite = true
     val h =
       new NodeHandlers(sup, tracker, new InMemoryControlPlaneStore(), StateChangePublisher.noop)
     val nodeId = sup.list().head.nodes.head.nodeId

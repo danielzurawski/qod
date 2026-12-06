@@ -231,7 +231,7 @@
     },
     {
       "version": "0.16.2",
-      "changesets": ["0062-row-policy-name-command"],
+      "changesets": ["0062-row-policy-name-command", "0063-fleet-heartbeat-node-token"],
       "min_from_version": "0.10.0",
       "rollback_without_restore": false,
       "rollback_blocked_by": [
@@ -239,7 +239,8 @@
       ],
       "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.16.2/CHANGELOG.md",
       "steps": [
-        { "when": "before", "boot_refuses_until_done": false, "text": "Back up the control-plane database: Liquibase 0062 names every row policy and cannot be undone." }
+        { "when": "before", "boot_refuses_until_done": false, "text": "Back up the control-plane database: Liquibase 0062 names every row policy and cannot be undone." },
+        { "when": "during", "boot_refuses_until_done": false, "text": "Fleet: upgrade qod fleet join on every server with the managers. Until a server runs this release its reports carry no token digest, so a start on it is confirmed by time as before and a late report about its previous claim can still release a maintenance or merge node running there. The claim fencing holds once no manager of an earlier release runs. The order is free: both releases read each other's heartbeats." }
       ]
     }
   ]

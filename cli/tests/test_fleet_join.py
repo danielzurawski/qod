@@ -184,6 +184,19 @@ def test_assignment_starts_node_with_spawn_contract_and_reports_running(tmp_path
     member.run_once()
     node = http.requests[1][1]["node"]
     assert node["state"] == "running" and node["assignmentEpoch"] == 3 and node["nodeId"] == "quack-acme-db-bi-1"
+    # The known answer the manager's FleetServerStoreSpec pins for FleetClaim.tokenSha256("tok").
+    assert node["tokenSha256"] == "1a7674eb4ee78df7e1ac439a93c3fa8e3c945784d4dec9fd8e3011738b2f1d62"
+
+
+def test_token_digest_is_the_lowercase_hex_sha256_of_the_utf8_token():
+    # The same vectors as the manager's FleetServerStoreSpec (FleetClaim.tokenSha256): both sides
+    # must meet these constants, or every fleet start waits for a report it never accepts.
+    assert fleet_join._token_sha256({"token": "tok"}) == (
+        "1a7674eb4ee78df7e1ac439a93c3fa8e3c945784d4dec9fd8e3011738b2f1d62"
+    )
+    assert fleet_join._token_sha256({"token": "t\u00f6k"}) == (
+        "2c0edbabf162720a9136d3705445464cb3d57b313c967ee52616084ec8a7e31d"
+    )
 
 
 def test_epoch_change_restarts_and_null_assignment_stops_and_clears_pidfile(tmp_path):
