@@ -3,7 +3,14 @@ package ai.starlake.quack.edge
 import ai.starlake.quack.edge.adapter._
 import ai.starlake.quack.edge.admin.AdminStatementExecutor
 import ai.starlake.quack.edge.meta.MetadataFilterRewriter
-import ai.starlake.quack.model.{NodeSpec, PoolKey, RoleDistribution, RunningNode, Tenant, TenantDbKind}
+import ai.starlake.quack.model.{
+  NodeSpec,
+  PoolKey,
+  RoleDistribution,
+  RunningNode,
+  Tenant,
+  TenantDbKind
+}
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.rbac.EffectiveSet
 import ai.starlake.quack.ondemand.runtime.QuackBackend
@@ -28,11 +35,12 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
 
   /** Build a real FlightSqlRouter + FlightProducerImpl backed by a stubbed QuackHttpClient that
     * records every (sql, nodeId) pair sent. Returns the producer, the recording buffer, the
-    * underlying router (so tests can inspect the history store), and the fixed peer string the
-    * test will use as `peerIdentity`. `wireAdmin = true` wires a real `AdminStatementExecutor`
-    * onto the router and binds the peer's session to a superuser `EffectiveSet`, so a claimed SQL
-    * admin statement (e.g. `CREATE ROLE`) is actually dispatched and mutates `sup` rather than
-    * being routed toward a node. */
+    * underlying router (so tests can inspect the history store), and the fixed peer string the test
+    * will use as `peerIdentity`. `wireAdmin = true` wires a real `AdminStatementExecutor` onto the
+    * router and binds the peer's session to a superuser `EffectiveSet`, so a claimed SQL admin
+    * statement (e.g. `CREATE ROLE`) is actually dispatched and mutates `sup` rather than being
+    * routed toward a node.
+    */
   private def setupProducer(
       wireAdmin: Boolean = false,
       maxPutDrains: Int = 128,
@@ -42,25 +50,42 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
     val backend = new QuackBackend:
       def allowsLocalFiles = true
 
-      private val n = TrieMap.empty[String, RunningNode]
+      private val n          = TrieMap.empty[String, RunningNode]
       def start(s: NodeSpec) = IO {
-        val r = RunningNode(s.nodeId, s.poolKey, s.role, "127.0.0.1",
-                            24000 + n.size, "tok", Some(4L), None, Instant.EPOCH,
-                            maxConcurrent = s.maxConcurrent)
+        val r = RunningNode(
+          s.nodeId,
+          s.poolKey,
+          s.role,
+          "127.0.0.1",
+          24000 + n.size,
+          "tok",
+          Some(4L),
+          None,
+          Instant.EPOCH,
+          maxConcurrent = s.maxConcurrent
+        )
         n.put(s.nodeId, r); r
       }
       def stop(key: PoolKey, id: String) = IO { n.remove(id); () }
-      def isAlive(id: String) = n.contains(id)
-      def discoverExisting()  = IO.pure(n.values.toList)
-      def cleanup()           = IO { n.clear() }
-    val tracker  = new NodeLoadTracker
-    val sup      = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
+      def isAlive(id: String)            = n.contains(id)
+      def discoverExisting()             = IO.pure(n.values.toList)
+      def cleanup()                      = IO(n.clear())
+    val tracker = new NodeLoadTracker
+    val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant(poolKey.tenant)).unsafeRunSync()
-    sup.createTenantDb(poolKey.tenant, poolKey.tenantDb, TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+    sup
+      .createTenantDb(
+        poolKey.tenant,
+        poolKey.tenantDb,
+        TenantDbKind.InMemory,
+        Map.empty,
+        "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     sup.createPool(poolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
 
-    val sent = mutable.Buffer.empty[(String, String)] // (endpoint, sql)
+    val sent   = mutable.Buffer.empty[(String, String)] // (endpoint, sql)
     val client = new QuackHttpClient(TestArrow.sharedAllocator):
       override def query(
           endpoint: String,
@@ -72,9 +97,10 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
         sent += (endpoint -> sql)
         IO.pure(TestArrow.okResponse())
 
-    val adapter  = new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
+    val adapter =
+      new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
     val sessions = new SessionRegistry
-    val router =
+    val router   =
       if wireAdmin then
         new FlightSqlRouter(
           sup,
@@ -102,7 +128,7 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       putDrainTimeoutMs = putDrainTimeoutMs
     )
 
-    val peer          = s"peer-${java.util.UUID.randomUUID()}"
+    val peer         = s"peer-${java.util.UUID.randomUUID()}"
     val superuserEff =
       if wireAdmin then
         Some(EffectiveSet(RbacUser("u1", None, "alice", "admin"), Nil, Nil, Nil, Nil))
@@ -117,14 +143,14 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
     (producer, sent, router, peer)
 
   private val emptyHeaders = new org.apache.arrow.flight.CallHeaders:
-    def get(k: String): String                                            = null
-    def getByte(k: String): Array[Byte]                                   = null
-    def getAll(k: String): java.lang.Iterable[String]                     = java.util.Collections.emptyList()
-    def getAllByte(k: String): java.lang.Iterable[Array[Byte]]            = java.util.Collections.emptyList()
-    def insert(k: String, v: String): Unit                                = ()
-    def insert(k: String, v: Array[Byte]): Unit                           = ()
-    def keys(): java.util.Set[String]                                     = java.util.Collections.emptySet()
-    def containsKey(k: String): Boolean                                   = false
+    def get(k: String): String                                 = null
+    def getByte(k: String): Array[Byte]                        = null
+    def getAll(k: String): java.lang.Iterable[String]          = java.util.Collections.emptyList()
+    def getAllByte(k: String): java.lang.Iterable[Array[Byte]] = java.util.Collections.emptyList()
+    def insert(k: String, v: String): Unit                     = ()
+    def insert(k: String, v: Array[Byte]): Unit                = ()
+    def keys(): java.util.Set[String]                          = java.util.Collections.emptySet()
+    def containsKey(k: String): Boolean                        = false
 
   private def fakeCallContext(peer: String): CallContext = new CallContext:
     def peerIdentity(): String = peer
@@ -139,16 +165,22 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
     ] = java.util.Collections.emptyMap()
 
   private final class RecordingListener extends StreamListener[Result]:
-    val onNextValue = new AtomicReference[Result](null)
-    val onErrorRef  = new AtomicReference[Throwable](null)
-    @volatile var completed: Boolean = false
-    def onNext(t: Result): Unit         = onNextValue.set(t)
+    val onNextValue                         = new AtomicReference[Result](null)
+    val onErrorRef                          = new AtomicReference[Throwable](null)
+    @volatile var completed: Boolean        = false
+    def onNext(t: Result): Unit             = onNextValue.set(t)
     def onError(throwable: Throwable): Unit = onErrorRef.set(throwable)
-    def onCompleted(): Unit             = completed = true
+    def onCompleted(): Unit                 = completed = true
 
-  private def runPrepare(producer: FlightProducerImpl, peer: String, sql: String): RecordingListener =
+  private def runPrepare(
+      producer: FlightProducerImpl,
+      peer: String,
+      sql: String
+  ): RecordingListener =
     val req = FlightSql.ActionCreatePreparedStatementRequest
-      .newBuilder().setQuery(sql).build()
+      .newBuilder()
+      .setQuery(sql)
+      .build()
     val listener = new RecordingListener
     producer.createPreparedStatement(req, fakeCallContext(peer), listener)
     listener
@@ -159,39 +191,38 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
 
   // ---- tests ----
 
-  "FlightProducerImpl.createPreparedStatement" should
-    "skip the node call entirely for an INSERT (fixes today's double-INSERT hazard)" in:
-      val (producer, sent, _, peer) = setupProducer()
-      val listener = runPrepare(producer, peer, "INSERT INTO t VALUES (1)")
-      listener.onErrorRef.get() shouldBe null
-      listener.completed shouldBe true
-      sent shouldBe empty
+  "FlightProducerImpl.createPreparedStatement" should "skip the node call entirely for an INSERT (fixes today's double-INSERT hazard)" in:
+    val (producer, sent, _, peer) = setupProducer()
+    val listener                  = runPrepare(producer, peer, "INSERT INTO t VALUES (1)")
+    listener.onErrorRef.get() shouldBe null
+    listener.completed shouldBe true
+    sent shouldBe empty
 
   it should "send a wrapped LIMIT-0 probe (not the original SELECT) so Prepare is cheap" in:
     val (producer, sent, _, peer) = setupProducer()
-    val listener = runPrepare(producer, peer, "SELECT a FROM t")
+    val listener                  = runPrepare(producer, peer, "SELECT a FROM t")
     listener.onErrorRef.get() shouldBe null
     sent.size shouldBe 1
     // wrapWithDefaultSchema prepends `USE memory.main;` for InMemory pools. Strip it.
-    val sql = sent.head._2
+    val sql  = sent.head._2
     val core = sql.split(";").map(_.trim).filter(_.nonEmpty).last
     core shouldBe "SELECT * FROM (SELECT a FROM t) AS _qod_probe LIMIT 0"
 
   it should "return a non-empty dataset_schema for SELECT (clients dispatch as query)" in:
     val (producer, _, _, peer) = setupProducer()
-    val listener = runPrepare(producer, peer, "SELECT a FROM t")
-    val result   = decodePrepareResult(listener.onNextValue.get())
+    val listener               = runPrepare(producer, peer, "SELECT a FROM t")
+    val result                 = decodePrepareResult(listener.onNextValue.get())
     result.getDatasetSchema.size() should be > 0
 
   it should "return the single-column Count dataset_schema for INSERT (matches the DML stream)" in:
     val (producer, _, _, peer) = setupProducer()
-    val listener = runPrepare(producer, peer, "INSERT INTO t VALUES (1)")
-    val result   = decodePrepareResult(listener.onNextValue.get())
+    val listener               = runPrepare(producer, peer, "INSERT INTO t VALUES (1)")
+    val result                 = decodePrepareResult(listener.onNextValue.get())
     // DuckDB materializes a DML statement as a single-row `Count BIGINT`, and ADBC enforces
     // FlightInfo.schema == DoGet stream schema, so the Prepare result advertises that one column
     // (not an empty schema). See FlightProducerImpl.countSchema.
     val schemaBytes = result.getDatasetSchema.toByteArray
-    val schema = org.apache.arrow.vector.ipc.message.MessageSerializer.deserializeSchema(
+    val schema      = org.apache.arrow.vector.ipc.message.MessageSerializer.deserializeSchema(
       new org.apache.arrow.vector.ipc.ReadChannel(
         java.nio.channels.Channels.newChannel(new java.io.ByteArrayInputStream(schemaBytes))
       )
@@ -221,9 +252,9 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
     // Pins the single source of truth: adminStatusSchema's field names must never drift from
     // the constant AdminResults.ok() itself builds its rows from.
     val (producer, _, _, peer) = setupProducer()
-    val listener                = runPrepare(producer, peer, "CREATE ROLE analyst")
-    val result = decodePrepareResult(listener.onNextValue.get())
-    val schema = parseSchema(result.getDatasetSchema.toByteArray)
+    val listener               = runPrepare(producer, peer, "CREATE ROLE analyst")
+    val result                 = decodePrepareResult(listener.onNextValue.get())
+    val schema                 = parseSchema(result.getDatasetSchema.toByteArray)
     val fieldNames = (0 until schema.getFields.size()).map(schema.getFields.get(_).getName).toList
     fieldNames shouldBe ai.starlake.quack.edge.admin.AdminResults.MutationColumns
 
@@ -250,16 +281,16 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
 
   it should "set parameter_schema to an empty schema on a SELECT prepare" in:
     val (producer, _, _, peer) = setupProducer()
-    val listener = runPrepare(producer, peer, "SELECT a FROM t")
-    val result   = decodePrepareResult(listener.onNextValue.get())
+    val listener               = runPrepare(producer, peer, "SELECT a FROM t")
+    val result                 = decodePrepareResult(listener.onNextValue.get())
     // bytes field: non-empty payload = field set on the wire
     result.getParameterSchema.size() should be > 0
     parseSchema(result.getParameterSchema.toByteArray).getFields.size() shouldBe 0
 
   it should "set parameter_schema to an empty schema on an INSERT prepare" in:
     val (producer, _, _, peer) = setupProducer()
-    val listener = runPrepare(producer, peer, "INSERT INTO t VALUES (1)")
-    val result   = decodePrepareResult(listener.onNextValue.get())
+    val listener               = runPrepare(producer, peer, "INSERT INTO t VALUES (1)")
+    val result                 = decodePrepareResult(listener.onNextValue.get())
     // bytes field: non-empty payload = field set on the wire
     result.getParameterSchema.size() should be > 0
     parseSchema(result.getParameterSchema.toByteArray).getFields.size() shouldBe 0
@@ -274,15 +305,17 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
 
   it should "return the cached schema for getSchemaPreparedStatement after a SELECT prepare" in:
     val (producer, _, _, peer) = setupProducer()
-    val prepListener = runPrepare(producer, peer, "SELECT a FROM t")
-    val prepResult   = decodePrepareResult(prepListener.onNextValue.get())
-    val handle       = prepResult.getPreparedStatementHandle
-    val cmd          = FlightSql.CommandPreparedStatementQuery
+    val prepListener           = runPrepare(producer, peer, "SELECT a FROM t")
+    val prepResult             = decodePrepareResult(prepListener.onNextValue.get())
+    val handle                 = prepResult.getPreparedStatementHandle
+    val cmd                    = FlightSql.CommandPreparedStatementQuery
       .newBuilder()
       .setPreparedStatementHandle(handle)
       .build()
     val schemaResult = producer.getSchemaPreparedStatement(
-      cmd, fakeCallContext(peer), FlightDescriptor.command(handle.toByteArray)
+      cmd,
+      fakeCallContext(peer),
+      FlightDescriptor.command(handle.toByteArray)
     )
     schemaResult should not be null
     schemaResult.getSchema should not be null
@@ -294,15 +327,17 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
 
   it should "return the Count schema for getSchemaPreparedStatement after an INSERT prepare" in:
     val (producer, _, _, peer) = setupProducer()
-    val prepListener = runPrepare(producer, peer, "INSERT INTO t VALUES (1)")
-    val prepResult   = decodePrepareResult(prepListener.onNextValue.get())
-    val handle       = prepResult.getPreparedStatementHandle
-    val cmd          = FlightSql.CommandPreparedStatementQuery
+    val prepListener           = runPrepare(producer, peer, "INSERT INTO t VALUES (1)")
+    val prepResult             = decodePrepareResult(prepListener.onNextValue.get())
+    val handle                 = prepResult.getPreparedStatementHandle
+    val cmd                    = FlightSql.CommandPreparedStatementQuery
       .newBuilder()
       .setPreparedStatementHandle(handle)
       .build()
     val schemaResult = producer.getSchemaPreparedStatement(
-      cmd, fakeCallContext(peer), FlightDescriptor.command(handle.toByteArray)
+      cmd,
+      fakeCallContext(peer),
+      FlightDescriptor.command(handle.toByteArray)
     )
     schemaResult.getSchema.getFields.size() shouldBe 1
     schemaResult.getSchema.getFields.get(0).getName shouldBe "Count"
@@ -315,7 +350,9 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       .build()
     val ex = intercept[org.apache.arrow.flight.FlightRuntimeException] {
       producer.getSchemaPreparedStatement(
-        cmd, fakeCallContext(peer), FlightDescriptor.command(Array.emptyByteArray)
+        cmd,
+        fakeCallContext(peer),
+        FlightDescriptor.command(Array.emptyByteArray)
       )
     }
     ex.status().code() shouldBe org.apache.arrow.flight.FlightStatusCode.INVALID_ARGUMENT
@@ -326,8 +363,10 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       .newBuilder()
       .setQuery("SELECT a FROM t")
       .build()
-    val schemaResult           = producer.getSchemaStatement(
-      cmd, fakeCallContext(peer), FlightDescriptor.command(Array.emptyByteArray)
+    val schemaResult = producer.getSchemaStatement(
+      cmd,
+      fakeCallContext(peer),
+      FlightDescriptor.command(Array.emptyByteArray)
     )
     schemaResult.getSchema.getFields.size() should be >= 1
 
@@ -337,8 +376,10 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       .newBuilder()
       .setQuery("INSERT INTO t VALUES (1)")
       .build()
-    val schemaResult           = producer.getSchemaStatement(
-      cmd, fakeCallContext(peer), FlightDescriptor.command(Array.emptyByteArray)
+    val schemaResult = producer.getSchemaStatement(
+      cmd,
+      fakeCallContext(peer),
+      FlightDescriptor.command(Array.emptyByteArray)
     )
     schemaResult.getSchema.getFields.size() shouldBe 0
 
@@ -352,30 +393,34 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
 
   it should "populate FlightInfo.schema on getFlightInfoPreparedStatement after a SELECT prepare" in:
     val (producer, _, _, peer) = setupProducer()
-    val prepListener = runPrepare(producer, peer, "SELECT a FROM t")
-    val prepResult   = decodePrepareResult(prepListener.onNextValue.get())
-    val handle       = prepResult.getPreparedStatementHandle
-    val cmd          = FlightSql.CommandPreparedStatementQuery
+    val prepListener           = runPrepare(producer, peer, "SELECT a FROM t")
+    val prepResult             = decodePrepareResult(prepListener.onNextValue.get())
+    val handle                 = prepResult.getPreparedStatementHandle
+    val cmd                    = FlightSql.CommandPreparedStatementQuery
       .newBuilder()
       .setPreparedStatementHandle(handle)
       .build()
     val info = producer.getFlightInfoPreparedStatement(
-      cmd, fakeCallContext(peer), FlightDescriptor.command(handle.toByteArray)
+      cmd,
+      fakeCallContext(peer),
+      FlightDescriptor.command(handle.toByteArray)
     )
     info.getSchema should not be null
     info.getSchema.getFields.size() should be >= 1
 
   it should "populate FlightInfo.schema with the Count column on getFlightInfoPreparedStatement after an INSERT prepare" in:
     val (producer, _, _, peer) = setupProducer()
-    val prepListener = runPrepare(producer, peer, "INSERT INTO t VALUES (1)")
-    val prepResult   = decodePrepareResult(prepListener.onNextValue.get())
-    val handle       = prepResult.getPreparedStatementHandle
-    val cmd          = FlightSql.CommandPreparedStatementQuery
+    val prepListener           = runPrepare(producer, peer, "INSERT INTO t VALUES (1)")
+    val prepResult             = decodePrepareResult(prepListener.onNextValue.get())
+    val handle                 = prepResult.getPreparedStatementHandle
+    val cmd                    = FlightSql.CommandPreparedStatementQuery
       .newBuilder()
       .setPreparedStatementHandle(handle)
       .build()
     val info = producer.getFlightInfoPreparedStatement(
-      cmd, fakeCallContext(peer), FlightDescriptor.command(handle.toByteArray)
+      cmd,
+      fakeCallContext(peer),
+      FlightDescriptor.command(handle.toByteArray)
     )
     info.getSchema should not be null
     info.getSchema.getFields.size() shouldBe 1
@@ -394,7 +439,9 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       .setQuery("SELECT a FROM t")
       .build()
     val info = producer.getFlightInfoStatement(
-      cmd, fakeCallContext(peer), FlightDescriptor.command(Array.emptyByteArray)
+      cmd,
+      fakeCallContext(peer),
+      FlightDescriptor.command(Array.emptyByteArray)
     )
     info.getSchema should not be null
     info.getSchema.getFields.size() should be >= 1
@@ -406,7 +453,9 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       .setQuery("INSERT INTO t VALUES (1)")
       .build()
     val info = producer.getFlightInfoStatement(
-      cmd, fakeCallContext(peer), FlightDescriptor.command(Array.emptyByteArray)
+      cmd,
+      fakeCallContext(peer),
+      FlightDescriptor.command(Array.emptyByteArray)
     )
     // No probe is performed for DML; FlightInfo advertises the single-row Count
     // column that the DML stream emits (ADBC requires schema == stream schema).
@@ -424,7 +473,9 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       .setQuery("CREATE ROLE analyst")
       .build()
     val info = producer.getFlightInfoStatement(
-      cmd, fakeCallContext(peer), FlightDescriptor.command(Array.emptyByteArray)
+      cmd,
+      fakeCallContext(peer),
+      FlightDescriptor.command(Array.emptyByteArray)
     )
     sent shouldBe empty // not executed - same no-double-execution invariant as Prepare
     info.getSchema.getFields.size() shouldBe 2
@@ -438,7 +489,9 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       .setQuery("CREATE TABLE t (a INT)")
       .build()
     val info = producer.getFlightInfoStatement(
-      cmd, fakeCallContext(peer), FlightDescriptor.command(Array.emptyByteArray)
+      cmd,
+      fakeCallContext(peer),
+      FlightDescriptor.command(Array.emptyByteArray)
     )
     info.getSchema.getFields.size() shouldBe 1
     info.getSchema.getFields.get(0).getName shouldBe "Count"
@@ -449,19 +502,22 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       .newBuilder()
       .setQuery("SELECT a FROM t")
       .build()
-    val anonPeer            = s"anonymous-${java.util.UUID.randomUUID()}"
-    val ex = intercept[org.apache.arrow.flight.FlightRuntimeException] {
+    val anonPeer = s"anonymous-${java.util.UUID.randomUUID()}"
+    val ex       = intercept[org.apache.arrow.flight.FlightRuntimeException] {
       producer.getSchemaStatement(
-        cmd, fakeCallContext(anonPeer), FlightDescriptor.command(Array.emptyByteArray)
+        cmd,
+        fakeCallContext(anonPeer),
+        FlightDescriptor.command(Array.emptyByteArray)
       )
     }
     ex.status().code() shouldBe org.apache.arrow.flight.FlightStatusCode.UNAUTHENTICATED
 
   // ---- Prepare + Execute merge into a single history row ----
 
-  /** Walk through the FlightSQL Prepare action + the subsequent Execute, and return whatever
-    * the router's history store recorded across both halves. The prepared re-execute runs
-    * asynchronously, so this blocks until the stream reaches a terminal signal. */
+  /** Walk through the FlightSQL Prepare action + the subsequent Execute, and return whatever the
+    * router's history store recorded across both halves. The prepared re-execute runs
+    * asynchronously, so this blocks until the stream reaches a terminal signal.
+    */
   private def runPrepareThenExecute(producer: FlightProducerImpl, peer: String, sql: String): Unit =
     val prepListener = runPrepare(producer, peer, sql)
     val prepResult   = decodePrepareResult(prepListener.onNextValue.get())
@@ -476,7 +532,7 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
 
   it should "record ONE history row per SELECT (Prepare suppressed) with prepareDurationMs set" in:
     val (producer, _, router, peer) = setupProducer()
-    val historyBefore = router.history.size
+    val historyBefore               = router.history.size
     runPrepareThenExecute(producer, peer, "SELECT a FROM t")
     val added = router.history.snapshot(8).take(router.history.size - historyBefore)
     added.size shouldBe 1
@@ -486,7 +542,7 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
 
   it should "record ONE history row per INSERT with prepareDurationMs absent (Prepare skipped)" in:
     val (producer, _, router, peer) = setupProducer()
-    val historyBefore = router.history.size
+    val historyBefore               = router.history.size
     runPrepareThenExecute(producer, peer, "INSERT INTO t VALUES (1)")
     val added = router.history.snapshot(8).take(router.history.size - historyBefore)
     added.size shouldBe 1
@@ -497,8 +553,8 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
 
   private final class RecordingPutListener
       extends StreamListener[org.apache.arrow.flight.PutResult]:
-    val metadata    = new AtomicReference[Array[Byte]](null)
-    val onErrorRef  = new AtomicReference[Throwable](null)
+    val metadata                     = new AtomicReference[Array[Byte]](null)
+    val onErrorRef                   = new AtomicReference[Throwable](null)
     @volatile var completed: Boolean = false
     def onNext(r: org.apache.arrow.flight.PutResult): Unit =
       // Copy the metadata bytes out synchronously -- the producer releases the
@@ -518,7 +574,9 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
 
   private val updateDescriptor = FlightDescriptor.command(
     com.google.protobuf.Any
-      .pack(FlightSql.CommandStatementUpdate.newBuilder().setQuery("INSERT INTO t VALUES (1)").build())
+      .pack(
+        FlightSql.CommandStatementUpdate.newBuilder().setQuery("INSERT INTO t VALUES (1)").build()
+      )
       .toByteArray
   )
 
@@ -566,7 +624,11 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
   ): Unit = producer.acceptPut(fakeCallContext(peer), stream, ack).run()
 
   private def statusOf(ack: RecordingPutListener) =
-    ack.onErrorRef.get().asInstanceOf[org.apache.arrow.flight.FlightRuntimeException].status().code()
+    ack.onErrorRef
+      .get()
+      .asInstanceOf[org.apache.arrow.flight.FlightRuntimeException]
+      .status()
+      .code()
 
   "A DoPut" should "answer a missing session without waiting for the stream" in:
     val (producer, _, _, _) = setupProducer()
@@ -643,7 +705,11 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
     )
     Thread.currentThread().isInterrupted shouldBe false
 
-  private def runUpdate(producer: FlightProducerImpl, peer: String, sql: String): RecordingPutListener =
+  private def runUpdate(
+      producer: FlightProducerImpl,
+      peer: String,
+      sql: String
+  ): RecordingPutListener =
     val cmd = FlightSql.CommandStatementUpdate.newBuilder().setQuery(sql).build()
     val ack = new RecordingPutListener
     // We never read the FlightStream for a plain statement update (no bound
@@ -651,23 +717,22 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
     producer.acceptPutStatement(cmd, fakeCallContext(peer), null, ack).run()
     ack
 
-  "FlightProducerImpl.acceptPutStatement" should
-    "execute a literal INSERT through the router and ack a DoPutUpdateResult" in:
-      val (producer, sent, _, peer) = setupProducer()
-      val ack = runUpdate(producer, peer, "INSERT INTO t VALUES (1)")
-      ack.onErrorRef.get() shouldBe null
-      ack.completed shouldBe true
-      // The statement actually reached a node.
-      sent.exists(_._2.contains("INSERT INTO t VALUES (1)")) shouldBe true
-      // The update count round-trips as a DoPutUpdateResult. The stubbed node
-      // returns `SELECT 1 AS x` (one row), so the extracted count is 1.
-      val meta = ack.metadata.get()
-      meta should not be null
-      FlightSql.DoPutUpdateResult.parseFrom(meta).getRecordCount shouldBe 1L
+  "FlightProducerImpl.acceptPutStatement" should "execute a literal INSERT through the router and ack a DoPutUpdateResult" in:
+    val (producer, sent, _, peer) = setupProducer()
+    val ack                       = runUpdate(producer, peer, "INSERT INTO t VALUES (1)")
+    ack.onErrorRef.get() shouldBe null
+    ack.completed shouldBe true
+    // The statement actually reached a node.
+    sent.exists(_._2.contains("INSERT INTO t VALUES (1)")) shouldBe true
+    // The update count round-trips as a DoPutUpdateResult. The stubbed node
+    // returns `SELECT 1 AS x` (one row), so the extracted count is 1.
+    val meta = ack.metadata.get()
+    meta should not be null
+    FlightSql.DoPutUpdateResult.parseFrom(meta).getRecordCount shouldBe 1L
 
   it should "ack onError (not onCompleted) when no pool is bound to the peer" in:
     val (producer, _, _, _) = setupProducer()
-    val ack = runUpdate(producer, "unbound-peer", "INSERT INTO t VALUES (1)")
+    val ack                 = runUpdate(producer, "unbound-peer", "INSERT INTO t VALUES (1)")
     ack.completed shouldBe false
     ack.onErrorRef.get() should not be null
 
@@ -688,10 +753,14 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
   // (they prepare every statement, so a literal INSERT arrives as a prepared
   // update, not a CommandStatementUpdate).
 
-  private def runPreparedUpdate(producer: FlightProducerImpl, peer: String, sql: String): RecordingPutListener =
+  private def runPreparedUpdate(
+      producer: FlightProducerImpl,
+      peer: String,
+      sql: String
+  ): RecordingPutListener =
     val prep   = runPrepare(producer, peer, sql)
     val handle = decodePrepareResult(prep.onNextValue.get()).getPreparedStatementHandle
-    val cmd = FlightSql.CommandPreparedStatementUpdate
+    val cmd    = FlightSql.CommandPreparedStatementUpdate
       .newBuilder()
       .setPreparedStatementHandle(handle)
       .build()
@@ -699,18 +768,17 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
     producer.acceptPutPreparedStatementUpdate(cmd, fakeCallContext(peer), null, ack).run()
     ack
 
-  "FlightProducerImpl.acceptPutPreparedStatementUpdate" should
-    "execute a prepared literal INSERT and ack a DoPutUpdateResult" in:
-      val (producer, sent, _, peer) = setupProducer()
-      val ack = runPreparedUpdate(producer, peer, "INSERT INTO t VALUES (1)")
-      ack.onErrorRef.get() shouldBe null
-      ack.completed shouldBe true
-      sent.exists(_._2.contains("INSERT INTO t VALUES (1)")) shouldBe true
-      FlightSql.DoPutUpdateResult.parseFrom(ack.metadata.get()).getRecordCount shouldBe 1L
+  "FlightProducerImpl.acceptPutPreparedStatementUpdate" should "execute a prepared literal INSERT and ack a DoPutUpdateResult" in:
+    val (producer, sent, _, peer) = setupProducer()
+    val ack                       = runPreparedUpdate(producer, peer, "INSERT INTO t VALUES (1)")
+    ack.onErrorRef.get() shouldBe null
+    ack.completed shouldBe true
+    sent.exists(_._2.contains("INSERT INTO t VALUES (1)")) shouldBe true
+    FlightSql.DoPutUpdateResult.parseFrom(ack.metadata.get()).getRecordCount shouldBe 1L
 
   it should "ack onError for an unknown prepared-statement handle" in:
     val (producer, _, _, peer) = setupProducer()
-    val cmd = FlightSql.CommandPreparedStatementUpdate
+    val cmd                    = FlightSql.CommandPreparedStatementUpdate
       .newBuilder()
       .setPreparedStatementHandle(ByteString.copyFromUtf8("bogus-handle"))
       .build()
@@ -721,12 +789,13 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
 
   // ---- audit #6: prepared handles are peer-bound + re-check the live session ----
 
-  /** ServerStreamListener that records the terminal error (if any) and lets tests block until
-    * the (now asynchronous) prepared re-execute reaches completed() or error(). */
+  /** ServerStreamListener that records the terminal error (if any) and lets tests block until the
+    * (now asynchronous) prepared re-execute reaches completed() or error().
+    */
   private final class RecordingStreamListener
       extends org.apache.arrow.flight.FlightProducer.ServerStreamListener:
-    val onErrorRef                            = new AtomicReference[Throwable](null)
-    private val terminal                      = new java.util.concurrent.CountDownLatch(1)
+    val onErrorRef            = new AtomicReference[Throwable](null)
+    private val terminal      = new java.util.concurrent.CountDownLatch(1)
     def awaitTerminal(): Unit =
       if !terminal.await(10, java.util.concurrent.TimeUnit.SECONDS) then
         throw new AssertionError("stream saw neither completed() nor error() within 10s")
@@ -737,11 +806,11 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
         root: org.apache.arrow.vector.VectorSchemaRoot,
         provider: org.apache.arrow.vector.dictionary.DictionaryProvider,
         options: org.apache.arrow.vector.ipc.message.IpcOption
-    ): Unit                                                       = ()
-    def putNext(): Unit                                           = ()
-    def putNext(metadata: org.apache.arrow.memory.ArrowBuf): Unit = ()
+    ): Unit = ()
+    def putNext(): Unit                                               = ()
+    def putNext(metadata: org.apache.arrow.memory.ArrowBuf): Unit     = ()
     def putMetadata(metadata: org.apache.arrow.memory.ArrowBuf): Unit = ()
-    def error(throwable: Throwable): Unit =
+    def error(throwable: Throwable): Unit                             =
       onErrorRef.set(throwable)
       terminal.countDown()
     def completed(): Unit = terminal.countDown()
@@ -755,28 +824,27 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
     val handle = decodePrepareResult(prep.onNextValue.get()).getPreparedStatementHandle
     FlightSql.CommandPreparedStatementQuery.newBuilder().setPreparedStatementHandle(handle).build()
 
-  "A prepared-statement handle" should
-    "reject execution by a peer that did not create it (leaked handle)" in:
-      val (producer, _, _, peer) = setupProducer()
-      val command                = prepareQueryHandle(producer, peer, "SELECT a FROM t")
-      // A second, unrelated session presents the same handle.
-      val otherPeer = s"peer-${java.util.UUID.randomUUID()}"
-      ConnectionContext.bind(
-        otherPeer,
-        poolKey,
-        s"conn-${java.util.UUID.randomUUID()}",
-        "mallory",
-        grants = None
-      )
-      val listener = new RecordingStreamListener
-      producer.getStreamPreparedStatement(command, fakeCallContext(otherPeer), listener)
-      listener.awaitTerminal()
-      val err = listener.onErrorRef.get()
-      err should not be null
-      // The answer to an unknown handle: another session's handle is not shown to exist.
-      val fre = err.asInstanceOf[org.apache.arrow.flight.FlightRuntimeException]
-      fre.status().code() shouldBe org.apache.arrow.flight.FlightStatusCode.INVALID_ARGUMENT
-      fre.getMessage should include("no such prepared statement")
+  "A prepared-statement handle" should "reject execution by a peer that did not create it (leaked handle)" in:
+    val (producer, _, _, peer) = setupProducer()
+    val command                = prepareQueryHandle(producer, peer, "SELECT a FROM t")
+    // A second, unrelated session presents the same handle.
+    val otherPeer = s"peer-${java.util.UUID.randomUUID()}"
+    ConnectionContext.bind(
+      otherPeer,
+      poolKey,
+      s"conn-${java.util.UUID.randomUUID()}",
+      "mallory",
+      grants = None
+    )
+    val listener = new RecordingStreamListener
+    producer.getStreamPreparedStatement(command, fakeCallContext(otherPeer), listener)
+    listener.awaitTerminal()
+    val err = listener.onErrorRef.get()
+    err should not be null
+    // The answer to an unknown handle: another session's handle is not shown to exist.
+    val fre = err.asInstanceOf[org.apache.arrow.flight.FlightRuntimeException]
+    fre.status().code() shouldBe org.apache.arrow.flight.FlightStatusCode.INVALID_ARGUMENT
+    fre.getMessage should include("no such prepared statement")
 
   it should "reject execution once the owning session has been unbound (expired)" in:
     val (producer, _, _, peer) = setupProducer()
@@ -793,9 +861,9 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
 
   it should "reject a prepared UPDATE replayed by a different peer" in:
     val (producer, _, _, peer) = setupProducer()
-    val prep   = runPrepare(producer, peer, "INSERT INTO t VALUES (1)")
+    val prep                   = runPrepare(producer, peer, "INSERT INTO t VALUES (1)")
     val handle = decodePrepareResult(prep.onNextValue.get()).getPreparedStatementHandle
-    val cmd = FlightSql.CommandPreparedStatementUpdate
+    val cmd    = FlightSql.CommandPreparedStatementUpdate
       .newBuilder()
       .setPreparedStatementHandle(handle)
       .build()
@@ -811,8 +879,11 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
     producer.acceptPutPreparedStatementUpdate(cmd, fakeCallContext(otherPeer), null, ack).run()
     ack.completed shouldBe false
     ack.onErrorRef.get() should not be null
-    ack.onErrorRef.get().asInstanceOf[org.apache.arrow.flight.FlightRuntimeException]
-      .status().code() shouldBe org.apache.arrow.flight.FlightStatusCode.INVALID_ARGUMENT
+    ack.onErrorRef
+      .get()
+      .asInstanceOf[org.apache.arrow.flight.FlightRuntimeException]
+      .status()
+      .code() shouldBe org.apache.arrow.flight.FlightStatusCode.INVALID_ARGUMENT
 
   it should "still let the owning session execute the handle normally" in:
     val (producer, sent, _, peer) = setupProducer()
@@ -828,8 +899,8 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
 
   it should "be gone once the edge's eviction hook ran for its session, live sessions' kept" in:
     val (producer, _, router, peer) = setupProducer()
-    val command = prepareQueryHandle(producer, peer, "SELECT a FROM t")
-    val connId  = ConnectionContext.connectionIdFor(peer).get
+    val command                     = prepareQueryHandle(producer, peer, "SELECT a FROM t")
+    val connId                      = ConnectionContext.connectionIdFor(peer).get
     // A second live session of the same producer keeps its handle.
     val otherPeer = s"peer-${java.util.UUID.randomUUID()}"
     ConnectionContext.bind(
@@ -916,7 +987,11 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       withClue(sql) {
         val (producer, sent, _, peer) = setupProducer()
         val info                      =
-          producer.getFlightInfoStatement(statementQuery(sql), fakeCallContext(peer), descriptorOf(sql))
+          producer.getFlightInfoStatement(
+            statementQuery(sql),
+            fakeCallContext(peer),
+            descriptorOf(sql)
+          )
         sent shouldBe empty
         info.getSchemaOptional.isPresent shouldBe false
         val listener = new RecordingStreamListener
@@ -950,13 +1025,17 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
   it should "run exactly once when prepared then executed as an update" in:
     val (producer, sent, _, peer) = setupProducer()
     val sql                       = "USE memory.main; INSERT INTO orders VALUES (6)"
-    val handle = decodePrepareResult(runPrepare(producer, peer, sql).onNextValue.get())
-      .getPreparedStatementHandle
+    val handle                    = decodePrepareResult(
+      runPrepare(producer, peer, sql).onNextValue.get()
+    ).getPreparedStatementHandle
     sent shouldBe empty
     val ack = new RecordingPutListener
     producer
       .acceptPutPreparedStatementUpdate(
-        FlightSql.CommandPreparedStatementUpdate.newBuilder().setPreparedStatementHandle(handle).build(),
+        FlightSql.CommandPreparedStatementUpdate
+          .newBuilder()
+          .setPreparedStatementHandle(handle)
+          .build(),
         fakeCallContext(peer),
         null,
         ack
@@ -987,34 +1066,33 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       .setPreparedStatementHandle(command.getPreparedStatementHandle)
       .build()
 
-  "Another session's prepared handle" should
-    "answer GetSchema and GetFlightInfo as an unknown handle does" in:
-      val (producer, _, _, peer) = setupProducer()
-      val command                = prepareQueryHandle(producer, peer, "SELECT a FROM t")
-      val otherPeer              = bindOther()
-      val bogus                  = FlightSql.CommandPreparedStatementQuery
-        .newBuilder()
-        .setPreparedStatementHandle(ByteString.copyFromUtf8("no-such-handle"))
-        .build()
-      val unknown =
-        flightError(producer.getSchemaPreparedStatement(bogus, fakeCallContext(otherPeer), null))
-      val onSchema =
-        flightError(producer.getSchemaPreparedStatement(command, fakeCallContext(otherPeer), null))
-      val onInfo = flightError(
-        producer.getFlightInfoPreparedStatement(
-          command,
-          fakeCallContext(otherPeer),
-          FlightDescriptor.command(command.toByteArray)
-        )
+  "Another session's prepared handle" should "answer GetSchema and GetFlightInfo as an unknown handle does" in:
+    val (producer, _, _, peer) = setupProducer()
+    val command                = prepareQueryHandle(producer, peer, "SELECT a FROM t")
+    val otherPeer              = bindOther()
+    val bogus                  = FlightSql.CommandPreparedStatementQuery
+      .newBuilder()
+      .setPreparedStatementHandle(ByteString.copyFromUtf8("no-such-handle"))
+      .build()
+    val unknown =
+      flightError(producer.getSchemaPreparedStatement(bogus, fakeCallContext(otherPeer), null))
+    val onSchema =
+      flightError(producer.getSchemaPreparedStatement(command, fakeCallContext(otherPeer), null))
+    val onInfo = flightError(
+      producer.getFlightInfoPreparedStatement(
+        command,
+        fakeCallContext(otherPeer),
+        FlightDescriptor.command(command.toByteArray)
       )
-      List(onSchema, onInfo).foreach { e =>
-        e.status().code() shouldBe unknown.status().code()
-        e.getMessage should include("no such prepared statement")
-        e.getMessage should not include "belong"
-      }
-      // The owner still reads it.
-      producer.getSchemaPreparedStatement(command, fakeCallContext(peer), null) should not be null
-      ConnectionContext.unbind(otherPeer)
+    )
+    List(onSchema, onInfo).foreach { e =>
+      e.status().code() shouldBe unknown.status().code()
+      e.getMessage should include("no such prepared statement")
+      e.getMessage should not include "belong"
+    }
+    // The owner still reads it.
+    producer.getSchemaPreparedStatement(command, fakeCallContext(peer), null) should not be null
+    ConnectionContext.unbind(otherPeer)
 
   it should "not be closed by that session" in:
     val (producer, _, _, peer) = setupProducer()

@@ -201,9 +201,22 @@ object Main extends IOApp with LazyLogging:
           ai.starlake.quack.cli.AdminResetCli.run(rest, System.in, System.out, System.err)
         ).map(ExitCode(_))
       case "demo" :: rest =>
-        ai.starlake.quack.ondemand.demo.DemoRunner.runDemo(rest)
+        onSupportedHost()(ai.starlake.quack.ondemand.demo.DemoRunner.runDemo(rest))
       case _ =>
-        normalManagerRun
+        onSupportedHost()(normalManagerRun)
+
+  /** Starts the manager or the demo only on a host that can run it. An Intel Mac (or an x86_64 JVM
+    * under Rosetta) is refused here, before the demo's or the embedded control plane's Postgres
+    * starts: none is shipped for it, and zonky's "Missing embedded postgres binaries" would say
+    * nothing of why. The message goes to stderr, with no stack trace.
+    */
+  private[quack] def onSupportedHost(
+      refusal: => Option[String] = ai.starlake.quack.edge.adapter.QuackNativeSupport.hostRefusal()
+  )(start: => IO[ExitCode]): IO[ExitCode] =
+    IO.blocking(refusal).flatMap {
+      case Some(msg) => IO.blocking(System.err.println(msg)).as(ExitCode.Error)
+      case None      => start
+    }
 
   /** Runs `boot` with the control plane's Postgres coordinates resolved.
     *

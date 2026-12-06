@@ -44,7 +44,6 @@ def _zip_with(name: str, body: bytes) -> bytes:
     "os_name,arch,asset",
     [
         ("darwin", "arm64", "darwin_arm64.tar.gz"),
-        ("darwin", "x86_64", "darwin_amd64.tar.gz"),
         ("linux", "x86_64", "linux_amd64.tar.gz"),
         ("linux", "amd64", "linux_amd64.tar.gz"),
         ("linux", "aarch64", "linux_arm64.tar.gz"),
@@ -62,6 +61,11 @@ def test_every_supported_platform_has_an_asset_and_a_sha256_pin(os_name, arch, a
 def test_windows_on_arm_has_no_build_and_says_what_to_do():
     with pytest.raises(launcher.WeedUnavailable, match="--s3-path"):
         launcher.weed_asset("win32", "arm64")
+
+
+def test_intel_macs_get_no_build():
+    with pytest.raises(launcher.WeedUnavailable):
+        launcher.weed_asset("darwin", "x86_64")
 
 
 def _pin(monkeypatch, os_name, arch, name, body):

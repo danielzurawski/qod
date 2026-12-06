@@ -42,7 +42,7 @@ def test_the_bundled_binary_of_this_machine_is_found():
 
 @pytest.mark.parametrize("os_name,arch,expected", [
     ("linux", "x86_64", "linux-x86_64"), ("linux", "aarch64", "linux-aarch64"),
-    ("darwin", "arm64", "osx-aarch64"), ("darwin", "x86_64", "osx-x86_64"), ("win32", "AMD64", None),
+    ("darwin", "arm64", "osx-aarch64"), ("darwin", "x86_64", None), ("win32", "AMD64", None),
 ])
 def test_platform_dir(os_name, arch, expected):
     assert qod_node.platform_dir(os_name, arch) == expected

@@ -1265,61 +1265,59 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     routerSession.pinnedNodeId shouldBe None
     fx.router.sessions.inTransactionCount shouldBe 0
 
-  "a transaction whose node leaves the pool" should
-    "be fenced until ROLLBACK, never run on another node" in:
-      val fx     = setup()
-      val connId = connect(fx)
-      // The transaction opens on the pool's last node (the first is made busier): the one a scale
-      // down to one node removes.
-      val first = fx.nodes.head.nodeId
-      val last  = fx.nodes.last.nodeId
-      fx.tracker.onStart(first)
-      prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
-      txNode(fx, connId) shouldBe last
-      fx.router.supervisor
-        .scale(poolKey, 1, RoleDistribution(0, 0, 1), force = true)
-        .unsafeRunSync()
-      fx.router.supervisor.get(poolKey).get.nodes.map(_.nodeId) shouldBe List(first)
-      val posted   = fx.transport.posted.size
-      val prepared = fx.transport.prepared.size
-      errorText(prepare(fx, connId, "SELECT 1")) shouldBe FlightSqlRouter.PinLostAnswer
-      // Nothing ran: the transaction's link was DISCONNECTed and no PREPARE went out.
-      fx.transport.prepared.size shouldBe prepared
-      postedSince(fx, posted) shouldBe List((Type.Disconnect, "NODE2"))
-      fx.sessions.get(connId).get.txLink.get() shouldBe None
-      fx.router.sessions.get(connId).get.txOpen shouldBe false
-      // Fenced: the next statement gets the same answer instead of autocommitting on the survivor.
-      errorText(prepare(fx, connId, "SELECT 2")) shouldBe FlightSqlRouter.PinLostAnswer
-      fx.transport.prepared.size shouldBe prepared
-      // ROLLBACK lifts the fence (on the surviving node), and the session runs on there.
-      prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
-      prepare(fx, connId, "SELECT 3") shouldBe prepareResp(false)
-      lastPrepareNode(fx) shouldBe first
+  "a transaction whose node leaves the pool" should "be fenced until ROLLBACK, never run on another node" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    // The transaction opens on the pool's last node (the first is made busier): the one a scale
+    // down to one node removes.
+    val first = fx.nodes.head.nodeId
+    val last  = fx.nodes.last.nodeId
+    fx.tracker.onStart(first)
+    prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
+    txNode(fx, connId) shouldBe last
+    fx.router.supervisor
+      .scale(poolKey, 1, RoleDistribution(0, 0, 1), force = true)
+      .unsafeRunSync()
+    fx.router.supervisor.get(poolKey).get.nodes.map(_.nodeId) shouldBe List(first)
+    val posted   = fx.transport.posted.size
+    val prepared = fx.transport.prepared.size
+    errorText(prepare(fx, connId, "SELECT 1")) shouldBe FlightSqlRouter.PinLostAnswer
+    // Nothing ran: the transaction's link was DISCONNECTed and no PREPARE went out.
+    fx.transport.prepared.size shouldBe prepared
+    postedSince(fx, posted) shouldBe List((Type.Disconnect, "NODE2"))
+    fx.sessions.get(connId).get.txLink.get() shouldBe None
+    fx.router.sessions.get(connId).get.txOpen shouldBe false
+    // Fenced: the next statement gets the same answer instead of autocommitting on the survivor.
+    errorText(prepare(fx, connId, "SELECT 2")) shouldBe FlightSqlRouter.PinLostAnswer
+    fx.transport.prepared.size shouldBe prepared
+    // ROLLBACK lifts the fence (on the surviving node), and the session runs on there.
+    prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
+    prepare(fx, connId, "SELECT 3") shouldBe prepareResp(false)
+    lastPrepareNode(fx) shouldBe first
 
-  "a computed location inside a transaction" should
-    "be refused, never computed, when the transaction's link is on another node" in:
-      // The router routes the evaluation to the transaction's pinned node, while the link the front
-      // door holds says it is on another (as after the router dropped its pin). A statement of the
-      // transaction is never computed outside it: refused before anything is sent (CONTRACT
-      // Addendum 4 item 25a; Phase C review T19 N4).
-      val fx     = setup()
-      val connId = connect(fx)
-      prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
-      val node      = txNode(fx, connId)
-      val session   = fx.sessions.get(connId).get
-      val (_, link) = session.txLink.get().get
-      session.txLink.set(Some(("quack-elsewhere", link)))
-      val posted   = fx.transport.posted.size
-      val prepared = fx.transport.prepared.size
-      errorText(
-        prepare(fx, connId, "SELECT * FROM read_csv('s3://acme-etl/in/' || 'x.csv')")
-      ) shouldBe
-        "computing the file location: permanent failure: the client transaction's node " +
-        s"connection is on quack-elsewhere, not $node: a statement of the transaction is never " +
-        "computed outside it"
-      // Nothing reached a node: no evaluation, no statement, no fresh link.
-      fx.transport.prepared.size shouldBe prepared
-      fx.transport.posted.size shouldBe posted
+  "a computed location inside a transaction" should "be refused, never computed, when the transaction's link is on another node" in:
+    // The router routes the evaluation to the transaction's pinned node, while the link the front
+    // door holds says it is on another (as after the router dropped its pin). A statement of the
+    // transaction is never computed outside it: refused before anything is sent (CONTRACT
+    // Addendum 4 item 25a; Phase C review T19 N4).
+    val fx     = setup()
+    val connId = connect(fx)
+    prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
+    val node      = txNode(fx, connId)
+    val session   = fx.sessions.get(connId).get
+    val (_, link) = session.txLink.get().get
+    session.txLink.set(Some(("quack-elsewhere", link)))
+    val posted   = fx.transport.posted.size
+    val prepared = fx.transport.prepared.size
+    errorText(
+      prepare(fx, connId, "SELECT * FROM read_csv('s3://acme-etl/in/' || 'x.csv')")
+    ) shouldBe
+      "computing the file location: permanent failure: the client transaction's node " +
+      s"connection is on quack-elsewhere, not $node: a statement of the transaction is never " +
+      "computed outside it"
+    // Nothing reached a node: no evaluation, no statement, no fresh link.
+    fx.transport.prepared.size shouldBe prepared
+    fx.transport.posted.size shouldBe posted
 
   // The DuckDB 2.0 client's catalog sync (duckdb-quack QuackSchemaSet / QuackTableSet
   // GetLoadQuery, abridged): two statements the client joins on node-local oids.

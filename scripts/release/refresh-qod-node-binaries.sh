@@ -64,6 +64,12 @@ case "$(uname -m)" in
   *) echo "unsupported arch for a vendored qod-node: $(uname -m)" >&2; exit 1 ;;
 esac
 host_platform="$host_os-$host_arch"
+# Intel Macs are not a supported platform (no osx-x86_64 binary is vendored): build on Apple Silicon
+# or Linux.
+if [[ "$host_platform" == osx-x86_64 ]]; then
+  echo "Intel Macs are not supported: there is no osx-x86_64 qod-node to vendor. Run this on Apple Silicon or Linux." >&2
+  exit 1
+fi
 
 build_host=1
 if [[ "$host_os" == linux && "$FETCH_CI" == "1" ]]; then

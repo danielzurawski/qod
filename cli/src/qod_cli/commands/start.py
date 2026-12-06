@@ -9,7 +9,7 @@ import typer
 from .. import admin_password, launcher, starflow
 from ..config import config_path, load_start_env
 from . import _starflow
-from ._launch import _exec, warn_on_static_api_key, resolve_jar, resolve_java
+from ._launch import _exec, refuse_unsupported_host, warn_on_static_api_key, resolve_jar, resolve_java
 
 # Tenant-db Postgres databases created by the bundled demo manifests; NUKE=1
 # drops them alongside the control-plane DB, mirroring run-jar.sh.
@@ -250,6 +250,7 @@ def start(
     a version before switching to it).
 
     No Postgres and just want to serve local data? Use qod serve."""
+    refuse_unsupported_host()
     # An explicit release is a pinned run (a host's version pin): no PyPI request, which would
     # be the start's only one with everything cached, and its advice to upgrade this CLI alone
     # would part the CLI from the jar it runs.

@@ -61,6 +61,12 @@ case "$(uname -m)" in
   *) echo "unsupported arch for libquackwire: $(uname -m)" >&2; exit 1 ;;
 esac
 host_platform="$host_os-$host_arch"
+# Intel Macs are not a supported platform (no osx-x86_64 binary is vendored): build on Apple Silicon
+# or Linux.
+if [[ "$host_platform" == osx-x86_64 ]]; then
+  echo "Intel Macs are not supported: there is no osx-x86_64 libquackwire to vendor. Run this on Apple Silicon or Linux." >&2
+  exit 1
+fi
 
 # Link against the PINNED libduckdb from the .duckdb cache, never the
 # operator's system install: a Homebrew/apt libduckdb at another version

@@ -166,7 +166,7 @@ Quack on Demand is that part. It turns a DuckLake lakehouse into a multi-tenant 
 
 ### Native Linux / macOS / Windows
 
-The command below boots a fully seeded instance against an **embedded, throwaway Postgres**. With [uv](https://docs.astral.sh/uv/) installed there are no other prerequisites - the launcher fetches everything it needs (sha256-verified against the GitHub release) and caches it under your user cache dir.
+The command below boots a fully seeded instance against an **embedded, throwaway Postgres**. On macOS this needs Apple Silicon: Intel Macs are not supported, so run the [Docker](#docker) image there. With [uv](https://docs.astral.sh/uv/) installed there are no other prerequisites - the launcher fetches everything it needs (sha256-verified against the GitHub release) and caches it under your user cache dir.
 
 ```bash
 uvx qod@latest serve --demo   # the full gateway on your laptop: no install, no Postgres
@@ -263,7 +263,7 @@ Pick the deployment shape in the docs:
 - **[Single-server production deployment](https://docs.starlake.ai/qod/operating/deploy-single-server)** - end-to-end walkthrough on one large server: sizing, existing Postgres + S3-compatible store, pool provisioning, RBAC, monitoring, with runnable scripts
 - **[Docker Compose](https://docs.starlake.ai/qod/operating/deploy-docker)** - manager + Postgres as containers on a single host, persistent state bind-mounted
 - **[Kubernetes](https://docs.starlake.ai/qod/operating/deploy-kubernetes)** - manager pod spawning node pods on demand; the Helm chart and a kind smoke-test rig live under [`deploy/charts/quack-on-demand/`](deploy/charts/quack-on-demand/)
-- **Fleet of servers, no Kubernetes** - run the manager with `QOD_RUNTIME_TYPE=fleet`, a join token and `QOD_INTERNAL_URL=http://<its address on the servers' network>:20901` (open that port to the servers only), then start `qod fleet join` (for example `uvx qod fleet join --manager https://mgr --advertise-host <data-ip>`, where `https://mgr` is a TLS-terminating proxy in front of the REST port) under systemd or launchd on each Linux or macOS server; every joined server runs one node, and pools are scheduled onto free servers as they join
+- **Fleet of servers, no Kubernetes** - run the manager with `QOD_RUNTIME_TYPE=fleet`, a join token and `QOD_INTERNAL_URL=http://<its address on the servers' network>:20901` (open that port to the servers only), then start `qod fleet join` (for example `uvx qod fleet join --manager https://mgr --advertise-host <data-ip>`, where `https://mgr` is a TLS-terminating proxy in front of the REST port) under systemd or launchd on each Linux or Apple Silicon macOS server; every joined server runs one node, and pools are scheduled onto free servers as they join
 
 Then harden it: **[Production hardening](https://docs.starlake.ai/qod/operating/hardening)**, **[TLS](https://docs.starlake.ai/qod/operating/tls)**, and the **[configuration reference](https://docs.starlake.ai/qod/reference/configuration)** (every `QOD_*` / `PROXY_*` env var).
 
@@ -394,7 +394,7 @@ answered.
 | Incident response | Reader eviction, node restart, pool stop, blunt node reset | Operator levers for a live fleet |
 | Manager module SPI | Jars on the classpath add tables, endpoints, SPA mounts, event sinks and leader-gated tasks | Hosted-service extensions without forking |
 | Configuration | Every config key is overridable via a `QOD_*` env var | Twelve-factor deployment out of the box |
-| Distribution | Single binary or Docker, native Linux / macOS / Windows including ARM, GitHub Releases, Claude Code plugin with the operator runbook | Install path measured in one command |
+| Distribution | Single binary or Docker, native Linux / Apple Silicon macOS / Windows including ARM, GitHub Releases, Claude Code plugin with the operator runbook | Install path measured in one command |
 
 What QoD deliberately does not add: distributed joins across nodes. Each statement runs on exactly one DuckDB node, so TB-scale shuffle workloads still belong to Trino or Dremio.
 

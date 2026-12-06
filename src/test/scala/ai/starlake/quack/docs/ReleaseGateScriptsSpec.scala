@@ -200,7 +200,6 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     Seq(
       "linux-x86_64/libquackwire.so",
       "linux-aarch64/libquackwire.so",
-      "osx-x86_64/libquackwire.dylib",
       "osx-aarch64/libquackwire.dylib",
       "windows-x86_64/quackwire.dll"
     ).foreach { rel =>
@@ -388,7 +387,7 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
       "object Versions {\n  val duckdb         = \"2.0.0.0\"\n}\n"
     )
     val bins = root.resolve("native/qod-node/binaries")
-    Seq("linux-x86_64", "linux-aarch64", "osx-x86_64", "osx-aarch64").foreach { plat =>
+    Seq("linux-x86_64", "linux-aarch64", "osx-aarch64").foreach { plat =>
       markers.getOrElse(plat, Some(nodeMarker())) match
         case Some(m) =>
           val path = bins.resolve(s"$plat/qod-node")
@@ -411,9 +410,9 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
   }
 
   it should "refuse a missing platform" in {
-    val (code, out) = verifyNodes(nodeTree(markers = Map("osx-x86_64" -> None)))
+    val (code, out) = verifyNodes(nodeTree(markers = Map("osx-aarch64" -> None)))
     code shouldBe 1
-    out should include("missing vendored qod-node binaries: osx-x86_64")
+    out should include("missing vendored qod-node binaries: osx-aarch64")
   }
 
   it should "refuse a Linux binary needing a glibc past the floor" in {
@@ -424,9 +423,9 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
 
   it should "refuse a macOS binary needing a macOS past the deployment target" in {
     assumeMac()
-    val (code, out) = verifyNodes(nodeTree(macTooNew = Set("osx-x86_64")))
+    val (code, out) = verifyNodes(nodeTree(macTooNew = Set("osx-aarch64")))
     code shouldBe 1
-    out should include(s"osx-x86_64/qod-node needs macOS 13.0; the limit is $MacTarget")
+    out should include(s"osx-aarch64/qod-node needs macOS 13.0; the limit is $MacTarget")
   }
 
   it should "refuse a binary of another node protocol" in {

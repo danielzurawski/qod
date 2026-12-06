@@ -93,6 +93,11 @@ Not sure which command you want?
 | `qod serve ./your-data` | persistent gateway over your own data, secure defaults | nothing |
 | `qod start` | your deployment: your own Postgres, your config | Postgres + `qod setup` |
 
+Intel Macs are not supported: there `qod serve`, `qod start` and `qod fleet join` refuse at once.
+Run the `starlakeai/quack-on-demand` Docker image instead, or point `qod` at a manager running
+elsewhere (`qod login --url <manager URL>`); every command that talks to a manager keeps working.
+An x86_64 Python or JVM under Rosetta on Apple Silicon is refused the same way: use an arm64 one.
+
 On Kubernetes, the Helm chart is published as an OCI artifact per release:
 `helm install qod oci://ghcr.io/starlake-ai/charts/quack-on-demand --version <release>`
 (external Postgres required, `postgres.user` must be set to a dedicated
@@ -2545,9 +2550,9 @@ in the URL and the listener binds only that address. Under HA every fleet manage
 or an address several replicas share (the servers may heartbeat to one), since a node's verdict
 calls must reach the replica that minted its handle. A host name there is resolved once per 30 s
 by each node, outside the decision's deadline: use a name that resolves quickly, or an address.
-Every Linux or macOS server: `QOD_FLEET_JOIN_TOKEN=<random> uvx qod fleet join --manager https://mgr --advertise-host <data-ip>`
+Every Linux or Apple Silicon macOS server: `QOD_FLEET_JOIN_TOKEN=<random> uvx qod fleet join --manager https://mgr --advertise-host <data-ip>`
 (`https://mgr` is a TLS-terminating proxy in front of the REST port: the port itself has no TLS, so never point `https://` at `:20900`. `qod fleet join` refuses `http://` because the assignment carries credentials; `--manager http://mgr:20900 --insecure` is for tests on a trusted network only)
-under systemd or launchd (unit files below): `qod fleet join` is long-running, it heartbeats and runs the node the manager assigns until stopped. The node is qod-node, the node binary qod bundles for Linux and macOS (x86_64, aarch64), installed in the qod cache beside the DuckDB library qod downloads; `--qod-node-bin <path>` runs another build. Run the same qod version on the servers as the manager. Pass the token through the environment, never
+under systemd or launchd (unit files below): `qod fleet join` is long-running, it heartbeats and runs the node the manager assigns until stopped. The node is qod-node, the node binary qod bundles for Linux (x86_64, aarch64) and Apple Silicon macOS, installed in the qod cache beside the DuckDB library qod downloads; `--qod-node-bin <path>` runs another build. Run the same qod version on the servers as the manager. Pass the token through the environment, never
 `--join-token`: a command-line argument is visible to every local user in `ps`. A joined server runs exactly one node; pools are scheduled
 onto free servers whose reported RAM covers the pool's `--memory`. `qod pool create --size 3` before three
 servers exist is fine: the pool shows `pending` (reason `none_free`, `none_fits` or `none_match`) until they join.
