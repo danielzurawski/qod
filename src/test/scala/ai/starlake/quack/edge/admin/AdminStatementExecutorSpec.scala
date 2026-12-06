@@ -59,7 +59,11 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
   // have in this test; InMemoryControlPlaneStore already holds password hashes inline).
   private def setup(): (PoolSupervisor, InMemoryControlPlaneStore, AdminStatementExecutor) =
     val store = new InMemoryControlPlaneStore()
-    val sup   = new PoolSupervisor(TestBackends.fake(), new NodeLoadTracker, store)
+    val sup   = new PoolSupervisor(
+      TestBackends.fake(),
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
+      store
+    )
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
       .createTenantDb(

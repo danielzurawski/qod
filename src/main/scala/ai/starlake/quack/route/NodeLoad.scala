@@ -30,5 +30,10 @@ final case class NodeLoad(
   /** Nothing in flight and no front-door connection held: what a non-force drain waits for. */
   def idle: Boolean = inFlight == 0 && held == 0
 
+  /** Out of routing only until this replica's health probe answers for the node's process
+    * ([[NodeUnhealthy.NotChecked]]): a node just started, adopted or restarted elsewhere.
+    */
+  def awaitsCheck: Boolean = !healthy && unhealthy.exists(_.code == NodeUnhealthy.NotChecked)
+
 object NodeLoad:
   val empty: NodeLoad = NodeLoad(0, 0.0)

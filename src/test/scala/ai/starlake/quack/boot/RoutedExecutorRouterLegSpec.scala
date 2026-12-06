@@ -76,7 +76,7 @@ class RoutedExecutorRouterLegSpec extends AnyFlatSpec with Matchers:
       def isAlive(id: String)            = n.contains(id)
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant(poolKey.tenant)).unsafeRunSync()
     sup

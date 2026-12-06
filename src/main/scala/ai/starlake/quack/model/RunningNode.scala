@@ -26,11 +26,28 @@ final case class RunningNode(
     * unchanged. What changes for a live process (`lastSeen`, `maxConcurrent`, `role`) is left out.
     */
   def sameProcessAs(other: RunningNode): Boolean =
-    nodeId == other.nodeId && host == other.host && port == other.port &&
-      token == other.token && pid == other.pid && podName == other.podName &&
-      serverName == other.serverName && startedAt == other.startedAt
+    nodeId == other.nodeId && process == other.process
+
+  /** Which process of the node this is: what [[sameProcessAs]] compares besides the node id. */
+  def process: RunningNode.Process =
+    RunningNode.Process(host, port, token, pid, podName, serverName, startedAt)
 
 object RunningNode:
+
+  /** One process of a node: where it listens, its token and how its backend started it. Kept by the
+    * health tracker beside what it measured, so that what was measured on one process is never read
+    * as another's. Its text names no token.
+    */
+  final case class Process(
+      host: String,
+      port: Int,
+      token: String,
+      pid: Option[Long],
+      podName: Option[String],
+      serverName: Option[String],
+      startedAt: Instant
+  ):
+    override def toString: String = s"Process($host:$port, started $startedAt)"
 
   /** A node's start time as a backend records it: truncated to the microsecond, the precision of
     * the node row's Postgres timestamp, which would otherwise round a start in the last half

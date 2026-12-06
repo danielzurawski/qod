@@ -151,7 +151,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
 
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     // Pre-register the tenant so createPool succeeds under the new contract.
     sup.createTenant(ai.starlake.quack.model.Tenant(poolKey.tenant)).unsafeRunSync()
@@ -985,7 +985,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
 
   /** A router over `sup` whose parser defaults the cases below read; its node is never called. */
   private def defaultsRouter(sup: PoolSupervisor): FlightSqlRouter =
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     new FlightSqlRouter(
       sup,
       new SessionRegistry,
@@ -1023,7 +1023,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       def isAlive(id: String)            = n.contains(id)
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
 
   it should "use the database's own catalog and tenantDb.defaultSchema when set" in:
@@ -1096,7 +1096,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
 
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     val key     = PoolKey("acme", "acme_default", "sales")
     sup.createTenant(Tenant(key.tenant)).unsafeRunSync()
@@ -1297,7 +1297,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       def cleanup()                      = IO(n.clear())
     val sup2 = new PoolSupervisor(
       backend2,
-      new NodeLoadTracker,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
       new InMemoryControlPlaneStore(),
       dbAdmin = admin
     )
@@ -1334,13 +1334,13 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         IO.pure(TestArrow.okResponse())
     val adapter = new QuackHttpAdapter(
       client,
-      new NodeLoadTracker,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
       ai.starlake.quack.edge.authz.NodeKeys.ephemeral()
     )
     val router = new FlightSqlRouter(
       sup2,
       new SessionRegistry,
-      new NodeLoadTracker,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
       adapter,
       metadataFilterRewriter = mountedFilter,
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
@@ -1436,7 +1436,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       def isAlive(id: String)            = n.contains(id)
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new ai.starlake.quack.ondemand.PoolSupervisor(
       backend,
       tracker,
@@ -2029,7 +2029,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
 
-    val tkr  = new NodeLoadTracker
+    val tkr  = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup2 = new PoolSupervisor(bknd, tkr, new InMemoryControlPlaneStore())
     val pk2  = PoolKey("acme", "acme_default", "sales")
     sup2.createTenant(ai.starlake.quack.model.Tenant(pk2.tenant)).unsafeRunSync()
@@ -2176,7 +2176,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       def isAlive(id: String)            = n.contains(id)
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
-    val tkr  = new NodeLoadTracker
+    val tkr  = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup2 = new PoolSupervisor(bknd, tkr, new InMemoryControlPlaneStore())
     val pk2  = PoolKey("acme", "acme_default", "sales")
     sup2.createTenant(ai.starlake.quack.model.Tenant(pk2.tenant)).unsafeRunSync()
@@ -2299,7 +2299,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
 
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val admin   = new ai.starlake.quack.ondemand.state.DbAdmin:
       def createDatabase(name: String): Either[String, Unit]   = Right(())
       def dropDatabase(name: String): Either[String, Unit]     = Right(())
@@ -2672,7 +2672,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
 
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val admin   = new ai.starlake.quack.ondemand.state.DbAdmin:
       def createDatabase(name: String): Either[String, Unit]   = Right(())
       def dropDatabase(name: String): Either[String, Unit]     = Right(())
@@ -2875,7 +2875,10 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       checkBounds: scala.collection.mutable.ListBuffer[FiniteDuration] =
         scala.collection.mutable.ListBuffer.empty,
       /** The endpoints the statements were sent to. */
-      sent: scala.collection.mutable.ListBuffer[String] = scala.collection.mutable.ListBuffer.empty
+      sent: scala.collection.mutable.ListBuffer[String] = scala.collection.mutable.ListBuffer.empty,
+      /** What routing reads of a node no probe has answered for: no probe runs here. */
+      unchecked: NodeLoadTracker.Unchecked = NodeLoadTracker.Unchecked.Routed,
+      maxConcurrentPerNode: Int = 0
   ) =
     // The first `refusedQueries` node calls fail as a connect refusal would: a respawned node whose
     // process does not listen yet.
@@ -2911,7 +2914,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
 
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = unchecked)
     val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(ai.starlake.quack.model.Tenant(poolKey.tenant)).unsafeRunSync()
     sup
@@ -2924,7 +2927,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         writerTrusted = true
       )
       .unsafeRunSync()
-    sup.createPool(poolKey, distribution).unsafeRunSync()
+    sup
+      .createPool(poolKey, distribution, maxConcurrentPerNode = maxConcurrentPerNode)
+      .unsafeRunSync()
     if failResumeStarts then failStart.set(true)
     if localFilesOff then filesOff.set(true)
 
@@ -2971,6 +2976,139 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       readinessTimeout = readinessTimeout
     )
     (router, sup, queries)
+
+  // ---------- A pool whose nodes the health probe has not checked yet ----------
+
+  /** The health probe's answer for `node`, `after` from now, on a fiber of its own. */
+  private def probedLater(
+      tracker: NodeLoadTracker,
+      node: RunningNode,
+      after: FiniteDuration,
+      failure: Option[ai.starlake.quack.route.NodeUnhealthy.Cause]
+  ): Unit =
+    (IO.sleep(after) *> IO(
+      tracker.probed(
+        node,
+        System.currentTimeMillis(),
+        failure,
+        listedAt = tracker.mark(),
+        enforcing = Option.when(failure.isEmpty)(true)
+      )
+    ))
+      .unsafeRunAndForget()
+
+  "execute on a pool whose nodes are not checked yet" should "wait for the first check" in:
+    val (router, sup, _) = setupWithSupervisor(
+      unchecked = NodeLoadTracker.Unchecked.OutOfRouting,
+      resumePollInterval = 20.millis
+    )
+    val node = sup.get(poolKey).get.nodes.head
+    router.tracker.snapshot(node).awaitsCheck shouldBe true
+    probedLater(router.tracker, node, 200.millis, failure = None)
+    val t0 = System.nanoTime()
+    val r  = router
+      .execute("first-1", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .unsafeRunSync()
+    r.isRight shouldBe true
+    (System.nanoTime() - t0) should be >= 150_000_000L
+
+  it should "answer as the router does once the first check fails, without waiting out the hold" in:
+    val (router, sup, queries) = setupWithSupervisor(
+      unchecked = NodeLoadTracker.Unchecked.OutOfRouting,
+      resumeHoldTimeout = 60.seconds,
+      resumePollInterval = 20.millis
+    )
+    val node = sup.get(poolKey).get.nodes.head
+    probedLater(
+      router.tracker,
+      node,
+      100.millis,
+      Some(ai.starlake.quack.route.NodeUnhealthy.Unenforced)
+    )
+    val t0 = System.nanoTime()
+    val r  = router
+      .execute("first-2", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .unsafeRunSync()
+    (System.nanoTime() - t0) should be < 10_000_000_000L
+    r match
+      case Left(RouterFailure.Unavailable(msg)) => msg should include("no node with role")
+      case other => fail(s"expected the router's own answer, got $other")
+    queries.get() shouldBe 0
+
+  it should "stop waiting at the hold's end and answer as the router does" in:
+    val (router, _, queries) = setupWithSupervisor(
+      unchecked = NodeLoadTracker.Unchecked.OutOfRouting,
+      resumeHoldTimeout = 300.millis,
+      resumePollInterval = 20.millis
+    )
+    val t0 = System.nanoTime()
+    val r  = router
+      .execute("first-3", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .unsafeRunSync()
+    (System.nanoTime() - t0) should be >= 300_000_000L
+    r match
+      case Left(RouterFailure.Unavailable(msg)) => msg should include("no node with role")
+      case other => fail(s"expected the router's own answer, got $other")
+    queries.get() shouldBe 0
+
+  it should "not wait while a node that can take the statement is checked" in:
+    val (router, sup, _) = setupWithSupervisor(
+      unchecked = NodeLoadTracker.Unchecked.OutOfRouting,
+      resumeHoldTimeout = 60.seconds,
+      distribution = RoleDistribution(0, 0, 2)
+    )
+    val List(a, b) = sup.get(poolKey).get.nodes: @unchecked
+    router.tracker.probed(a, 1L, None, listedAt = router.tracker.mark(), enforcing = Some(true))
+    router.tracker.snapshot(b).awaitsCheck shouldBe true
+    val t0 = System.nanoTime()
+    router
+      .execute("first-4", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .unsafeRunSync()
+      .isRight shouldBe true
+    (System.nanoTime() - t0) should be < 5_000_000_000L
+
+  it should "not hold a pinned transaction's statement for a node awaiting its check" in:
+    val (router, sup, _) = setupWithSupervisor(
+      unchecked = NodeLoadTracker.Unchecked.OutOfRouting,
+      resumeHoldTimeout = 60.seconds,
+      resumePollInterval = 20.millis,
+      distribution = RoleDistribution(0, 0, 2),
+      maxConcurrentPerNode = 1
+    )
+    val List(a, b) = sup.get(poolKey).get.nodes: @unchecked
+    router.tracker.probed(a, 1L, None, listedAt = router.tracker.mark(), enforcing = Some(true))
+    viaLink(router, "pin-1", poolKey, "BEGIN").map(_.nodeId) shouldBe Right(a.nodeId)
+    // The pinned node is at its cap, and the other awaits its first check: an unpinned statement
+    // would wait for it, the transaction's goes to its pin at once, as Router.pick sends it there.
+    router.tracker.onStart(a.nodeId)
+    router.tracker.snapshot(b).awaitsCheck shouldBe true
+    val t0     = System.nanoTime()
+    val commit = viaLink(router, "pin-1", poolKey, "COMMIT")
+    (System.nanoTime() - t0) should be < 5_000_000_000L
+    commit.map(_.nodeId) shouldBe Right(a.nodeId)
+
+  "awaitsFirstCheck" should "wait for a node awaiting its check while every checked node is full" in:
+    import ai.starlake.quack.route.{NodeLoad, NodeUnhealthy, PoolSnapshot}
+    def at(id: String, port: Int) =
+      RunningNode(id, poolKey, Role.Dual, "127.0.0.1", port, "t", None, None, Instant.EPOCH, 1)
+    val nodes   = List(at("full", 1), at("fresh", 2))
+    val busy    = NodeLoad(inFlight = 1, ewmaMs = 0.0, lastProbeAtMs = Some(1L))
+    val waiting = NodeLoad(
+      inFlight = 0,
+      ewmaMs = 0.0,
+      healthy = false,
+      unhealthy = Some(NodeUnhealthy(NodeUnhealthy.NotChecked, "first check", 0L))
+    )
+    def waits(full: NodeLoad, fresh: NodeLoad) =
+      FlightSqlRouter.awaitsFirstCheck(
+        PoolSnapshot(poolKey, nodes, Map("full" -> full, "fresh" -> fresh)),
+        ai.starlake.quack.model.StatementKind.Select
+      )
+    waits(busy, waiting) shouldBe true
+    // A checked node with room takes it now.
+    waits(busy.copy(inFlight = 0), waiting) shouldBe false
+    // The node awaiting its check is full too: waiting for it would not help.
+    waits(busy, waiting.copy(inFlight = 1)) shouldBe false
 
   "execute on a suspended pool" should "wake the pool and run the statement" in:
     val (router, sup, _) = setupWithSupervisor()
@@ -3184,7 +3322,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
 
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val admin   = new ai.starlake.quack.ondemand.state.DbAdmin:
       def createDatabase(name: String): Either[String, Unit]   = Right(())
       def dropDatabase(name: String): Either[String, Unit]     = Right(())
@@ -3880,7 +4018,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       def isAlive(id: String)            = n.contains(id)
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant(poolKey.tenant)).unsafeRunSync()
     sup

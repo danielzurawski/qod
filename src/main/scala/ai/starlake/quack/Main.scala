@@ -580,7 +580,10 @@ object Main extends IOApp with LazyLogging:
       case Some(_) => new SmtpMailSender(mgrCfg.smtp)
       case None    => new LogMailSender()
 
-    val tracker            = new NodeLoadTracker
+    // Out of routing until this replica's health probe has checked a node as the process it runs
+    // as: the probe below checks a node it has not seen within a fraction of a second.
+    val tracker =
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.OutOfRouting)
     val engineStatsTracker = new EngineStatsTracker
     // Each node's authorization counters (decision 26): the health probe reads them on healthy
     // ticks on every replica, MetricsBindings exports them as qod_node_authz_<counter>_total from
@@ -1266,15 +1269,10 @@ object Main extends IOApp with LazyLogging:
     // Reads one node's attached catalogs. Decoding (batch draining, schema-only first batch,
     // close-on-every-path) lives in IcebergAttachVerifier.decodeCatalogNames, which is unit
     // tested; this is wiring only. Fail-soft: any surprise becomes a Left, never an exception.
+    // A read the health loop sends after a healthy probe: bounded like the probe (systemRead).
     def nodeCatalogs(n: RunningNode): IO[Either[String, Set[String]]] =
       adapter
-        .send(
-          n,
-          "SELECT database_name FROM duckdb_databases()",
-          ai.starlake.quack.edge.authz.NodePrincipal.System,
-          session = None,
-          recordLoad = false
-        )
+        .systemRead(n, "SELECT database_name FROM duckdb_databases()")
         .map {
           case QuackResponse.Failed(err, _)     => Left(err.toString)
           case QuackResponse.Ok(rows, _, close) =>
@@ -1308,15 +1306,11 @@ object Main extends IOApp with LazyLogging:
             case Some(td) => catalogAliasOfDbId(td.id)
             case None     => IO.pure(None),
         renderOne = src => builder.buildOne(src),
+        // Bounded like every request of the health loop, which runs the verifier after a healthy
+        // probe: a node that stops answering mid re-attach cannot hold the check.
         runOnNode = (n, sql) =>
           adapter
-            .send(
-              n,
-              sql,
-              ai.starlake.quack.edge.authz.NodePrincipal.System,
-              session = None,
-              recordLoad = false
-            )
+            .systemRead(n, sql)
             .map {
               case QuackResponse.Ok(_, _, close) => close(); Right(())
               case QuackResponse.Failed(err, _)  => Left(err.toString)
@@ -1330,6 +1324,10 @@ object Main extends IOApp with LazyLogging:
       )
     }
 
+    // Whether `n` is still the process its pool lists: an answer from a process a peer replaced
+    // under the same id is dropped. One pool's nodes, not every node of the manager.
+    val listedNow: RunningNode => Boolean =
+      n => sup.get(n.poolKey).exists(_.nodes.exists(_.sameProcessAs(n)))
     val healthProbe = new HealthProbe(
       tracker,
       recordsPids = backend.recordsPids,
@@ -1350,8 +1348,9 @@ object Main extends IOApp with LazyLogging:
         // tracker still holds the PREVIOUS tick's healthy flag here: HealthProbe.start only
         // records the verdict after this pingFn IO completes, so reading it
         // now is a transition check (was healthy, now failing) without restructuring HealthProbe
-        // to expose one itself.
-        val wasHealthy = tracker.snapshot(n.nodeId).healthy
+        // to expose one itself. A node never checked counts as healthy: its first probe failing is
+        // the transition (an encrypted database's key mismatch fails the node's first probe).
+        val wasHealthy = { val l = tracker.snapshot(n); l.healthy || l.awaitsCheck }
         adapter.healthProbe(n, probeSql, backend.allowsLocalFiles).map { verdict =>
           val ok = verdict.healthy
           if ok && initSql.isDefined then schemaInited.markDone(n.nodeId)
@@ -1391,11 +1390,23 @@ object Main extends IOApp with LazyLogging:
       // Piggyback the engine-stats scrape, the Iceberg attach verifier and the node's
       // authorization counters (decision 26: after the probe and its canary, on a connection of
       // their own) on each healthy tick; all are fail-soft (HealthProbe swallows onHealthy errors,
-      // so none can flip the health flag; authzStats itself never raises and logs at DEBUG).
+      // so none can flip the health flag; authzStats itself never raises and logs at DEBUG). A
+      // sample is kept under the node's id only while the pool still lists the process it came
+      // from and the tracker still describes that process as the one its probe measured last, in
+      // one step with the probe's write of a new process: a peer can restart the node elsewhere
+      // while these reads are out, and the old process's late sample must not land after the new
+      // one's (its counters would read as a restart and count again).
       onHealthy = n =>
-        adapter.engineStats(n).map(_.foreach(st => engineStatsTracker.update(n.nodeId, st))) *>
+        def publish(f: => Unit): Unit =
+          if listedNow(n) then tracker.whileMeasured(n)(f)
+          ()
+        adapter
+          .engineStats(n)
+          .map(_.foreach(st => publish(engineStatsTracker.update(n.nodeId, st)))) *>
           attachVerifier.fold(IO.unit)(_.verify(n).handleErrorWith(_ => IO.unit)) *>
-          adapter.authzStats(n).map(_.foreach(st => nodeAuthzStats.update(n.nodeId, st)))
+          adapter
+            .authzStats(n)
+            .map(_.foreach(st => publish(nodeAuthzStats.update(n.nodeId, st))))
     )
 
     def runWithMetrics(
@@ -1795,6 +1806,11 @@ object Main extends IOApp with LazyLogging:
             java.net.http.HttpClient
               .newBuilder()
               .version(java.net.http.HttpClient.Version.HTTP_1_1)
+              .connectTimeout(
+                java.time.Duration.ofNanos(
+                  ai.starlake.quack.edge.adapter.QuackProtocol.NodeConnectTimeout.toNanos
+                )
+              )
               .build()
           )
           val door = new ai.starlake.quack.edge.quack.QuackFrontDoor(
@@ -2837,7 +2853,7 @@ object Main extends IOApp with LazyLogging:
                 val moduleSingletonFibers =
                   singletonTasks.loops(() => coordinator.forall(_.isLeader)).traverse(_.start)
 
-                healthProbe.start(() => sup.list().flatMap(_.nodes)).flatMap { fiber =>
+                healthProbe.start(() => sup.list().flatMap(_.nodes), listedNow).flatMap { fiber =>
                   reconcileFiber.flatMap { rcFiber =>
                     coordinatorFiber.flatMap { coFiber =>
                       haRefreshFiber.flatMap { hrFiber =>

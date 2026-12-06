@@ -41,7 +41,7 @@ class MetricsBindingsSpec extends AnyFlatSpec with Matchers:
 
   "MetricsBindings" should "expose node_healthy/draining/in_flight/ewma per (tenant,pool,nodeId,role)" in:
     val reg     = new SimpleMeterRegistry()
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val pools   = () => List(fakePool(List(node("n1", Role.ReadOnly))))
     val mb      = new MetricsBindings(
       reg,
@@ -59,7 +59,7 @@ class MetricsBindingsSpec extends AnyFlatSpec with Matchers:
 
   it should "reflect tracker changes between refreshes" in:
     val reg     = new SimpleMeterRegistry()
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val pools   = () => List(fakePool(List(node("n1", Role.ReadOnly))))
     val mb      = new MetricsBindings(
       reg,
@@ -76,7 +76,7 @@ class MetricsBindingsSpec extends AnyFlatSpec with Matchers:
 
   it should "drop a node series when the pool no longer lists it" in:
     val reg     = new SimpleMeterRegistry()
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     var current = List(fakePool(List(node("n1", Role.ReadOnly), node("n2", Role.Dual))))
     val mb      = new MetricsBindings(
       reg,
@@ -96,7 +96,7 @@ class MetricsBindingsSpec extends AnyFlatSpec with Matchers:
 
   it should "expose pool_nodes by (tenant,pool,role)" in:
     val reg     = new SimpleMeterRegistry()
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val pools   = () =>
       List(
         fakePool(List(node("n1", Role.ReadOnly), node("n2", Role.ReadOnly), node("n3", Role.Dual)))
@@ -117,7 +117,7 @@ class MetricsBindingsSpec extends AnyFlatSpec with Matchers:
     val reg = new SimpleMeterRegistry()
     val mb  = new MetricsBindings(
       reg,
-      new NodeLoadTracker,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
       fakeSessions(3, 1),
       () => Nil,
       new NodeAuthzStatsTracker,
@@ -129,7 +129,7 @@ class MetricsBindingsSpec extends AnyFlatSpec with Matchers:
 
   it should "expose node_duckdb_* gauges only for nodes with a scraped sample" in:
     val reg     = new SimpleMeterRegistry()
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val engine  = new EngineStatsTracker
     val pools   = () => List(fakePool(List(node("n1", Role.ReadOnly), node("n2", Role.Dual))))
     val mb      = new MetricsBindings(
@@ -156,7 +156,7 @@ class MetricsBindingsSpec extends AnyFlatSpec with Matchers:
     val pools  = () => List(fakePool(List(node("n1", Role.ReadOnly))))
     val mb     = new MetricsBindings(
       reg,
-      new NodeLoadTracker,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
       fakeSessions(0, 0),
       pools,
       new NodeAuthzStatsTracker,
@@ -177,7 +177,7 @@ class MetricsBindingsSpec extends AnyFlatSpec with Matchers:
     var current = List(fakePool(List(node("n1", Role.ReadOnly), node("n2", Role.Dual))))
     val mb      = new MetricsBindings(
       reg,
-      new NodeLoadTracker,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
       fakeSessions(0, 0),
       () => current,
       stats,
@@ -215,7 +215,7 @@ class MetricsBindingsSpec extends AnyFlatSpec with Matchers:
     val stats = new NodeAuthzStatsTracker
     val mb    = new MetricsBindings(
       reg,
-      new NodeLoadTracker,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
       fakeSessions(0, 0),
       () => List(fakePool(List(node("n1", Role.ReadOnly)))),
       stats,
@@ -234,7 +234,7 @@ class MetricsBindingsSpec extends AnyFlatSpec with Matchers:
     val leader = new java.util.concurrent.atomic.AtomicBoolean(true)
     val mb     = new MetricsBindings(
       reg,
-      new NodeLoadTracker,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
       fakeSessions(0, 0),
       () => List(fakePool(List(node("n1", Role.ReadOnly)))),
       stats,
@@ -255,7 +255,7 @@ class MetricsBindingsSpec extends AnyFlatSpec with Matchers:
     val leader = new java.util.concurrent.atomic.AtomicBoolean(false)
     val mb     = new MetricsBindings(
       reg,
-      new NodeLoadTracker,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
       fakeSessions(0, 0),
       () => List(fakePool(List(node("n1", Role.ReadOnly)))),
       stats,
@@ -279,7 +279,7 @@ class MetricsBindingsSpec extends AnyFlatSpec with Matchers:
     val leader = new java.util.concurrent.atomic.AtomicBoolean(true)
     val mb     = new MetricsBindings(
       reg,
-      new NodeLoadTracker,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
       fakeSessions(0, 0),
       () => List(fakePool(List(node("n1", Role.ReadOnly)))),
       stats,

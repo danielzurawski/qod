@@ -444,7 +444,7 @@ object ManagerServerHarness:
           )
         )
     val edgeCfg = minimalFlightConfig
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val backend = stubBackend
     val sup     = new PoolSupervisor(
       backend,

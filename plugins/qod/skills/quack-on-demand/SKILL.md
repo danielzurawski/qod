@@ -2086,8 +2086,11 @@ Per-node fields surfaced via `/api/pool/list`:
   secret or the clocks disagree; `unenforced`; `local_files_on`; `probe_error`; `statement_failed`:
   a statement sent there failed in transport; `fleet_leftover` / `foreign_row`: its row was written
   by a fleet or Kubernetes manager that ran against the same control plane, which a local manager
-  replaces, logging it at ERROR), the manager's one line on it, and when the failures began. The
-  console shows the same on the node's badge
+  replaces, logging it at ERROR; `not_checked`: the node was just started, adopted or restarted
+  elsewhere and this replica's health probe has not checked it yet, which it does within a fraction
+  of a second, or has not yet seen it refuse a statement with no session handle, which it asks
+  again until it does), the manager's one
+  line on it, and when the failures began. The console shows the same on the node's badge
 - `lastProbeAt` - the health probe's last answer for the node
 
 On object-store pools the router biases toward a node that already has the query's tables cached (cache-aware placement, on by default); local-path pools stay pure least-loaded. `QOD_ROUTING_CACHE_AWARE=false` instantly reverts routing decisions to least-loaded everywhere while the locality metrics keep running.

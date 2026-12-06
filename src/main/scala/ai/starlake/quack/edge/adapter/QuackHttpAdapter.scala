@@ -181,16 +181,12 @@ final class QuackHttpAdapter(
   private def bookkeep(node: RunningNode, out: NodeOutcome[?]): Unit =
     tracker.onFinish(node.nodeId, out.latency)
     out match
-      case NodeOutcome.Ok(_, _, _) => tracker.setHealthy(node.nodeId, true)
+      case NodeOutcome.Ok(_, _, _) => tracker.served(node)
       // The replica could not serve the session's policy snapshot: nothing is wrong with the node,
       // and marking it would take every node a retry reaches out of routing until the next probe.
       case NodeOutcome.Transient(m, _, notSent) if replicaOutage(m, notSent) => ()
       case NodeOutcome.Transient(m, _, notSent)                              =>
-        tracker.setUnhealthy(
-          node.nodeId,
-          ProbeVerdict.sendCause(node, m, notSent),
-          System.currentTimeMillis()
-        )
+        tracker.lost(node, ProbeVerdict.sendCause(node, m, notSent), System.currentTimeMillis())
       case NodeOutcome.Permanent(_, _) => ()
 
   /** Liveness and enforcement probe, as the system principal: [[ProbeVerdict.Ok]] iff `sql` runs
@@ -200,15 +196,26 @@ final class QuackHttpAdapter(
     * once (ERROR) and is [[ProbeVerdict.Unenforced]], so it stays unhealthy and is never routed to.
     * A canary that fails for another reason leaves the verdict to `sql`. Skips all tracker
     * bookkeeping, like the send it mirrors.
+    *
+    * Each request is bounded by `within`, the configured node lease by default
+    * ([[QuackHttpClient.nodeLease]]): a node that has not answered within its own lease is not
+    * serving, so a node that accepts and never answers fails the probe by itself instead of holding
+    * the health loop on it. A probe is not a statement, whose requests are never bounded.
     */
-  def probe(node: RunningNode, sql: String = "SELECT 1"): IO[ProbeVerdict] =
+  def probe(
+      node: RunningNode,
+      sql: String = "SELECT 1",
+      within: FiniteDuration = client.nodeLease
+  ): IO[ProbeVerdict] =
     val endpoint = s"quack:${node.host}:${node.port}"
-    client.query(endpoint, node.token, sql, None, authorizer(node, NodePrincipal.System)).flatMap {
-      case QuackResponse.Ok(_, _, close) => IO(close()) *> canary(node)
-      case QuackResponse.Failed(QuackHttpClient.HandleRefused(nodeText), _) =>
-        IO.pure(ProbeVerdict.HandleRefused(nodeText))
-      case QuackResponse.Failed(err, _) => IO.pure(ProbeVerdict.Failed(err))
-    }
+    client
+      .queryWithin(endpoint, node.token, sql, authorizer(node, NodePrincipal.System), within)
+      .flatMap {
+        case QuackResponse.Ok(_, _, close) => IO(close()) *> canary(node, within)
+        case QuackResponse.Failed(QuackHttpClient.HandleRefused(nodeText), _) =>
+          IO.pure(ProbeVerdict.HandleRefused(nodeText))
+        case QuackResponse.Failed(err, _) => IO.pure(ProbeVerdict.Failed(err))
+      }
 
   /** The health loop's probe of `node`: [[probe]], then, where this manager runs its nodes with
     * local files off (`allowsLocalFiles` false, as `QuackBackend.allowsLocalFiles` says), a read of
@@ -217,28 +224,42 @@ final class QuackHttpAdapter(
     *
     * Only an answer of exactly `false` shows the node off. Anything else, a failed read included,
     * is [[ProbeVerdict.LocalFilesNotOff]]: unhealthy like a node that runs the canary, reported
-    * once (ERROR), and held out of routing on the tracker, where the pool listing reads why. The
-    * hold lasts until a read shows the node off, with no threshold either way, as the probe has
-    * none: a read that fails holds the node for one tick. Reconcile goes by whether the process
-    * lives, so it never restarts such a node: it stays as it is until someone restarts it.
+    * once (ERROR), and held out of routing on the tracker, where the pool listing reads why: the
+    * health loop records the hold with the rest of the answer ([[NodeLoadTracker.probed]]), once it
+    * knows the node still runs as the process asked, so this writes nothing there. The hold lasts
+    * until a read shows the node off, with no threshold either way, as the probe has none: a read
+    * that fails holds the node for one tick. Reconcile goes by whether the process lives, so it
+    * never restarts such a node: it stays as it is until someone restarts it.
     */
-  def healthProbe(node: RunningNode, sql: String, allowsLocalFiles: Boolean): IO[ProbeVerdict] =
-    probe(node, sql).flatMap {
-      case ProbeVerdict.Ok if !allowsLocalFiles => externalAccess(node)
-      case verdict                              => IO.pure(verdict)
+  def healthProbe(
+      node: RunningNode,
+      sql: String,
+      allowsLocalFiles: Boolean,
+      within: FiniteDuration = client.nodeLease
+  ): IO[ProbeVerdict] =
+    probe(node, sql, within).flatMap {
+      case verdict if verdict.healthy && !allowsLocalFiles => externalAccess(node, within, verdict)
+      case verdict                                         => IO.pure(verdict)
     }
 
   /** Node ids reported as not showing local files off: once, until a read shows them off. */
   private val localFilesNotOff = scala.collection.concurrent.TrieMap.empty[String, Unit]
 
-  private def externalAccess(node: RunningNode): IO[ProbeVerdict] =
+  /** `passed` (the probe's healthy verdict) when the node reads local files off, else
+    * [[ProbeVerdict.LocalFilesNotOff]].
+    */
+  private def externalAccess(
+      node: RunningNode,
+      within: FiniteDuration,
+      passed: ProbeVerdict
+  ): IO[ProbeVerdict] =
     client
-      .query(
+      .queryWithin(
         s"quack:${node.host}:${node.port}",
         node.token,
         QuackHttpAdapter.ExternalAccessSql,
-        None,
-        authorizer(node, NodePrincipal.System)
+        authorizer(node, NodePrincipal.System),
+        within
       )
       .map {
         case QuackResponse.Ok(rows, _, close) =>
@@ -255,20 +276,19 @@ final class QuackHttpAdapter(
       .map {
         case Some("false") =>
           localFilesNotOff.remove(node.nodeId)
-          tracker.setLocalFilesNotOff(node.nodeId, None)
-          ProbeVerdict.Ok
+          passed
         case reading =>
           val reason = ProbeVerdict.localFilesNotOffReason(node.nodeId, reading)
           if localFilesNotOff.putIfAbsent(node.nodeId, ()).isEmpty then logger.error(reason)
-          tracker.setLocalFilesNotOff(node.nodeId, Some(reason))
           ProbeVerdict.LocalFilesNotOff(reason)
       }
 
   /** Whether the node answers a statement right now: the wake hold's readiness check
-    * ([[ai.starlake.quack.edge.FlightSqlRouter]]). A node the supervisor just respawned is routable
-    * by default ([[ai.starlake.quack.route.NodeLoad]] starts healthy) before its process listens,
-    * so the hold asks the node itself. Same bookkeeping-free path as [[probe]], without the canary:
-    * the periodic probe still judges enforcement. Never fails: any error is "not yet".
+    * ([[ai.starlake.quack.edge.FlightSqlRouter]]). A node is routable once this replica's health
+    * probe answered for its process ([[NodeLoadTracker.snapshot]]); the hold asks the node itself
+    * as well, so the statement goes to a node that answered after the wake. Same bookkeeping-free
+    * path as [[probe]], without the canary: the probe judges enforcement. Never fails: any error is
+    * "not yet".
     *
     * Each request the check sends is bounded by `within` ([[QuackHttpClient.queryWithin]]), so a
     * check its caller stopped waiting for ends by itself on a node that never answers, closing the
@@ -293,9 +313,15 @@ final class QuackHttpAdapter(
   /** Node ids whose canary ran: reported once until they enforce again. */
   private val unenforced = scala.collection.concurrent.TrieMap.empty[String, Unit]
 
-  private def canary(node: RunningNode): IO[ProbeVerdict] =
+  /** A statement with no session handle, on a connection of its own, that every node must refuse
+    * for want of one: [[ProbeVerdict.Ok]] when it does, [[ProbeVerdict.Unenforced]] when it runs,
+    * and [[ProbeVerdict.Unverified]] when it does neither (a timeout, a 5xx, another error). The
+    * tracker admits a process only once it recorded a refusal on it ([[NodeLoadTracker.probed]]),
+    * so an inconclusive canary admits no new process and takes no admitted one out of routing.
+    */
+  private def canary(node: RunningNode, within: FiniteDuration): IO[ProbeVerdict] =
     client
-      .queryWithoutHandle(s"quack:${node.host}:${node.port}", node.token, "SELECT 1")
+      .queryWithoutHandleWithin(s"quack:${node.host}:${node.port}", node.token, "SELECT 1", within)
       .map {
         case QuackResponse.Ok(_, _, close) =>
           close()
@@ -310,21 +336,35 @@ final class QuackHttpAdapter(
           unenforced.remove(node.nodeId)
           ProbeVerdict.Ok
         case QuackResponse.Failed(err, _) =>
-          // Inconclusive passes on purpose: the probe statement already ran after its handle, so
-          // the node serves, and a canary that fails otherwise (a 5xx, a timeout) must not flap it.
           logger.debug(s"canary on ${node.nodeId} inconclusive: $err")
-          ProbeVerdict.Ok
+          ProbeVerdict.Unverified
       }
+
+  /** `sql`, a read the health loop sends after a healthy probe, as the system principal, with no
+    * tracker bookkeeping and each request bounded by `within` like the probe's: a node that
+    * answered the probe and then stops answering cannot hold the loop on these reads either.
+    */
+  def systemRead(
+      node: RunningNode,
+      sql: String,
+      within: FiniteDuration = client.nodeLease
+  ): IO[QuackResponse] =
+    client.queryWithin(
+      s"quack:${node.host}:${node.port}",
+      node.token,
+      sql,
+      authorizer(node, NodePrincipal.System),
+      within
+    )
 
   /** Scrape the node's DuckDB engine internals (buffer-manager memory, temp storage, spill files)
     * in one round-trip via [[EngineStats.sql]]. Same policy as [[probe]]: skips ALL tracker
-    * bookkeeping so the background scrape is invisible to the load/latency stats. None when the
-    * node fails or the result has an unexpected shape - never throws.
+    * bookkeeping so the background scrape is invisible to the load/latency stats, and bounded like
+    * it ([[systemRead]]). None when the node fails or the result has an unexpected shape - never
+    * throws.
     */
   def engineStats(node: RunningNode): IO[Option[EngineStats]] =
-    val endpoint = s"quack:${node.host}:${node.port}"
-    client
-      .query(endpoint, node.token, EngineStats.sql, None, authorizer(node, NodePrincipal.System))
+    systemRead(node, EngineStats.sql)
       .map {
         case QuackResponse.Ok(rows, _, close) =>
           val out =
@@ -340,14 +380,12 @@ final class QuackHttpAdapter(
 
   /** Read the node's authorization counters ([[NodeAuthzStats.sql]]) as the system principal, the
     * only one the node lets call `qod_authz_stats()`, on a connection of its own. Same policy as
-    * [[engineStats]]: no tracker bookkeeping. Never raises: None, logged at DEBUG, when the node
-    * fails the read, answers another shape, or the call raises. Observability only: no caller lets
-    * it change a node's health.
+    * [[engineStats]]: no tracker bookkeeping, bounded ([[systemRead]]). Never raises: None, logged
+    * at DEBUG, when the node fails the read, answers another shape, or the call raises.
+    * Observability only: no caller lets it change a node's health.
     */
   def authzStats(node: RunningNode): IO[Option[NodeAuthzStats]] =
-    val endpoint = s"quack:${node.host}:${node.port}"
-    client
-      .query(endpoint, node.token, NodeAuthzStats.sql, None, authorizer(node, NodePrincipal.System))
+    systemRead(node, NodeAuthzStats.sql)
       .map {
         case QuackResponse.Ok(rows, _, close) =>
           val out =

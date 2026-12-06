@@ -289,7 +289,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       def isAlive(id: String)            = n.contains(id)
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     // The author stamp applies to DuckLake pools only. Creating a DuckLake tenant-db runs a catalog
     // initializer, which must never reach a Postgres from a unit spec.
     val sup = new PoolSupervisor(

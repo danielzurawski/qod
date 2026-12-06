@@ -1,7 +1,7 @@
 package ai.starlake.quack.route
 
 import java.util.Locale
-import ai.starlake.quack.model.{Role, StatementKind}
+import ai.starlake.quack.model.{Role, RunningNode, StatementKind}
 
 object Router:
 
@@ -33,6 +33,22 @@ object Router:
       pinned: Option[String]
   ): RoutingDecision = pick(snapshot, kind, pinned, placement = None)
 
+  /** Whether `n` may take one more statement: it has no cap, or fewer statements in flight. */
+  def hasCapacity(snapshot: PoolSnapshot, n: RunningNode): Boolean =
+    n.maxConcurrent == 0 || snapshot.loadOf(n.nodeId).inFlight < n.maxConcurrent
+
+  /** The nodes of `candidates` that [[pick]] could choose for a statement of `kind` if they were
+    * the routable ones: of the roles it accepts given theirs ([[RoleMatcher.fallback]]), those with
+    * capacity. Empty when an unpinned pick over them fails.
+    */
+  def eligible(
+      snapshot: PoolSnapshot,
+      kind: StatementKind,
+      candidates: List[RunningNode]
+  ): List[RunningNode] =
+    val acceptable = RoleMatcher.fallback(kind, candidates.map(_.role).toSet)
+    candidates.filter(n => acceptable.contains(n.role) && hasCapacity(snapshot, n))
+
   /** Placement-aware pick. With `placement = None` this is exactly the historical least-loaded
     * choice (the config kill-switch and every non-eligible statement take that path). With a
     * PlacementRequest, role/health/capacity filtering is unchanged; only the final choice among
@@ -62,11 +78,7 @@ object Router:
               RoleMatcher.preferred(kind).map(_.toString.toUpperCase(Locale.ROOT)).mkString(" or ")
             RoutingDecision.Unavailable(s"no node with role $want")
           else
-            val roleCompatible = routable.filter(n => acceptable.contains(n.role))
-            val withCapacity   = roleCompatible.filter { n =>
-              val l = snapshot.loadOf(n.nodeId)
-              n.maxConcurrent == 0 || l.inFlight < n.maxConcurrent
-            }
+            val withCapacity = eligible(snapshot, kind, routable)
             if withCapacity.isEmpty then
               RoutingDecision.Unavailable("all compatible nodes at capacity")
             else

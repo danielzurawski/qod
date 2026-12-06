@@ -492,6 +492,53 @@ class QuackProtocolSpec extends AnyFunSpec with Matchers:
       finally silent.close()
     }
 
+    it("ends a bounded request whose answer stops after its headers, closing its connection") {
+      // The JDK's own request timeout stops once the headers arrive (JDK 25): the bound covers the
+      // body too, so a node that dies mid-answer cannot hold the call.
+      val stalled = SilentNode(stallAnswer = true)
+      try
+        val transport = new QuackProtocol.JdkHttpTransport(java.net.http.HttpClient.newHttpClient())
+          .bounded(300.millis)
+        val start = System.nanoTime()
+        val err   = intercept[QuackWireError.Transient] {
+          scala.concurrent.Await.result(
+            transport
+              .post(URI.create(s"http://127.0.0.1:${stalled.port}/quack"), Array.emptyByteArray)
+              .unsafeToFuture(),
+            5.seconds
+          )
+        }
+        (System.nanoTime() - start).nanos should be < 3.seconds
+        err.msg shouldBe QuackProtocol.NoAnswer
+        // The exchange was cancelled: the client closed its connection rather than keep waiting.
+        val until = System.nanoTime() + 3.seconds.toNanos
+        while stalled.open > 0 && System.nanoTime() < until do Thread.sleep(10)
+        stalled.accepted.get() shouldBe 1
+        stalled.open shouldBe 0
+      finally stalled.close()
+    }
+
+    it("ends a bounded request to an address that never completes the connect handshake") {
+      // The connect neither completes nor is refused, as for the address of a server that died.
+      val backlog =
+        FullBacklog.open().getOrElse(cancel("this stack does not drop SYNs on a full queue"))
+      try
+        val transport = new QuackProtocol.JdkHttpTransport(java.net.http.HttpClient.newHttpClient())
+          .bounded(500.millis)
+        val start = System.nanoTime()
+        val err   = intercept[QuackWireError.Transient] {
+          scala.concurrent.Await.result(
+            transport
+              .post(URI.create(s"http://127.0.0.1:${backlog.port}/quack"), Array.emptyByteArray)
+              .unsafeToFuture(),
+            10.seconds
+          )
+        }
+        (System.nanoTime() - start).nanos should be < 4.seconds
+        info(s"ended with: ${err.msg}")
+      finally backlog.close()
+    }
+
     it("reports a connection the node closes without answering as Transient, naming no address") {
       // What a node killed mid-request (an OOM) does: it took the request, then the connection
       // ended with no status line. The JDK reads "HTTP/1.1 header parser received no bytes".

@@ -234,6 +234,46 @@
   clears when it writes the target, and refuses a pool stored as
   suspended (`409 pool_suspended`, as for a pool the replica already knows is suspended); a stop of
   such a pool stops it as a suspended pool.
+- **A statement routed to a dead server's address fails over within 5 s.** A connect to a node had no
+  bound, so a statement sent to the address of a server that died waited for the kernel's connect
+  retries (about 75 to 140 s) before it failed as not sent and the router retried it on another
+  node. A connect now fails after 5 s (`QuackProtocol.NodeConnectTimeout`), on the manager's node
+  client and on the native front door's. The manager's node client now speaks HTTP/1.1 only, as the
+  front door's already did.
+- **A follower routes to a node a peer moved once it has checked the new process** (#429). After the
+  leader restarted the nodes of a dead fleet server on other servers, a follower kept their old
+  health and probed them one after the other, each ping to a dead address waiting for the kernel's
+  connect retries, so the nodes stayed unhealthy there for minutes. Each replica now keeps the
+  health it measured with the node process it measured it on. A node a peer restarted under the
+  same id (another host, port or process) reads as `not_checked`, out of routing, until this
+  replica's probe asks the new process, within a fraction of a second. A late answer from the old
+  address is dropped, a statement's outcome on one process never changes another's health, and an
+  operator quarantine and the node's load counters are kept. Each request of the health loop (the
+  probe, its canary, its `enable_external_access` read and the reads after a healthy probe) is
+  bounded by the node lease (`QOD_QUACK_NODE_LEASE_SEC`, 30 s by default), and a tick that fails no
+  longer ends the loop.
+- **A node takes statements only once its manager has checked it, and a slow node no longer delays
+  the other nodes' checks.** A node just started, adopted at boot or restarted by a peer was
+  routable from its start, before any health check, so until the next tick of the health loop a
+  statement could reach a node whose process did not listen yet, or one that runs without
+  enforcement. Each replica now keeps a node out of routing (`not_checked`) until its own probe has
+  answered for the node's process, and checks such a node within a quarter of a second rather than
+  at the next tick. A statement sent meanwhile to a pool with no other node for it waits for that
+  check, up to `PROXY_RESUME_HOLD_TIMEOUT_SEC`, rather than fail. The health loop checks nodes in
+  parallel, at most 32 at once and one check per node process at a time, so a node that answers
+  slowly no longer holds the others' checks back; every request of a check, the federated catalog
+  attach check included, is bounded by the node lease over its whole answer (a node that sent the
+  start of an answer and then stalled held its check for as long as the connection stayed up), and a
+  probe loop that stops is started again. An answer about a node's old process that arrives after its
+  new process was checked is dropped, so it can no longer take the node out of routing again, and it
+  publishes no engine or authorization counters under the node's id. A node process now enters
+  routing only once its manager has seen it refuse a statement that carries no session handle: an
+  inconclusive check of that (a timeout, a 5xx) used to admit a new process, and now keeps it out
+  and checks it again; once seen, such a check no longer takes the node out. A node seen running such
+  a statement stays out of routing until a check sees it refuse one again: a statement it served
+  successfully meanwhile used to put it back. A statement also waits for a node's first check when
+  every checked node is at capacity, rather than be refused, except one its transaction pins to a
+  node, which goes there at once.
 - **The control plane runs at READ COMMITTED whatever the server's default** (#416). Its pools
   and the connections it opens for rows took the server's `default_transaction_isolation`, so on a
   Postgres set to REPEATABLE READ or SERIALIZABLE, concurrent writes the code expects to wait for

@@ -29,6 +29,7 @@ import ai.starlake.quack.ondemand.runtime.QuackBackend
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
 import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
 import ai.starlake.quack.ondemand.telemetry.AuditActor
+import ai.starlake.quack.route.NodeUnhealthy
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -390,22 +391,33 @@ class LocalFilesBlockSpec extends AnyFlatSpec with Matchers:
     f.sup.reconcile().unsafeRunSync()
     val key = PoolKey("acme", "acme_lake", "lake")
     f.sup.scale(key, 2, RoleDistribution(0, 0, 2), force = true).unsafeRunSync()
-    val List(one, two) = f.sup.get(key).get.nodes.map(_.nodeId): @unchecked
+    val List(one, two) = f.sup.get(key).get.nodes: @unchecked
     def listed         =
       f.pools.listPools(None)(_ => SessionScope.Superuser).unsafeRunSync().toOption.get.pools.head
+    // The probe's answer, as the health loop records it: the hold comes with it.
+    def probed(n: RunningNode, hold: Option[String]): Unit =
+      f.tracker.probed(
+        n,
+        System.currentTimeMillis(),
+        hold.map(NodeUnhealthy.localFilesOn),
+        hold = Some(hold),
+        listedAt = f.tracker.mark(),
+        // Its canary was refused; the hold, if any, came from the read after it.
+        enforcing = Some(true)
+      )
 
     listed.status shouldBe "ready"
     listed.statusDetail shouldBe None
 
-    f.tracker.setLocalFilesNotOff(one, Some(s"$one says why."))
+    probed(one, Some(s"${one.nodeId} says why."))
     listed.status shouldBe "ready"
-    listed.statusDetail shouldBe Some(s"$one says why.")
+    listed.statusDetail shouldBe Some(s"${one.nodeId} says why.")
 
-    f.tracker.setLocalFilesNotOff(two, Some(s"$two says why."))
-    listed.statusDetail shouldBe Some(s"$one says why. $two says why.")
+    probed(two, Some(s"${two.nodeId} says why."))
+    listed.statusDetail shouldBe Some(s"${one.nodeId} says why. ${two.nodeId} says why.")
 
-    f.tracker.setLocalFilesNotOff(one, None)
-    f.tracker.setLocalFilesNotOff(two, None)
+    probed(one, None)
+    probed(two, None)
     listed.statusDetail shouldBe None
   }
 

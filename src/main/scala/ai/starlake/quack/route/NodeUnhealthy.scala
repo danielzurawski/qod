@@ -53,6 +53,39 @@ object NodeUnhealthy:
   def unreachable(host: String, port: Int): Cause =
     Cause("unreachable", s"no connection to $host:$port: nothing answers there")
 
+  /** The code of a node this replica's health probe has not answered for yet, as the process it
+    * runs as ([[NodeLoad.awaitsCheck]]): out of routing until it does.
+    */
+  val NotChecked: String = "not_checked"
+
+  /** The node runs as another process than the one this replica measured (a peer restarted it under
+    * the same id), and this replica's probe has not asked the new one yet.
+    */
+  def notChecked(host: String, port: Int): Cause =
+    Cause(
+      NotChecked,
+      s"the node was restarted as another process ($host:$port) that this manager has not " +
+        "checked yet"
+    )
+
+  /** This replica's probe has not answered for the node yet: it was just started or adopted, or
+    * this manager just started.
+    */
+  def firstCheck(host: String, port: Int): Cause =
+    Cause(NotChecked, s"this manager's health probe has not checked the node at $host:$port yet")
+
+  /** The node answers, but this manager's probe has not seen its process refuse a statement that
+    * carries no session handle (an inconclusive canary,
+    * [[ai.starlake.quack.edge.adapter.ProbeVerdict.Unverified]]): out of routing, and checked
+    * again, until it does.
+    */
+  def unverified(host: String, port: Int): Cause =
+    Cause(
+      NotChecked,
+      s"this manager's health probe has not yet seen the node at $host:$port refuse a statement " +
+        "with no session handle; it checks it again"
+    )
+
   /** The probe statement left and its answer was lost. */
   val ProbeLost: Cause =
     Cause("probe_lost", "the health probe's statement was sent and its answer was lost")

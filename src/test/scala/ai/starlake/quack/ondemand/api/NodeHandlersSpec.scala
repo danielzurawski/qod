@@ -31,7 +31,7 @@ class NodeHandlersSpec extends AnyFlatSpec with Matchers:
   private def fixture =
     val backend = new StubQuackBackend()
 
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     // Tenants are first-class - must exist before a pool can be created.
     sup.createTenant(Tenant("acme")).unsafeRunSync()
@@ -108,7 +108,7 @@ class NodeHandlersSpec extends AnyFlatSpec with Matchers:
       def isAlive(id: String): Boolean              = inner.isAlive(id)
       def discoverExisting(): IO[List[RunningNode]] = inner.discoverExisting()
       def cleanup(): IO[Unit]                       = inner.cleanup()
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -180,7 +180,7 @@ class NodeHandlersSpec extends AnyFlatSpec with Matchers:
 
   "quarantineNode" should "map a raised store error to 502, not a bodyless 500" in:
     val backend = new StubQuackBackend()
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -232,7 +232,7 @@ class NodeHandlersSpec extends AnyFlatSpec with Matchers:
 
   it should "map a raised store error to 502, not a bodyless 500" in:
     val backend = new StubQuackBackend()
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     // Supervisor-side store raises on the node write once armed (post pool creation).
     // Named class: an anonymous instance widens to ControlPlaneStore, hiding the flag.
     final class FailingUpsertStore extends ControlPlaneStore:
