@@ -49,10 +49,11 @@ trait QuackTransport:
 
   /** This transport with each request bounded by `within`: one the node has not begun to answer by
     * then fails [[QuackWireError.Transient]], whatever the node did with it. Only the wake's
-    * readiness check asks for it ([[QuackProtocol.open]]'s `within`), so that a check nobody waits
-    * for any more ends by itself on a node that never answers; a statement's own requests are never
-    * bounded, as it runs for as long as it takes. A transport with no clock of its own (a spec's
-    * stub) returns itself, unbounded.
+    * readiness check and the health loop's requests (the probe, its canary and the reads after a
+    * healthy probe) ask for it ([[QuackProtocol.open]]'s `within`), so that a check ends by itself
+    * on a node that never answers; a statement's own requests are never bounded, as it runs for as
+    * long as it takes. A transport with no clock of its own (a spec's stub) returns itself,
+    * unbounded.
     */
   def bounded(within: FiniteDuration): QuackTransport = this
 
@@ -171,6 +172,13 @@ object QuackProtocol:
 
   /** Default node lease (Quack v3 `heartbeat_timeout_seconds`), config `nodeLeaseSec`. */
   val DefaultNodeLeaseSec: Int = 30
+
+  /** How long a connect to a node may take before it fails as [[CannotConnect]]. A statement's
+    * requests are never bounded and the JDK client has no connect bound of its own, so a statement
+    * routed to the address of a server that died would wait for the kernel's SYN retries (about 75
+    * to 140 seconds) before the router could retry it on another node.
+    */
+  val NodeConnectTimeout: FiniteDuration = 5.seconds
 
   /** A refused or timed-out connect, as clients read it: no address, which only the log carries. */
   val CannotConnect = "cannot connect to the Quack node"

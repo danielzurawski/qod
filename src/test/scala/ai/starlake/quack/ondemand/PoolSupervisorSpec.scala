@@ -27,6 +27,7 @@ import ai.starlake.quack.ondemand.state.{
   RoleColumnPolicy,
   RowPolicyCommand
 }
+import ai.starlake.quack.route.NodeUnhealthy
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
@@ -35,6 +36,7 @@ import org.scalatest.matchers.should.Matchers
 import java.time.Instant
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.duration.DurationInt
+import scala.jdk.CollectionConverters.*
 
 class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
@@ -3537,6 +3539,75 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     store.setNodeQuarantined(nodeId, false)
     sup.restore()
     tracker.snapshot(nodeId).quarantined shouldBe false
+
+  it should "read a node a peer moved as not checked, keeping its quarantine and its load" in:
+    val store   = new InMemoryControlPlaneStore()
+    val tracker = new NodeLoadTracker
+    val sup     = new PoolSupervisor(fakeBackend(), tracker, store)
+    val moved   = new java.util.concurrent.CopyOnWriteArrayList[RunningNode]()
+    sup.onNodesMoved(ns => ns.foreach(moved.add))
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+    val poolKey = PoolKey("acme", "acme_default", "sales")
+    sup.createPool(poolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    val node = sup.get(poolKey).get.nodes.head
+    store.setNodeQuarantined(node.nodeId, true)
+    tracker.probed(node, 2L, Some(NodeUnhealthy.unreachable("127.0.0.1", 1)))
+    tracker.onStart(node.nodeId)
+
+    val elsewhere =
+      node.copy(host = "10.0.0.9", port = node.port + 1, startedAt = node.startedAt.plusSeconds(60))
+    store.upsertNode(elsewhere, sup.poolId(poolKey).get)
+    sup.restore()
+
+    val after = sup.snapshot(poolKey).get.loadOf(node.nodeId)
+    after.routable shouldBe false
+    after.unhealthy.map(_.code) shouldBe Some("not_checked")
+    after.lastProbeAtMs shouldBe None
+    after.quarantined shouldBe true
+    after.inFlight shouldBe 1
+    moved.asScala.toList.map(_.process) shouldBe List(elsewhere.process)
+    // Once this replica's probe answers for the new process, it is what routing reads.
+    tracker.probed(elsewhere, 3L, None)
+    sup.snapshot(poolKey).get.loadOf(node.nodeId).healthy shouldBe true
+
+  it should "keep the tracker entry of a node whose placement did not change" in:
+    val store   = new InMemoryControlPlaneStore()
+    val tracker = new NodeLoadTracker
+    val sup     = new PoolSupervisor(fakeBackend(), tracker, store)
+    val moved   = new java.util.concurrent.CopyOnWriteArrayList[RunningNode]()
+    sup.onNodesMoved(ns => ns.foreach(moved.add))
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+    val poolKey = PoolKey("acme", "acme_default", "sales")
+    sup.createPool(poolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    val node = sup.get(poolKey).get.nodes.head
+    tracker.probed(node, 2L, None)
+    store.upsertNode(
+      node.copy(lastSeen = Some(Instant.EPOCH), maxConcurrent = 7),
+      sup.poolId(poolKey).get
+    )
+    sup.restore()
+    sup.snapshot(poolKey).get.loadOf(node.nodeId).lastProbeAtMs shouldBe Some(2L)
+    moved.asScala shouldBe empty
 
   // ---------- membership: cross-tenant edges are rejected ----------
 

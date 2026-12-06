@@ -57,6 +57,17 @@ object ProbeVerdict:
       case Failed(QuackError.Transient(_, _)) => Some(NodeUnhealthy.ProbeLost)
       case Failed(QuackError.Permanent(_))    => Some(NodeUnhealthy.ProbeRefused)
 
+  /** What `verdict` says of the local-files hold (`NodeLoad.localFilesNotOff`): `Some(None)` lifts
+    * it (the read showed the node off, or none was asked for, as with local files on),
+    * `Some(Some(reason))` holds the node, and None leaves it as it is (the probe failed before the
+    * read).
+    */
+  def localFilesHold(verdict: ProbeVerdict): Option[Option[String]] =
+    verdict match
+      case Ok                       => Some(None)
+      case LocalFilesNotOff(reason) => Some(Some(reason))
+      case _                        => None
+
   /** Why `node` is unhealthy after a statement sent to it failed in transport (`message`, as
     * [[QuackError.Transient]] carries it), read as the probe reads its own failure: a refused
     * session handle by its markers, a statement that never left (`notSent`: no connection) as

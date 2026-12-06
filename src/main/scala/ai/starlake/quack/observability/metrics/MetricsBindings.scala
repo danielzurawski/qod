@@ -88,28 +88,28 @@ final class MetricsBindings(
     val nodes = pools.flatMap(p => p.nodes.map(n => (p.key.tenant, p.key.pool, n)))
 
     val healthyRows = nodes.map { case (t, p, n) =>
-      val l = tracker.snapshot(n.nodeId)
+      val l = tracker.snapshot(n)
       MultiGauge.Row.of(
         Tags.of("tenant", t, "pool", p, "node_id", n.nodeId, "role", n.role.toString),
         if l.healthy then 1.0 else 0.0
       )
     }
     val drainingRows = nodes.map { case (t, p, n) =>
-      val l = tracker.snapshot(n.nodeId)
+      val l = tracker.snapshot(n)
       MultiGauge.Row.of(
         Tags.of("tenant", t, "pool", p, "node_id", n.nodeId, "role", n.role.toString),
         if l.draining then 1.0 else 0.0
       )
     }
     val inFlightRows = nodes.map { case (t, p, n) =>
-      val l = tracker.snapshot(n.nodeId)
+      val l = tracker.snapshot(n)
       MultiGauge.Row.of(
         Tags.of("tenant", t, "pool", p, "node_id", n.nodeId, "role", n.role.toString),
         l.inFlight.toDouble
       )
     }
     val ewmaRows = nodes.map { case (t, p, n) =>
-      val l = tracker.snapshot(n.nodeId)
+      val l = tracker.snapshot(n)
       MultiGauge.Row.of(
         Tags.of("tenant", t, "pool", p, "node_id", n.nodeId, "role", n.role.toString),
         l.ewmaMs / 1000.0

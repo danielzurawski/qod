@@ -55,6 +55,24 @@
 
 ### Fixed
 
+- **A statement routed to a dead server's address fails over within 5 s.** A connect to a node had no
+  bound, so a statement sent to the address of a server that died waited for the kernel's connect
+  retries (about 75 to 140 s) before it failed as not sent and the router retried it on another
+  node. A connect now fails after 5 s (`QuackProtocol.NodeConnectTimeout`), on the manager's node
+  client and on the native front door's. The manager's node client now speaks HTTP/1.1 only, as the
+  front door's already did.
+- **A follower routes to a node a peer moved once it has checked the new process** (#429). After the
+  leader restarted the nodes of a dead fleet server on other servers, a follower kept their old
+  health and probed them one after the other, each ping to a dead address waiting for the kernel's
+  connect retries, so the nodes stayed unhealthy there for minutes. Each replica now keeps the
+  health it measured with the node process it measured it on. A node a peer restarted under the
+  same id (another host, port or process) reads as `not_checked`, out of routing, until this
+  replica's probe asks the new process, which its restore does at once. A late answer from the old
+  address is dropped, a statement's outcome on one process never changes another's health, and an
+  operator quarantine and the node's load counters are kept. Each request of the health loop (the
+  probe, its canary, its `enable_external_access` read and the reads after a healthy probe) is
+  bounded by the node lease (`QOD_QUACK_NODE_LEASE_SEC`, 30 s by default), and a tick that fails no
+  longer ends the loop.
 - **The control plane runs at READ COMMITTED whatever the server's default** (#416). Its pools
   and the connections it opens for rows took the server's `default_transaction_isolation`, so on a
   Postgres set to REPEATABLE READ or SERIALIZABLE, concurrent writes the code expects to wait for

@@ -740,6 +740,35 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
       finally allocator.close()
     }
 
+    it("fails a statement sent to an address that never completes the handshake as not sent") {
+      // The address of a server that died: the connect neither completes nor is refused. The
+      // statement's requests are never bounded, so only the client's connect bound ends it; the
+      // router then retries it on another node.
+      val backlog =
+        FullBacklog.open().getOrElse(cancel("this stack does not drop SYNs on a full queue"))
+      val allocator = new RootAllocator()
+      try
+        val client = new QuackHttpClient(allocator)
+        val start  = System.nanoTime()
+        // The wait is bounded here so that a client with no connect bound fails the spec
+        // instead of hanging it.
+        val out = scala.concurrent.Await.result(
+          client
+            .query(s"quack:127.0.0.1:${backlog.port}", token, "SELECT 1", None, () => "handle")
+            .unsafeToFuture(),
+          30.seconds
+        )
+        (System.nanoTime() - start).nanos should be < 10.seconds
+        out match
+          case QuackResponse.Failed(QuackError.Transient(msg, notSent), _) =>
+            msg shouldBe QuackProtocol.CannotConnect
+            notSent shouldBe true
+          case other => fail(s"expected Failed(Transient), got $other")
+      finally
+        backlog.close()
+        allocator.close()
+    }
+
     it("sends no handle at all for the canary") {
       val transport = ScriptedTransport(_ => IO(prepareOk))
       val allocator = new RootAllocator()

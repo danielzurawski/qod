@@ -1261,15 +1261,10 @@ object Main extends IOApp with LazyLogging:
     // Reads one node's attached catalogs. Decoding (batch draining, schema-only first batch,
     // close-on-every-path) lives in IcebergAttachVerifier.decodeCatalogNames, which is unit
     // tested; this is wiring only. Fail-soft: any surprise becomes a Left, never an exception.
+    // A read the health loop sends after a healthy probe: bounded like the probe (systemRead).
     def nodeCatalogs(n: RunningNode): IO[Either[String, Set[String]]] =
       adapter
-        .send(
-          n,
-          "SELECT database_name FROM duckdb_databases()",
-          ai.starlake.quack.edge.authz.NodePrincipal.System,
-          session = None,
-          recordLoad = false
-        )
+        .systemRead(n, "SELECT database_name FROM duckdb_databases()")
         .map {
           case QuackResponse.Failed(err, _)     => Left(err.toString)
           case QuackResponse.Ok(rows, _, close) =>
@@ -1346,7 +1341,7 @@ object Main extends IOApp with LazyLogging:
         // records the verdict after this pingFn IO completes, so reading it
         // now is a transition check (was healthy, now failing) without restructuring HealthProbe
         // to expose one itself.
-        val wasHealthy = tracker.snapshot(n.nodeId).healthy
+        val wasHealthy = tracker.snapshot(n).healthy
         adapter.healthProbe(n, probeSql, backend.allowsLocalFiles).map { verdict =>
           val ok = verdict.healthy
           if ok && initSql.isDefined then schemaInited.markDone(n.nodeId)
@@ -1392,6 +1387,18 @@ object Main extends IOApp with LazyLogging:
           attachVerifier.fold(IO.unit)(_.verify(n).handleErrorWith(_ => IO.unit)) *>
           adapter.authzStats(n).map(_.foreach(st => nodeAuthzStats.update(n.nodeId, st)))
     )
+    // Whether `n` is still the process its pool lists: an answer from a process a peer replaced
+    // under the same id is dropped. One pool's nodes, not every node of the manager.
+    val listedNow: RunningNode => Boolean =
+      n => sup.get(n.poolKey).exists(_.nodes.exists(_.sameProcessAs(n)))
+    // A node a peer restarted as another process reads as not checked on this replica until its
+    // probe asks the new process: ask it now, outside the loop, which may be busy elsewhere.
+    sup.onNodesMoved { moved =>
+      healthProbe
+        .checkNow(moved, listedNow)
+        .handleError(t => logger.warn(s"health check of moved nodes failed: ${t.getMessage}"))
+        .unsafeRunAndForget()(using cats.effect.unsafe.implicits.global)
+    }
 
     def runWithMetrics(
         metricsReg: MetricsRegistry,
@@ -1784,6 +1791,11 @@ object Main extends IOApp with LazyLogging:
             java.net.http.HttpClient
               .newBuilder()
               .version(java.net.http.HttpClient.Version.HTTP_1_1)
+              .connectTimeout(
+                java.time.Duration.ofNanos(
+                  ai.starlake.quack.edge.adapter.QuackProtocol.NodeConnectTimeout.toNanos
+                )
+              )
               .build()
           )
           val door = new ai.starlake.quack.edge.quack.QuackFrontDoor(
@@ -2823,7 +2835,7 @@ object Main extends IOApp with LazyLogging:
                 val moduleSingletonFibers =
                   singletonTasks.loops(() => coordinator.forall(_.isLeader)).traverse(_.start)
 
-                healthProbe.start(() => sup.list().flatMap(_.nodes)).flatMap { fiber =>
+                healthProbe.start(() => sup.list().flatMap(_.nodes), listedNow).flatMap { fiber =>
                   reconcileFiber.flatMap { rcFiber =>
                     coordinatorFiber.flatMap { coFiber =>
                       haRefreshFiber.flatMap { hrFiber =>

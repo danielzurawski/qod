@@ -82,13 +82,13 @@ final class PoolHandlers(
       val block =
         if viewer.superuser then sup.poolBlockReason(key) else sup.poolBlockReasonForTenant(key)
       // Set for a node the health probe holds out of routing, which `status` does not say.
-      val held = p.nodes.flatMap(n => tracker.snapshot(n.nodeId).localFilesNotOff)
+      val held = p.nodes.flatMap(n => tracker.snapshot(n).localFilesNotOff)
       PoolResponse(
         tenant = key.tenant,
         tenantDb = key.tenantDb,
         pool = key.pool,
         nodes = p.nodes.map { n =>
-          val load            = tracker.snapshot(n.nodeId)
+          val load            = tracker.snapshot(n)
           val (p50, p95, p99) = tracker.latencyPercentiles(n.nodeId)
           val engine          = engineStats.snapshot(n.nodeId)
           NodeInfo(

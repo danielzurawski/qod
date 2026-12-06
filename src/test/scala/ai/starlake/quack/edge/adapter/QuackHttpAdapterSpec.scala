@@ -86,6 +86,19 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
       }
     override def queryWithoutHandle(endpoint: String, token: String, sql: String) =
       IO { canaries += 1; canary() }
+    override def queryWithin(
+        endpoint: String,
+        token: String,
+        sql: String,
+        authorize: () => String,
+        within: FiniteDuration
+    ): IO[QuackResponse] = query(endpoint, token, sql, None, authorize)
+    override def queryWithoutHandleWithin(
+        endpoint: String,
+        token: String,
+        sql: String,
+        within: FiniteDuration
+    ) = queryWithoutHandle(endpoint, token, sql)
 
   "QuackHttpAdapter" should "delegate to client, track load on success" in:
     val client  = new FakeClient(Map("quack:127.0.0.1:0" -> (() => TestArrow.okResponse(42L))))
@@ -713,9 +726,40 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
           1
         )
       }
+    override def queryWithin(
+        endpoint: String,
+        token: String,
+        sql: String,
+        authorize: () => String,
+        within: FiniteDuration
+    ): IO[QuackResponse] = query(endpoint, token, sql, None, authorize)
+    override def queryWithoutHandleWithin(
+        endpoint: String,
+        token: String,
+        sql: String,
+        within: FiniteDuration
+    ) = queryWithoutHandle(endpoint, token, sql)
 
   private def answering(value: String): () => QuackResponse =
     () => QuackResponse.Ok(TestArrow.readerFor(s"SELECT '$value'"), 1L, () => ())
+
+  /** `adapter`'s health probe of `n` as the health loop runs it: its verdict, recorded on `tracker`
+    * by [[HealthProbe]]'s own write.
+    */
+  private def probeRecorded(
+      adapter: QuackHttpAdapter,
+      tracker: NodeLoadTracker,
+      n: RunningNode
+  ): ProbeVerdict =
+    val verdict = adapter.healthProbe(n, "SELECT 1", allowsLocalFiles = false).unsafeRunSync()
+    new HealthProbe(
+      tracker,
+      _ => IO.pure(verdict),
+      recordsPids = false,
+      interval = 1.hour,
+      afterTick = _ => ()
+    ).checkNow(List(n), _ => true).unsafeRunSync()
+    verdict
 
   private def filesAdapter(client: FilesClient, tracker: NodeLoadTracker) =
     new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
@@ -732,9 +776,7 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
   it should "pass a node that answers exactly false, read as the system principal" in:
     val client  = new FilesClient(answering("false"))
     val tracker = new NodeLoadTracker
-    filesAdapter(client, tracker)
-      .healthProbe(node("off"), "SELECT 1", allowsLocalFiles = false)
-      .unsafeRunSync() shouldBe ProbeVerdict.Ok
+    probeRecorded(filesAdapter(client, tracker), tracker, node("off")) shouldBe ProbeVerdict.Ok
     client.statements.toList shouldBe List("SELECT 1", "canary", QuackHttpAdapter.ExternalAccessSql)
     ai.starlake.quack.edge.authz.HandleInspector
       .payload(client.preludes.head)
@@ -752,9 +794,8 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
     )
     for (value, says) <- cases do
       val tracker = new NodeLoadTracker
-      val verdict = filesAdapter(new FilesClient(answering(value)), tracker)
-        .healthProbe(node("on"), "SELECT 1", allowsLocalFiles = false)
-        .unsafeRunSync()
+      val verdict =
+        probeRecorded(filesAdapter(new FilesClient(answering(value)), tracker), tracker, node("on"))
       withClue(s"answering '$value': ") {
         verdict.healthy shouldBe false
         val reason = verdict match
@@ -773,8 +814,7 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
     val client  = new FilesClient(() => QuackResponse.Failed(QuackError.Transient("HTTP 503"), 1))
     val tracker = new NodeLoadTracker
     val adapter = filesAdapter(client, tracker)
-    def tick()  =
-      adapter.healthProbe(node("n"), "SELECT 1", allowsLocalFiles = false).unsafeRunSync()
+    def tick()  = probeRecorded(adapter, tracker, node("n"))
     // Not the canary's rule: a read that fails shows nothing, so the first one holds the node.
     val failed = tick()
     failed.healthy shouldBe false
@@ -795,17 +835,14 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
     )
     for read <- cases do
       val tracker = new NodeLoadTracker
-      filesAdapter(new FilesClient(read), tracker)
-        .healthProbe(node("n"), "SELECT 1", allowsLocalFiles = false)
-        .unsafeRunSync() should matchPattern { case ProbeVerdict.LocalFilesNotOff(_) => }
+      probeRecorded(filesAdapter(new FilesClient(read), tracker), tracker, node("n")) should
+        matchPattern { case ProbeVerdict.LocalFilesNotOff(_) => }
       tracker.snapshot("n").routable shouldBe false
 
   it should "keep the node held when a statement that ran on it marks it healthy" in:
     val tracker = new NodeLoadTracker
-    filesAdapter(new FilesClient(answering("true")), tracker)
-      .healthProbe(node("n"), "SELECT 1", allowsLocalFiles = false)
-      .unsafeRunSync()
-    tracker.setHealthy("n", true)
+    probeRecorded(filesAdapter(new FilesClient(answering("true")), tracker), tracker, node("n"))
+    tracker.served(node("n"))
     tracker.snapshot("n").healthy shouldBe true
     tracker.snapshot("n").routable shouldBe false
 
@@ -825,9 +862,18 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
           calls.incrementAndGet()
           QuackResponse.Failed(QuackError.Transient("connection refused"), 1)
         }
-    new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
-      .healthProbe(node("n"), "SELECT 1", allowsLocalFiles = false)
-      .unsafeRunSync() should matchPattern { case ProbeVerdict.Failed(_) => }
+      override def queryWithin(
+          endpoint: String,
+          token: String,
+          sql: String,
+          authorize: () => String,
+          within: FiniteDuration
+      ): IO[QuackResponse] = query(endpoint, token, sql, None, authorize)
+    probeRecorded(
+      new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral()),
+      tracker,
+      node("n")
+    ) should matchPattern { case ProbeVerdict.Failed(_) => }
     calls.get() shouldBe 1
     tracker.snapshot("n").localFilesNotOff shouldBe Some("held")
 

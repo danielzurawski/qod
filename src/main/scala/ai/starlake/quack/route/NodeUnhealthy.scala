@@ -53,6 +53,16 @@ object NodeUnhealthy:
   def unreachable(host: String, port: Int): Cause =
     Cause("unreachable", s"no connection to $host:$port: nothing answers there")
 
+  /** The node runs as another process than the one this replica measured (a peer restarted it under
+    * the same id), and this replica's probe has not asked the new one yet.
+    */
+  def notChecked(host: String, port: Int): Cause =
+    Cause(
+      "not_checked",
+      s"the node was restarted as another process ($host:$port) that this manager has not " +
+        "checked yet"
+    )
+
   /** The probe statement left and its answer was lost. */
   val ProbeLost: Cause =
     Cause("probe_lost", "the health probe's statement was sent and its answer was lost")
