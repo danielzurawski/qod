@@ -59,7 +59,7 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
       def isAlive(id: String)            = n.contains(id)
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant(poolKey.tenant)).unsafeRunSync()
     sup
@@ -84,7 +84,7 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
     val sup     = buildSupervisor()
     val store   = new RecordingTelemetryStore
     val journal = new EventJournal(store)
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val client  = new QuackHttpClient(TestArrow.sharedAllocator):
       override def query(
           endpoint: String,
@@ -225,7 +225,7 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
 
   it should "not throw and not record when using the default noop journal (EventJournal.noop)" in {
     val sup     = buildSupervisor()
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val client  = new QuackHttpClient(TestArrow.sharedAllocator):
       override def query(
           endpoint: String,

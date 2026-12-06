@@ -75,7 +75,7 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
   private lazy val sup: PoolSupervisor =
     val s = new PoolSupervisor(
       StubQuackBackend.noop(),
-      new NodeLoadTracker,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
       store,
       duckLakeInitializer = (_, _, _) => ()
     )

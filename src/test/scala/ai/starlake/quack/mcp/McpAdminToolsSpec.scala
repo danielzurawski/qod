@@ -60,8 +60,10 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
       dataPath: String = "/tmp/qod-mcp-admin-test",
       defaults: Map[String, String] = Map.empty
   ):
-    val store    = new InMemoryControlPlaneStore()
-    val tracker  = new ai.starlake.quack.edge.adapter.NodeLoadTracker
+    val store   = new InMemoryControlPlaneStore()
+    val tracker = new ai.starlake.quack.edge.adapter.NodeLoadTracker(
+      unchecked = ai.starlake.quack.edge.adapter.NodeLoadTracker.Unchecked.Routed
+    )
     val sup      = new PoolSupervisor(backend, tracker, store, defaultMetastore = defaults)
     val registry = new ActiveStatementRegistry()
 

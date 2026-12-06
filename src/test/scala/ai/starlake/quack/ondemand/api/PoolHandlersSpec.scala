@@ -30,7 +30,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     * can call `createPool` directly.
     */
   private def freshHandlers =
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -40,7 +40,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
 
   /** Variant without any tenant/tenant-db -- for the missing-tenant test. */
   private def handlersWithoutTenant =
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     new PoolHandlers(sup, tracker)
 
@@ -121,7 +121,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("tenant_not_found")
 
   it should "return 404 when the tenant-db is not registered" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     // No createTenantDb -> the handler should refuse.
@@ -131,7 +131,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("tenant_db_not_found")
 
   "listPools" should "say why a node is unhealthy, since when, and drop it once healthy" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -143,11 +143,22 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
       h.listPools(None)(_ => SessionScope.Superuser).unsafeRunSync().toOption.get.pools.head.nodes
     val id = nodes.head.nodeId
     nodes.head.unhealthyReason shouldBe None
-    tracker.setProbedAt(id, 1_700_000_100_000L)
-    tracker.setUnhealthy(
-      id,
-      ai.starlake.quack.route.NodeUnhealthy.unreachable("127.0.0.1", 23901),
-      1_700_000_000_000L
+    val node        = sup.list().flatMap(_.nodes).find(_.nodeId == id).get
+    val unreachable = ai.starlake.quack.route.NodeUnhealthy.unreachable("127.0.0.1", 23901)
+    // Two failed probes: the run of failures starts at the first, the last answer is the second.
+    tracker.probed(
+      node,
+      1_700_000_000_000L,
+      Some(unreachable),
+      listedAt = tracker.mark(),
+      enforcing = None
+    )
+    tracker.probed(
+      node,
+      1_700_000_100_000L,
+      Some(unreachable),
+      listedAt = tracker.mark(),
+      enforcing = None
     )
     val sick = nodes.find(_.nodeId == id).get
     sick.healthy shouldBe false
@@ -155,12 +166,18 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     sick.unhealthyDetail.get should include("127.0.0.1:23901")
     sick.unhealthySince shouldBe Some("2023-11-14T22:13:20Z")
     sick.lastProbeAt shouldBe Some("2023-11-14T22:15:00Z")
-    tracker.setHealthy(id, true)
+    tracker.probed(
+      node,
+      1_700_000_200_000L,
+      None,
+      listedAt = tracker.mark(),
+      enforcing = Some(true)
+    )
     val well = nodes.find(_.nodeId == id).get
     well.unhealthyReason shouldBe None
     well.unhealthyDetail shouldBe None
     well.unhealthySince shouldBe None
-    well.lastProbeAt shouldBe Some("2023-11-14T22:15:00Z")
+    well.lastProbeAt shouldBe Some("2023-11-14T22:16:40Z")
 
   "scalePool" should "fail when pool doesn't exist" in:
     val h   = freshHandlers
@@ -240,7 +257,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.toOption.get.pools.size shouldBe 2
 
   it should "report a pool of a blocked database as blocked, with why and the fix" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     val td = sup
@@ -315,7 +332,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("feature_disabled")
 
   it should "succeed for superuser when podTemplateEnabled is true" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -351,7 +368,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._1) shouldBe Some(StatusCode.Forbidden)
 
   it should "return 400 feature_disabled for a superuser when podTemplateEnabled is false" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -370,7 +387,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("feature_disabled")
 
   it should "allow a superuser to clear the template with an empty string when podTemplateEnabled is true" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -422,7 +439,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("invalid")
 
   it should "map a gate refusal on setResources to 429 quota_exceeded" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -450,7 +467,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("quota_exceeded")
 
   it should "let a superuser (apiKey = None) bypass the gate on setResources" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -476,7 +493,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
   // CRITICAL 1: createPool must guard podTemplateYaml
 
   "createPool with podTemplateYaml" should "return 403 for a tenant-admin session (gate on)" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -494,7 +511,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("superuser_required")
 
   it should "return 400 feature_disabled for a superuser when gate is off" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -511,7 +528,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("feature_disabled")
 
   it should "succeed for a superuser when gate is on and template is valid" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -762,7 +779,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
   // --- Task 8: catalog attach failures on NodeInfo ---------------------------
 
   "the node response" should "carry the attach failures looked up for the node's OWN incarnation" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     // A DISTINCTIVE startedAt, not the testkit's default Instant.EPOCH: against EPOCH the
     // assertion below cannot tell the node's own incarnation key from any constant-zero
     // expression (`Instant.EPOCH`, `Instant.ofEpochMilli(0)`, a dropped argument defaulting to
@@ -818,7 +835,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
   // --- Fleet: server name + liveness on NodeInfo ------------------------------
 
   private def fleetPool(): (PoolSupervisor, PoolHandlers) =
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(
       new StubQuackBackend(serverName = Some("srv-1")),
       tracker,
@@ -892,7 +909,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
 
   /** A pool on a managed database, and the database's id. */
   private def managedPool(): (PoolHandlers, PoolSupervisor, String) =
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(
       stubBackend,
       tracker,

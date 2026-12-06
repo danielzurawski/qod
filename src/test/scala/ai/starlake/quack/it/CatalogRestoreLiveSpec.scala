@@ -72,13 +72,13 @@ class CatalogRestoreLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAft
 
   private val AtVersion = """AT \(VERSION => \d+\)""".r
 
-  private val store               = new InMemoryControlPlaneStore()
-  private val tracker             = new NodeLoadTracker
-  private val keys                = NodeKeys.ephemeral()
-  private val allocator           = new RootAllocator()
-  private val client              = new QuackHttpClient(allocator)
-  private var dir: Path           = null
-  private var live: LiveQodNode   = null
+  private val store             = new InMemoryControlPlaneStore()
+  private val tracker           = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
+  private val keys              = NodeKeys.ephemeral()
+  private val allocator         = new RootAllocator()
+  private val client            = new QuackHttpClient(allocator)
+  private var dir: Path         = null
+  private var live: LiveQodNode = null
   private var sup: PoolSupervisor = null
   private val root                =
     EffectiveSet(RbacUser("u-root", None, "root", "admin"), Nil, Nil, Nil, Nil)

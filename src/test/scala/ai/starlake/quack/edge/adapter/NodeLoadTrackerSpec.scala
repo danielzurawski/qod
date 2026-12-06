@@ -156,9 +156,39 @@ class NodeLoadTrackerSpec extends AnyFlatSpec with Matchers:
     h.release()
     t.trackedNodes shouldBe empty
 
+  it should "read a node the probe has not answered for as not checked, and route it once it has" in:
+    val t     = new NodeLoadTracker
+    val fresh = t.snapshot(old)
+    fresh.routable shouldBe false
+    fresh.awaitsCheck shouldBe true
+    fresh.unhealthy.map(_.detail).get should include("has not checked the node at 10.0.0.1:21900")
+    fresh.unhealthy.map(_.sinceMs) shouldBe Some(old.startedAt.toEpochMilli)
+    t.awaitsCheck(old) shouldBe true
+    // Load, a statement's success and an operator's flag are no check.
+    t.onStart("n1")
+    t.served(old)
+    t.setQuarantined("n1", true)
+    t.snapshot(old).awaitsCheck shouldBe true
+    t.snapshot(old).inFlight shouldBe 1
+    t.snapshot(old).quarantined shouldBe true
+    t.awaitsCheck(old) shouldBe true
+    t.probed(old, 3L, None, listedAt = t.mark(), enforcing = Some(true))
+    t.awaitsCheck(old) shouldBe false
+    t.snapshot(old).healthy shouldBe true
+    t.snapshot(old).awaitsCheck shouldBe false
+
+  it should "route a node no probe answered for under Unchecked.Routed, a moved one still not" in:
+    val t = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
+    t.snapshot(old) shouldBe NodeLoad.empty
+    t.awaitsCheck(old) shouldBe true
+    t.served(old)
+    t.snapshot(old).routable shouldBe true
+    t.snapshot(moved).routable shouldBe false
+    t.snapshot(moved).unhealthy.map(_.code) shouldBe Some("not_checked")
+
   it should "read a node listed as another process than the one measured as not checked" in:
     val t = new NodeLoadTracker
-    t.probed(old, 1L, Some(down))
+    t.probed(old, 1L, Some(down), listedAt = t.mark(), enforcing = None)
     t.snapshot(old).unhealthy.map(_.code) shouldBe Some("unreachable")
     val seen = t.snapshot(moved)
     seen.routable shouldBe false
@@ -166,16 +196,16 @@ class NodeLoadTrackerSpec extends AnyFlatSpec with Matchers:
     seen.unhealthy.map(_.sinceMs) shouldBe Some(moved.startedAt.toEpochMilli)
     seen.lastProbeAtMs shouldBe None
     // Healthy on the old process is no better: nothing asked the new one.
-    t.probed(old, 2L, None)
+    t.probed(old, 2L, None, listedAt = t.mark(), enforcing = Some(true))
     t.snapshot(moved).routable shouldBe false
 
   it should "replace another process's health on a probe, keeping the load and the flags" in:
     val t = new NodeLoadTracker
-    t.probed(old, 1L, Some(down), hold = Some(Some("on")))
+    t.probed(old, 1L, Some(down), hold = Some(Some("on")), listedAt = t.mark(), enforcing = None)
     t.onStart("n1")
     t.tryHold("n1").getOrElse(fail("refused"))
     t.setQuarantined("n1", true)
-    t.probed(moved, 5L, None)
+    t.probed(moved, 5L, None, listedAt = t.mark(), enforcing = Some(true))
     val now = t.snapshot(moved)
     now.healthy shouldBe true
     now.unhealthy shouldBe None
@@ -187,29 +217,117 @@ class NodeLoadTrackerSpec extends AnyFlatSpec with Matchers:
     // The new process is the one measured now, so the old one reads as not checked.
     t.snapshot(old).unhealthy.map(_.code) shouldBe Some("not_checked")
 
+  it should "drop an answer about a process looked up before another process was measured" in:
+    val t = new NodeLoadTracker
+    t.probed(old, 1L, None, listedAt = t.mark(), enforcing = Some(true))
+    // The probe of the old process looks it up (still listed), then waits to write its answer.
+    val lookedUp = t.mark()
+    // Meanwhile a peer moves the node, and the new process is checked.
+    t.probed(moved, 2L, None, listedAt = t.mark(), enforcing = Some(true)) shouldBe true
+    t.probed(old, 3L, Some(down), listedAt = lookedUp, enforcing = None) shouldBe false
+    t.snapshot(moved).routable shouldBe true
+    t.snapshot(moved).lastProbeAtMs shouldBe Some(2L)
+    // An answer about the old process looked up after the new one was measured still applies: the
+    // pool listed the old process again by then, so it is the newer.
+    t.probed(old, 4L, Some(down), listedAt = t.mark(), enforcing = None)
+    t.snapshot(old).unhealthy.map(_.code) shouldBe Some("unreachable")
+    t.snapshot(moved).routable shouldBe false
+
+  it should "admit a process only once its canary was refused, then keep it through inconclusive ones" in:
+    val t = new NodeLoadTracker
+    t.probed(old, 1L, None, listedAt = t.mark(), enforcing = None)
+    t.snapshot(old).routable shouldBe false
+    t.snapshot(old).unhealthy.map(_.code) shouldBe Some("not_checked")
+    t.snapshot(old).lastProbeAtMs shouldBe Some(1L)
+    t.awaitsCheck(old) shouldBe true
+    t.probed(old, 2L, None, listedAt = t.mark(), enforcing = Some(true))
+    t.snapshot(old).routable shouldBe true
+    t.awaitsCheck(old) shouldBe false
+    t.probed(old, 3L, None, listedAt = t.mark(), enforcing = None)
+    t.snapshot(old).routable shouldBe true
+    // Another process of the node starts without it.
+    t.probed(moved, 4L, None, listedAt = t.mark(), enforcing = None)
+    t.snapshot(moved).routable shouldBe false
+    t.awaitsCheck(moved) shouldBe true
+
+  it should "keep a process that ran the canary out of routing whatever a statement does" in:
+    val t = new NodeLoadTracker
+    t.probed(old, 1L, None, listedAt = t.mark(), enforcing = Some(true))
+    t.probed(old, 2L, Some(NodeUnhealthy.Unenforced), listedAt = t.mark(), enforcing = Some(false))
+    t.snapshot(old).routable shouldBe false
+    // A statement already out on it succeeds: its health reads healthy, the process stays out, and
+    // the probe asks it at once.
+    t.served(old)
+    t.snapshot(old).routable shouldBe false
+    t.snapshot(old).unhealthy.map(_.code) shouldBe Some("not_checked")
+    t.awaitsCheck(old) shouldBe true
+    // Through another cause too: a probe that cannot reach it, a statement lost, one served.
+    t.probed(old, 3L, Some(down), listedAt = t.mark(), enforcing = None)
+    t.lost(old, NodeUnhealthy.StatementLost, 4L)
+    t.served(old)
+    t.snapshot(old).routable shouldBe false
+    // A probe that passes with an inconclusive canary does not admit it either; a refusal does.
+    t.probed(old, 5L, None, listedAt = t.mark(), enforcing = None)
+    t.snapshot(old).routable shouldBe false
+    t.probed(old, 6L, None, listedAt = t.mark(), enforcing = Some(true))
+    t.snapshot(old).routable shouldBe true
+
+  it should "keep what the new process showed when the old one's answer comes late" in:
+    val t = new NodeLoadTracker
+    t.probed(old, 1L, None, listedAt = t.mark(), enforcing = Some(true))
+    val lookedUp = t.mark()
+    t.probed(moved, 2L, None, listedAt = t.mark(), enforcing = Some(true)) shouldBe true
+    // The old process ran its canary, and the answer was out across the move: dropped.
+    t.probed(
+      old,
+      3L,
+      Some(NodeUnhealthy.Unenforced),
+      listedAt = lookedUp,
+      enforcing = Some(false)
+    ) shouldBe
+      false
+    // An inconclusive canary on the new process then leaves it routable.
+    t.probed(moved, 4L, None, listedAt = t.mark(), enforcing = None)
+    t.snapshot(moved).routable shouldBe true
+
+  it should "publish a sample only while its process is the one measured last" in:
+    val t         = new NodeLoadTracker
+    var published = List.empty[String]
+    t.whileMeasured(old)(published :+= "unmeasured") shouldBe false
+    t.served(old)
+    t.whileMeasured(old)(published :+= "only served") shouldBe false
+    t.probed(old, 1L, None, listedAt = t.mark(), enforcing = Some(true))
+    t.whileMeasured(old)(published :+= "old") shouldBe true
+    t.probed(moved, 2L, None, listedAt = t.mark(), enforcing = Some(true))
+    t.whileMeasured(old)(published :+= "late old") shouldBe false
+    t.whileMeasured(moved)(published :+= "moved") shouldBe true
+    published shouldBe List("old", "moved")
+
   it should "start a run of failures afresh on another process" in:
     val t = new NodeLoadTracker
-    t.probed(old, 1L, Some(down))
-    t.probed(moved, 7L, Some(NodeUnhealthy.ProbeLost))
+    t.probed(old, 1L, Some(down), listedAt = t.mark(), enforcing = None)
+    t.probed(moved, 7L, Some(NodeUnhealthy.ProbeLost), listedAt = t.mark(), enforcing = None)
     t.snapshot(moved).unhealthy.map(_.sinceMs) shouldBe Some(7L)
 
   it should "never let a statement's outcome on one process touch another's health" in:
     val t = new NodeLoadTracker
-    t.probed(moved, 5L, None)
+    t.probed(moved, 5L, None, listedAt = t.mark(), enforcing = Some(true))
     t.lost(old, NodeUnhealthy.StatementLost, 6L)
     t.snapshot(moved).healthy shouldBe true
-    t.probed(old, 7L, Some(down))
+    t.probed(old, 7L, Some(down), listedAt = t.mark(), enforcing = None)
     t.served(moved)
     t.snapshot(old).healthy shouldBe false
     t.snapshot(moved).routable shouldBe false
-    // On its own process a statement's outcome counts, as before.
-    t.lost(old, NodeUnhealthy.StatementLost, 8L)
+    // On its own process a statement's outcome counts, as before, once the probe saw it enforce.
+    t.probed(old, 8L, None, listedAt = t.mark(), enforcing = Some(true))
+    t.lost(old, NodeUnhealthy.StatementLost, 9L)
     t.snapshot(old).unhealthy.map(_.code) shouldBe Some("statement_failed")
     t.served(old)
     t.snapshot(old).healthy shouldBe true
 
   it should "take the first process measured for a node whose entry names none" in:
-    val t = new NodeLoadTracker
+    // Routed: a statement's outcome then shows in the node's health, the probe having said nothing.
+    val t = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     t.setQuarantined("n1", true)
     t.served(moved)
     t.snapshot(moved).healthy shouldBe true
@@ -218,12 +336,26 @@ class NodeLoadTrackerSpec extends AnyFlatSpec with Matchers:
 
   it should "set, lift or keep the local-files hold with the probe's answer" in:
     val t = new NodeLoadTracker
-    t.probed(old, 1L, Some(NodeUnhealthy.localFilesOn("on")), hold = Some(Some("on")))
+    t.probed(
+      old,
+      1L,
+      Some(NodeUnhealthy.localFilesOn("on")),
+      hold = Some(Some("on")),
+      listedAt = t.mark(),
+      enforcing = None
+    )
     t.snapshot(old).localFilesNotOff shouldBe Some("on")
     // A probe that failed before the read leaves the hold, and a statement's success lifts nothing.
-    t.probed(old, 2L, Some(NodeUnhealthy.ProbeLost), hold = None)
+    t.probed(
+      old,
+      2L,
+      Some(NodeUnhealthy.ProbeLost),
+      hold = None,
+      listedAt = t.mark(),
+      enforcing = None
+    )
     t.served(old)
     t.snapshot(old).localFilesNotOff shouldBe Some("on")
     t.snapshot(old).routable shouldBe false
-    t.probed(old, 3L, None, hold = Some(None))
+    t.probed(old, 3L, None, hold = Some(None), listedAt = t.mark(), enforcing = Some(true))
     t.snapshot(old).routable shouldBe true

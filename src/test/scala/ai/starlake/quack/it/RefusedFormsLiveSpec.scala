@@ -173,7 +173,7 @@ class RefusedFormsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
         def isAlive(id: String)            = n.contains(id)
         def discoverExisting()             = IO.pure(n.values.toList)
         def cleanup()                      = IO(n.clear())
-      val tracker = new NodeLoadTracker
+      val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
       sup = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
       sup.createTenant(Tenant(poolKey.tenant)).unsafeRunSync()
       sup

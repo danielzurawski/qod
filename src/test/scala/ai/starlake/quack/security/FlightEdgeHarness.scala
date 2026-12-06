@@ -193,7 +193,7 @@ object FlightEdgeHarness:
       )
     )
 
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val backend = stubBackend
     val sup     = new PoolSupervisor(backend, tracker, store)
     sup.restore()

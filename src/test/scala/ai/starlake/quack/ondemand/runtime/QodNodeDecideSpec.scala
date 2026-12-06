@@ -284,7 +284,11 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     as(AllTables, MemoryPool, "SELECT v FROM t") shouldBe Right(List("1"))
     // As Main's health loop: the probe (statement, then canary), then on a healthy verdict the
     // counters' read, then the export on scrape.
-    val adapter = new QuackHttpAdapter(client, new NodeLoadTracker, keys)
+    val adapter = new QuackHttpAdapter(
+      client,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
+      keys
+    )
     adapter.probe(node.node).unsafeRunSync() shouldBe ProbeVerdict.Ok
     val reading = adapter.authzStats(node.node).unsafeRunSync()
     reading.map(_.planCacheHits).getOrElse(0L) should be > 0L
@@ -297,7 +301,7 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     val onPool   = node.node.copy(poolKey = MemoryPool)
     new MetricsBindings(
       registry,
-      new NodeLoadTracker,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
       new SessionRegistry,
       () =>
         List(PoolState(MemoryPool, List(onPool), RoleDistribution(0, 0, 1), Map.empty, Map.empty)),
@@ -333,7 +337,11 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       "could not be bound"
     )
     node.log should include("rp-broken")
-    new QuackHttpAdapter(client, new NodeLoadTracker, keys)
+    new QuackHttpAdapter(
+      client,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
+      keys
+    )
       .authzStats(node.node)
       .unsafeRunSync()
       .get

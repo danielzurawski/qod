@@ -220,9 +220,11 @@ object QuackProtocol:
     * calling thread until the full response body is received. cats-effect routes blocking calls to
     * a dedicated thread pool so they do not starve compute fibers.
     *
-    * `within` (set by [[bounded]] alone) is each request's JDK timeout: past it the send throws and
-    * the JDK closes the request's connection. It covers the wait for the answer to begin, not the
-    * reading of its body, which is enough for a node that never answers.
+    * `within` (set by [[bounded]] alone) is each request's deadline, over the whole exchange: the
+    * connect, the answer's headers and its body. Past it the request fails and its exchange is
+    * cancelled, which closes its connection. The JDK's own request timeout, set too, stops once the
+    * answer's headers arrive (JDK 25), so on its own it let a node that sent them and then stalled
+    * hold the call for as long as the connection stayed up.
     */
   final class JdkHttpTransport(http: HttpClient, within: Option[FiniteDuration] = None)
       extends QuackTransport
@@ -245,7 +247,7 @@ object QuackProtocol:
       // request with no answer in time is Transient too: the node may serve later, and nothing
       // says it refused.
       val resp =
-        try http.send(req, HttpResponse.BodyHandlers.ofByteArray())
+        try exchange(req)
         catch
           case e @ (_: java.net.ConnectException | _: java.net.http.HttpConnectTimeoutException) =>
             logger.warn(s"cannot connect to Quack node at $uri: $e")
@@ -269,6 +271,29 @@ object QuackProtocol:
           logger.warn(s"Quack node at $uri answered HTTP $sc")
           throw QuackWireError.Permanent(QuackProtocol.nodeAnswered(sc))
     }
+
+    /** `req`'s exchange, whole: under `within`, an answer that is not complete by then throws
+      * [[java.net.http.HttpTimeoutException]] and the exchange is cancelled. Otherwise, or when the
+      * exchange fails, it throws what [[HttpClient.send]] would.
+      */
+    private def exchange(req: HttpRequest): HttpResponse[Array[Byte]] =
+      within match
+        case None    => http.send(req, HttpResponse.BodyHandlers.ofByteArray())
+        case Some(w) =>
+          val answer = http.sendAsync(req, HttpResponse.BodyHandlers.ofByteArray())
+          try answer.get(w.toNanos, java.util.concurrent.TimeUnit.NANOSECONDS)
+          catch
+            case _: java.util.concurrent.TimeoutException =>
+              answer.cancel(true)
+              throw new java.net.http.HttpTimeoutException(s"no whole answer within $w")
+            case e: InterruptedException =>
+              answer.cancel(true)
+              throw e
+            case e: java.util.concurrent.ExecutionException =>
+              e.getCause match
+                case t: java.io.IOException => throw t
+                case t: RuntimeException    => throw t
+                case t                      => throw new java.io.IOException(t)
 
 /** Per logical query handle. Construction by [[QuackProtocol.open]] captures the server-assigned
   * `connectionId`. [[execute]] runs one SQL statement and returns a streaming `ArrowReader`;

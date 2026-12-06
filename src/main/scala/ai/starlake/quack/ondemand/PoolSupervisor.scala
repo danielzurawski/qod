@@ -1024,15 +1024,6 @@ final class PoolSupervisor(
   /** Runs `hook` at the end of every later [[restore]] ([[restoreHooks]]). */
   def onRestore(hook: () => Unit): Unit = restoreHooks.add(hook)
 
-  private val movedHooks =
-    new java.util.concurrent.CopyOnWriteArrayList[List[RunningNode] => Unit]()
-
-  /** Runs `hook` at the end of every later [[restore]] that finds nodes a peer restarted under the
-    * same id as another process, with those nodes as listed now. Must not block: `restore` holds
-    * the versions lock while it runs.
-    */
-  def onNodesMoved(hook: List[RunningNode] => Unit): Unit = movedHooks.add(hook)
-
   private def restoreUnlocked(): Unit =
     // Read before the snapshot and published once the caches are rebuilt: a version (and a
     // credential digest) must never vouch for state older than itself. A peer's commit between the
@@ -1146,7 +1137,6 @@ final class PoolSupervisor(
           }
           attempt
       )
-    val movedNodes = scala.collection.mutable.ListBuffer.empty[RunningNode]
     snap.pools.foreach { p =>
       val opt = for
         td <- tenantDbs.get(p.tenantDbId)
@@ -1155,11 +1145,12 @@ final class PoolSupervisor(
       opt.foreach { case (td, t) =>
         val key = PoolKey(t.id, td.name, p.name)
         poolIdByKey.put(key, p.id)
+        // A node a peer restarted under the same id (another host, port or process) keeps its
+        // tracker entry, whose health was measured on the old process: routing reads it as not
+        // checked (NodeLoadTracker.snapshot(node)) until this replica's probe asks the new one,
+        // which its first-check loop does within a fraction of a second (HealthProbe.start).
         val nodesHere = snap.nodes.filter(_.poolKey == key)
-        val heldHere  =
-          pools.get(key).fold(Map.empty[String, RunningNode])(_.nodes.map(n => n.nodeId -> n).toMap)
-        movedNodes ++= nodesHere.filter(n => heldHere.get(n.nodeId).exists(!_.sameProcessAs(n)))
-        val merged = effectiveMetastoreFor(td)
+        val merged    = effectiveMetastoreFor(td)
         // On resolution failure, fall back to this supervisor's PREVIOUS in-memory blob for this
         // pool (a warm restore()/NOTIFY replay), else "" (a cold restore() with nothing to fall
         // back on - see the failure-path test in PoolSupervisorSpec).
@@ -1218,18 +1209,6 @@ final class PoolSupervisor(
         case scala.util.control.NonFatal(e) =>
           logger.warn(s"restore: a restore hook failed: ${e.getMessage}", e)
     }
-    // A node a peer restarted under the same id (another host, port or process) keeps its entry,
-    // whose health was measured on the old process: routing reads it as not checked
-    // (NodeLoadTracker.snapshot(node)) until this replica's probe asks the new one, which the
-    // hooks do now rather than at the next tick.
-    val moved = movedNodes.toList
-    if moved.nonEmpty then
-      movedHooks.forEach { hook =>
-        try hook(moved)
-        catch
-          case scala.util.control.NonFatal(e) =>
-            logger.warn(s"restore: a moved-node hook failed: ${e.getMessage}", e)
-      }
 
   /** Wraps a mutator body so a failure after the store write leaves the caches consistent with the
     * store instead of half-applied. All caches (`tenants`, `tenantDbs`, `poolRows`, `pools`,

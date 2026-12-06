@@ -146,8 +146,10 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
       "fixture: pass either executor or executorOf, not both"
     )
     val backend = ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend.noop()
-    val tracker = new ai.starlake.quack.edge.adapter.NodeLoadTracker
-    val sup     = new PoolSupervisor(backend, tracker, store)
+    val tracker = new ai.starlake.quack.edge.adapter.NodeLoadTracker(
+      unchecked = ai.starlake.quack.edge.adapter.NodeLoadTracker.Unchecked.Routed
+    )
+    val sup = new PoolSupervisor(backend, tracker, store)
     sup.createTenant(ai.starlake.quack.model.Tenant(Tenant)).unsafeRunSync()
     sup
       .createTenantDb(Tenant, TenantDb, TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
@@ -337,7 +339,7 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
   ): McpDataTools =
     val store   = new InMemoryControlPlaneStore()
     val backend = StubQuackBackend.noop()
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(backend, tracker, store)
     sup.createTenant(ai.starlake.quack.model.Tenant(Tenant)).unsafeRunSync()
     sup

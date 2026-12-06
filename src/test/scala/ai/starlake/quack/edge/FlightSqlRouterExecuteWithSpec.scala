@@ -65,7 +65,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
       def isAlive(id: String)            = n.contains(id)
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     =
       new PoolSupervisor(
         backend,
@@ -524,7 +524,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
     val keys    = ai.starlake.quack.edge.authz.NodeKeys.ephemeral()
     val adapter = new QuackHttpAdapter(
       new QuackHttpClient(TestArrow.sharedAllocator),
-      new NodeLoadTracker,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
       keys
     )
     val seen = scala.collection.mutable.ListBuffer.empty[ai.starlake.quack.edge.authz.MintedHandle]

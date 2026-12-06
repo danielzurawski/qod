@@ -50,7 +50,11 @@ class ModuleSystemSqlSpec extends AnyFlatSpec with Matchers:
   private final class Fixture(answer: () => IO[Either[RouterFailure, QueryResult]]):
     val store = new InMemoryControlPlaneStore()
     val sup   =
-      new PoolSupervisor(StubQuackBackend.noop(countingPorts = true), new NodeLoadTracker, store)
+      new PoolSupervisor(
+        StubQuackBackend.noop(countingPorts = true),
+        new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
+        store
+      )
     sup.createTenant(Tenant(id = "acme", displayName = "acme", authProvider = "db")).unsafeRunSync()
     sup
       .createTenantDb(

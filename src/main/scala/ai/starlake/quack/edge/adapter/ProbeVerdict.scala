@@ -7,13 +7,23 @@ import ai.starlake.quack.route.NodeUnhealthy
 
 import scala.collection.concurrent.TrieMap
 
-/** What the health probe found on a node ([[QuackHttpAdapter.probe]]). Only [[Ok]] is healthy. */
+/** What the health probe found on a node ([[QuackHttpAdapter.probe]]). [[Ok]] and [[Unverified]]
+  * are healthy; whether the process enters routing is the tracker's to say, from what the canary
+  * showed of it ([[enforcing]], [[NodeLoadTracker.probed]]).
+  */
 enum ProbeVerdict:
 
   /** The probe statement ran after its session handle, and the canary (a statement with none) was
-    * refused for want of one, or failed for another reason.
+    * refused for want of one: the process enforces session handles.
     */
   case Ok
+
+  /** The probe statement ran after its session handle, but the canary neither ran nor was refused
+    * for want of a handle (a timeout, a 5xx, another error): this probe could not tell whether the
+    * process enforces session handles. Healthy, and admitted only once a canary was refused on the
+    * same process, whether before or after.
+    */
+  case Unverified
 
   /** The node refused the probe's own session handle, so the probe statement never ran: it refuses
     * every handle the manager mints for it the same way. `nodeText` is the node's answer.
@@ -33,17 +43,29 @@ enum ProbeVerdict:
     */
   case LocalFilesNotOff(reason: String)
 
-  def healthy: Boolean = this == Ok
+  /** The probe statement ran and the node did not run the canary. */
+  def healthy: Boolean = this == Ok || this == Unverified
 
 object ProbeVerdict:
 
-  /** Why `node` is unhealthy after `verdict`, as the pool listing shows it, or None for [[Ok]]. It
-    * quotes no text of the node's (see [[NodeUnhealthy]]): a handle refusal is told by the markers
-    * qod-node's answers carry, a failure by its kind.
+  /** What the canary showed of the process's enforcement, as [[NodeLoadTracker.probed]] records it:
+    * `Some(true)` for [[Ok]], `Some(false)` for [[Unenforced]], None when this probe could not tell
+    * (an inconclusive canary, or no canary: the probe failed before it, or the local-files read
+    * held the node after it).
+    */
+  def enforcing(verdict: ProbeVerdict): Option[Boolean] =
+    verdict match
+      case Ok         => Some(true)
+      case Unenforced => Some(false)
+      case _          => None
+
+  /** Why `node` is unhealthy after `verdict`, as the pool listing shows it, or None for a healthy
+    * one. It quotes no text of the node's (see [[NodeUnhealthy]]): a handle refusal is told by the
+    * markers qod-node's answers carry, a failure by its kind.
     */
   def cause(node: RunningNode, verdict: ProbeVerdict): Option[NodeUnhealthy.Cause] =
     verdict match
-      case Ok                      => None
+      case Ok | Unverified         => None
       case HandleRefused(nodeText) =>
         Some(
           if nodeText.contains(NodeHandles.KeyMismatchRefusal) then NodeUnhealthy.HandleKeyMismatch
@@ -64,7 +86,7 @@ object ProbeVerdict:
     */
   def localFilesHold(verdict: ProbeVerdict): Option[Option[String]] =
     verdict match
-      case Ok                       => Some(None)
+      case Ok | Unverified          => Some(None)
       case LocalFilesNotOff(reason) => Some(Some(reason))
       case _                        => None
 

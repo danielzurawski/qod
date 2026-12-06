@@ -238,14 +238,21 @@ final class QuackHttpAdapter(
       within: FiniteDuration = client.nodeLease
   ): IO[ProbeVerdict] =
     probe(node, sql, within).flatMap {
-      case ProbeVerdict.Ok if !allowsLocalFiles => externalAccess(node, within)
-      case verdict                              => IO.pure(verdict)
+      case verdict if verdict.healthy && !allowsLocalFiles => externalAccess(node, within, verdict)
+      case verdict                                         => IO.pure(verdict)
     }
 
   /** Node ids reported as not showing local files off: once, until a read shows them off. */
   private val localFilesNotOff = scala.collection.concurrent.TrieMap.empty[String, Unit]
 
-  private def externalAccess(node: RunningNode, within: FiniteDuration): IO[ProbeVerdict] =
+  /** `passed` (the probe's healthy verdict) when the node reads local files off, else
+    * [[ProbeVerdict.LocalFilesNotOff]].
+    */
+  private def externalAccess(
+      node: RunningNode,
+      within: FiniteDuration,
+      passed: ProbeVerdict
+  ): IO[ProbeVerdict] =
     client
       .queryWithin(
         s"quack:${node.host}:${node.port}",
@@ -269,7 +276,7 @@ final class QuackHttpAdapter(
       .map {
         case Some("false") =>
           localFilesNotOff.remove(node.nodeId)
-          ProbeVerdict.Ok
+          passed
         case reading =>
           val reason = ProbeVerdict.localFilesNotOffReason(node.nodeId, reading)
           if localFilesNotOff.putIfAbsent(node.nodeId, ()).isEmpty then logger.error(reason)
@@ -277,10 +284,11 @@ final class QuackHttpAdapter(
       }
 
   /** Whether the node answers a statement right now: the wake hold's readiness check
-    * ([[ai.starlake.quack.edge.FlightSqlRouter]]). A node the supervisor just respawned is routable
-    * by default ([[ai.starlake.quack.route.NodeLoad]] starts healthy) before its process listens,
-    * so the hold asks the node itself. Same bookkeeping-free path as [[probe]], without the canary:
-    * the periodic probe still judges enforcement. Never fails: any error is "not yet".
+    * ([[ai.starlake.quack.edge.FlightSqlRouter]]). A node is routable once this replica's health
+    * probe answered for its process ([[NodeLoadTracker.snapshot]]); the hold asks the node itself
+    * as well, so the statement goes to a node that answered after the wake. Same bookkeeping-free
+    * path as [[probe]], without the canary: the probe judges enforcement. Never fails: any error is
+    * "not yet".
     *
     * Each request the check sends is bounded by `within` ([[QuackHttpClient.queryWithin]]), so a
     * check its caller stopped waiting for ends by itself on a node that never answers, closing the
@@ -305,6 +313,12 @@ final class QuackHttpAdapter(
   /** Node ids whose canary ran: reported once until they enforce again. */
   private val unenforced = scala.collection.concurrent.TrieMap.empty[String, Unit]
 
+  /** A statement with no session handle, on a connection of its own, that every node must refuse
+    * for want of one: [[ProbeVerdict.Ok]] when it does, [[ProbeVerdict.Unenforced]] when it runs,
+    * and [[ProbeVerdict.Unverified]] when it does neither (a timeout, a 5xx, another error). The
+    * tracker admits a process only once it recorded a refusal on it ([[NodeLoadTracker.probed]]),
+    * so an inconclusive canary admits no new process and takes no admitted one out of routing.
+    */
   private def canary(node: RunningNode, within: FiniteDuration): IO[ProbeVerdict] =
     client
       .queryWithoutHandleWithin(s"quack:${node.host}:${node.port}", node.token, "SELECT 1", within)
@@ -322,10 +336,8 @@ final class QuackHttpAdapter(
           unenforced.remove(node.nodeId)
           ProbeVerdict.Ok
         case QuackResponse.Failed(err, _) =>
-          // Inconclusive passes on purpose: the probe statement already ran after its handle, so
-          // the node serves, and a canary that fails otherwise (a 5xx, a timeout) must not flap it.
           logger.debug(s"canary on ${node.nodeId} inconclusive: $err")
-          ProbeVerdict.Ok
+          ProbeVerdict.Unverified
       }
 
   /** `sql`, a read the health loop sends after a healthy probe, as the system principal, with no
