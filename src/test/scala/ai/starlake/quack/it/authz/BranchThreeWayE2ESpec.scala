@@ -415,7 +415,8 @@ class BranchThreeWayE2ESpec
             "SELECT sleep_ms(61000)",
             "COMMIT"
           ),
-          NodePrincipal.System
+          NodePrincipal.System,
+          () => false
         )
         .unsafeRunSync()
       answer shouldBe Right(())

@@ -870,7 +870,9 @@ Apply is marked on the row before it goes, `error` with the timeout prefix, so a
 timed-out send: the proposal stays open and the fence row stays. A stage that writes is a list of single
 statements on one connection, `QuackHttpAdapter.sendAll`, each after a session handle of its own, because
 a handle lives 60 s and the node checks it at each bind: a PREPARE holding several statements is refused
-past 60 s, COMMIT included. A timed-out list sends nothing more and closes, rolling back; a dead
+past 60 s, COMMIT included. A timed-out list sends nothing more and closes, rolling back: the timeout
+marks it abandoned before it answers (`sendAll`'s `abandoned`), since `timeoutAndForget` answers before
+its cancel reaches the list; a dead
 manager's node runs the statement in flight and stops, so only a COMMIT already in flight can land, and
 its connection keeps its transaction open on the parent's catalog until the node goes. Known residual,
 not a hole to report: once a retry arms, a COMMIT still in flight is held to the retry's snapshot, so a

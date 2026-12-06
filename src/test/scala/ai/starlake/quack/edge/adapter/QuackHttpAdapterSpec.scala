@@ -116,17 +116,19 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
     tracker.snapshot("n1").ewmaMs should be > 0.0
 
   it should "send a list for the principal, a fresh handle per statement, with no bookkeeping" in:
-    var seen: Option[(String, String, List[String])] = None
+    var seen: Option[(String, String, List[String], () => Boolean)] = None
     val handles    = scala.collection.mutable.ListBuffer.empty[String]
     val statements = List("BEGIN", "SELECT 1", "COMMIT")
+    val abandoned  = () => false
     val client     = new QuackHttpClient(TestArrow.sharedAllocator):
       override def queryAll(
           endpoint: String,
           token: String,
           authorize: () => String,
-          statements: List[String]
+          statements: List[String],
+          abandoned: () => Boolean
       ): IO[Either[ListFailure, Unit]] = IO {
-        seen = Some((endpoint, token, statements))
+        seen = Some((endpoint, token, statements, abandoned))
         statements.foreach(_ => handles += authorize())
         Right(())
       }
@@ -135,8 +137,11 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
     val adapter =
       new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
 
-    adapter.sendAll(node("n1"), statements, NodePrincipal.System).unsafeRunSync() shouldBe Right(())
-    seen shouldBe Some(("quack:127.0.0.1:0", "tok-n1", statements))
+    adapter
+      .sendAll(node("n1"), statements, NodePrincipal.System, abandoned)
+      .unsafeRunSync() shouldBe
+      Right(())
+    seen shouldBe Some(("quack:127.0.0.1:0", "tok-n1", statements, abandoned))
     handles.size shouldBe 3
     handles.foreach(_ should startWith("CALL system.main.qod_session("))
     handles.toSet.size shouldBe 3

@@ -89,21 +89,23 @@ final class QuackHttpAdapter(
     )(NodeOutcome.fromQuackResponse)
 
   /** `statements` in order on one connection of `node`, for `principal`, each PREPARE after a fresh
-    * session handle, and nothing more once one fails or the caller cancels: a failure names its
-    * entry ([[QuackHttpClient.queryAll]]). For the manager's own work on a node of its own, whose
-    * statements can run past what one handle lives: it skips all the tracker's bookkeeping, as
-    * `send(recordLoad = false)` does.
+    * session handle, and nothing more once one fails, the caller cancels or `abandoned` answers
+    * true: a failure names its entry ([[QuackHttpClient.queryAll]]). For the manager's own work on
+    * a node of its own, whose statements can run past what one handle lives: it skips all the
+    * tracker's bookkeeping, as `send(recordLoad = false)` does.
     */
   def sendAll(
       node: RunningNode,
       statements: List[String],
-      principal: NodePrincipal
+      principal: NodePrincipal,
+      abandoned: () => Boolean
   ): IO[Either[ListFailure, Unit]] =
     client.queryAll(
       s"quack:${node.host}:${node.port}",
       node.token,
       authorizer(node, principal),
-      statements
+      statements,
+      abandoned
     )
 
   /** The prelude producer for statements of `principal` on `node`: a fresh session handle each

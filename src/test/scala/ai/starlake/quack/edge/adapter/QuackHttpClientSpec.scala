@@ -811,10 +811,11 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
     def all(
         transport: QuackTransport,
         allocator: RootAllocator,
-        statements: List[String] = List("BEGIN", "UPDATE t SET i = 1", "COMMIT")
+        statements: List[String] = List("BEGIN", "UPDATE t SET i = 1", "COMMIT"),
+        abandoned: () => Boolean = () => false
     ): IO[Either[ListFailure, Unit]] =
       clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
-        .queryAll(endpoint, token, minting(), statements)
+        .queryAll(endpoint, token, minting(), statements, abandoned)
 
     val empty = QuackTestFixtures.serializeSamplePrepareResponse(BigInt(1).bigInteger, false, false)
 
@@ -989,9 +990,51 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
       try
         val got = all(transport, allocator).timeoutAndForget(100.millis).attempt.unsafeRunSync()
         got.left.toOption.get shouldBe a[java.util.concurrent.TimeoutException]
+        // `timeoutAndForget` answers once it has started the fiber that cancels the list, which
+        // may not have run yet: the handle must not answer before the cancel is delivered.
+        Thread.sleep(500)
         gate.countDown()
         eventually(5.seconds)(transport.count(MessageType.DisconnectMessage) == 1) shouldBe true
         transport.steps shouldBe List("connect", "handle", "disconnect")
+      finally allocator.close()
+    }
+
+    it("sends no handle and no statement once abandoned, naming the entry that never went out") {
+      val gone      = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val transport = ScriptedTransport {
+        case 2 => IO { gone.set(true); empty }
+        case _ => IO(empty)
+      }
+      val allocator = new RootAllocator()
+      try
+        all(transport, allocator, abandoned = () => gone.get).unsafeRunSync() match
+          case Left(ListFailure(entry, QuackError.Transient(msg, notSent))) =>
+            entry shouldBe Some(2)
+            msg should include("stopped waiting")
+            notSent shouldBe true
+          case other => fail(s"expected Transient, got $other")
+        transport.steps shouldBe
+          List("connect", "handle", "prepare", "handle", "prepare", "disconnect")
+      finally allocator.close()
+    }
+
+    it("sends no statement when abandoned while its handle was out") {
+      val gone      = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val transport = ScriptedTransport(
+        _ => IO(empty),
+        onPrelude = {
+          case 2 => IO { gone.set(true); preludeOk }
+          case _ => IO(preludeOk)
+        }
+      )
+      val allocator = new RootAllocator()
+      try
+        all(transport, allocator, abandoned = () => gone.get).unsafeRunSync() match
+          case Left(ListFailure(entry, QuackError.Transient(_, notSent))) =>
+            entry shouldBe Some(1)
+            notSent shouldBe true
+          case other => fail(s"expected Transient, got $other")
+        transport.steps shouldBe List("connect", "handle", "prepare", "handle", "disconnect")
       finally allocator.close()
     }
 
