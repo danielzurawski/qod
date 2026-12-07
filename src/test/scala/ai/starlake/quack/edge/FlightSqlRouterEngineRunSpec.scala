@@ -691,7 +691,7 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     r.principal.name shouldBe "alice"
   }
 
-  it should "keep a policy holder's run mode and compute time in history, never its stage count or tasks" in {
+  it should "keep only a policy holder's run mode and compute time in history" in {
     val mask = ai.starlake.quack.ondemand.state
       .RoleColumnPolicy("cp-1", "r-1", "*", "*", "t", "v", "mask", Some("'***'"))
     val holder = ai.starlake.quack.ondemand.rbac.EffectiveSet(
@@ -729,6 +729,7 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
         e.runMode shouldBe mode
         e.fragments shouldBe None
         e.tasks shouldBe Nil
+        e.bytesRead shouldBe None
         e.computeMs.getOrElse(0L) should be >= taskMs
       }
     }
@@ -741,7 +742,9 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       .get
       .close()
     runner.requests.asScala.toList.map(_.shapeShown) shouldBe List(true)
-    onlyRow(s).fragments shouldBe Some(2)
+    val e = onlyRow(s)
+    e.fragments shouldBe Some(2)
+    e.bytesRead shouldBe Decision.bytesRead
   }
 
   // One registry entry from the decision to the call that answers (decision 11): a kill between

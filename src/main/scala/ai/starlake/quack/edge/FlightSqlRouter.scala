@@ -174,6 +174,13 @@ final class FlightSqlRouter(
         * credentials. Required, so no record site can leave it out.
         */
       systemPrincipal: Boolean,
+      /** Whether the statement's principal sees what the split planner measured of it
+        * ([[EngineRun.shapeShown]]): not a principal holding column or row policies, as the planner
+        * measures the tables before any row predicate applies. Its row then keeps no bytes read, as
+        * it keeps no stage count, tasks or run profile. Required, so no record site can leave it
+        * out.
+        */
+      shapeShown: Boolean,
       realm: String = "tenant",
       prepareDurationMs: Option[Long] = None,
       /** The acting personal-access-token id, when the resolved principal authenticated with one.
@@ -263,7 +270,7 @@ final class FlightSqlRouter(
         shape = shape,
         runMode = ran.fold("one_node")(_.runMode),
         fragments = ran.filter(_.shapeShown).map(_.record.fragments),
-        bytesRead = split.flatMap(_.bytesRead),
+        bytesRead = split.filter(_ => shapeShown).flatMap(_.bytesRead),
         splitReason = if completedRun then ran.flatMap(_.reason) else split.map(_.reason),
         pipelineBreaker = split.exists(_.pipelineBreaker),
         tasks = ran.filter(_.shapeShown).fold(List.empty[StatementTask])(_.record.tasks),
@@ -341,6 +348,7 @@ final class FlightSqlRouter(
         error = Some(failure.reason),
         kind = TooDeep.orElse(StatementKind.Other)(classifier.classify(clientSql)),
         systemPrincipal = effectiveSet.exists(_.system),
+        shapeShown = EngineRun.shapeShown(effectiveSet),
         realm = if effectiveSet.exists(_.user.tenant.isEmpty) then "system" else "tenant",
         patId = patId,
         source = source
@@ -887,6 +895,7 @@ final class FlightSqlRouter(
             Some(failure.reason),
             classifier.classify(sql),
             systemPrincipal = effectiveSet.exists(_.system),
+            shapeShown = EngineRun.shapeShown(effectiveSet),
             realm = "tenant",
             patId = patId,
             source = source
@@ -1169,6 +1178,7 @@ final class FlightSqlRouter(
         error = Some(TooDeep.Reason),
         kind = TooDeep.orElse(StatementKind.Other)(classifier.classify(sql)),
         systemPrincipal = effectiveSet.exists(_.system),
+        shapeShown = EngineRun.shapeShown(effectiveSet),
         realm = if effectiveSet.exists(_.user.tenant.isEmpty) then "system" else "tenant",
         patId = patId,
         source = source
@@ -1255,12 +1265,13 @@ final class FlightSqlRouter(
           status,
           error,
           kind,
-          effectiveSet.exists(_.system),
-          realm,
-          prepMs,
-          patId,
-          source,
-          detail ++ outcomeDetail,
+          systemPrincipal = effectiveSet.exists(_.system),
+          shapeShown = EngineRun.shapeShown(effectiveSet),
+          realm = realm,
+          prepareDurationMs = prepMs,
+          patId = patId,
+          source = source,
+          detail = detail ++ outcomeDetail,
           split = split,
           knownShape = Some(stmtShape),
           ran = ran

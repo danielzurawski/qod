@@ -80,10 +80,11 @@
   selection. Up and Down move through the list, Esc closes. The list keeps each statement on one
   line, with a pill for a distributed run.
   Statement history records the profile of each distributed run (a new `run_profile` column), except
-  for a principal holding column or row policies, whose run shape stays withheld. New routes `GET
-  /api/history/statements/{id}/run` (admins, tenant-scoped) and `GET /api/profile/statements/{id}/run`
-  (the caller's own statements), and the commands `qod history run <id>` and `qod profile statement-run
-  <id>`.
+  for a principal holding column or row policies, whose run shape stays withheld, as do the bytes the
+  split decision measured (`bytesRead`, one-node rows included): both follow rows the policies hide.
+  New routes `GET /api/history/statements/{id}/run` (admins, tenant-scoped) and `GET
+  /api/profile/statements/{id}/run` (the caller's own statements), and the commands `qod history run
+  <id>` and `qod profile statement-run <id>`.
 - **Profile > Recent statements reads statement history**, like the admin list, so every replica answers
   the same list and each row opens its detail; a statement shows there a few seconds after it ran, and
   the list is empty with `QOD_TELEMETRY_STORE=none`. `GET /api/profile/statements` (and MCP `my_usage`)

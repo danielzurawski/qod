@@ -177,6 +177,50 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
       r.use shouldBe sup.get(poolKey).flatMap(FlightSqlRouter.usePath).map(p => s"USE $p")
     }
 
+  it should "record no bytes on a policy holder's row: they were measured before its policies" in {
+    val decisions = new StubDecisions(
+      IO.pure(
+        Some(
+          SplitDecision.oneNode(
+            "not_worth_it",
+            Some("default_rate"),
+            Some(4096L),
+            pipelineBreaker = true
+          )
+        )
+      )
+    )
+    val mask = ai.starlake.quack.ondemand.state
+      .RoleColumnPolicy("cp-1", "r-1", "*", "*", "t", "v", "mask", Some("'***'"))
+    val plain = ai.starlake.quack.ondemand.rbac.EffectiveSet(
+      ai.starlake.quack.ondemand.state
+        .RbacUser("u-1", Some(poolKey.tenant), "alice", kind = "user"),
+      Nil,
+      Nil,
+      Nil,
+      Nil,
+      Nil
+    )
+    val row = ai.starlake.quack.ondemand.state
+      .RoleRowPolicy("rp-1", "r-1", "*", "*", "t", "d > DATE '2000-01-01'")
+    List(
+      ("a column policy", plain.copy(columnPolicies = List(mask)), None),
+      ("a row policy", plain.copy(rowPolicies = List(row)), None),
+      ("no policy", plain, Some(4096L))
+    ).foreach { (what, set, bytes) =>
+      withClue(what) {
+        val (router, journal, store, _) = setup(decisions)
+        router
+          .execute(s"split-$what", "alice", poolKey, Sql, effectiveSet = Some(set))
+          .unsafeRunSync()
+          .isRight shouldBe true
+        val e = onlyRow(journal, store)
+        e.splitReason shouldBe Some("not_worth_it")
+        e.bytesRead shouldBe bytes
+      }
+    }
+  }
+
   it should "tell the decision how the statement ended, for its shape to learn" in {
     val decision          = SplitDecision.oneNode("not_worth_it", Some("default_rate"), Some(4096L))
     val decisions         = new StubDecisions(IO.pure(Some(decision)))
