@@ -309,3 +309,32 @@ class MetricsBindingsSpec extends AnyFlatSpec with Matchers:
     mb.refresh()
     reg.find("qod_node_authz_verdict_cache_size").gauge() shouldBe null
     reg.find("qod_node_authz_credential_sets_size").gauge() shouldBe null
+
+  // What the node's exchange store holds for distributed runs: two gauges, through the same
+  // leader-only export, that read 0 once every run is closed.
+  it should "export the node's exchange holdings as qod_node_exchange_runs and _partitions" in:
+    val reg    = new SimpleMeterRegistry()
+    val stats  = new NodeAuthzStatsTracker
+    val leader = new java.util.concurrent.atomic.AtomicBoolean(true)
+    val mb     = new MetricsBindings(
+      reg,
+      new NodeLoadTracker,
+      fakeSessions(0, 0),
+      () => List(fakePool(List(node("n1", Role.Dual)))),
+      stats,
+      () => leader.get
+    )
+    val reading = NodeAuthzStats(5L, 2L, 3L, 0L, 1L, 4L, 9L, 0L, 0L, 0L)
+    stats.update("n1", reading.copy(exchangeRuns = 2L, exchangePartitions = 16L))
+    mb.refresh()
+    def gauge(name: String) =
+      reg.find(name).tags("tenant", "acme", "pool", "sales", "node", "n1").gauge()
+    gauge("qod_node_exchange_runs").value() shouldBe 2.0
+    gauge("qod_node_exchange_partitions").value() shouldBe 16.0
+    stats.update("n1", reading)
+    gauge("qod_node_exchange_runs").value() shouldBe 0.0
+    gauge("qod_node_exchange_partitions").value() shouldBe 0.0
+    leader.set(false)
+    mb.refresh()
+    gauge("qod_node_exchange_runs") shouldBe null
+    gauge("qod_node_exchange_partitions") shouldBe null

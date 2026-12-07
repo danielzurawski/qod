@@ -112,9 +112,11 @@ new_node_dirs shared
 
 # --- build marker ---------------------------------------------------------------------------------
 marker="$("$node_bin" --build-info)"
-if [[ ! "$marker" =~ ^qod-node-build-info:protocol=11\;duckdb=v[0-9]+\.[0-9]+\.[0-9]+\;duckdb_source=[0-9a-f]+$ ]]; then
+if [[ ! "$marker" =~ ^qod-node-build-info:protocol=13\;duckdb=v[0-9]+\.[0-9]+\.[0-9]+\;duckdb_source=[0-9a-f]+\;exchange=(true|false)$ ]]; then
   fail "unexpected build marker: $marker"
 fi
+# Whether this build serves the distributed engine's exchange (QOD_NODE_EXCHANGE).
+exchange_built="${BASH_REMATCH[1]:-false}"
 
 # --- usage errors ---------------------------------------------------------------------------------
 "$node_bin" > "$work/usage.out" 2>&1
@@ -124,6 +126,24 @@ grep -q -- '--port is required' "$work/usage.out" || fail "no arguments: missing
 
 "$node_bin" --port 70000 > /dev/null 2>&1
 [[ $? -eq 2 ]] || fail "--port 70000 must be refused"
+
+"$node_bin" --port "$(port)" --exchange-port 70000 > /dev/null 2>&1
+[[ $? -eq 2 ]] || fail "--exchange-port 70000 must be refused"
+if [[ "$exchange_built" == false ]]; then
+  "$node_bin" --port "$(port)" --exchange-port "$(port)" > "$work/no-exchange.out" 2>&1
+  status=$?
+  [[ $status -eq 2 ]] || fail "--exchange-port on a build without the exchange: exit $status, expected 2"
+  grep -q -- '--exchange-port: this build does not serve the exchange (exchange=false)' "$work/no-exchange.out" ||
+    fail "--exchange-port on a build without the exchange: $(head -1 "$work/no-exchange.out")"
+else
+  same_port="$(port)"
+  "$node_bin" --port "$same_port" --exchange-port "$same_port" --secrets-dir "$work/x" \
+    --secret-directory "$work/secret-dir" --node-id "$node_id" "${node_dirs[@]}" > "$work/same-port.out" 2>&1
+  status=$?
+  [[ $status -eq 2 ]] || fail "--exchange-port equal to --port: exit $status, expected 2"
+  grep -q -- '--exchange-port must differ from --port' "$work/same-port.out" ||
+    fail "--exchange-port equal to --port: $(head -1 "$work/same-port.out")"
+fi
 
 "$node_bin" --port "$(port)" --secrets-dir "$work/x" --secret-directory "$work/secret-dir" "${node_dirs[@]}" > "$work/no-id.out" 2>&1
 status=$?
@@ -711,6 +731,43 @@ if [[ -n "$leaf" ]]; then
     fail "spill-untrusted: the superuser's folder holds more than the leaf: $(ls -A "$work/untrusted" | tr '\n' ' ')"
 fi
 stop_spill_node spill-untrusted
+
+# --- serve: the exchange listens beside quack; one it cannot bind stops the node ---------------------
+if [[ "$exchange_built" == true ]]; then
+  new_node_dirs exchange
+  exchange_port="$(port)"
+  { nonce_line; printf 'SELECT 1;'; } |
+    "$node_bin" --port "$(port)" --exchange-port "$exchange_port" --bind 127.0.0.1 \
+      --secrets-dir "$(new_secrets token-exchange)" --secret-directory "$work/secret-dir" "${node_dirs[@]}" \
+      --node-id "$node_id" --init - > "$work/exchange.out" 2>&1 &
+  exchange_node=$!
+  pids+=("$exchange_node")
+  if wait_for '\[qod-node\] ready' "$work/exchange.out"; then
+    grep -q "\[qod-node\] exchange on 127.0.0.1:$exchange_port" "$work/exchange.out" ||
+      fail "exchange: no 'exchange on 127.0.0.1:$exchange_port'"
+    (exec 3<> "/dev/tcp/127.0.0.1/$exchange_port") 2> /dev/null || fail "exchange: nothing listens on $exchange_port"
+  else
+    fail "exchange: the node never became ready"
+    cat "$work/exchange.out"
+  fi
+  kill_quietly "$exchange_node"
+
+  new_node_dirs exchange-unbindable
+  "$node_bin" --port "$(port)" --exchange-port "$(port)" --bind 192.0.2.1 --secrets-dir "$(new_secrets token-xu)" \
+    --secret-directory "$work/secret-dir" "${node_dirs[@]}" --node-id "$node_id" > "$work/exchange-unbindable.out" 2>&1 &
+  exchange_unbindable=$!
+  pids+=("$exchange_unbindable")
+  if wait_exit "$exchange_unbindable"; then
+    [[ "$exit_status" -eq 1 ]] || fail "unbindable exchange: exit $exit_status, expected 1"
+    grep -q 'cannot serve the exchange on 192.0.2.1:' "$work/exchange-unbindable.out" ||
+      fail "unbindable exchange: $(grep '\[qod-node\]' "$work/exchange-unbindable.out" | tail -1)"
+  else
+    fail "unbindable exchange: the node kept running"
+    cat "$work/exchange-unbindable.out"
+  fi
+else
+  echo "SKIP: the exchange listener (this build has exchange=false)"
+fi
 
 # --- serve: a quack_serve failure is fatal ---------------------------------------------------------
 # 192.0.2.1 (TEST-NET-1) is never a local address, so binding it fails. (A busy port is no test: quack

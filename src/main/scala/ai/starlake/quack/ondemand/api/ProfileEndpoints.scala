@@ -37,18 +37,34 @@ object ProfileEndpoints:
       .in(authToken)
       .out(jsonBody[UsageResponse])
 
-  /** The calling user's slice of the router's recent-statement ring (default 50, capped at 500). */
+  /** The calling user's own statements from statement history, newest first (default 50, capped at
+    * 500), in the rows the admin history list answers.
+    */
   val statements: PublicEndpoint[
     (Option[Int], Option[String]),
     (sttp.model.StatusCode, ErrorResponse),
-    StatementHistoryResponse,
+    StatementSearchResponse,
     Any
   ] =
     base.get
       .in("profile" / "statements")
       .in(query[Option[Int]]("limit"))
       .in(authToken)
-      .out(jsonBody[StatementHistoryResponse])
+      .out(jsonBody[StatementSearchResponse])
+
+  /** How one of the caller's own distributed statements ran. Another user's row and a one-node row
+    * answer the same 404 as a missing one.
+    */
+  val statementRun: PublicEndpoint[
+    (String, Option[String]),
+    (sttp.model.StatusCode, ErrorResponse),
+    StatementRunResponse,
+    Any
+  ] =
+    base.get
+      .in("profile" / "statements" / path[String]("id") / "run")
+      .in(authToken)
+      .out(jsonBody[StatementRunResponse])
 
   /** The dropped tables of the caller's own DuckLake database `tenantDb` that they may recover: the
     * name is free and their grants cover a read of it.

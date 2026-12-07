@@ -122,6 +122,8 @@ class FunctionClassesSpec extends AnyFlatSpec with Matchers:
     "pragma_platform",
     "pragma_user_agent",
     "pragma_version",
+    "qod_exchange_send",
+    "qod_input",
     "qod_session",
     "query",
     "query_table",
@@ -309,6 +311,10 @@ class FunctionClassesSpec extends AnyFlatSpec with Matchers:
     tableClass("ducklake_set_commit_message") shouldBe Some(Allowed)
     tableClass("scan_data_from_quack_client") shouldBe Some(Allowed)
     tableClass("qod_session") shouldBe Some(Allowed)
+    // The distributed SELECT engine's stage tasks run as the caller: their exchange reads and sends
+    // check the run's directive in the handle.
+    tableClass("qod_input") shouldBe Some(Allowed)
+    tableClass("qod_exchange_send") shouldBe Some(Allowed)
     // The data diff and the branch change counts, run as the caller: the change feed's plan is a read
     // of the table its literals name, decided on that table's grant (the parse screen requires them).
     tableClass("ducklake_table_insertions") shouldBe Some(Allowed)
@@ -337,6 +343,9 @@ class FunctionClassesSpec extends AnyFlatSpec with Matchers:
       ("postgres_hstore_get", "scalar", Allowed) -> ("postgres_pin_connection", "scalar"),
       ("qod_session", "table", Allowed)          -> ("qod_screen", "scalar"),
       ("qod_session", "table", Allowed)          -> ("qod_authz_stats", "table"),
+      ("qod_input", "table", Allowed)            -> ("qod_plan_write", "table"),
+      ("qod_exchange_send", "table", Allowed)    -> ("qod_exchange_open", "table"),
+      ("qod_input", "table", Allowed)            -> ("qod_exchange_close", "table"),
       ("lower", "scalar", Allowed)               -> ("current_setting", "scalar"),
       ("json_serialize_sql", "scalar", Allowed)  -> ("json_serialize_plan", "scalar"),
       ("nextval", "scalar", Allowed)             -> ("setval", "scalar"),

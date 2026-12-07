@@ -243,6 +243,7 @@ object ManifestExporter extends LazyLogging:
           podTemplateYaml = p.podTemplateYaml,
           minNodes = p.minNodes,
           maxNodes = p.maxNodes,
+          split = p.split.enabled,
           initSqlTrusted = Some(p.initSqlTrusted)
         )
       }

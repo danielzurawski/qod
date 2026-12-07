@@ -653,6 +653,9 @@ class FleetMember:
         secrets["QOD_NODE_TOKEN"] = str(assignment["token"])
         secrets["QOD_NODE_AUTHZ_KEY"] = str(assignment["authzKey"])
         env["QOD_NODE_ID"] = str(assignment["nodeId"])
+        # The distributed engine's exchange, on the port above the node's (ExchangePort.of in the
+        # manager), which this server publishes too. Always from the assignment, never inherited.
+        env["QOD_EXCHANGE_PORT"] = str(int(assignment["port"]) + 1)
         # On only for a JSON true; an older manager sends no policy, which leaves all three off.
         extensions = assignment.get("nodeExtensions") or {}
         for key, name in _NODE_EXTENSION_ENV:

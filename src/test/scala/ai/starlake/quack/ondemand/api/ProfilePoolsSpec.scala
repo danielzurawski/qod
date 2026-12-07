@@ -1,6 +1,5 @@
 package ai.starlake.quack.ondemand.api
 
-import ai.starlake.quack.edge.StatementHistoryStore
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.model.{
@@ -169,7 +168,6 @@ class ProfilePoolsSpec extends AnyFlatSpec with Matchers:
     val handlers              = new ProfileHandlers(
       tokens.get,
       NoopTelemetryStore,
-      new StatementHistoryStore(),
       sup.getTenantById,
       sup,
       RestCaller(sessionOf = tokens.get, patOf = pats.get),

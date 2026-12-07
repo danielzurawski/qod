@@ -7,7 +7,8 @@
 .claude
 .metals
 
-# Native build output (the images take the vendored binaries, never a local build)
+# Native build output (the images take the binaries staged under native/qod-node/binaries and
+# cli/src/qod_cli/qod-node, never a build directory)
 native/qod-node/build*
 native/quackwire/build
 

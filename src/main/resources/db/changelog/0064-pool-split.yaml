@@ -1,0 +1,16 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0064-qodstate-pool-split
+      author: quack-on-demand
+      # Changed before release: it also added split_copartition and split_shuffle, which nothing
+      # read. A development control plane that ran the earlier text passes with its checksum and
+      # keeps those two columns, which nothing writes or reads (both NOT NULL with a default).
+      validCheckSum:
+        - 9:0641ac5e9e90d73220de41742907d3a1
+      changes:
+        # A pool's distributed-query setting: split, off by default. Every replica reads it from
+        # the row.
+        - addColumn:
+            tableName: qodstate_pool
+            columns:
+              - column: { name: split, type: BOOLEAN, defaultValueBoolean: false, constraints: { nullable: false } }

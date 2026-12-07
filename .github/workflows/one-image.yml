@@ -7,7 +7,9 @@ name: one image
 #   - the image's compressed size against deploy/docker/image-size.json (110% gate);
 #   - a heap OOM of the manager exits the JVM, with JAVA_OPTS set and unset;
 #   - deploy/docker/docker-compose.fleet.yml runs its workers from the same image.
-# Each step is scripts/ci/one-image-checks.sh, which runs the same way on a laptop.
+# Each step is scripts/ci/one-image-checks.sh, which runs the same way on a laptop (after
+# scripts/dev/fetch-qod-node-binaries.sh: the image bundles qod-node, which git does not track; here
+# the build job stages the binaries qod-node.yml builds in this run).
 
 on:
   pull_request:
@@ -41,12 +43,24 @@ permissions:
   contents: read
 
 jobs:
+  # This commit's qod-node: the image built from this checkout bundles its Linux binary.
+  qod-node:
+    uses: ./.github/workflows/qod-node.yml
+
   build:
     name: QOD_VERSION=BUILD, size, heap OOM, fleet
+    needs: qod-node
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
+      - name: Download this run's qod-node binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: qod-node-{linux,osx}-*
+          path: ${{ runner.temp }}/qod-node
+      - name: Stage the qod-node binaries
+        run: scripts/release/stage-qod-node-binaries.sh "$RUNNER_TEMP/qod-node"
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'

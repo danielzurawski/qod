@@ -57,7 +57,11 @@ final class QuackFrontDoor(
       link: QuackNodeLink,
       response: Array[Byte],
       stamped: Boolean,
-      txReused: Boolean
+      txReused: Boolean,
+      // The statement of the system principal (an admin result, whose text is the manager's) or
+      // of a stage task (an engine run's final stage, whose text is the writer's): its errors
+      // reach every caller without DuckDB's excerpt (decision 29).
+      systemAnswered: Boolean
   )
 
   private val Supported = Set(
@@ -318,47 +322,59 @@ final class QuackFrontDoor(
       catalogRead: Boolean,
       eff: ai.starlake.quack.ondemand.rbac.EffectiveSet
   ): IO[Array[Byte]] =
-    router
-      .executeWith[PrepareOutcome](
-        s.connectionId,
-        s.bound.user,
-        s.bound.poolKey,
-        prep.sql,
-        Some(eff),
-        relaySend(s, cq, prep, reopenTx),
-        source = "quack",
-        preferredNode = if catalogRead then s.catalogNode.get() else None,
-        softPinOverCapacity = catalogRead,
-        // The one edge that relays SEND_DATA on the statement's own node connection, so the
-        // one edge where a 2.0 client's scan_data_from_quack_client can ever be fed.
-        clientDataScans = true,
-        evaluate = Some(evaluateSend(s, cq)),
-        // A computed file location inside a client transaction is computed on the transaction's
-        // link and fails hard (CONTRACT Addendum 4 items 25-25b).
-        failInTransaction = Some(answer => fenceTx(s, answer)),
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
-      )
-      .flatMap {
+    // The router's answer is taken over under a mask (`afterPrepare` stores its statement first),
+    // with one point left where a cancel may land before then: there the answer itself is closed
+    // (its registry entry, its link, and a split run's caller and partials: plan E), not only the
+    // link. Once stored, the statement owns that close. `afterPrepare`, and the `finishStatement`
+    // it runs for a statement served in full (its deferred COMMIT included), run masked: a cancel
+    // then waits for them. The router's call and the answer to a failure stay cancelable.
+    IO.uncancelable { poll =>
+      poll(
+        router.executeWith[PrepareOutcome](
+          s.connectionId,
+          s.bound.user,
+          s.bound.poolKey,
+          prep.sql,
+          Some(eff),
+          relaySend(s, cq, prep, reopenTx),
+          source = "quack",
+          preferredNode = if catalogRead then s.catalogNode.get() else None,
+          softPinOverCapacity = catalogRead,
+          // The one edge that relays SEND_DATA on the statement's own node connection, so the
+          // one edge where a 2.0 client's scan_data_from_quack_client can ever be fed.
+          clientDataScans = true,
+          evaluate = Some(evaluateSend(s, cq)),
+          // A computed file location inside a client transaction is computed on the
+          // transaction's link and fails hard (CONTRACT Addendum 4 items 25-25b).
+          failInTransaction = Some(answer => fenceTx(s, answer)),
+          purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        )
+      ).flatMap {
         case Left(fail) =>
-          s.txAborted.get() match
-            // The statement failed on its transaction's link (its session handle, or the link
-            // itself) and fenced the session (`linkFailed`): the fence was down when the statement
-            // began, and no other statement was live to be killed meanwhile. It is answered as the
-            // fence answers, so a ROLLBACK runs at once on a fresh link.
-            case Some(answer) if !reopenTx => fenced(s, f, prep, answer)
-            case _                         => IO.pure(encodeError(fail.reason))
+          poll(IO.defer {
+            s.txAborted.get() match
+              // The statement failed on its transaction's link (its session handle, or the link
+              // itself) and fenced the session (`linkFailed`): the fence was down when the
+              // statement began, and no other statement was live to be killed meanwhile. It is
+              // answered as the fence answers, so a ROLLBACK runs at once on a fresh link.
+              case Some(answer) if !reopenTx => fenced(s, f, prep, answer)
+              case _                         => IO.pure(encodeError(fail.reason))
+          })
         case Right(routed) =>
           if catalogRead then s.catalogNode.set(Some(routed.nodeId))
           // A failed recovery keeps the fence: the client is still inside its dead transaction.
           if reopenTx then s.txAborted.set(None)
-          afterPrepare(
-            s,
-            cq,
-            prep.sql,
-            routed,
-            ai.starlake.quack.edge.policy.StatementExcerpt.withheldFor(Some(eff))
-          )
+          poll(IO.unit).onCancel(IO.blocking(routed.close())) *>
+            afterPrepare(
+              s,
+              cq,
+              prep.sql,
+              routed,
+              ai.starlake.quack.edge.policy.StatementExcerpt.withheldFor(Some(eff)) ||
+                routed.value.systemAnswered
+            )
       }
+    }
       // A link the node answered on but no statement took (a cancel between the router's Ok and
       // `afterPrepare`) is released here, with its hold on the node.
       .guarantee(IO.defer(s.handoff.getAndSet(None).fold(IO.unit)(_.close())))
@@ -656,7 +672,13 @@ final class QuackFrontDoor(
                   // stores its statement (`QuackSession.handoff`).
                   IO(if !reused then s.handoff.set(Some(link))) *> elapsed().map(ms =>
                     NodeOutcome.Ok(
-                      PrepareOutcome(link, resp, stamped, reused),
+                      PrepareOutcome(
+                        link,
+                        resp,
+                        stamped,
+                        reused,
+                        principal.system || principal.stage.isDefined
+                      ),
                       ms,
                       closer(s, link, cq, reused || opensTx)
                     )

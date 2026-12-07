@@ -9,7 +9,7 @@ class NodeAuthzStatsSpec extends AnyFlatSpec with Matchers:
 
   private val Row =
     "SELECT 1::BIGINT, 2::BIGINT, 3::BIGINT, 4::BIGINT, 5::BIGINT, 6::BIGINT, 7::BIGINT, " +
-      "8::BIGINT, 9::BIGINT, 10::BIGINT, 11::BIGINT"
+      "8::BIGINT, 9::BIGINT, 10::BIGINT, 11::BIGINT, 12::BIGINT, 13::BIGINT"
 
   /** The seven counters of Task 8 and the verdict cache's evictions, then the two sizes. */
   private def stats(vs: Long*): NodeAuthzStats = vs.toList match
@@ -23,7 +23,8 @@ class NodeAuthzStatsSpec extends AnyFlatSpec with Matchers:
     NodeAuthzStats.sql shouldBe
       "SELECT plan_cache_hits, plan_cache_misses, decide_calls, decide_unavailable, " +
       "decide_refused, local_refusals, screen_calls, verdict_cache_size, verdict_cache_evictions, " +
-      "credential_sets_size, row_policy_refusals FROM system.main.qod_authz_stats()"
+      "credential_sets_size, row_policy_refusals, exchange_runs, exchange_partitions " +
+      "FROM system.main.qod_authz_stats()"
 
   "NodeAuthzStats.Columns" should "name the columns qod-node's qod_authz_stats() returns, in order" in:
     val source = Files.readString(Paths.get("native/qod-node/src/authz_stats.cpp"))
@@ -31,7 +32,7 @@ class NodeAuthzStatsSpec extends AnyFlatSpec with Matchers:
       source.substring(source.indexOf("AuthzStatsColumns()"), source.indexOf("AuthzStatsValues("))
     "\"([a-z_]+)\"".r.findAllMatchIn(body).map(_.group(1)).toList shouldBe NodeAuthzStats.Columns
 
-  it should "keep Task 8's seven counters first, in their order, and append the cache columns" in:
+  it should "keep Task 8's seven counters first, in their order, then the cache and exchange columns" in:
     NodeAuthzStats.Columns shouldBe List(
       "plan_cache_hits",
       "plan_cache_misses",
@@ -43,23 +44,38 @@ class NodeAuthzStatsSpec extends AnyFlatSpec with Matchers:
       "verdict_cache_size",
       "verdict_cache_evictions",
       "credential_sets_size",
-      "row_policy_refusals"
+      "row_policy_refusals",
+      "exchange_runs",
+      "exchange_partitions"
     )
     NodeAuthzStats.Counters shouldBe NodeAuthzStats.Columns.take(7) ++ List(
       "verdict_cache_evictions",
       "row_policy_refusals"
     )
-    NodeAuthzStats.Sizes shouldBe List("verdict_cache_size", "credential_sets_size")
+    NodeAuthzStats.Sizes shouldBe
+      List("verdict_cache_size", "credential_sets_size", "exchange_runs", "exchange_partitions")
 
-  "NodeAuthzStats.fromReader" should "decode the one row of ten columns" in:
+  "NodeAuthzStats.SizeGauges" should "name each size's gauge: the caches under authz, the exchange's not" in:
+    NodeAuthzStats.SizeGauges shouldBe List(
+      "qod_node_authz_verdict_cache_size",
+      "qod_node_authz_credential_sets_size",
+      "qod_node_exchange_runs",
+      "qod_node_exchange_partitions"
+    )
+
+  "NodeAuthzStats.fromReader" should "decode the one row of thirteen columns" in:
     NodeAuthzStats.fromReader(TestArrow.readerFor(Row)) shouldBe
-      Some(NodeAuthzStats(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11))
+      Some(NodeAuthzStats(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13))
 
   it should "return None on an empty result, another shape, a cell that is not a number" in:
     NodeAuthzStats.fromReader(TestArrow.emptyReader()) shouldBe None
     NodeAuthzStats.fromReader(TestArrow.oneRowReader()) shouldBe None
     NodeAuthzStats.fromReader(
-      TestArrow.readerFor(Row + ", 12::BIGINT")
+      TestArrow.readerFor(Row + ", 14::BIGINT")
+    ) shouldBe None
+    // A node from before the exchange columns: eleven.
+    NodeAuthzStats.fromReader(
+      TestArrow.readerFor(Row.replace(", 12::BIGINT, 13::BIGINT", ""))
     ) shouldBe None
     // A node from before the cache columns: seven counters only.
     NodeAuthzStats.fromReader(
@@ -112,6 +128,10 @@ class NodeAuthzStatsSpec extends AnyFlatSpec with Matchers:
       sized(stats(7, 1, 4, 1, 1, 3, 20, 6), 40, 2)
     ) shouldBe
       sized(stats(2, 0, 2, 1, 0, 0, 11, 2), 40, 2)
+    val holding = stats(5, 1, 2, 0, 1, 3, 9, 4).copy(exchangeRuns = 3, exchangePartitions = 24)
+    val emptied = stats(7, 1, 4, 1, 1, 3, 20, 6)
+    NodeAuthzStats.delta(Some(holding), emptied) shouldBe stats(2, 0, 2, 1, 0, 0, 11, 2)
+    NodeAuthzStats.delta(Some(emptied), holding).sizes shouldBe List(0L, 0L, 3L, 24L)
 
   "NodeAuthzStatsTracker" should "total the increases, across a node restart too" in:
     val t = new NodeAuthzStatsTracker

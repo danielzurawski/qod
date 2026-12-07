@@ -140,6 +140,69 @@ class NodeLoadTrackerSpec extends AnyFlatSpec with Matchers:
     t.snapshot("n1").held shouldBe 0
     t.snapshot("n1").idle shouldBe true
 
+  it should "claim only a routable idle node for a fragment, and count the claim as held" in:
+    val t = new NodeLoadTracker
+    val c = t.tryClaimIdle("n1").getOrElse(fail("refused"))
+    t.snapshot("n1").held shouldBe 1
+    t.snapshot("n1").idle shouldBe false
+    t.tryClaimIdle("n1") shouldBe None
+    c.release()
+    c.release()
+    t.snapshot("n1").held shouldBe 0
+    t.tryClaimIdle("n1").getOrElse(fail("refused")).release()
+    t.onStart("n2")
+    t.tryClaimIdle("n2") shouldBe None
+    t.setDraining("n3", true)
+    t.tryClaimIdle("n3") shouldBe None
+    t.setQuarantined("n4", true)
+    t.tryClaimIdle("n4") shouldBe None
+    t.setHealthy("n5", false)
+    t.tryClaimIdle("n5") shouldBe None
+    t.snapshot("n5").held shouldBe 0
+
+  it should "hold a statement's slot from its pick, released once, as a finished call or with no outcome" in:
+    val t = new NodeLoadTracker
+    val a = t.tryReserve("n1").getOrElse(fail("refused"))
+    a.nodeId shouldBe "n1"
+    t.snapshot("n1").inFlight shouldBe 1
+    a.open shouldBe true
+    a.idleBesides shouldBe true
+    a.finish(40L) shouldBe true
+    a.finish(40L) shouldBe false
+    a.abort()
+    a.open shouldBe false
+    a.idleBesides shouldBe false
+    t.snapshot("n1").inFlight shouldBe 0
+    t.snapshot("n1").totalServed shouldBe 1L
+    t.snapshot("n1").ewmaMs shouldBe 40.0
+    val b = t.tryReserve("n1").getOrElse(fail("refused"))
+    t.onStart("n1")
+    b.idleBesides shouldBe false
+    t.onAbort("n1")
+    val hold = t.tryHold("n1").getOrElse(fail("refused"))
+    b.idleBesides shouldBe false
+    hold.release()
+    b.idleBesides shouldBe true
+    b.abort()
+    b.abort()
+    t.snapshot("n1").inFlight shouldBe 0
+    t.snapshot("n1").totalServed shouldBe 1L
+    t.setDraining("n2", true)
+    t.tryReserve("n2") shouldBe None
+    t.snapshot("n2").inFlight shouldBe 0
+    t.setQuarantined("n3", true)
+    val q = t.tryReserve("n3").getOrElse(fail("refused"))
+    q.idleBesides shouldBe false
+    q.abort()
+
+  it should "read a slot's node as not idle once the tracker lost it" in:
+    val t = new NodeLoadTracker
+    val a = t.tryReserve("n1").getOrElse(fail("refused"))
+    a.idleBesides shouldBe true
+    t.remove("n1")
+    a.open shouldBe true
+    a.idleBesides shouldBe false
+
   it should "keep, on retain, a node not live while a front-door hold is open on it" in:
     val t = new NodeLoadTracker
     val h = t.tryHold("held").getOrElse(fail("refused"))

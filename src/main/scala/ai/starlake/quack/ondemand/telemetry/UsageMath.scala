@@ -19,7 +19,8 @@ object UsageMath:
       statements: Long,
       errors: Long,
       denied: Long,
-      engineMs: Long
+      engineMs: Long,
+      computeMs: Long = 0L
   )
 
   def fold(groupBy: String, rows: List[DayRow]): List[UsageGroup] =
@@ -29,7 +30,7 @@ object UsageMath:
       .map { case ((tenant, pool, username), rs) =>
         val days = rs
           .sortBy(_.day)
-          .map(r => UsageDay(r.day, r.statements, r.errors, r.engineMs))
+          .map(r => UsageDay(r.day, r.statements, r.errors, r.engineMs, r.computeMs))
         UsageGroup(
           tenant = tenant,
           pool = if groupBy == "pool" then Some(pool) else None,
@@ -38,7 +39,8 @@ object UsageMath:
           errors = rs.map(_.errors).sum,
           denied = rs.map(_.denied).sum,
           engineMs = rs.map(_.engineMs).sum,
-          days = days
+          days = days,
+          computeMs = rs.map(_.computeMs).sum
         )
       }
       .sortBy(g => (-g.engineMs, g.tenant, g.pool.getOrElse(""), g.username.getOrElse("")))

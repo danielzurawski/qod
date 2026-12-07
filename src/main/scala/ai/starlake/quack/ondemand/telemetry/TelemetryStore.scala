@@ -1,5 +1,7 @@
 package ai.starlake.quack.ondemand.telemetry
 
+import ai.starlake.quack.model.PoolKey
+
 import java.util.Locale
 import java.time.Instant
 
@@ -58,6 +60,34 @@ final case class AuditRow(id: Long, event: AuditEvent)
 // Statement history models
 // ---------------------------------------------------------------------------
 
+/** One task of a distributed run, as statement history keeps it: the node, the mode (`stage`, a
+  * producer task of a stage, or `final`, the final stage the caller reads), the duration and how it
+  * ended (`ok`, `failed`, `refused`, `cancelled`). Never the task's SQL or error.
+  */
+final case class StatementTask(node: String, mode: String, durationMs: Long, status: String)
+
+object StatementTask:
+  // The modes of a distributed run's tasks.
+  val Stage = "stage"
+  val Final = "final"
+
+  // How a task ended.
+  val Ok        = "ok"
+  val Failed    = "failed"
+  val Refused   = "refused"
+  val Cancelled = "cancelled"
+
+  given io.circe.Encoder[StatementTask] = io.circe.generic.semiauto.deriveEncoder
+  given io.circe.Decoder[StatementTask] = io.circe.generic.semiauto.deriveDecoder
+
+  /** The JSON `qodstate_stmt_history.tasks` holds; None for no task. */
+  def toJson(tasks: List[StatementTask]): Option[String] =
+    Option.when(tasks.nonEmpty)(io.circe.syntax.EncoderOps(tasks).asJson.noSpaces)
+
+  /** The tasks a row holds; none for NULL or a value that does not read. */
+  def fromJson(text: Option[String]): List[StatementTask] =
+    text.flatMap(t => io.circe.parser.decode[List[StatementTask]](t).toOption).getOrElse(Nil)
+
 /** One executed-statement event captured by the FlightSQL router after execution. The caller is
   * expected to cap `sql` and `error` at 500 characters before constructing.
   */
@@ -75,8 +105,60 @@ final case class StatementEvent(
     /** The `qodstate_pat` id of the token that ran the statement, when the caller authenticated
       * with a personal access token. `None` for session-authenticated callers.
       */
-    patId: Option[String] = None
+    patId: Option[String] = None,
+    /** The pool's tenant-db (`PoolKey.tenantDb`), so that two databases' pools of one name stay
+      * apart; None on rows before 0065 and for events no pool records.
+      */
+    tenantDb: Option[String] = None,
+    /** The statement's shape ([[ai.starlake.quack.split.ShapeFingerprint]]): None for a statement
+      * the admin dialect claims, a text past the fingerprint's bound, and rows before 0065.
+      */
+    shape: Option[String] = None,
+    /** How it ran: `one_node`, `engine` (a distributed run that answered, or was killed) or
+      * `engine_rerun` (a distributed run that ended before its first byte, the statement then run
+      * on one node).
+      */
+    runMode: String = "one_node",
+    /** The stage count of a distributed run (the column predates the engine); None for a run on one
+      * node.
+      */
+    fragments: Option[Int] = None,
+    /** The bytes the split decision measured it reads after pruning, when it measured them. */
+    bytesRead: Option[Long] = None,
+    /** The split decision's reason (`would_split` for a statement the decision split that ran on
+      * one node all the same), or why a run ended without its answer, on a statement of a pool
+      * whose `split` is on.
+      */
+    splitReason: Option[String] = None,
+    /** True when the split decision found an aggregate, an ORDER BY or a window: the only runs
+      * whose latency teaches a rate ([[ai.starlake.quack.split.ShapeStats]]).
+      */
+    pipelineBreaker: Boolean = false,
+    /** A distributed run's tasks; empty for a statement that ran on one node. */
+    tasks: List[StatementTask] = Nil,
+    /** A distributed run's compute time, its tasks' durations summed (a rerun's included), which
+      * metering counts in place of `durationMs`; None for a statement that ran on one node.
+      */
+    computeMs: Option[Long] = None,
+    /** A distributed run's profile for the console's diagram, as JSON
+      * ([[ai.starlake.quack.split.engine.RunProfile]]); None for a statement that ran on one node,
+      * a run that started no task and a policy holder's run. Written with the row; read back only
+      * by [[TelemetryStore.statementById]], never by [[TelemetryStore.searchStatements]].
+      */
+    runProfile: Option[String] = None
 )
+
+/** One measured one-node run of a pipeline breaker, as the shape statistics learn from it at boot.
+  */
+final case class MeasuredRun(
+    tenant: String,
+    tenantDb: String,
+    pool: String,
+    shape: String,
+    durationMs: Long,
+    bytesRead: Long
+):
+  def poolKey: PoolKey = PoolKey(tenant, tenantDb, pool)
 
 /** Keyset-pageable filter for [[TelemetryStore.searchStatements]].
   *
@@ -122,7 +204,11 @@ final case class RollupBucket(
     engineMsSum: Long,
     p50Ms: Option[Double], // hourly only
     p95Ms: Option[Double],
-    p99Ms: Option[Double]
+    p99Ms: Option[Double],
+    /** The bucket's compute time (plan E): a distributed run's tasks, a one-node statement's
+      * duration; `engineMsSum` stays the wall time. Read for the admin usage only.
+      */
+    computeMsSum: Long = 0L
 )
 
 /** Filter for [[TelemetryStore.queryRollups]].
@@ -160,7 +246,13 @@ final case class UsageQuery(
 )
 
 /** Per-day sub-total inside a usage group (feeds the stacked bar chart). */
-final case class UsageDay(day: Instant, statements: Long, errors: Long, engineMs: Long)
+final case class UsageDay(
+    day: Instant,
+    statements: Long,
+    errors: Long,
+    engineMs: Long,
+    computeMs: Long = 0L
+)
 
 /** One usage group: totals over the period plus per-day sub-totals (ascending by day). `pool` is
   * Some only for groupBy=pool, `username` Some only for groupBy=user.
@@ -173,7 +265,11 @@ final case class UsageGroup(
     errors: Long,
     denied: Long,
     engineMs: Long,
-    days: List[UsageDay]
+    days: List[UsageDay],
+    /** Compute time (plan E): a distributed run's tasks, a one-node statement's duration;
+      * `engineMs` stays the wall time. Read for the admin usage only.
+      */
+    computeMs: Long = 0L
 )
 
 /** Result of [[TelemetryStore.queryUsage]]. `groups` are sorted by engineMs descending. `dataStart`
@@ -217,6 +313,17 @@ trait TelemetryStore:
 
   /** Delete statement rows with ts < olderThan; returns the number of rows deleted. */
   def purgeStatements(olderThan: Instant): Int
+
+  /** One statement row by id, with its run profile; None when no row has that id. */
+  def statementById(id: Long): Option[StatementRow] = None
+
+  /** The latest measured one-node runs, for the shape statistics' boot load: per tenant, tenant-db,
+    * pool and shape at most `perShape`, at most `limit` in all, the newest kept, answered oldest
+    * first. A run is measured when the split decision measured its bytes (`bytesRead` > 0) and it
+    * ended `ok`, and it is a pipeline breaker (`pipelineBreaker`: only those teach a rate); a row
+    * with no tenant-db is never one. Nothing for a store that keeps no history.
+    */
+  def recentMeasuredRuns(perShape: Int, limit: Int): List[MeasuredRun] = Nil
 
   // --- Rollups ------------------------------------------------------------ //
 

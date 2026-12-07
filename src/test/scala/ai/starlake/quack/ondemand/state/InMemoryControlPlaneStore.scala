@@ -231,7 +231,13 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
       throw new java.sql.SQLException(s"tenant-db $id has pool children")
     tenantDbs.remove(id)
 
-  def upsertPool(p: Pool): Unit                 = pools.put(p.id, p)
+  def upsertPool(p: Pool): Unit =
+    pools.put(p.id, pools.get(p.id).fold(p)(e => p.copy(split = e.split)))
+  def setPoolSplit(poolId: String, split: ai.starlake.quack.model.SplitSettings): Boolean =
+    pools.get(poolId).exists { e =>
+      pools.put(poolId, e.copy(split = split))
+      true
+    }
   def listPools(tenantDbId: String): List[Pool] =
     pools.values.filter(_.tenantDbId == tenantDbId).toList.sortBy(_.name)
   def deletePool(id: String): Unit =

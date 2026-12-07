@@ -171,6 +171,31 @@ int main(int argc, char **argv) {
 	stale = stored;
 	stale.ctx = std::string(64, 'b');
 	Expect(qod::RebindRequired(&stale, session, now_ms), "another session context");
+	stale = stored;
+	stale.task = "facts";
+	Expect(qod::RebindRequired(&stale, session, now_ms), "a facts call's verdict, executed as a statement");
+	session.task = "facts";
+	Expect(qod::RebindRequired(&stored, session, now_ms), "a statement's verdict, executed as a facts call");
+	Expect(!qod::RebindRequired(&stale, session, now_ms), "a facts call's verdict, answering facts again");
+	session.task = "";
+	// A stage task's verdict holds for its own directive only: another run, exchange, partition or count binds again.
+	auto directed = stored;
+	directed.task = "stage";
+	directed.stage.run = std::string(32, 'a');
+	directed.stage.receives.push_back({0, 1, {{"quack-acme-db-bi-2", 10}}});
+	session.task = "stage";
+	session.stage = directed.stage;
+	Expect(!qod::RebindRequired(&directed, session, now_ms), "a stage task's verdict, under the same directive");
+	session.stage.receives[0].partition = 2;
+	Expect(qod::RebindRequired(&directed, session, now_ms), "a stage task's verdict, under another partition");
+	session.stage = directed.stage;
+	session.stage.receives[0].senders[0].rows = 11;
+	Expect(qod::RebindRequired(&directed, session, now_ms), "a stage task's verdict, under another sender's count");
+	session.stage = directed.stage;
+	session.stage.run = std::string(32, 'b');
+	Expect(qod::RebindRequired(&directed, session, now_ms), "a stage task's verdict, under another run");
+	session.task = "";
+	session.stage = qod::StageDirective();
 	Expect(qod::RebindRequired(&stored, session, now_ms + 1000), "an expired verdict");
 	// T10-N2: a verdict of this session whose time ran out during planning is decided again.
 	Expect(qod::ExpiredInPlanning(&stored, session, now_ms + 1000), "a verdict that ran out");
@@ -211,6 +236,22 @@ int main(int argc, char **argv) {
 	       "one read-only catalog among the written ones");
 	Expect(qod::ReadOnlyRefusal({"crm", "erp"}, {"crm", "erp"}) == "QoD: catalog crm is read-only",
 	       "the first read-only catalog is named");
+
+	// ---- QoD's catalog names (node protocol 13): refused to every principal but the system one
+	Expect(qod::IsReservedCatalog("__qod_split") && qod::IsReservedCatalog("__qod_") &&
+	           qod::IsReservedCatalog("__QOD_Mine"),
+	       "the prefix, its ASCII letters in any case");
+	Expect(!qod::IsReservedCatalog("__qod") && !qod::IsReservedCatalog("_qod_x") &&
+	           !qod::IsReservedCatalog("x__qod_") && !qod::IsReservedCatalog("") &&
+	           !qod::IsReservedCatalog("__qod\xc5\xbfx"),
+	       "only names that start with the prefix");
+	Expect(qod::ReservedCatalogRefusal({}, false).empty(), "a statement that names no catalog");
+	Expect(qod::ReservedCatalogRefusal({"memory", "lake", "qod_lake"}, false).empty(), "other catalogs");
+	Expect(qod::ReservedCatalogRefusal({"lake", "__qod_split"}, false) == "QoD: catalog __qod_split is reserved",
+	       "a statement that names one");
+	Expect(qod::ReservedCatalogRefusal({"__qod_a", "__qod_b"}, false) == "QoD: catalog __qod_a is reserved",
+	       "the first is named");
+	Expect(qod::ReservedCatalogRefusal({"__qod_split"}, true).empty(), "the system principal names one");
 
 	if (failures == 0) {
 		std::cout << "authz_test: all passed" << std::endl;

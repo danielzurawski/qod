@@ -10,12 +10,13 @@
 #   latest-snapshot   - download the rolling `snapshot` pre-release
 #                       (published by snapshot.yml on every push to main).
 #   BUILD             - rebuild libquackwire and qod-node for the host
-#                       platform (cmake) into the vendored
-#                       libquackwire/binaries/ and native/qod-node/binaries/
-#                       trees, then `sbt assembly` from this checkout.
-#                       Non-host platforms come from the git-tracked binaries
-#                       already in the repo. Uses the freshly-built jar in
-#                       distrib/.
+#                       platform (cmake) into libquackwire/binaries/ and
+#                       native/qod-node/binaries/, then `sbt assembly` from
+#                       this checkout. Non-host platforms come from what is
+#                       already there: libquackwire's are tracked in git,
+#                       qod-node's are CI's when
+#                       scripts/dev/fetch-qod-node-binaries.sh fetched them.
+#                       Uses the freshly-built jar in distrib/.
 #   LOCAL             - run the newest jar already in distrib/ without
 #                       rebuilding or consulting GitHub releases (falls back
 #                       to a build when distrib/ is empty).
@@ -489,20 +490,65 @@ rebuild_libquackwire_locally() {
     > "$REPO_DIR/libquackwire/binaries/$host_platform/libquackwire.$host_ext.sha256"
 }
 
-# Re-build qod-node (the process every local node runs) for the host platform into the vendored
-# native/qod-node/binaries/<host>/ tree, like libquackwire above, so the jar's node is built from
-# this checkout. Runs after rebuild_libquackwire_locally, which staged the pinned DuckDB headers.
+# Re-build qod-node (the process every local node runs) for the host platform, with the distributed
+# engine's Flight exchange, into native/qod-node/binaries/<host>/qod-node, where build.sbt bundles it
+# (and the qod wheel's copy), so the jar's node is built from this checkout. Git tracks no qod-node binary: the other platforms'
+# come from CI (scripts/dev/fetch-qod-node-binaries.sh) and are left as they are. Arrow with Flight is
+# built once into .arrow-flight/<host> (QOD_ARROW_HOME), and again whenever its build script changes,
+# like CI's cache key.
 rebuild_qod_node_locally() {
   if [[ ! -f "$REPO_DIR/native/qod-node/CMakeLists.txt" ]]; then
     echo "no native/qod-node/CMakeLists.txt found; skipping the qod-node rebuild" >&2
     return 0
   fi
   command -v cmake >/dev/null 2>&1 || {
-    echo "WARN: cmake not on PATH; skipping the qod-node rebuild (assembly will use the vendored binaries already in the repo)." >&2
+    echo "WARN: cmake not on PATH; skipping the qod-node rebuild (the jar bundles what native/qod-node/binaries holds: scripts/dev/fetch-qod-node-binaries.sh fetches CI's)." >&2
     return 0
   }
-  FETCH_CI=0 DUCKDB_CACHE_DIR="$DUCKDB_CACHE_DIR" \
-    "$REPO_DIR/scripts/release/refresh-qod-node-binaries.sh"
+  local host_os host_arch
+  case "$(uname -s)" in
+    Darwin) host_os=osx ;;
+    Linux)  host_os=linux ;;
+    *) echo "ERROR: unsupported OS for qod-node: $(uname -s)" >&2; exit 1 ;;
+  esac
+  case "$(uname -m)" in
+    x86_64|amd64)  host_arch=x86_64 ;;
+    aarch64|arm64) host_arch=aarch64 ;;
+    *) echo "ERROR: unsupported arch for qod-node: $(uname -m)" >&2; exit 1 ;;
+  esac
+  local host_platform="$host_os-$host_arch" duckdb_version duckdb_home
+  # shellcheck source=SCRIPTDIR/release/qod-node-build-info.sh
+  duckdb_version="$(cd "$REPO_DIR" && source scripts/release/qod-node-build-info.sh && qod_node_pin_duckdb)"
+  duckdb_version="${duckdb_version#v}"
+  duckdb_home="$DUCKDB_CACHE_DIR/$duckdb_version"
+  ensure_duckdb_headers "$duckdb_version" "$duckdb_home"
+  local arrow_home="${QOD_ARROW_HOME:-$REPO_DIR/.arrow-flight/$host_platform}"
+  local arrow_script="$REPO_DIR/native/qod-node/cmake/build-arrow-flight.sh" arrow_stamp
+  arrow_stamp="$(sha256_of "$arrow_script")"
+  if [[ "$(cat "$arrow_home/BUILD_SCRIPT_SHA256" 2>/dev/null || true)" != "$arrow_stamp" ]]; then
+    echo "building Arrow with Flight into $arrow_home (once per build script)..."
+    "$arrow_script" "$arrow_home"
+    echo "$arrow_stamp" > "$arrow_home/BUILD_SCRIPT_SHA256"
+  fi
+  local build="$REPO_DIR/native/qod-node/build-release"
+  echo "rebuilding qod-node for $host_platform via cmake (DUCKDB_HOME=$duckdb_home, QOD_NODE_ARROW_HOME=$arrow_home)..."
+  rm -rf "$build"
+  cmake -S "$REPO_DIR/native/qod-node" -B "$build" -DCMAKE_BUILD_TYPE=Release \
+    -DQOD_NODE_RELATIVE_RPATH=ON -DDUCKDB_HOME="$duckdb_home" \
+    -DQOD_NODE_EXCHANGE=ON -DQOD_NODE_ARROW_HOME="$arrow_home" -DQOD_NODE_STRIP=ON
+  cmake --build "$build" --config Release --target qod-node
+  # shellcheck source=SCRIPTDIR/release/qod-node-build-info.sh
+  ( cd "$REPO_DIR" && source scripts/release/qod-node-build-info.sh \
+      && qod_node_check_marker "$build/qod-node" true >/dev/null \
+      && { [[ "$host_os" != osx ]] || qod_node_macos_floor_check "$build/qod-node"; } ) \
+    || { echo "ERROR: the qod-node build does not match this checkout's pin or macOS target" >&2; exit 1; }
+  # Both places a build bundles it from (stage-qod-node-binaries.sh's), so a qod wheel built from
+  # this checkout runs the jar's node.
+  local dest
+  for dest in native/qod-node/binaries cli/src/qod_cli/qod-node; do
+    install -d "$REPO_DIR/$dest/$host_platform"
+    install -m 0755 "$build/qod-node" "$REPO_DIR/$dest/$host_platform/qod-node"
+  done
 }
 
 build_locally() {

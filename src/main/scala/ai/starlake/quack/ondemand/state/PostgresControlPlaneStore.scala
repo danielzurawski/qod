@@ -19,6 +19,7 @@ import ai.starlake.quack.model.{
   RunCounters,
   RunningNode,
   SnapshotTag,
+  SplitSettings,
   Tenant,
   TenantAcl,
   TenantDb,
@@ -616,6 +617,8 @@ final class PostgresControlPlaneStore(
 
   // ---------------- Pool ----------------
 
+  // The split columns are written only at INSERT and by `setPoolSplit`, so a setter writing back a
+  // cached row cannot revert a peer's change.
   def upsertPool(p: Pool): Unit = withConn { c =>
     val ps = c.prepareStatement(
       """INSERT INTO qodstate_pool
@@ -623,8 +626,8 @@ final class PostgresControlPlaneStore(
         |   dist_writeonly, dist_readonly, dist_dual,
         |   max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql,
         |   cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes,
-        |   init_sql_trusted)
-        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?)
+        |   init_sql_trusted, split)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         |ON CONFLICT (id) DO UPDATE SET
         |  tenant_id               = EXCLUDED.tenant_id,
         |  tenant_db_id            = EXCLUDED.tenant_db_id,
@@ -673,7 +676,19 @@ final class PostgresControlPlaneStore(
         case Some(v) => ps.setInt(19, v)
         case None    => ps.setNull(19, Types.INTEGER)
       ps.setBoolean(20, p.initSqlTrusted)
+      ps.setBoolean(21, p.split.enabled)
       ps.executeUpdate()
+    finally ps.close()
+  }
+
+  def setPoolSplit(poolId: String, split: SplitSettings): Boolean = withConn { c =>
+    val ps = c.prepareStatement(
+      "UPDATE qodstate_pool SET split = ? WHERE id = ?"
+    )
+    try
+      ps.setBoolean(1, split.enabled)
+      ps.setString(2, poolId)
+      ps.executeUpdate() > 0
     finally ps.close()
   }
 
@@ -683,7 +698,7 @@ final class PostgresControlPlaneStore(
         |       dist_writeonly, dist_readonly, dist_dual,
         |       max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql,
         |       cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes,
-        |       init_sql_trusted
+        |       init_sql_trusted, split
         |FROM qodstate_pool WHERE tenant_db_id = ? ORDER BY name""".stripMargin
     )
     try
@@ -722,7 +737,8 @@ final class PostgresControlPlaneStore(
       // Columns added in changeset 0025; NULL = fixed-size pool (no band).
       minNodes = Option(rs.getObject("min_nodes")).map(_.asInstanceOf[Number].intValue),
       maxNodes = Option(rs.getObject("max_nodes")).map(_.asInstanceOf[Number].intValue),
-      initSqlTrusted = rs.getBoolean("init_sql_trusted")
+      initSqlTrusted = rs.getBoolean("init_sql_trusted"),
+      split = SplitSettings(enabled = rs.getBoolean("split"))
     )
 
   // ---------------- Pool load (autoscale demand buckets) ----------------
@@ -2205,7 +2221,7 @@ final class PostgresControlPlaneStore(
       ),
       pools = selectAll(
         c,
-        "SELECT id, tenant_id, tenant_db_id, name, size, dist_writeonly, dist_readonly, dist_dual, max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql, cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes, init_sql_trusted FROM qodstate_pool ORDER BY name",
+        "SELECT id, tenant_id, tenant_db_id, name, size, dist_writeonly, dist_readonly, dist_dual, max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql, cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes, init_sql_trusted, split FROM qodstate_pool ORDER BY name",
         readPool
       ),
       nodes = selectAll(

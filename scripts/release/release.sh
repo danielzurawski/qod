@@ -22,7 +22,9 @@
 #
 # Prerequisite: the vendored libquackwire binaries must match
 # `libquackwireVersion` in build.sbt (refresh with
-# scripts/release/refresh-quackwire-binaries.sh). No PyPI/Docker/PGP/Sonatype
+# scripts/release/refresh-quackwire-binaries.sh). qod-node needs nothing here:
+# git tracks none of its binaries, and release.yml builds them from the tag
+# (its qod-node job) before any channel publishes. No PyPI/Docker/PGP/Sonatype
 # credentials are needed here - the CI workflow holds the publish secrets.
 #
 # Optional env: RELEASE_VERSION (pin the release; default = strip -SNAPSHOT),
@@ -44,10 +46,6 @@ warn_if_not_main
 libq="$(libquackwire_version)"
 verify_quackwire_binaries \
   || die "vendored libquackwire binaries are stale or missing for $libq. Run ./scripts/release/refresh-quackwire-binaries.sh first."
-
-# ---- Gate: vendored qod-node binaries match the pin ----------------------
-verify_qod_node_binaries \
-  || die "vendored qod-node binaries are stale or missing. Run ./scripts/release/refresh-qod-node-binaries.sh first."
 
 # ---- Resolve versions ----------------------------------------------------
 current="$(manager_version)"

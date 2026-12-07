@@ -14,6 +14,9 @@
 #include "authz.hpp"
 #include "build_info.hpp"
 #include "duckdb.hpp"
+#ifdef QOD_NODE_EXCHANGE
+#include "exchange_flight.hpp"
+#endif
 #include "extra_extensions.hpp"
 #include "functions_list.hpp"
 #include "init_policy.hpp"
@@ -33,6 +36,7 @@
 #include "static_extensions.hpp"
 #endif
 
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -138,8 +142,14 @@ int Serve(const NodeOptions &options) {
 	FreezeLinkedFunctionClasses();
 	// Before any SQL: qod_session, the parse screen and the post_bind backstop apply to every
 	// connection quack opens from here on.
-	RegisterNodeAuthz(*db.instance,
-	                  std::make_shared<NodeAuthz>(options.node_id, secrets.node_key, SystemNowMs, limits));
+	auto exchange = RegisterNodeAuthz(
+	    *db.instance, std::make_shared<NodeAuthz>(options.node_id, secrets.node_key, SystemNowMs, limits));
+#ifdef QOD_NODE_ENGINE
+	// The distributed engine's receiving side: runs whose directive expired go, every second. A node that
+	// starts holds no run (the store lives in this process; the spawn scripts give each start a fresh spill
+	// folder). A build without the engine (Windows) has no store, so no expiry either.
+	exchange->StartExpiry(std::chrono::seconds(1));
+#endif
 	duckdb::Connection con(db);
 
 	// Before any CREATE SECRET or ATTACH: once duckdb_secrets() has put the secret manager in use,
@@ -227,6 +237,15 @@ int Serve(const NodeOptions &options) {
 	// After the init SQL, so nothing it ran can replace the screen.
 	RunStrict(con, std::string("SET GLOBAL quack_authorization_function = ") + QuoteLiteral(kScreenFunction),
 	          "installing the parse screen");
+#ifdef QOD_NODE_EXCHANGE
+	// Before quack serves: a node that answers serves the exchange too, or does not start.
+	std::unique_ptr<ExchangeServer> exchange_server;
+	if (options.exchange_port != 0) {
+		exchange_server = StartExchangeServer(*db.instance, exchange, options.bind, options.exchange_port);
+		exchange->SetTransport(MakeFlightTransport());
+		std::cerr << "[qod-node] exchange on " << options.bind << ":" << exchange_server->Port() << std::endl;
+	}
+#endif
 	auto served = RunStrict(con, ServeStatement(options.bind, options.port, secrets.token), "quack_serve");
 	auto chunk = served->FetchRaw();
 	std::cerr << "[qod-node] serving on " << (chunk && chunk->size() > 0 ? chunk->GetValue(0, 0).ToString() : "?")

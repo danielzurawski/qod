@@ -518,6 +518,29 @@ class QuackProtocolSpec extends AnyFunSpec with Matchers:
       finally stalled.close()
     }
 
+    it("ends a bounded cancelable send whose answer stops after its headers, as post does") {
+      val stalled = SilentNode(stallAnswer = true)
+      try
+        val transport = new QuackProtocol.JdkHttpTransport(java.net.http.HttpClient.newHttpClient())
+          .bounded(300.millis)
+        val start = System.nanoTime()
+        val err   = intercept[QuackWireError.Transient] {
+          scala.concurrent.Await.result(
+            transport
+              .send(URI.create(s"http://127.0.0.1:${stalled.port}/quack"), Array.emptyByteArray)
+              .unsafeToFuture(),
+            5.seconds
+          )
+        }
+        (System.nanoTime() - start).nanos should be < 3.seconds
+        err.msg shouldBe QuackProtocol.NoAnswer
+        val until = System.nanoTime() + 3.seconds.toNanos
+        while stalled.open > 0 && System.nanoTime() < until do Thread.sleep(10)
+        stalled.accepted.get() shouldBe 1
+        stalled.open shouldBe 0
+      finally stalled.close()
+    }
+
     it("ends a bounded request to an address that never completes the connect handshake") {
       // The connect neither completes nor is refused, as for the address of a server that died.
       val backlog =
@@ -604,4 +627,20 @@ class QuackProtocolSpec extends AnyFunSpec with Matchers:
         err.msg should not include "127.0.0.1"
         err.msg should not include port.toString
       }
+    }
+
+  describe("QuackTransport.deferred"):
+    it("builds its transport at the first request, once, a bounded one included") {
+      val built = AtomicInteger(0)
+      val inner = new FakeTransport(Iterator.continually(Array[Byte](1)))
+      val t     = QuackTransport.deferred { built.incrementAndGet(); inner }
+      val b     = t.bounded(1.second)
+      val uri   = URI.create("http://127.0.0.1:1/quack")
+      val post  = t.post(uri, Array[Byte](0))
+      val send  = b.send(uri, Array[Byte](0, 3))
+      built.get shouldBe 0
+      post.unsafeRunSync().toList shouldBe List[Byte](1)
+      send.unsafeRunSync().toList shouldBe List[Byte](1)
+      built.get shouldBe 1
+      inner.requests.map(_._2.toList).toList shouldBe List(List[Byte](0), List[Byte](0, 3))
     }

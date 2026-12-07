@@ -207,6 +207,13 @@ final class TenantDbHandlers(
     else
       displayRefusal(req, writerTrusted)
         .orElse(metastoreKeyRefusal(TenantDb.metastoreKeyError(req.metastore)))
+        // The supervisor refuses it too (decision 15), for whoever calls it directly: here it comes
+        // before initSql's check, which starts a process.
+        .orElse(
+          TenantDb
+            .reservedAliasError(req.metastore)
+            .flatMap(msg => SupervisorErrorHttp.special(SupervisorError.ReservedName(msg)))
+        )
         .orElse(InitSqlTrust.markerRefusal(req.initSql).map(initSqlRefused))
         .orElse(InitSqlTrust.sizeRefusal(req.initSql, writerTrusted).map(initSqlRefused))
         .orElse(
@@ -520,6 +527,18 @@ final class TenantDbHandlers(
   ): Option[(StatusCode, ErrorResponse)] =
     req.metastore
       .flatMap(m => metastoreKeyRefusal(TenantDb.metastoreUpdateKeyError(m)))
+      // The supervisor refuses it too: here it comes before initSql's check, which starts a
+      // process. A stored reserved alias the update leaves as it is passes.
+      .orElse(
+        for
+          m      <- req.metastore
+          stored <- sup.findTenantDb(req.tenant, req.name)
+          msg    <- TenantDb.reservedAliasError(stored.metastore ++ m)
+          if ai.starlake.sql.IdentifierFold.fold(TenantDb.catalogAlias(stored.metastore ++ m)) !=
+            ai.starlake.sql.IdentifierFold.fold(TenantDb.catalogAlias(stored.metastore))
+          refusal <- SupervisorErrorHttp.special(SupervisorError.ReservedName(msg))
+        yield refusal
+      )
       .orElse(req.initSql.flatMap(InitSqlTrust.markerRefusal).map(initSqlRefused))
       .orElse(
         req.initSql.flatMap(InitSqlTrust.sizeRefusal(_, writerTrusted)).map(initSqlRefused)

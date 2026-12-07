@@ -1,0 +1,56 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0065-qodstate-stmt-history-split
+      author: quack-on-demand
+      # Changed before release: its index moved to the next changeSet, built CONCURRENTLY. A
+      # development control plane that ran the earlier text, the columns and the index together,
+      # passes with its checksum, and the next changeSet keeps the index it built there.
+      validCheckSum:
+        - 9:116304f0d5fdf2cd3e423506156267a5
+      changes:
+        # Distributed queries (plan C): each statement's tenant-db (a pool is tenant, tenant-db and
+        # pool), its shape, how it ran, the bytes the split decision measured and its reason, and
+        # whether its first answer follows its whole run (pipeline_breaker), so that its latency may
+        # teach a rate.
+        # run_mode is one_node for every statement until plan E runs fragments; its default keeps an
+        # older replica's inserts and earlier rows readable.
+        - addColumn:
+            tableName: qodstate_stmt_history
+            columns:
+              - column: { name: tenant_db,    type: TEXT }
+              - column: { name: shape,        type: TEXT }
+              - column: { name: run_mode,     type: TEXT, defaultValue: one_node, constraints: { nullable: false } }
+              - column: { name: fragments,    type: INT }
+              - column: { name: bytes_read,   type: BIGINT }
+              - column: { name: split_reason, type: TEXT }
+              - column: { name: pipeline_breaker, type: BOOLEAN, defaultValueBoolean: false, constraints: { nullable: false } }
+  - changeSet:
+      id: 0065-qodstate-stmt-history-measured
+      author: quack-on-demand
+      # CREATE INDEX CONCURRENTLY runs in no transaction block.
+      runInTransaction: false
+      changes:
+        # The rows the shape statistics load at boot (ShapeStats.load): measured one-node runs of
+        # pipeline breakers. Built CONCURRENTLY, so that statements go on recording their history
+        # while it builds over a large table; it waits for the transactions open in the control
+        # plane's database instead. A build a crash interrupted leaves the index INVALID under its
+        # name, and this changeSet unrecorded: that leftover is dropped first, by a plain DROP INDEX
+        # (DROP INDEX CONCURRENTLY cannot run in a DO block), which holds the table's lock only as
+        # long as dropping an index that holds nothing takes. A valid index, which a control plane
+        # that ran the earlier text holds, is kept, and IF NOT EXISTS builds nothing over it.
+        - sql:
+            splitStatements: false
+            sql: |
+              DO $$
+              BEGIN
+                IF EXISTS (
+                  SELECT 1 FROM pg_index
+                  WHERE indexrelid = to_regclass('idx_qodstate_stmt_history_measured')
+                    AND NOT indisvalid
+                ) THEN
+                  DROP INDEX idx_qodstate_stmt_history_measured;
+                END IF;
+              END
+              $$
+        - sql:
+            sql: CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_qodstate_stmt_history_measured ON qodstate_stmt_history (tenant, tenant_db, pool, shape, ts DESC, id DESC) WHERE bytes_read > 0 AND run_mode = 'one_node' AND status = 'ok' AND shape IS NOT NULL AND tenant_db IS NOT NULL AND pipeline_breaker

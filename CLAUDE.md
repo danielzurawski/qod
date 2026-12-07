@@ -192,8 +192,51 @@ again: a statement's success (`served`) clears a probe's failure but never admit
 inconclusive canary (a timeout, a 5xx: `ProbeVerdict.Unverified`, healthy) admits nothing and
 withdraws nothing, so a serving node does not flap. A node started before session handles does not
 know `qod_session` and is never routed to either. Nor is a node of an earlier node protocol, on any backend: the handle's
-`v` is 9 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 11), and such a node
-refuses every handle of another version, the probe's included (and a protocol 11 node refuses theirs).
+`v` is 11 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 13), and such a node
+refuses every handle of another version, the probe's included (and a protocol 13 node refuses theirs).
+The handle carries a required `task` (`NodeTask`): `""` for an ordinary statement, and `"facts"` for
+the facts call of the distributed engine ("Distributed queries" below), which qod-node answers with the
+statement's plan facts v2 (`plan_facts.hpp`: the statement planned again without the node's policy insertion,
+DuckDB's optimizer restricted to `FactsOptimizerHandling`'s allowlist) once it was decided like any
+statement, one row under the column `plan_facts`; a facts call does not run the statement. A handle
+naming `"plan"`, the earlier splitter's planning call, is refused: that call went with its `split_*`
+code and the `__qod_split` catalog every node attached at start (node protocol 13).
+`split.engine.PlanFacts` reads a facts answer and `split.engine.EnginePlanner` plans it into a
+`StageGraph` (format version 1: stages, the gets each reads whole or by range, hash, broadcast and
+gather exchanges) or a reason to stay on one node, reading the `engine` block (`QOD_ENGINE_*`) plus
+`QOD_SPLIT_SMALL_TABLE_BYTES` and `QOD_SPLIT_MAX_OVERLAP` ("Distributed queries" below).
+`"stage"` runs one task of a distributed run under the handle's `stage` directive (`StageDirective`: the
+run, the exchanges it sends with their partitions, the partitions it reads with the rows each holds, and
+the facts call's `clock`), every statement of the task under that clock (`ClockPin`) and with the
+bind-time settings that could change its rows held at DuckDB's defaults (`SettingsPin`,
+`default_collation` included; a facts call made while another of them differs is refused
+`session_setting`, and one that reads a string under a `default_collation` is refused `collated_column`):
+only such a session binds `qod_input` and `qod_exchange_send` (`stage_functions.hpp`, over the node's
+in-process `ExchangeStore`), and `qod_plan_write(spec)`, the system principal's, renders every task's
+statement from a stage graph (`stage_sql.hpp`). Each pin sets a setting only where it differs from what
+the session reads: a task on its node's own clock, on a node reading every pinned setting at its default,
+binds the principal's row and column policies, which refuse every session setting but `schema` /
+`search_path`, and any other task is refused for a policy holder, as one node refuses a session's own
+`SET`. On each node a
+run belongs to the principal of its first task there that binds either relation (`ExchangeStore::Claim`).
+A send may name its receivers (`to`: each node's id, exchange address and partitions, and a credential
+minted under that node's key, `exchange_tokens.hpp`); rows for another node go as Flight streams
+(`exchange_flight.hpp`, one DoPut per sender and partition, its row count last, admitted from the
+credential in its call headers before any message is read, each message at most 64 MiB) to that node's
+exchange port (`--exchange-port`), which takes them only for a run the manager opened there with
+`qod_exchange_open('<directive>')` (signed under that node's key) and drops them at
+`qod_exchange_close('<run>')` or the directive's expiry, after which the run takes nothing more there for
+an hour or its expiry, whichever is later (every attempt runs under a run id of its own); a stream cut
+short appends nothing, so its reader gets `exchange_incomplete` (`exchange_node.hpp`). Only Linux and
+macOS builds serve the exchange (`QOD_NODE_EXCHANGE`, Arrow C++ with Flight from
+`native/qod-node/cmake/build-arrow-flight.sh`; marker `exchange=true`); Windows builds say
+`exchange=false`. Windows nodes carry no distributed engine at all (`QOD_NODE_ENGINE`, off and refused on
+Windows): no exchange store or expiry, none of its functions, and a handle naming a task is refused.
+The exchange port is the node port plus one on every runtime (`ExchangePort`): the local
+`PortAllocator` leases pairs when the binary serves the exchange, Kubernetes pods and Services name the
+two ports `quack` and `exchange`, `qod fleet join` refuses a qod-node without it and passes the port on
+(fleet servers must reach each other on both ports; the single-host deploy spaces its workers two ports
+apart), and the chart opens `networkPolicy.nodeExchangePort` between node pods.
 Restart every node after upgrading. What a principal may do is decided on
 the node (below).
 
@@ -231,7 +274,7 @@ lost answer a COMMIT still in flight can land; it says `retryable` and "nothing 
 node itself refused the COMMIT because DuckLake gave up on its retries. A restore answers that refusal `409
 concurrent_write`, like the fence's (`MergeDecision.retriesExhausted`).
 
-**Node-side authorization (node protocol 11).** A non-superuser statement is decided on what
+**Node-side authorization (node protocol 13).** A non-superuser statement is decided on what
 DuckDB resolved for it, on the node, before it runs, and nowhere else. The parse screen re-parses every PREPARE with
 DuckDB's own parser and refuses what binding would already do outside the node (IMPORT, CONNECT,
 DESCRIBE / SHOW / SUMMARIZE of a table or query (the listing forms such as SHOW TABLES stay), PRAGMAs
@@ -258,6 +301,17 @@ Every principal, superusers and the manager included, is refused SET / RESET of
 `quack_authentication_function` and `quack_authorization_function` on a quack connection (`QoD:
 <name> cannot be changed`, the describer's `IsLockedSetting`); only a trusted init statement can
 touch them, and qod-node puts `remote_pushdown` back after the init SQL.
+Every principal but the system one is refused a statement naming a catalog whose name starts with
+`__qod_` (`DuckDbCatalogs.ReservedPrefix`, qod-node's `kReservedCatalogPrefix`, ASCII case folded):
+the parse screen refuses an identifier a `.` follows (`ReservedCatalogNamed`; a table alias so named
+too, an accepted over-refusal), and post_bind a plan that reads, writes, creates, drops, attaches or
+detaches in one (`ReservedCatalogRefusal`: `QoD: catalog <name> is reserved`), before any verdict.
+A trusted init statement naming one is skipped and logged by position (`ReservedInitStatement`), as
+is an ATTACH with neither an alias nor a literal path. A stored database whose catalog alias starts
+with it is blocked (`PoolSupervisor.reservedAliasBlock`: reconcile starts none of its pools, the boot
+banner and `/api/pool/list` report it); a stored federated source so aliased stays, every node
+skips its ATTACH, and the boot banner reports it under PROBLEMS (`PoolSupervisor.startupProblems`,
+its database not blocked).
 `post_bind` describes the bound plan (objects with access and read columns, functions, settings with
 the scope DuckDB applies, control operations; canonical JSON, fingerprint = SHA-256) and walks the call
 names as written, in the client text and transitively in every view, secure view, macro, table macro
@@ -634,21 +688,30 @@ Micrometer's Caffeine meters (`cache_size`, `cache_gets_total{result=hit|miss}`,
 (`CacheMetrics`); these are per replica, so sum them across replicas. Each node answers
 `system.main.qod_authz_stats()` (one row of BIGINT columns since node start: `plan_cache_hits`,
 `plan_cache_misses`, `decide_calls`, `decide_unavailable`, `decide_refused`, `local_refusals`,
-`screen_calls`, `verdict_cache_size`, `verdict_cache_evictions`, `credential_sets_size`; system
+`screen_calls`, `verdict_cache_size`, `verdict_cache_evictions`, `credential_sets_size`,
+`row_policy_refusals`, then `exchange_runs` and `exchange_partitions`, the distributed runs and
+exchange partitions the node's exchange store holds as of the read, 0 once every run it took part in
+is closed or expired (`ExchangeStore::Holding`); system
 principal only, a superuser gets `QoD: function qod_authz_stats is superuser-only` and a tenant user
 the parse screen's `QoD: table function qod_authz_stats is not available to non-superusers`). Every
 replica's health probe reads it after the canary (`NodeAuthzStats`; a failed read keeps the node
 healthy and logs at DEBUG), but only the HA leader exports `qod_node_authz_<counter>_total{tenant,
 pool, node}` (the seven counters plus `verdict_cache_evictions`, from deltas, a lower value counting
-as a node restart) and the gauges `qod_node_authz_verdict_cache_size` /
-`qod_node_authz_credential_sets_size` (`MetricsBindings`, `isLeader`; a single manager always
+as a node restart) and the gauges `qod_node_authz_verdict_cache_size`,
+`qod_node_authz_credential_sets_size`, `qod_node_exchange_runs` and `qod_node_exchange_partitions`
+(`NodeAuthzStats.SizeGauges`, `MetricsBindings`, `isLeader`; a single manager always
 leads), on Prometheus scrapes only, after a node's first healthy probe tick. `screen_calls` includes
 the manager's own statements (preludes, the probe's reads). `QOD_AUTHZ_HANDLE_CONTEXTS_MAX`
 (`quack-on-demand.nodeAuthz.handleContextsMax`, default 200000, boot refuses below 1000) bounds the
 session handle contexts and nonces a replica keeps, each for 360 s (`MintedHandles`,
 `IssuedHandles`): about `QOD_AUTHZ_HANDLE_CONTEXTS_MAX / 360` tenant statements per second per
 replica (about 555 at the default); past it statements fail with `QoD: authorization unavailable,
-retry: authorization context expired; retry` (retryable), signalled by `cache_evictions_total{cache="qod_minted_handles"}`. A rising
+retry: authorization context expired; retry` (retryable), signalled by `cache_evictions_total{cache="qod_minted_handles"}`.
+A distributed run ("Distributed queries" below) mints `4 + R + C + T` handles, R its receiving nodes,
+C its claimed nodes and T its tasks, the final stage included: the caller's facts call (2, the pool's
+USE prelude and the call) and its T tasks keep a context each, while the writer (2), the R opens and
+the C closes are the system principal's, which keeps none. So one run counts as `2 + T` statements
+against that rate (two producer stages on 3 nodes each, then the final stage: 2 + 7). A rising
 `qod_node_authz_verdict_cache_evictions_total` means `QOD_AUTHZ_CACHE_ENTRIES` is too small.
 
 **Open sessions follow the policy version.** A FlightSQL or native front door session resolves its
@@ -724,10 +787,10 @@ conversion) admits no row through that policy rather than answering an error tha
 
 Which binary: `QodNodeBinary` (`ondemand/runtime/`) resolves it once at boot for every manager that
 starts nodes on its host (runtime local, or fleet with `QOD_FLEET_EPHEMERAL=local`) and refuses to
-boot without one. `QOD_NODE_BIN` wins (a local build; the Windows launchers' download), else the
-binary the jar bundles for its platform, installed as `<root>/<sha12>/bin/qod-node` beside a
-`<root>/<sha12>/lib` link to the libduckdb the manager loaded (a vendored build's only rpath is
-`../lib`). Either way it must answer `--build-info` with this build's node protocol
+boot without one, naming both ways to one (`QOD_NODE_BIN`, or a jar bundling CI's binaries).
+`QOD_NODE_BIN` wins (a local build; the Windows launchers' download), else the binary the jar bundles
+for its platform, installed as `<root>/<sha12>/bin/qod-node` beside a `<root>/<sha12>/lib` link to the
+libduckdb the manager loaded (the shipped build's only rpath is `../lib`). Either way it must answer `--build-info` with this build's node protocol
 (`QOD_NODE_PROTOCOL` in native/qod-node/CMakeLists.txt = `QodNodeBinary.Protocol`) and DuckDB
 release; `--build-info` also checks the libduckdb it loaded. `LocalQuackBackend` hands it to every
 spawn as `QOD_NODE_BIN`. Where no manager starts the node, the same protocol check runs elsewhere:
@@ -735,26 +798,43 @@ spawn as `QOD_NODE_BIN`. Where no manager starts the node, the same protocol che
 `qod_node.NODE_PROTOCOL`, and the node image build fails on one other than its `ARG
 QOD_NODE_PROTOCOL` (both pinned to `QOD_NODE_PROTOCOL`).
 
-Vendoring follows libquackwire: `native/qod-node/binaries/<platform>/qod-node` for linux-x86_64,
-linux-aarch64 and osx-aarch64 (Intel Macs are not supported: `qod start` / `serve` / `fleet join`,
-`run-jar.sh` and `QuackNativeSupport.hostRefusal` refuse them, and an x86_64 Python or JVM under
-Rosetta, pointing to Docker or an arm64 runtime; `Main.onSupportedHost` asks it before the demo's or
-the embedded control plane's Postgres starts, none being shipped for an Intel Mac, and `bootCheck`
-asks it first), with `.sha256` companions and a `VERSION` stamp,
-refreshed by `scripts/release/refresh-qod-node-binaries.sh` (the host's cmake build plus the
-artifacts of a green `qod-node` CI run of HEAD; `FETCH_CI=0` for the host alone; a Linux host takes its
-own platform from CI, whose manylinux_2_28 build holds both natives to the glibc floor of
-`scripts/release/glibc-floor.sh`, also checked by the release gate), which also
-refreshes the copies the qod wheel bundles for `qod fleet join` (`cli/src/qod_cli/qod-node/`, gated
-by `cli/tests/test_qod_node_bundle.py`). `verify_qod_node_binaries` gates releases and snapshots.
+CI builds the binaries and git tracks none (libquackwire stays vendored): every workflow that builds
+the jar, the qod wheel or an image (release.yml, snapshot.yml, quack-node-snapshot.yml, nightly.yml,
+one-image.yml) calls qod-node.yml in its own run (`workflow_call`) and stages that run's Linux and
+macOS artifacts with `scripts/release/stage-qod-node-binaries.sh`. It checks all three first
+(`verify_qod_node_binaries`: this checkout's node protocol and DuckDB release, `exchange=true`, one
+DuckDB source id, and for Linux the glibc floor of `scripts/release/glibc-floor.sh`, which CI's
+manylinux_2_28 build holds) and places nothing when one is missing or fails; otherwise it installs
+them, executable, at `native/qod-node/binaries/<platform>/qod-node` (linux-x86_64, linux-aarch64,
+osx-aarch64: the jar, through build.sbt, and the node image; Intel Macs are not supported: `qod start`
+/ `serve` / `fleet join`, `run-jar.sh` and `QuackNativeSupport.hostRefusal` refuse them, and an x86_64
+Python or JVM under Rosetta, pointing to Docker or an arm64 runtime; `Main.onSupportedHost` asks it
+before the demo's or the embedded control plane's Postgres starts, none being shipped for an Intel Mac,
+and `bootCheck` asks it first) and
+`cli/src/qod_cli/qod-node/<platform>/qod-node` (the qod wheel and sdist, through
+`cli/pyproject.toml`'s `artifacts`, for `qod fleet join`; release.yml checks both carry all three),
+both gitignored (`cli/tests/test_qod_node_bundle.py` checks git tracks none). A push to main runs
+qod-node.yml only through snapshot.yml, the one caller whose run uploads the Windows binaries to the
+snapshot pre-release. In a checkout, `scripts/dev/fetch-qod-node-binaries.sh` downloads with `gh` the
+artifacts of a successful run of HEAD by qod-node.yml or a workflow calling it, else of the newest such
+run whose commit has HEAD's qod-node inputs (qod-node.yml's `paths`, which `ReleaseGateScriptsSpec` pins equal
+to the script's list), or of `QOD_NODE_CI_RUN`, and stages them the same way. It takes only push,
+workflow_dispatch and schedule runs, and release.yml's only on a tag push (a dispatched release builds the tag
+it is given, not the commit its run names); a `QOD_NODE_CI_RUN` naming another is refused. A branch that changes
+those inputs has binaries once qod-node.yml ran on it. `QOD_VERSION=BUILD ./scripts/run-jar.sh`
+builds and stages the host's binary alone with cmake (Arrow included). A jar built with nothing
+staged bundles no qod-node, and its manager boots only with `QOD_NODE_BIN`.
 Both natives build for macOS 11.0 (libduckdb's own minimum), set once in
-`native/cmake/macos-deployment-target.cmake`, and `scripts/release/macos-floor.sh` holds every vendored
-Mach-O to it in the refresh scripts, the macOS CI legs and the release gate (skipped off macOS, so
-release.yml's Linux run does not check it).
+`native/cmake/macos-deployment-target.cmake`, which qod-node's CMakeLists.txt includes. The qod-node gate
+checks a macOS binary against it on any host (`qod_node_macos_floor_check`, which reads the load
+commands itself), and `scripts/release/macos-floor.sh` holds libquackwire to it in its refresh script,
+the macOS CI legs and the release gate (skipped off macOS).
 Windows' static `qod-node.exe` is too large to bundle: release.yml publishes
-`qod-node-windows-<arch>.exe` with each release (qod-node.yml refreshes the snapshot's), and
+`qod-node-windows-<arch>.exe` with each release (snapshot.yml's `qod-node-windows-assets` job refreshes the
+snapshot's), and
 `qod start` / `qod serve` / `run-jar.ps1` download the one of the jar's release. The Kubernetes node
-image ships the vendored binary and libduckdb in `/opt/qod-node`, and no DuckDB CLI. Build and test
+image ships the staged Linux binary and libduckdb in `/opt/qod-node`, and no DuckDB CLI; the root
+image installs the wheel's at `/opt/qod-node` and drops the jar's. Build and test
 locally: `cmake -S native/qod-node -B native/qod-node/build -DQOD_NODE_TESTS=ON
 -DDUCKDB_HOME=<.duckdb/2.0.0, with include/>`, then `DUCKDB_CLI=<release duckdb> ctest --test-dir
 native/qod-node/build`; forked Scala tests use that build (build.sbt sets `QOD_NODE_BIN`).
@@ -980,6 +1060,199 @@ Main does not wire `PoolLoadStats` into the router's event sink at all, since th
 sweep is that sink's sole drainer. Manual scale outside the band is refused
 (`outside_band`).
 See docs/superpowers/specs/2026-08-11-demand-scale-out-policy-design.md.
+
+### Distributed queries (the engine)
+
+A lone SELECT over a pool's DuckLake catalog may run on several idle nodes of the pool as a stage
+graph, on a pool whose split is on (`POST /api/pool/setSplit`, off by default) while `QOD_SPLIT_ENABLED`
+holds (default true; every replica must agree). Every node of the pool that may read must serve the
+exchange (`exchange=true`, Linux and macOS builds), else every statement runs on one node with
+`no_exchange`: a Windows pool never distributes. Config: the `split` block (`QOD_SPLIT_*`: the gate,
+the rule and the cooldown) and the `engine` block (`QOD_ENGINE_*`: the planner's stages, workers,
+broadcast and partition sizes, and `QOD_ENGINE_RUN_TIMEOUT_SEC`). Design:
+docs/superpowers/specs/2026-12-03-distributed-select-engine-design.md.
+
+**The decision** (`split.SplitDecider`, before any node is claimed). The gate: a lone SELECT outside a
+transaction, at least 2 idle nodes that may read, the caller running no other distributed query
+(`SplitCallers`, else `caller_busy`), tables of the pool's catalog sized from `ducklake_table_stats`,
+the largest over `QOD_SPLIT_MIN_BYTES`, and the rate times their size reaching `QOD_SPLIT_MIN_SECONDS`.
+Then the facts call on the router's pick (the coordinator) as the caller (`QuackHttpAdapter.factsCall`),
+read by `split.engine.PlanFacts`: text past 16 MiB (`MaxTextBytes`, the FlightSQL edge's default
+message limit) is `facts_too_large`, never parsed; an answer it cannot read, text nesting past 64
+levels included, is `facts_unreadable` (quiet: types compare as text, so an alias can
+over-refuse), and facts deeper than 128 operators read as `plan_too_deep`. Then
+`split.engine.EnginePlanner.plan` at the catalog's current snapshot inside `TooDeep.orElse`
+(`plan_too_deep`), on the idle nodes, with the pool's cost model; facts holding a join past 256
+conditions are `facts_too_large`, and a catalog read that throws
+(`Leaves.measure`) is `plan_failed`. Then the rule, in order: cooling down; a refusal of the
+planner's (`invalid_graph` is a manager bug, logged at ERROR by code); a column a producer stage would
+send that the exchange cannot carry (`exchange_type`: an ENUM, `split.engine.ExchangeTypes`, refused
+before the run since an ENUM reads back as VARCHAR; a named ENUM type prints its name, so the node's
+`qod_exchange_send` refusal at the task's bind is the backstop and reruns the statement on one node);
+a predicted one-node time under `QOD_SPLIT_MIN_SECONDS`, or under the predicted distributed time
+times `QOD_SPLIT_MIN_GAIN` (`not_worth_it`); then split. Two bounds, in ms (1 to 60000, refused at
+boot otherwise): `QOD_SPLIT_GATE_TIMEOUT_MS` (`split.gateTimeoutMs`, default 50) bounds the gate's
+read of table sizes not read in the last 10 s (`SplitCatalog.SizeSeconds`), which every lone SELECT
+of a split pool may wait, those that never distribute included, so it stays small;
+`QOD_SPLIT_PLAN_TIMEOUT_MS` (`split.planTimeoutMs`, default 500) bounds the facts call and the
+planner together, for statements past the gate only. Past either the statement runs on one node
+(`timeout`) and its shape does not cool (owner ruling): its next statement is decided again, so a
+shape whose decisions always time out pays up to the bounds on every statement.
+`qod_split_decide_duration_ms{tenant, pool, outcome}` (`split` or `one_node`, buckets 1 ms to 60 s)
+times the facts call and the planner together, for statements past the gate only (nothing for one the
+gate decided), so the bound can be set from what statements take. A DuckLake cut
+column's type travels to the writer as DuckDB prints it (`SplitType`: `TIMESTAMP WITH TIME ZONE` for
+DuckLake's `timestamptz`, the spelling the stage writer renders; it reads `TIMESTAMPTZ` too).
+
+**The cost model** (`split.engine.CostModel`, `ExchangeRates`). A stage costs the bytes its busiest
+node reads at the shape's rate (`secPerGib`) plus a fixed 0.25 s; an exchange moves each node's bytes
+at the pool's learned rate: the median of the last 32 rates of producer tasks that sent at least
+64 MiB, each its bytes over its duration, and 256 MiB/s until a pool has one. Rates are kept per
+replica and per pool, in memory: a restart, or another replica, starts from 256 MiB/s. A shape's rate
+is the median of its last 20 measured runs that read at least 64 MiB (`ShapeStats`, per replica, loaded
+from statement history at boot), else its pool's, else `QOD_SPLIT_DEFAULT_SEC_PER_GIB`.
+`QOD_SPLIT_LEARN=false` (`quack-on-demand.split.learn`, default true) learns neither rate, from runs or
+from history: every decision then reads the configured rate and 256 MiB/s. Groups DuckDB
+does not know (owner ruling): DuckDB counts a key's distinct values only on its own tables, so over a
+DuckLake table it estimates a GROUP BY at half its input rows (an expression) or all of them (a
+column), and over any table when the key is an aggregate's result. An estimate of at least half the
+input, the half rounded down, reads as unknown (`CostModel.groupsUnknown`): each task's partial is
+then priced at no more than its rows and `CostModel.AssumedGroups` (100,000), and the exchange and
+the final stage from that; a lower estimate is used as it is. No setting changes it. The risk: a
+GROUP BY on a nearly unique key, an id over a large table, is distributed and shuffles every row,
+which may take longer than one node would. A cut whose every file holds NULLs saves nothing, so such
+a statement stays on one node (`one_node_cheaper`).
+
+**The run** (`split.engine.EngineRunner`, its node calls `edge.quack.QuackEngineNodes`). In order:
+the coordinator and idle nodes that exchange are claimed (`held`, which routing ignores; fewer than 2
+is `nodes_busy`); the writer, `qod_plan_write(spec)` on the coordinator as the system principal after
+the pool's USE, renders every task's statement (`split.engine.PlanWrite`; a refusal is `plan_drift`
+or `plan_refused`, counted by code, and `bad_spec` / `bad_stage_graph`, the manager's bugs, are logged
+at ERROR by code only); the snapshot is pinned (`SplitPinStore`, a 120 s lease renewed every 40 s);
+every receiving node is opened as the system principal with `qod_exchange_open('<directive>')`
+(`exchange_open_failed` when one refuses or fails, else `timeout` when one outlasts its bound); each
+claimed node runs one producer task at a time as the
+caller holding the task's stage directive (`NodePrincipal.forStage`, `NodeHandles` `stage`), a stage
+starting once every producer of each exchange it reads answered, its directive counting each
+partition it reads by sending node (`StageSender`, the sum of that node's tasks' answers, which the
+node's `qod_input` holds each sender's rows to); each task runs once in a run, so no node sends a
+partition the same rows twice; the final stage runs on the
+coordinator through the door's own node call, so its bytes reach the client as the node wrote them;
+every node is closed with `qod_exchange_close('<run>')` as the system principal on every end. Each
+receiver's credential is minted under that node's key (`ExchangeTokens`, the format qod-node's
+`exchange_tokens.hpp` reads). A run that ends before the answer's first byte reruns the statement on
+one node (`engine_rerun`) under its reason (`task_failed`, `task_refused`, `exchange_incomplete`,
+`exchange_send_failed`, `exchange_open_failed`, `plan_drift`, `timeout`, `run_timeout`, ...); the
+failures among them cool the shape down for `QOD_SPLIT_COOLDOWN_MIN` (`SplitFeedback.CoolingReasons`,
+the one place cooling is decided). A refused task does not: it says something about the caller. Nor
+does `timeout`, a call past its own bound (the writer's or an open's, `max(planTimeoutMs, 10 s)`; an
+open that a node refused or failed reads `exchange_open_failed`, which cools): owner ruling, load is
+not the shape's fault. `run_timeout` does. A kill during the writer, the opens or the stages ends the run there; a final stage already
+sent runs to its answer, which is closed. A task or final stage its node answers with DuckDB's
+interrupt (`EngineReasons.interrupted`: its statement cancelled there, a send blocked on a peer
+included, which plan 4 keeps an interrupt) ends the run as a kill does: never a failed task, never
+run again, cooling nothing. A task's error is read on its prefix after DuckDB's `<type> Error: `
+(`EngineReasons.ofTask`; plan 4's texts are plain, never DuckDB's JSON): every failed send reads
+`QoD: exchange_send_failed: <node>: <reason>`, a receiver's refusal (`QoD: exchange stream refused:
+...`, matched on that prefix only), a credential that expired and a peer that does not answer
+alike. A node's exchange port is derived (its node port plus one), never proved, so a port that
+serves nothing fails the sends to it (`exchange_send_failed`, a rerun on one node). A node that
+stops gives its open streams 3 s, then they fail, so a restart mid-run reads as a failed task or
+send within seconds; a peer that vanished fails them within about 50 s (gRPC keepalive); neither
+waits for the run's expiry. Nothing of the writer's answer, a task's SQL or a node's error is logged or recorded.
+
+**The time limit.** `QOD_ENGINE_RUN_TIMEOUT_SEC` (`quack-on-demand.engine.runTimeoutSec`, default
+3600, refused at boot outside 1 to 86400) bounds a run from its start (before the writer), and every
+directive and exchange credential it signs expires then. Past it before the answer's first byte
+reaches the client: `run_timeout`, then a rerun on one node, and the shape cools, since its next run
+would spend the same time before its rerun. After the first byte: the answer still open
+is cut and the statement fails, never run again. Nodes check expiry against their own clocks, so at
+86400 a node whose clock trails the manager's refuses the open (`exchange_open_failed`) and the
+statement reruns on one node. Every credential's `expires` is the run's: it is also its send's
+deadline on the node (plan 4: the time left before it, at least 5 s), so a credential minted to
+expire sooner would cut streams short. A send blocked on a peer therefore fails when the run's limit
+falls: a task's failed send within `EngineRunner.ExpiryMargin` (1 s) of the limit, and any task's or
+the final stage's end past it, reads `run_timeout`.
+
+**History and metrics.** A run's history row reads `run_mode` `engine` (answered, or killed) or
+`engine_rerun`, its stage count (`fragments`, a column older than the engine), its tasks (node, mode
+`stage` or `final`, duration, outcome `ok` / `failed` / `refused` / `cancelled`, never SQL) and its
+compute time (`computeMs`, every task's duration, a rerun's included), which metering counts, and its
+profile (`run_profile` JSONB, Liquibase `0067`, `split.engine.RunProfile`, format `v` 1): each stage's
+operators labelled from the facts (projections left out) with DuckDB's estimates, its cuts, each
+exchange's kind, keys and the bytes its producers sent, and every task's node, start offset, duration,
+rows and bytes sent, outcome and cut range; no SQL and no row value but the cut bounds; at most 256 KiB
+(ranges dropped first, then the tasks, counted in `tasksDropped`); left out of the audit sink's lines.
+`GET /api/history/statements/{id}/run` (an admin, under the history list's tenant scope) and `GET
+/api/profile/statements/{id}/run` (the caller's own rows, a profile route matched as a template on
+whole segments, `ManagerServer.ProfileApiRoutes`) answer `{runMode, shapeShown, profile}`, the same 404
+for a missing, another's or a one-node row (`HistoryHandlers.runOf`); `qod history run <id>` and `qod
+profile statement-run <id>` print it. `GET /api/profile/statements` reads statement history (the
+caller's user name within the tenants it sees, the admin list's rows), not the replica's ring. The
+console's statement list (`StatementTable`, a pill from `ui/src/history/runPill.ts`) opens
+`StatementDrawer`: the SQL as sent, or laid out by `sql-formatter` (DuckDB dialect) once its "show as
+sent" box, checked by default, is cleared, and, for a run with a profile, the stage graph
+(`RunGraph`, `graphLayout.ts`) and node timeline (`RunTimeline`, `timelineLayout.ts`), linked by
+selection. Meters, per tenant and pool:
+`qod_engine_runs_total{outcome=completed|rerun|failed}`, `qod_engine_stages`,
+`qod_engine_tasks_total{outcome}`, `qod_engine_exchange_bytes`,
+`qod_engine_stream_bytes_per_sec` (each producer task's stream to one partition that carried at least
+one 4 MiB flow-control window: its bytes over the task's time, a lower bound of the stream's rate),
+`qod_engine_writer_refusals_total{code}` (`EngineInstruments`), beside `qod_split_decisions_total`,
+`qod_split_fallback_total{reason}` (the decider's reasons, `timeout` for either decision bound among
+them, and the run's, `run_timeout` included), `qod_split_gain` and `qod_split_decide_duration_ms`
+(`SplitInstruments`). **For a principal
+holding column or row policies** (neither a superuser nor the system principal,
+
+`EngineRun.shapeShown`): no stage count and no tasks in history, no `qod_engine_stages`, no
+`qod_engine_tasks_total` and no `qod_engine_stream_bytes_per_sec`, because the planner measures
+tables before any row predicate applies, so the stages, the tasks and their streams follow rows the
+policies hide, and `/metrics` answers anyone; the run mode and the
+compute time stay, for metering, and the console's line names the mode alone.
+
+**Tests.** `EngineTpchE2ESpec` (workflow `engine e2e`, Linux; `QOD_ENGINE_TPCH_E2E=1` runs it
+elsewhere) loads TPC-H at SF1 into DuckLake (`QOD_ENGINE_TPCH_SF` changes the scale), splits each of
+the 22 queries on four nodes under forcing settings (`EngineTpchWorld.forced`, `learn = false`) and
+compares it with one node's answer, for a user under a row policy and a mask too, then cuts every
+stream (a relay in front of each node's exchange port, `ExchangeRelays`), freezes a worker past the
+run's time and kills one mid-stage: each ends in `engine_rerun` with the right answer, and the
+nodes' `exchange_runs` and `exchange_partitions` return to 0. `EngineDifferentialSpec` (qod-node.yml's
+Linux leg) is the differential test, a gate before `distributed` is released.
+`TpchLakePlanSpec` plans recorded DuckLake TPC-H facts and catalogs without nodes, on idle pools,
+under the product's settings and the forcing ones, and pins each answer with the planner's predicted
+times (`one_node_sec`, `split_sec`, `gain`): `TpchLake`'s layout at SF1 on four nodes
+(`src/test/resources/engine/tpch-lake`, checked against a fresh recording by `TpchLakeRecordingSpec`)
+and a user's SF1000 catalog in two schemas, `by_key` and `by_date` (`lineitem` and `orders` sorted by
+their key or by their date), on the benchmark's eight nodes (`TpchLakePlans.BenchmarkNodes`) and on
+four for comparison (`src/test/resources/engine/tpch-sf1000`, checked by `TpchSf1000RecordingSpec`
+against the `pg_dump` file `QOD_SF1000_DUMP` names, restored into a fresh database whose data path is
+moved to a missing folder, so no byte of data is read; the recording holds no path). On eight nodes
+at SF1000 the product's settings distribute every TPC-H query but q14 in `by_date`
+(`one_node_cheaper`: its month lies in 12 date-sorted files, so one node reads little, and a cut by
+date leaves `part` to exchange whole; `TpchLakePlans.OneNodeAtSf1000`); on four they also keep q05,
+q08, q09 and q11 on one node (`not_worth_it`). `scripts/dev/engine-benchmark.sh` runs the benchmark
+(`EngineBenchmark`, opt-in), one CSV line per measured run: both times (one node's empty when not
+compared), run mode and reason, stages, tasks, bytes read, and over the statement's runs the decision
+time and the streams between nodes with their mean rate, read from `/metrics` before and after
+(`qod_split_decide_duration_ms` and `qod_engine_stream_bytes_per_sec`, `_sum` and `_count`); it prints
+each table's data files, each stream rate beside what one 4 MiB window allows per round trip, the
+`plan_drift` count and the decisions' bases. Local mode (`EngineBenchmarkSpec`, `QOD_BENCH_ENGINE=1`):
+a manager in-process over TPC-H in `TpchLake`'s layout at `QOD_BENCH_SF`, a split pool against a
+one-node pool at emulated round trips; under the forcing settings it fails a TPC-H query not
+distributed, under the product's a statement one node answers under `QOD_SPLIT_MIN_SECONDS` whose
+split median exceeds one node's by more than 10 % and 25 ms. Remote mode (`EngineBenchmarkRemoteSpec`,
+`engine-benchmark.sh remote`; `QOD_BENCH_URL`, one manager's REST address, and `QOD_BENCH_TOKEN`, a
+tenant admin's personal access token): one pool of a running manager, each statement distributed, then
+on one node with the pool's split off (`pool/setSplit`, turned back on whatever happens), each one-node
+run held to `QOD_BENCH_ONE_NODE_BOUND_SEC` and killed past it, its statement then `not compared`, never
+a pass; every compared answer must equal one node's, and `QOD_BENCH_EXPECT` judges the decisions
+(`pinned`: the SF1000 pins of `QOD_BENCH_SCHEMA` on eight nodes, on a pool of eight, and no learned
+rate; `distribute`; `report`: none).
+`EngineBenchmarkFleetSpec` (`QOD_BENCH_FLEET=1`) runs the remote mode on one machine: an SF 0.1 catalog
+in both schemas on a local S3-compatible store (`weed`), dumped, restored and registered by a
+superuser, served by a fleet pool of two `qod fleet join` nodes. The SF1000 runbook on cloud machines
+is `scripts/dev/engine-benchmark.md`. Times depend on the host's load: the script records the machine
+and its load average beside the CSV.
 
 ### HA mode (opt-in, Kubernetes or fleet)
 

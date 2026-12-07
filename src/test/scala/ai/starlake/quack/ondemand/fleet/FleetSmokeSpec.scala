@@ -4,7 +4,7 @@ import ai.starlake.quack.{FlightConfig, Main, ManagerConfig, QuackNativeConfig}
 import ai.starlake.quack.edge.config.AuthenticationConfig
 import ai.starlake.quack.observability.metrics.MetricsConfig
 import ai.starlake.quack.observability.metrics.MetricsConfigCodec.given
-import ai.starlake.quack.ondemand.runtime.QodNodeTestBinary
+import ai.starlake.quack.ondemand.runtime.{QodNodeBinary, QodNodeTestBinary}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import cats.effect.{ExitCode, FiberIO, IO}
 import cats.effect.unsafe.implicits.global
@@ -93,6 +93,9 @@ class FleetSmokeSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
   private lazy val missing: Option[String] =
     if QodNodeTestBinary.path.isEmpty then
       Some("no qod-node binary (QOD_NODE_BIN or a local build)")
+    else if !QodNodeBinary.servesExchange(QodNodeTestBinary.path.get) then
+      // qod fleet join refuses one: every fleet node serves the distributed engine's exchange.
+      Some("the qod-node binary does not serve the exchange (build it with -DQOD_NODE_EXCHANGE=ON)")
     else if !onPath("uv") then Some("uv not on PATH")
     else if !cliDir.isDirectory then Some("no cli/ directory next to the build")
     else if !TestPostgres.reachable then

@@ -6,6 +6,7 @@ import ai.starlake.quack.model.{
   Role,
   RoleDistribution,
   RunningNode,
+  SplitSettings,
   Tenant,
   TenantDb,
   TenantDbKind
@@ -224,6 +225,25 @@ class PostgresControlPlaneStoreSpec extends AnyFlatSpec with Matchers:
     store.listPools(banded.tenantDbId).find(_.id == banded.id).get.minNodes shouldBe None
     store.listPools(banded.tenantDbId).find(_.id == banded.id).get.maxNodes shouldBe None
   }
+
+  it should "round-trip the pool split setting, written only by an insert and setPoolSplit" in
+    withStore { store =>
+      store.upsertTenant(tenant)
+      store.upsertTenantDb(tenantDb)
+      val chosen = SplitSettings(enabled = true)
+      store.upsertPool(pool.copy(split = chosen))
+      def stored = store.listPools(pool.tenantDbId).find(_.id == pool.id).get.split
+      stored shouldBe chosen
+      store.snapshot().pools.find(_.id == pool.id).get.split shouldBe chosen
+      // an upsert of the same id leaves the split column alone
+      store.upsertPool(pool.copy(split = SplitSettings.Default, size = 3))
+      stored shouldBe chosen
+      store.setPoolSplit(pool.id, SplitSettings.Default) shouldBe true
+      stored shouldBe SplitSettings.Default
+      store.setPoolSplit(pool.id, chosen) shouldBe true
+      stored shouldBe chosen
+      store.setPoolSplit("no-such-pool", chosen) shouldBe false
+    }
 
   it should "upsert-add pool load buckets so concurrent replicas sum" in withStore { store =>
     store.upsertTenant(tenant)

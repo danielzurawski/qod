@@ -195,6 +195,21 @@ class SpawnScriptWorkDirSpec extends AnyFlatSpec with Matchers with SpawnScriptT
       pairs("--init") shouldBe "-"
       pairs("--parent-pid").toLong shouldBe p.pid()
       args should contain("--secrets-ephemeral")
+      args should not contain "--exchange-port"
+    finally stop(p)
+  }
+
+  it should "hand qod-node the exchange port when the launcher names one" in {
+    val start = dir("start")
+    val probe = dir("probe")
+    val bin   = fakeQodNode(tempDir.resolve("bin/qod-node"), probe)
+    val p     =
+      launch(start, memory ++ Seq("QOD_NODE_BIN" -> bin.toString, ExchangePort.EnvVar -> "23352"))
+    try
+      awaitFile(probe.resolve("cwd"))
+      val args  = Files.readAllLines(probe.resolve("args")).asScala.toList
+      val pairs = args.sliding(2).collect { case List(k, v) if k.startsWith("--") => k -> v }.toMap
+      pairs("--exchange-port") shouldBe "23352"
     finally stop(p)
   }
 

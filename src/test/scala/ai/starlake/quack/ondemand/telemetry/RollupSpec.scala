@@ -17,6 +17,10 @@ class RollupSpec extends AnyFlatSpec with Matchers:
   TestPostgres.dropStrayTestDatabases("qodroll")
 
   private def withStore(test: PostgresTelemetryStore => Unit): Unit =
+    withStoreIn((store, _) => test(store))
+
+  /** [[withStore]], also naming the throwaway database, for a test that writes a row directly. */
+  private def withStoreIn(test: (PostgresTelemetryStore, String) => Unit): Unit =
     if !TestPostgres.reachable then cancel("local Postgres not reachable")
     val dbName = s"qodroll_test_${System.nanoTime()}"
     psql("postgres", s"""CREATE DATABASE "$dbName"""")
@@ -24,7 +28,7 @@ class RollupSpec extends AnyFlatSpec with Matchers:
       val url = dbUrl(dbName)
       new LiquibaseRunner(url, pgUser, pgPass).run()
       val store = new PostgresTelemetryStore(url, pgUser, pgPass)
-      try test(store)
+      try test(store, dbName)
       finally store.close()
     finally Try(psql("postgres", s"""DROP DATABASE IF EXISTS "$dbName" WITH (FORCE)"""))
 
@@ -297,4 +301,58 @@ class RollupSpec extends AnyFlatSpec with Matchers:
     val remaining = s.queryRollups(RollupQuery("hour"))
     remaining.size shouldBe 1
     remaining.head.bucketStart shouldBe h11
+  }
+
+  "recomputeRollups" should "keep a distributed run's compute time beside the wall time" in withStore {
+    s =>
+      s.appendStatements(
+        List(
+          ev(h10.plusSeconds(60), 10L),
+          ev(h10.plusSeconds(120), 20L).copy(runMode = "engine", computeMs = Some(70L))
+        )
+      )
+      s.recomputeRollups(None, h11.plusSeconds(1800))
+      s.queryRollups(RollupQuery("hour")).map(b => (b.engineMsSum, b.computeMsSum)) shouldBe List(
+        (30L, 80L)
+      )
+      s.queryRollups(RollupQuery("day")).map(b => (b.engineMsSum, b.computeMsSum)) shouldBe List(
+        (30L, 80L)
+      )
+      val usage = s.queryUsage(
+        UsageQuery(
+          groupBy = "tenant",
+          from = h10.minusSeconds(86400L),
+          to = h11.plusSeconds(86400L)
+        )
+      )
+      usage.groups.map(g => (g.engineMs, g.computeMs)) shouldBe List((30L, 80L))
+      usage.groups.flatMap(_.days).map(d => (d.engineMs, d.computeMs)) shouldBe List((30L, 80L))
+  }
+
+  it should "read a bucket written before compute time as its wall time (M8.1)" in withStoreIn {
+    (s, db) =>
+      s.appendStatements(
+        List(
+          ev(h10.plusSeconds(60), 10L),
+          ev(h10.plusSeconds(120), 20L).copy(runMode = "engine", computeMs = Some(70L))
+        )
+      )
+      s.recomputeRollups(None, h11.plusSeconds(1800))
+      // A bucket rolled up before the column existed holds NULL there.
+      psql(db, "UPDATE qodstate_stmt_rollup SET compute_ms_sum = NULL")
+      s.queryRollups(RollupQuery("hour")).map(b => (b.engineMsSum, b.computeMsSum)) shouldBe List(
+        (30L, 30L)
+      )
+      s.queryRollups(RollupQuery("day")).map(b => (b.engineMsSum, b.computeMsSum)) shouldBe List(
+        (30L, 30L)
+      )
+      val usage = s.queryUsage(
+        UsageQuery(
+          groupBy = "tenant",
+          from = h10.minusSeconds(86400L),
+          to = h11.plusSeconds(86400L)
+        )
+      )
+      usage.groups.map(g => (g.engineMs, g.computeMs)) shouldBe List((30L, 30L))
+      usage.groups.flatMap(_.days).map(d => (d.engineMs, d.computeMs)) shouldBe List((30L, 30L))
   }

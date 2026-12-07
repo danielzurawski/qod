@@ -124,6 +124,35 @@ final class NodeLoadTracker(
       new NodeHold(() => releaseHold(nodeId))
     )
 
+  /** Claim `nodeId` for one fragment of a distributed query (plan E): only a node that is routable
+    * and idle (nothing in flight, nothing held) is claimed, and the claim counts in its `held`
+    * until released, so the next split decision counts it busy and a non-force drain waits for it.
+    * The check and the count are one update. Routing ignores `held`, so a one-node statement may
+    * still land on a claimed node (decision 21).
+    */
+  def tryClaimIdle(nodeId: String): Option[NodeHold] =
+    var claimed = false
+    state.compute(
+      nodeId,
+      (_, cur) =>
+        val load = if cur == null then NodeLoad.empty else cur.load
+        if load.routable && load.idle then
+          claimed = true
+          val held = load.copy(held = load.held + 1)
+          if cur == null then Entry(held, writes.incrementAndGet(), None, 0L, false)
+          else cur.copy(load = held, touched = writes.incrementAndGet())
+        else cur
+    )
+    Option.when(claimed)(new NodeHold(() => releaseHold(nodeId)))
+
+  /** Reserve a statement's slot on `nodeId` at its pick, before anything is sent (plan E): one
+    * in-flight count, admitted as [[tryStart]] admits a call (None when the node is draining), so
+    * the next pick and the next split decision see the node busy while the statement is decided.
+    * The [[NodeSlot]] gives it back.
+    */
+  def tryReserve(nodeId: String): Option[NodeSlot] =
+    Option.when(tryStart(nodeId))(new NodeSlot(nodeId, this))
+
   /** Apply `f` to the node's load unless it is draining, in one update; whether it was applied. */
   private def admit(nodeId: String)(f: NodeLoad => NodeLoad): Boolean =
     var admitted = false
@@ -421,3 +450,34 @@ object NodeHold:
     * version probe.
     */
   def none: NodeHold = new NodeHold(() => ())
+
+/** A statement's in-flight slot on a node (plan E), from its pick ([[NodeLoadTracker.tryReserve]])
+  * to the outcome of the call that answers it: one count in the node's `inFlight`. Released once,
+  * by the outcome booked on it ([[finish]], as a finished call) or by [[abort]] (nothing sent, a
+  * cancel, an error), whichever comes first.
+  */
+final class NodeSlot private[adapter] (val nodeId: String, tracker: NodeLoadTracker):
+  private val released = new AtomicBoolean(false)
+
+  /** Whether the slot is still held. */
+  def open: Boolean = !released.get()
+
+  /** Release the slot as a finished call, with its latency ([[NodeLoadTracker.onFinish]]); whether
+    * this call released it.
+    */
+  def finish(latencyMs: Long): Boolean =
+    val first = released.compareAndSet(false, true)
+    if first then tracker.onFinish(nodeId, latencyMs)
+    first
+
+  /** Release the slot with no outcome ([[NodeLoadTracker.onAbort]]); a no-op once released. */
+  def abort(): Unit = if released.compareAndSet(false, true) then tracker.onAbort(nodeId)
+
+  /** Whether the slot is held and its node, as it stands now, is routable and runs nothing besides
+    * it: what a split run asks of the node it would coordinate, the statement's own slot not
+    * counting. An open slot always counts 1, so any other count means the tracker lost the node: it
+    * fails closed.
+    */
+  def idleBesides: Boolean =
+    val load = tracker.snapshot(nodeId)
+    open && load.routable && load.inFlight == 1 && load.held == 0

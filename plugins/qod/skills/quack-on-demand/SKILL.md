@@ -636,6 +636,19 @@ qod pool set-autoscale --tenant acme --db acme_tpch --pool bi
 # log with actor "autoscale" and in the manager log as
 # "autoscale: acme/acme_tpch/bi out 2 -> 3 util=0.91".
 
+# Distributed queries: let a large lone SELECT over the pool's DuckLake tables run
+# on several idle readers (readonly or dual) at once. Off by default, per pool;
+# also `--split` on pool create. QOD_SPLIT_ENABLED=false turns it off everywhere.
+qod pool set-split --tenant acme --db acme_tpch --pool bi --split
+# It splits only when one node is predicted to take >= QOD_SPLIT_MIN_SECONDS (5)
+# and the split to be >= QOD_SPLIT_MIN_GAIN (1.5) times faster; anything else, and
+# any run that fails before its answer starts, runs on one node with the same
+# answer. Needs Linux or macOS nodes (a Windows reader: reason no_exchange) and
+# the nodes reaching each other on their node port + 1 (fleet: open 21901 between
+# servers; a worker container publishes both ports). Why a statement stayed on one
+# node: splitReason in `qod --json history statements`; how a run went:
+# `qod history run <id>` (admins), `qod profile statement-run <id>` (own).
+
 # Delete a pool: stops nodes AND removes the pool from the registry
 qod pool delete --tenant acme --db acme_tpch --pool bi --force
 
@@ -2564,7 +2577,8 @@ The join token is as sensitive as the control-plane Postgres password: whoever h
 server and receive the credentials of every pool scheduled onto it. Keep unit files root-only, rotate
 on suspicion (every heartbeat carries the token, so after a rotation restart each `qod fleet join` with the new value; one left on the old token goes unreachable, then dead), and check `qod fleet servers` for names you
 did not install. Managers and servers must share a private network: the manager-to-node hop is
-plain HTTP.
+plain HTTP. Servers must also reach each other on each node's port and the port above it (the node's
+exchange port), so open both between servers in every firewall.
 
 **Approving servers.** `QOD_FLEET_AUTO_APPROVE` on the manager lists the networks (CIDRs,
 comma-separated) whose servers are approved as they join; the default `0.0.0.0/0,::/0` approves
@@ -2674,7 +2688,7 @@ Manager and servers can all be containers, from the same image: `starlakeai/quac
 loads. One container per server (normally one per host):
 
     docker run -d --name qod-worker --restart unless-stopped --stop-timeout 70 \
-      -p 21900:21900 \
+      -p 21900:21900 -p 21901:21901 \
       -e QOD_MANAGER_URL=http://mgr.internal:20900 -e QOD_FLEET_INSECURE=true \
       -e QOD_FLEET_JOIN_TOKEN=<token> \
       -e QOD_FLEET_NAME=<stable name, e.g. the host name> \
@@ -2690,8 +2704,10 @@ loads. One container per server (normally one per host):
 - `QOD_FLEET_NAME` and `QOD_FLEET_ADVERTISE_HOST` are required: a container's hostname changes on every
   recreate (each would join as a new server) and its own IP is a bridge address the manager cannot reach.
 - Publish the node port with the SAME number on both sides (`-p 21901:21901` with
-  `QOD_FLEET_NODE_PORT=21901`); a remapped port is not supported. Several workers on one host each take
-  their own port, which is also how to try fleet mode on a single machine.
+  `QOD_FLEET_NODE_PORT=21901`), and the port above it too (`-p 21902:21902`): the node's exchange,
+  where the nodes of a pool send each other rows. A remapped port is not supported. Several workers on
+  one host each take their own pair, two apart (21901, 21903, ...), which is also how to try fleet mode
+  on a single machine. The servers must reach each other on the exchange port.
 - `docker run --memory / --cpus` limits are what the server reports as capacity, so `pool create
   --memory` only lands on containers big enough.
 - The manager container needs `QOD_RUNTIME_TYPE=fleet`, the same `QOD_FLEET_JOIN_TOKEN`,
@@ -3005,9 +3021,10 @@ eviction are opt-in knobs.
 
 - **NetworkPolicy** (helm, opt-in) - `--set networkPolicy.enabled=true`
   (default false) renders `networkpolicy-nodes.yaml` (default-deny; ingress
-  from manager pods only on the node port range, egress to the manager pods
-  on `:20901` for each statement's authorization decision, to DNS, Postgres,
-  and the object store) and `networkpolicy-manager.yaml` (ingress on
+  from manager pods only on the node port range and from the other node pods
+  on the exchange port, `networkPolicy.nodeExchangePort` (8081), egress to the
+  manager pods on `:20901` for each statement's authorization decision, to the
+  other node pods' exchange port, to DNS, Postgres, and the object store) and `networkpolicy-manager.yaml` (ingress on
   `:20900`/`:31338`/`:9494` from `networkPolicy.ingressFrom`, plus `:20901` from the
   node pods whatever `ingressFrom` says, egress to node pods, Postgres, DNS,
   optional SMTP). The node-to-manager rule opens the node verdict listener

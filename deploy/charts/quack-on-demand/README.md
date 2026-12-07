@@ -80,6 +80,7 @@ Every release is published to GHCR as `oci://ghcr.io/starlake-ai/charts/quack-on
 | `Deployment` | The manager pod. Default `replicas: 1` (see the Resilience guide at https://starlake-ai.github.io/quack-on-demand/operating/resilience and #11). |
 | `Service` (REST) | ClusterIP on `:20900` for `/api`, `/ui`, `/metrics`, and `/data/v1` (the read-only REST data edge) when `dataEdge.enabled`. |
 | Container port `internal` | `:20901`, no Service: node pods call the manager pod directly for verdicts. Any pod that reaches it can hold its connection slots, which stops authorization for every tenant, so set `networkPolicy.enabled=true` (off by default), or in a NetworkPolicy of your own open the port to node pods alone. |
+| Node pod port `exchange` | Not a chart object: the manager gives every node pod and its Service a second port, the quack port plus one (`:8081`), where the nodes of a pool stream a distributed query's rows to each other. Each stream carries a credential the receiving node's key signs. With `networkPolicy.enabled`, only node pods of the release namespace reach it (the `quackNode.port` plus one). |
 | `Service` (FlightSQL) | ClusterIP on `:31338` for the Arrow Flight gRPC edge. |
 | `Service` (Quack) | ClusterIP on `:9494` for the native Quack protocol front door, which a DuckDB client `ATTACH`es to (when `quack.enabled`, the default). |
 | `ServiceAccount` | Bound to the `Role` below. |

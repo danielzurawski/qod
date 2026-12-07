@@ -1508,6 +1508,21 @@ export interface StatementHistoryRowEntry {
   prepareMs: number | null;
   status: string;
   error: string | null;
+  patId?: string | null;
+  shape?: string | null;
+  runMode?: string;
+  fragments?: number | null;
+  bytesRead?: number | null;
+  splitReason?: string | null;
+  tasks?: StatementTaskEntry[];
+  computeMs?: number | null;
+}
+
+export interface StatementTaskEntry {
+  node: string;
+  mode: string;
+  durationMs: number;
+  status: string;
 }
 
 export interface StatementSearchResponse {
@@ -1522,6 +1537,7 @@ export interface UsageDayEntry {
   statements: number;
   errors: number;
   engineMs: number;
+  computeMs?: number; // the admin usage's alone: a distributed run's compute time
 }
 
 export interface UsageGroupEntry {
@@ -1532,6 +1548,7 @@ export interface UsageGroupEntry {
   errors: number;
   denied: number;
   engineMs: number;
+  computeMs?: number; // the admin usage's alone: a distributed run's compute time
   days: UsageDayEntry[];
 }
 

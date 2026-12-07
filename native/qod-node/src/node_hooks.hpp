@@ -3,6 +3,7 @@
 #include "authz.hpp"
 #include "decide_client.hpp"
 #include "duckdb.hpp"
+#include "exchange_node.hpp"
 
 #include <functional>
 #include <memory>
@@ -42,14 +43,20 @@ using PlanDecider = std::function<DecideResult(const DecideCall &call)>;
 //!    finalization without a verdict, OnRebindPreparedStatement rebinds a prepared statement whose
 //!    verdict was taken for another principal, policy version, context or set of read-only
 //!    catalogs, or expired.
-//! A null `decider` is this node's DecideClient.
-void RegisterNodeAuthz(duckdb::DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz,
-                       PlanDecider decider = nullptr);
+//! With the distributed engine (QOD_NODE_ENGINE, Linux and macOS), also its functions (stage_functions.hpp,
+//! plan_write.hpp) and the facts call; a build without it (Windows) refuses a handle naming a task instead.
+//! A null `decider` is this node's DecideClient. Answers the node's exchange side (plan 4): its store, its
+//! runs, the transport serving starts (main.cpp); null in a build without the engine.
+std::shared_ptr<ExchangeNode> RegisterNodeAuthz(duckdb::DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz,
+                                               PlanDecider decider = nullptr);
 
 //! The principal installed on the connection of `context` and the handle that last installed or
 //! refreshed it (with its replica), into `out`, while that handle is current at `now_ms` and the
 //! connection's last prelude succeeded whole; false otherwise (no prelude yet, expired, or the last
 //! prelude refused). What the plan verdicts' decide calls carry.
 bool SessionSnapshot(duckdb::ClientContext &context, int64_t now_ms, Installed &out);
+
+//! Whether `context` is a connection of the quack front door (tagged by its authentication hook).
+bool InQuackSession(duckdb::ClientContext &context);
 
 } // namespace qod

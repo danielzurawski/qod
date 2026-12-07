@@ -25,7 +25,9 @@ name: quack-node-snapshot
 #
 # Triggers:
 #   - push to `main` that touches the node Dockerfile, the spawn script,
-#     or this workflow file itself
+#     qod-node (its sources, or the workflow that builds it: this run calls
+#     qod-node.yml and the image takes that run's binary, as git tracks
+#     none), or this workflow file itself
 #   - workflow_dispatch (manual button)
 
 on:
@@ -34,7 +36,9 @@ on:
     paths:
       - 'deploy/docker/quack-node/**'
       - 'scripts/spawn-quack-node.sh'
-      - 'native/qod-node/binaries/**'
+      - 'native/qod-node/**'
+      - 'scripts/release/stage-qod-node-binaries.sh'
+      - '.github/workflows/qod-node.yml'
       - 'version.sbt'
       - 'project/Versions.scala'
       - '.github/workflows/quack-node-snapshot.yml'
@@ -80,11 +84,20 @@ jobs:
           echo "publishing version: $version"
 
   # -----------------------------------------------------------------------
+  # 1b. qod-node of this commit: the image bundles its Linux binary.
+  # -----------------------------------------------------------------------
+  qod-node:
+    needs: version
+    permissions:
+      contents: read
+    uses: ./.github/workflows/qod-node.yml
+
+  # -----------------------------------------------------------------------
   # 2. Per-platform build, push by digest. amd64 on ubuntu-latest, arm64
   #    on ubuntu-24.04-arm (native arm runner - no QEMU emulation).
   # -----------------------------------------------------------------------
   docker-build:
-    needs: version
+    needs: [version, qod-node]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -105,6 +118,17 @@ jobs:
         run: |
           platform=${{ matrix.platform }}
           echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
+
+      # The Linux and macOS qod-node binaries this image bundles: this run's (the qod-node job),
+      # checked against this commit's pin and placed where the Dockerfile reads them. Git tracks none.
+      - name: Download this run's qod-node binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: qod-node-{linux,osx}-*
+          path: ${{ runner.temp }}/qod-node
+
+      - name: Stage the qod-node binaries
+        run: scripts/release/stage-qod-node-binaries.sh "$RUNNER_TEMP/qod-node"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4

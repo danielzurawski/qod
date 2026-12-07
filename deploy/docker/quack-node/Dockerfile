@@ -2,8 +2,9 @@
 #
 # Image for one Quack node pod (the data plane that the manager spawns via
 # KubernetesQuackBackend). Runs the project's spawn-quack-node.sh, the same boot script
-# LocalQuackBackend uses, which starts qod-node (native/qod-node: the vendored binary of this
-# checkout, linked against the release libduckdb installed beside it). Env-var contract:
+# LocalQuackBackend uses, which starts qod-node (native/qod-node: CI's binary of this checkout,
+# staged under native/qod-node/binaries before the build, linked against the release libduckdb
+# installed beside it). Env-var contract:
 #
 #   QOD_NODE_PORT            - set by the manager's pod template
 #   QOD_SECRETS_DIR          - read-only Secret volume: token, pgPassword, encryptionKey,
@@ -26,9 +27,9 @@ FROM debian:bookworm-slim AS duckdb
 ARG TARGETARCH
 ARG DUCKDB_VERSION=2.0.1
 # The node protocol of this build (QOD_NODE_PROTOCOL in native/qod-node/CMakeLists.txt, which
-# QodNodeBinarySpec pins): a vendored qod-node of another protocol fails the build. Pods never pass
+# QodNodeBinarySpec pins): a staged qod-node of another protocol fails the build. Pods never pass
 # through the manager's QodNodeBinary check, so this is theirs.
-ARG QOD_NODE_PROTOCOL=11
+ARG QOD_NODE_PROTOCOL=13
 
 RUN <<EOF
 set -eu
@@ -37,10 +38,11 @@ apt-get install -y --no-install-recommends ca-certificates curl
 rm -rf /var/lib/apt/lists/*
 EOF
 
-# The release CLI (build only) and shared library (linux-amd64 / linux-arm64), and the vendored
+# The release CLI (build only) and shared library (linux-amd64 / linux-arm64), and the staged
 # qod-node of the target architecture as /opt/qod-node/bin/qod-node: its rpath finds libduckdb in
-# /opt/qod-node/lib.
-COPY native/qod-node/binaries/ /tmp/qod-node-binaries/
+# /opt/qod-node/lib. Git tracks no qod-node binary, so the whole native/qod-node directory is copied
+# and a missing binary is named below rather than failing the COPY.
+COPY native/qod-node/ /tmp/qod-node-src/
 RUN <<EOF
 set -eu
 case "${TARGETARCH:-$(dpkg --print-architecture)}" in
@@ -76,13 +78,16 @@ fetch_duckdb "duckdb-shared-libs-${ARCH}.tar.gz" /tmp/libs.tar.gz
 tar -xzf /tmp/cli.tar.gz -C /usr/local/bin duckdb
 tar -xzf /tmp/libs.tar.gz -C /tmp/libs
 cp /tmp/libs/libduckdb.so /opt/qod-node/lib/
-test -f "/tmp/qod-node-binaries/$PLATFORM/qod-node" \
-  || { echo "no vendored qod-node for $PLATFORM: run scripts/release/refresh-qod-node-binaries.sh" >&2; exit 1; }
-install -m 0755 "/tmp/qod-node-binaries/$PLATFORM/qod-node" /opt/qod-node/bin/qod-node
+test -f "/tmp/qod-node-src/binaries/$PLATFORM/qod-node" \
+  || { echo "no qod-node for $PLATFORM under native/qod-node/binaries: stage CI's before building (scripts/release/stage-qod-node-binaries.sh in a workflow, scripts/dev/fetch-qod-node-binaries.sh in a checkout)" >&2; exit 1; }
+install -m 0755 "/tmp/qod-node-src/binaries/$PLATFORM/qod-node" /opt/qod-node/bin/qod-node
 # The binary must start against this libduckdb, and be built for it and for this node protocol.
 /opt/qod-node/bin/qod-node --build-info
 /opt/qod-node/bin/qod-node --build-info | grep -q "qod-node-build-info:protocol=${QOD_NODE_PROTOCOL};duckdb=v${DUCKDB_VERSION};" \
-  || { echo "the vendored qod-node is not node protocol ${QOD_NODE_PROTOCOL}: run scripts/release/refresh-qod-node-binaries.sh" >&2; exit 1; }
+  || { echo "the staged qod-node is not node protocol ${QOD_NODE_PROTOCOL}: stage the binaries of this commit (scripts/dev/fetch-qod-node-binaries.sh)" >&2; exit 1; }
+# Every pod serves the distributed engine's exchange beside quack (QOD_EXCHANGE_PORT, set by the manager).
+/opt/qod-node/bin/qod-node --build-info | grep -q ';exchange=true' \
+  || { echo "the staged qod-node does not serve the exchange: stage CI's binaries of this commit (scripts/dev/fetch-qod-node-binaries.sh)" >&2; exit 1; }
 # Pre-install every extension a node's init SQL INSTALLs, since the pod's root filesystem is
 # read-only and may have no outbound network: ducklake, postgres, quack, httpfs and aws; avro, which
 # the spawn script INSTALLs at every node start; azure for an Azure data path; iceberg (with avro)

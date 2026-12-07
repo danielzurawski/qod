@@ -411,6 +411,7 @@ class KubernetesQuackBackendSecuritySpec
       "kind"                     -> "sec1-marker-kind",
       "QOD_SECRETS_DIR"          -> "/nonexistent/sec1-marker-secrets",
       "QOD_NODE_PORT"            -> "1",
+      "QOD_EXCHANGE_PORT"        -> "2",
       "QOD_S3_ENDPOINT"          -> "sec1-marker-endpoint",
       "QOD_S3_SECRET_ACCESS_KEY" -> "sec1-marker-s3-secret",
       "sec1Unknown"              -> "sec1-marker-unknown"
@@ -431,7 +432,13 @@ class KubernetesQuackBackendSecuritySpec
     // One value per name: kubelet lets the last duplicate win, a reader of the first sees another.
     names.distinct shouldBe names
     names.toSet shouldBe allowed.keySet ++
-      Set("kind", NodeSecretFiles.DirEnv, "QOD_NODE_PORT", NodeSecretFiles.NodeIdEnv) ++
+      Set(
+        "kind",
+        NodeSecretFiles.DirEnv,
+        "QOD_NODE_PORT",
+        ExchangePort.EnvVar,
+        NodeSecretFiles.NodeIdEnv
+      ) ++
       ai.starlake.quack.NodeExtensionsConfig.EnvNames ++
       ai.starlake.quack.NodeFilesConfig.EnvNames ++
       ai.starlake.quack.NodeAuthzLimitsConfig.EnvNames
@@ -440,6 +447,34 @@ class KubernetesQuackBackendSecuritySpec
     values.get("kind") shouldBe Some("ducklake")
     values.get(NodeSecretFiles.DirEnv) shouldBe Some(KubernetesQuackBackend.SecretsMountPath)
     values.get("QOD_NODE_PORT") shouldBe Some("8080")
+    values.get(ExchangePort.EnvVar) shouldBe Some("8081")
+    // The exchange beside quack, on the pod and on its Service.
+    val pod = server.getClient.pods.inNamespace(ns).withName("quack-nodeenv-sec1").get()
+    pod.getSpec.getContainers.asScala.head.getPorts.asScala
+      .map(p => p.getName -> p.getContainerPort.intValue)
+      .toList shouldBe List("quack" -> 8080, "exchange" -> 8081)
+    server.getClient.services
+      .inNamespace(ns)
+      .withName("quack-nodeenv-sec1")
+      .get()
+      .getSpec
+      .getPorts
+      .asScala
+      .map(p => (p.getName, p.getPort.intValue, p.getTargetPort.getIntVal.intValue))
+      .toList shouldBe List(("quack", 8080, 8080), ("exchange", 8081, 8081))
+    backend.exchangePort(
+      ai.starlake.quack.model.RunningNode(
+        "n",
+        nodeEnvKey,
+        Role.Dual,
+        "h",
+        8080,
+        "t",
+        None,
+        None,
+        java.time.Instant.EPOCH
+      )
+    ) shouldBe Some(8081)
     values.get(NodeSecretFiles.NodeIdEnv) shouldBe Some("quack-nodeenv-sec1")
     withClue("a metastore marker in the pod env: ")(
       env.exists(e => Option(e.getValue).exists(_.contains("sec1-marker"))) shouldBe false

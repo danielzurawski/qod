@@ -25,7 +25,8 @@ import scala.util.{Failure, Success, Try, Using}
   * hold, encryption, a stage past one session handle's life, and no cell value left behind in the
   * control plane; then what a plain user may do and read of a branch, by session and by token, and
   * that a mask holds through a proposal. Manager on 20975 (REST) / 31375 (FlightSQL) / 29511 (front
-  * door), relay 20985, nodes 23280-23289.
+  * door), relay 20985, nodes 23620-23639: twenty ports, as each node takes two (its own and the
+  * exchange port above it).
   */
 class BranchThreeWayE2ESpec
     extends AnyFlatSpec
@@ -77,8 +78,8 @@ class BranchThreeWayE2ESpec
         31375,
         29511,
         20985,
-        23280,
-        23289,
+        23620,
+        23639,
         filesRoot = root,
         stackPrefixes = List("acmebr3x"),
         // The default, 60 s, is a third of what the maintenance case waits for its run.

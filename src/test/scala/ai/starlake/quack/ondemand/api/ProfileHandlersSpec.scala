@@ -2,13 +2,13 @@ package ai.starlake.quack.ondemand.api
 
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
-import ai.starlake.quack.edge.{StatementHistoryStore, StatementRecord}
 import ai.starlake.quack.model.Tenant
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
 import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
 import ai.starlake.quack.ondemand.telemetry._
+import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -69,29 +69,17 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
   private def tenantById(id: String): Option[Tenant] =
     List(T1, T2).find(_.id == id)
 
-  private def record(user: String, tenant: String, sql: String): StatementRecord =
-    StatementRecord(
-      ts = Now,
-      user = user,
-      tenant = tenant,
-      pool = "bi",
-      nodeId = "n1",
-      sql = sql,
-      durationMs = 5L,
-      status = "ok",
-      error = None
-    )
+  private def record(user: String, tenant: String, sql: String): StatementEvent =
+    StatementEvent(Now, user, tenant, "bi", "n1", sql, 5L, None, "ok", None)
 
   private def handlers(
       tokens: SessionTokenStore,
-      telemetry: TelemetryStore = new StubTelemetry(Nil),
-      history: StatementHistoryStore = new StatementHistoryStore()
+      telemetry: TelemetryStore = new StubTelemetry(Nil)
   ): ProfileHandlers =
     // usage and statements read neither the supervisor nor the caller resolver.
     new ProfileHandlers(
       tokens.get,
       telemetry,
-      history,
       tenantById,
       new PoolSupervisor(
         StubQuackBackend.noop(),
@@ -205,30 +193,30 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
 
   "profile statements" should "return only the session user's rows, newest first" in {
     val tokens  = new SessionTokenStore()
-    val history = new StatementHistoryStore()
-    history.record(record("carol", "t1", "select 1"))
-    history.record(record("bob", "t1", "select 2"))
-    history.record(record("carol", "acme", "select 3"))
+    val history = new RecordingTelemetryStore
+    history.appendStatements(List(record("carol", "t1", "select 1")))
+    history.appendStatements(List(record("bob", "t1", "select 2")))
+    history.appendStatements(List(record("carol", "acme", "select 3")))
 
     val token = sessionFor(tokens, "carol", Some("t1"))
-    val resp  = handlers(tokens, history = history)
+    val resp  = handlers(tokens, telemetry = history)
       .statements(None, Some(token))
       .unsafeRunSync()
       .getOrElse(fail("expected a statements response"))
 
     resp.statements.map(_.sql) shouldBe List("select 3", "select 1")
-    resp.statements.map(_.user).distinct shouldBe List("carol")
+    resp.statements.map(_.username).distinct shouldBe List("carol")
   }
 
   it should "not leak another tenant's rows for the same username" in {
     val tokens  = new SessionTokenStore()
-    val history = new StatementHistoryStore()
-    history.record(record("carol", "t2", "t2 secret"))
-    history.record(record("carol", "globex", "t2 secret by display name"))
-    history.record(record("carol", "t1", "mine"))
+    val history = new RecordingTelemetryStore
+    history.appendStatements(List(record("carol", "t2", "t2 secret")))
+    history.appendStatements(List(record("carol", "globex", "t2 secret by display name")))
+    history.appendStatements(List(record("carol", "t1", "mine")))
 
     val token = sessionFor(tokens, "carol", Some("t1"))
-    val resp  = handlers(tokens, history = history)
+    val resp  = handlers(tokens, telemetry = history)
       .statements(None, Some(token))
       .unsafeRunSync()
       .getOrElse(fail("expected a statements response"))
@@ -238,21 +226,21 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
 
   it should "cap limit at 500" in {
     val tokens  = new SessionTokenStore()
-    val history = new StatementHistoryStore(capacity = 600)
+    val history = new RecordingTelemetryStore
     // 3 rows for another user first: the filter must run over the whole window,
     // not eat the caller's budget.
-    (1 to 3).foreach(i => history.record(record("bob", "t1", s"bob $i")))
-    (1 to 520).foreach(i => history.record(record("carol", "t1", s"carol $i")))
+    (1 to 3).foreach(i => history.appendStatements(List(record("bob", "t1", s"bob $i"))))
+    (1 to 520).foreach(i => history.appendStatements(List(record("carol", "t1", s"carol $i"))))
 
     val token = sessionFor(tokens, "carol", Some("t1"))
-    val h     = handlers(tokens, history = history)
+    val h     = handlers(tokens, telemetry = history)
 
     val capped = h
       .statements(Some(9999), Some(token))
       .unsafeRunSync()
       .getOrElse(fail("expected a statements response"))
     capped.statements.size shouldBe 500
-    capped.statements.map(_.user).distinct shouldBe List("carol")
+    capped.statements.map(_.username).distinct shouldBe List("carol")
 
     val defaulted = h
       .statements(None, Some(token))
@@ -292,12 +280,12 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
     group("globex", "carol", 2000L)
   )
 
-  private def historyEverywhere(): StatementHistoryStore =
-    val history = new StatementHistoryStore()
-    history.record(record("carol", "t2", "t2 secret"))
-    history.record(record("carol", "globex", "t2 secret by display name"))
-    history.record(record("carol", "t1", "mine by id"))
-    history.record(record("carol", "acme", "mine by display name"))
+  private def historyEverywhere(): RecordingTelemetryStore =
+    val history = new RecordingTelemetryStore
+    history.appendStatements(List(record("carol", "t2", "t2 secret")))
+    history.appendStatements(List(record("carol", "globex", "t2 secret by display name")))
+    history.appendStatements(List(record("carol", "t1", "mine by id")))
+    history.appendStatements(List(record("carol", "acme", "mine by display name")))
     history
 
   "a tenant-scoped session with no profile tenant" should "still see only its own tenant's usage" in {
@@ -328,7 +316,7 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
       None,
       scope = SessionScope(superuser = false, manageableTenants = Set("t1"))
     )
-    val resp = handlers(tokens, history = historyEverywhere())
+    val resp = handlers(tokens, telemetry = historyEverywhere())
       .statements(None, Some(token))
       .unsafeRunSync()
       .getOrElse(fail("expected a statements response"))
@@ -348,7 +336,7 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
     usage.groups shouldBe empty
     telemetry.lastQuery.flatMap(_.tenants) shouldBe Some(Set.empty[String])
 
-    val stmts = handlers(tokens, history = historyEverywhere())
+    val stmts = handlers(tokens, telemetry = historyEverywhere())
       .statements(None, Some(token))
       .unsafeRunSync()
       .getOrElse(fail("expected a statements response"))
@@ -367,7 +355,7 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
     usage.groups.map(_.tenant).toSet shouldBe Set("t1", "acme", "t2", "globex")
     telemetry.lastQuery.flatMap(_.tenants) shouldBe None
 
-    val stmts = handlers(tokens, history = historyEverywhere())
+    val stmts = handlers(tokens, telemetry = historyEverywhere())
       .statements(None, Some(token))
       .unsafeRunSync()
       .getOrElse(fail("expected a statements response"))
@@ -397,9 +385,74 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
       .getOrElse(fail("expected a usage response"))
     usage.groups.map(_.tenant).toSet shouldBe Set("t1", "acme")
 
-    val stmts = handlers(tokens, history = historyEverywhere())
+    val stmts = handlers(tokens, telemetry = historyEverywhere())
       .statements(None, Some(token))
       .unsafeRunSync()
       .getOrElse(fail("expected a statements response"))
     stmts.statements.map(_.sql).toSet shouldBe Set("mine by id", "mine by display name")
+  }
+
+  // ------------------------------------------------------------------
+  // profile statement run
+  // ------------------------------------------------------------------
+
+  private val Profile = """{"v":1,"wallMs":10,"stages":[],"exchanges":[],"tasks":[]}"""
+
+  private def distributed(user: String, tenant: String, shown: Boolean = true): StatementEvent =
+    record(user, tenant, s"SELECT '$user'").copy(
+      runMode = "engine",
+      fragments = Option.when(shown)(3),
+      runProfile = Option.when(shown)(Profile)
+    )
+
+  "profile statement run" should "answer the caller's own distributed statement with its profile" in {
+    val tokens  = new SessionTokenStore()
+    val history = new RecordingTelemetryStore
+    history.appendStatements(List(distributed("carol", "t1")))
+    val id    = history.searchStatements(StatementQuery()).head.id
+    val token = sessionFor(tokens, "carol", Some("t1"))
+    val resp  = handlers(tokens, telemetry = history)
+      .statementRun(id.toString, Some(token))
+      .unsafeRunSync()
+      .getOrElse(fail("expected a run"))
+    resp.runMode shouldBe "engine"
+    resp.shapeShown shouldBe true
+    resp.profile shouldBe io.circe.parser.parse(Profile).toOption
+  }
+
+  it should "answer the same 404 for another user's, another tenant's, a one-node and a missing row" in {
+    val tokens  = new SessionTokenStore()
+    val history = new RecordingTelemetryStore
+    history.appendStatements(
+      List(
+        distributed("bob", "t1"),
+        distributed("carol", "t2"),
+        record("carol", "t1", "one node")
+      )
+    )
+    val ids   = history.searchStatements(StatementQuery()).map(_.id)
+    val token = sessionFor(tokens, "carol", Some("t1"))
+    val h     = handlers(tokens, telemetry = history)
+    (ids.map(_.toString) ++ List("999", "x", "")).foreach { id =>
+      val out = h.statementRun(id, Some(token)).unsafeRunSync()
+      withClue(id)(out shouldBe Left(HistoryHandlers.NoRun))
+    }
+  }
+
+  it should "answer a policy holder's run as withheld, with no profile" in {
+    val tokens  = new SessionTokenStore()
+    val history = new RecordingTelemetryStore
+    history.appendStatements(List(distributed("carol", "t1", shown = false)))
+    val id    = history.searchStatements(StatementQuery()).head.id
+    val token = sessionFor(tokens, "carol", Some("t1"))
+    val resp  = handlers(tokens, telemetry = history)
+      .statementRun(id.toString, Some(token))
+      .unsafeRunSync()
+      .getOrElse(fail("expected a run"))
+    (resp.shapeShown, resp.profile) shouldBe (false, None)
+  }
+
+  it should "answer 400 no_session_identity with no session" in {
+    val out = handlers(new SessionTokenStore()).statementRun("1", None).unsafeRunSync()
+    out.swap.toOption.map(_._2.error) shouldBe Some("no_session_identity")
   }

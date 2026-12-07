@@ -14,6 +14,7 @@ import cats.effect.{IO, Outcome}
 import com.typesafe.scalalogging.LazyLogging
 
 import java.net.URI
+import scala.concurrent.duration.FiniteDuration
 
 /** Why a node round trip failed, in the two classes the router already distinguishes: a transport
   * problem (5xx, refused, timeout) is retried once on another node, an `ERROR_RESPONSE` from the
@@ -66,7 +67,11 @@ final class QuackNodeLink(
     hold: NodeHold,
     /** The node process the link was opened on ([[RunningNode.sameProcessAs]]). */
     val node: RunningNode,
-    stillServes: () => Boolean
+    stillServes: () => Boolean,
+    /** Every request through `QuackTransport.send`, which a caller's cancel ends (plan E). Only
+      * `QuackEngineNodes` opens such links.
+      */
+    cancelable: Boolean = false
 ) extends LazyLogging:
 
   private val minter = new java.util.concurrent.atomic.AtomicReference(authorize)
@@ -79,23 +84,29 @@ final class QuackNodeLink(
 
   /** POST already-framed bytes and return the node's response bytes. Private on purpose: it is the
     * one way to put a PREPARE on the link with no session handle in front of it, so the only ways
-    * out are [[forward]] (which refuses a PREPARE), [[prepare]] and [[runDiscard]].
+    * out are [[forward]] (which refuses a PREPARE), [[prepare]] and [[runDiscard]]. `relay` checks
+    * `stillServes`; `sent` does not, like [[close]] and [[cancel]].
     */
   private def relay(bytes: Array[Byte]): IO[Either[LinkFailure, Array[Byte]]] =
     // Never a byte to a process that replaced the link's under the same node id (`stillServes`):
     // the connection id is the old process's, and the new one may have handed it to another
     // client.
     if !stillServes() then IO.pure(Left(LinkFailure.Permanent(QuackNodeLink.ProcessReplaced)))
-    else relayNow(bytes)
+    else sent(bytes)
 
-  private def relayNow(bytes: Array[Byte]): IO[Either[LinkFailure, Array[Byte]]] =
-    transport.post(url, bytes).attempt.map {
-      case Right(resp)                       => Right(resp)
-      case Left(e: QuackWireError.Transient) => Left(LinkFailure.Transient(e.msg))
-      case Left(e: QuackWireError.Permanent) => Left(LinkFailure.Permanent(e.msg))
-      case Left(e)                           =>
-        Left(LinkFailure.Transient(Option(e.getMessage).getOrElse(e.toString)))
-    }
+  /** One request: through `send` on a cancelable link, `post` on any other. A failure of the
+    * transport that is no [[QuackWireError]] is `Transient`, whatever it is.
+    */
+  private def sent(bytes: Array[Byte]): IO[Either[LinkFailure, Array[Byte]]] =
+    IO.defer(if cancelable then transport.send(url, bytes) else transport.post(url, bytes))
+      .attempt
+      .map {
+        case Right(resp)                       => Right(resp)
+        case Left(e: QuackWireError.Transient) => Left(LinkFailure.Transient(e.msg))
+        case Left(e: QuackWireError.Permanent) => Left(LinkFailure.Permanent(e.msg))
+        case Left(e)                           =>
+          Left(LinkFailure.Transient(Option(e.getMessage).getOrElse(e.toString)))
+      }
 
   /** Forward a client request: same body, the node's connection id in the header. Never a PREPARE,
     * which goes through [[prepare]] after its session handle.
@@ -204,6 +215,46 @@ final class QuackNodeLink(
             )
       }
 
+  // ---- the calls of a cancelable link (QuackEngineNodes: heartbeat and cancel) -----------------
+
+  /** Renew the connection's lease while a statement runs: the node checks the lease when the next
+    * message arrives, so a FETCH that waits past it would fail without one (decision 19).
+    */
+  def heartbeat(): IO[Either[LinkFailure, Unit]] =
+    needsCancelable(acknowledged(QuackWire.encodeHeartbeat(nodeConnectionId)))
+
+  /** Cancel every query of this connection (CANCEL_REQUEST, the wildcard uuid): the node aborts a
+    * statement in flight at once, where a DISCONNECT waits for the FETCH that holds the connection
+    * (decision 10). Best effort and bounded by `within` (on a cancelable link, which a timeout can
+    * cancel); it never fails its caller. Sent even when the process was replaced, like [[close]]'s
+    * DISCONNECT, as it carries no statement. On a link that is not cancelable it sends nothing and
+    * logs the caller's mistake at ERROR (only plan E's links cancel).
+    */
+  def cancel(within: FiniteDuration): IO[Unit] =
+    if !cancelable then IO(logger.error(s"cancel: ${QuackNodeLink.NeedsCancelable}"))
+    else
+      sent(QuackWire.encodeCancel(nodeConnectionId))
+        .flatMap {
+          case Left(f)  => IO(logger.debug(s"CANCEL for $nodeConnectionId failed (ignored): $f"))
+          case Right(_) => IO.unit
+        }
+        .timeoutTo(within, IO.unit)
+        .handleError(_ => ())
+
+  /** A heartbeat needs a link whose requests a caller's cancel can end: on any other it is refused,
+    * and sends nothing.
+    */
+  private def needsCancelable[A](call: => IO[Either[LinkFailure, A]]): IO[Either[LinkFailure, A]] =
+    if cancelable then call
+    else IO.pure(Left(LinkFailure.Permanent(QuackNodeLink.NeedsCancelable)))
+
+  private def acknowledged(bytes: Array[Byte]): IO[Either[LinkFailure, Unit]] =
+    relay(bytes).map(_.flatMap { resp =>
+      if QuackWire.messageType(resp) == QuackWire.Type.ErrorResponse then
+        Left(LinkFailure.Permanent(errorMessage(resp)))
+      else Right(())
+    })
+
   /** The session handle prelude, drained. Any failure of the prelude itself is `HandleFailed`, and
     * the statement is not sent: a node error on it (the node refused the handle, and its text is
     * kept as is but for DuckDB's excerpt of the statement, which would carry the handle) and a
@@ -293,9 +344,12 @@ final class QuackNodeLink(
     */
   def close(): IO[Unit] =
     (IO(hold.release()) *>
-      transport
-        .post(url, QuackWire.encodeDisconnect(nodeConnectionId))
-        .void
+      sent(QuackWire.encodeDisconnect(nodeConnectionId))
+        .flatMap {
+          case Left(f) =>
+            IO(logger.debug(s"DISCONNECT for $nodeConnectionId failed (ignored): ${f.message}"))
+          case Right(_) => IO.unit
+        }
         .handleError { e =>
           logger.debug(s"DISCONNECT for $nodeConnectionId failed (ignored): ${e.getMessage}")
         }).guarantee(IO(hold.release()))
@@ -303,6 +357,9 @@ final class QuackNodeLink(
 object QuackNodeLink:
 
   private val MaxDrainRounds = 1_000_000L
+
+  /** Why a heartbeat or a cancel sent nothing: the link was not opened `cancelable`. */
+  val NeedsCancelable: String = "heartbeat and cancel need a cancelable link"
 
   /** The most response bytes [[QuackNodeLink.collect]] keeps. */
   val MaxCollectBytes: Long = 16L << 20
@@ -344,12 +401,22 @@ object QuackNodeLink:
       clientQueryId: Long,
       authorize: () => String,
       hold: NodeHold,
-      stillServes: () => Boolean
+      stillServes: () => Boolean,
+      cancelable: Boolean = false
   ): IO[Either[LinkFailure, (QuackNodeLink, QuackWire.ConnectionResponse)]] =
     val url  = QuackProtocol.endpointToHttp(s"quack:${node.host}:${node.port}")
     val body = QuackWire.encodeConnectionRequest(hello.copy(authString = node.token), clientQueryId)
     val probe =
-      new QuackNodeLink(transport, url, "", NoStatements, NodeHold.none, node, AlwaysServes)
+      new QuackNodeLink(
+        transport,
+        url,
+        "",
+        NoStatements,
+        NodeHold.none,
+        node,
+        AlwaysServes,
+        cancelable
+      )
     val opened = probe.relay(body).map {
       case Left(f)     => Left(f)
       case Right(resp) =>
@@ -358,7 +425,19 @@ object QuackNodeLink:
             QuackWire.decodeConnectionResponse(resp) match
               case Right((connId, r)) if connId.nonEmpty =>
                 Right(
-                  (new QuackNodeLink(transport, url, connId, authorize, hold, node, stillServes), r)
+                  (
+                    new QuackNodeLink(
+                      transport,
+                      url,
+                      connId,
+                      authorize,
+                      hold,
+                      node,
+                      stillServes,
+                      cancelable
+                    ),
+                    r
+                  )
                 )
               case Right(_) => Left(LinkFailure.Permanent("node answered without a connection id"))
               case Left(e)  =>

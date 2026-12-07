@@ -146,6 +146,7 @@ import type {
   // Usage and accounting
   UsageResponse, ProfilePoolsResponse,
   ProfileDatabasesResponse, ProfileUndropRequest } from './types';
+import type { StatementRunResponse } from '../history/runProfile';
 import { actionLines } from './errorActions';
 
 const BASE = '/api';
@@ -237,7 +238,10 @@ export const api = {
   // alone, and a stray `?tenant=` would trip the perimeter guard (403
   // tenant_forbidden) before the handler even runs.
   profileUsage:      (days?: number)  => get<UsageResponse>('/profile/usage' + (days ? `?days=${days}` : '')),
-  profileStatements: (limit?: number) => get<StatementHistoryResponse>('/profile/statements' + (limit ? `?limit=${limit}` : '')),
+  profileStatements: (limit?: number) => get<StatementSearchResponse>('/profile/statements' + (limit ? `?limit=${limit}` : '')),
+  // How one of the caller's own distributed statements ran (404 for a one-node or another user's row).
+  profileStatementRun: (id: string) =>
+    get<StatementRunResponse>(`/profile/statements/${encodeURIComponent(id)}/run`),
   profilePools:      () => get<ProfilePoolsResponse>('/profile/pools'),
   // The databases of the caller's tenant it may connect to (a pool of each), with their table counts.
   profileDatabases:  () => get<ProfileDatabasesResponse>('/profile/databases'),
@@ -486,6 +490,9 @@ export const api = {
   // Persisted statement search (newest first, keyset pagination via `before`)
   historyStatements: (params: Record<string, string>) =>
     get<StatementSearchResponse>(`/history/statements?${new URLSearchParams(params)}`),
+  // How one distributed statement ran (404 for a one-node row or one of another tenant).
+  historyStatementRun: (id: string) =>
+    get<StatementRunResponse>(`/history/statements/${encodeURIComponent(id)}/run`),
 
   // Usage and accounting
   usage: (params: Record<string, string>) =>

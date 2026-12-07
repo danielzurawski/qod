@@ -1,42 +1,66 @@
 """The qod wheel bundles qod-node for `qod fleet join` (qod_cli/qod_node.py).
 
-The bundle is a copy of the vendored binaries (native/qod-node/binaries), made by
-scripts/release/refresh-qod-node-binaries.sh and nothing else: these tests are the gate that keeps it
-fresh, then pin how a bundled binary is installed beside the pinned libduckdb and how its version is
+The bundle is CI's binaries: git tracks none, and scripts/release/stage-qod-node-binaries.sh places a
+qod-node.yml run's in cli/src/qod_cli/qod-node and native/qod-node/binaries alike (in every workflow
+that builds the wheel, and through scripts/dev/fetch-qod-node-binaries.sh in a checkout). These tests
+pin that git keeps them out, that the wheel and the sdist take them all the same, and that the two
+trees agree; then how a bundled binary is installed beside the pinned libduckdb and how its version is
 read.
 """
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
+
 from qod_cli import qod_node
 
 REPO = Path(__file__).resolve().parents[2]
-VENDORED = REPO / "native" / "qod-node" / "binaries"
+STAGED = REPO / "native" / "qod-node" / "binaries"
 BUNDLED = REPO / "cli" / "src" / "qod_cli" / "qod-node"
 
-MARKER = f"qod-node-build-info:protocol={qod_node.NODE_PROTOCOL};duckdb=v2.0.0;duckdb_source=d54cbbe3df"
+MARKER = (
+    f"qod-node-build-info:protocol={qod_node.NODE_PROTOCOL};duckdb=v2.0.0;duckdb_source=d54cbbe3df;exchange=true"
+)
 
 
-def test_the_bundle_is_a_copy_of_the_vendored_binaries():
-    vendored = sorted(p.relative_to(VENDORED) for p in VENDORED.glob("*/qod-node"))
-    bundled = sorted(p.relative_to(BUNDLED) for p in BUNDLED.glob("*/qod-node"))
-    assert vendored, "no vendored qod-node binary"
-    assert bundled == vendored, "run scripts/release/refresh-qod-node-binaries.sh"
-    for rel in vendored:
-        assert (BUNDLED / rel).read_bytes() == (VENDORED / rel).read_bytes(), \
-            f"{rel} differs: run scripts/release/refresh-qod-node-binaries.sh"
-    assert (BUNDLED / "VERSION").read_text() == (VENDORED / "VERSION").read_text()
+def test_git_tracks_no_qod_node_binary():
+    if shutil.which("git") is None or not (REPO / ".git").exists():
+        pytest.skip("not a git checkout")
+    tracked = subprocess.run(
+        ["git", "ls-files", "--", "native/qod-node/binaries", "cli/src/qod_cli/qod-node"],
+        cwd=REPO, capture_output=True, text=True, check=True,
+    ).stdout.split()
+    assert tracked == [], "CI builds the qod-node binaries; git keeps none (git rm them)"
+
+
+def test_the_wheel_and_the_sdist_take_the_staged_binaries():
+    with open(REPO / "cli" / "pyproject.toml", "rb") as f:
+        targets = tomllib.load(f)["tool"]["hatch"]["build"]["targets"]
+    for target in ("wheel", "sdist"):
+        assert "src/qod_cli/qod-node/*/qod-node" in targets[target].get("artifacts", []), target
+
+
+def test_the_two_staged_trees_agree():
+    for bundled in BUNDLED.glob("*/qod-node"):
+        staged = STAGED / bundled.relative_to(BUNDLED)
+        if staged.is_file():
+            assert bundled.read_bytes() == staged.read_bytes(), \
+                f"{bundled.relative_to(REPO)} differs from {staged.relative_to(REPO)}: stage both again"
 
 
 def test_the_bundled_binary_of_this_machine_is_found():
     plat = qod_node.platform_dir()
     if plat is None or not (BUNDLED / plat / "qod-node").is_file():
-        pytest.skip(f"no qod-node is vendored for {plat or sys.platform}")
+        pytest.skip(f"no qod-node is staged for {plat or sys.platform}")
     assert qod_node.bundled(plat).read_bytes() == (BUNDLED / plat / "qod-node").read_bytes()
 
 
@@ -72,9 +96,10 @@ def test_install_puts_the_binary_beside_a_lib_link_and_never_replaces_another_bu
     assert other != exe and exe.read_bytes() == b"#!/bin/sh\necho build-1\n"
 
 
-def test_install_names_the_option_when_nothing_is_bundled(tmp_path):
-    with pytest.raises(RuntimeError, match="--qod-node-bin"):
+def test_install_names_both_ways_when_nothing_is_bundled(tmp_path):
+    with pytest.raises(RuntimeError, match="--qod-node-bin") as refused:
         qod_node.install(tmp_path, tmp_path, os_name="win32", arch="AMD64")
+    assert "scripts/dev/fetch-qod-node-binaries.sh" in str(refused.value)
 
 
 class _Done:
@@ -105,6 +130,12 @@ def test_probe_version_is_none_when_the_binary_does_not_start(tmp_path):
 def test_the_node_protocol_is_the_one_qod_node_compiles_in():
     cmake = (REPO / "native" / "qod-node" / "CMakeLists.txt").read_text()
     assert f"set(QOD_NODE_PROTOCOL {qod_node.NODE_PROTOCOL})" in cmake
+
+
+def test_probe_version_refuses_a_qod_node_without_the_exchange():
+    for out in (MARKER.replace(";exchange=true", ";exchange=false"), MARKER.replace(";exchange=true", "")):
+        with pytest.raises(qod_node.NoExchange, match="does not serve the distributed engine's exchange"):
+            qod_node.probe_version(Path("q"), run=lambda *a, **kw: _Done(out + "\n"))
 
 
 def test_probe_version_refuses_a_qod_node_of_another_protocol():

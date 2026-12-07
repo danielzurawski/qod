@@ -57,6 +57,29 @@ trait QuackTransport:
     */
   def bounded(within: FiniteDuration): QuackTransport = this
 
+  /** One POST of `body`, as [[post]] sends it, which a transport may also end when its caller is
+    * cancelled ([[QuackProtocol.JdkHttpTransport]] does), where [[post]] never does. Only a plan E
+    * link ([[ai.starlake.quack.edge.quack.QuackNodeLink]]'s `cancelable`) calls it.
+    */
+  def send(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer(post(uri, body))
+
+object QuackTransport:
+
+  /** `make`'s transport, built at the first request any of its transports (bounded ones included)
+    * runs, and once: a JDK `HttpClient` starts its selector thread when built, so a transport
+    * nothing may use (the split runner's, on a manager none of whose pools splits) starts none.
+    */
+  def deferred(make: => QuackTransport): QuackTransport =
+    lazy val built = make
+    new Deferred(() => built)
+
+  private final class Deferred(of: () => QuackTransport) extends QuackTransport:
+    def post(uri: URI, body: Array[Byte]): IO[Array[Byte]]       = IO.defer(of().post(uri, body))
+    override def bounded(within: FiniteDuration): QuackTransport =
+      new Deferred(() => of().bounded(within))
+    override def send(uri: URI, body: Array[Byte]): IO[Array[Byte]] =
+      IO.defer(of().send(uri, body))
+
 /** Owns Quack connection lifecycle over an injectable [[QuackTransport]] and produces a lazy
   * chained `ArrowReader` for callers.
   *
@@ -234,34 +257,36 @@ object QuackProtocol:
     override def bounded(within: FiniteDuration): QuackTransport =
       new JdkHttpTransport(http, Some(within))
 
-    def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.blocking {
+    private def request(uri: URI, body: HttpRequest.BodyPublisher): HttpRequest =
       val builder = HttpRequest
         .newBuilder(uri)
         .header("Content-Type", "application/vnd.duckdb")
-        .POST(HttpRequest.BodyPublishers.ofByteArray(body))
+        .POST(body)
       within.foreach(w => builder.timeout(java.time.Duration.ofNanos(w.toNanos)))
-      val req = builder.build()
-      // Refused or timed out while connecting: nothing reached the node, so the call is safe to
-      // retry, as the Transient contract above says (a node still starting, or one that died).
-      // The message reaches clients, so it names no node address: that goes to the log. A bounded
-      // request with no answer in time is Transient too: the node may serve later, and nothing
-      // says it refused.
-      val resp =
-        try exchange(req)
-        catch
-          case e @ (_: java.net.ConnectException | _: java.net.http.HttpConnectTimeoutException) =>
-            logger.warn(s"cannot connect to Quack node at $uri: $e")
-            throw QuackWireError.Transient(QuackProtocol.CannotConnect)
-          case e: java.net.http.HttpTimeoutException =>
-            logger.warn(s"Quack node at $uri did not answer in time: $e")
-            throw QuackWireError.Transient(QuackProtocol.NoAnswer)
-          // The connection ended with no answer: the node closed it, or was killed (an OOM kill
-          // reads "HTTP/1.1 header parser received no bytes"). Transient, never the node's refusal:
-          // the router retries a lone read elsewhere and answers a write whose outcome is unknown.
-          case e: java.io.IOException =>
-            logger.warn(s"Quack node at $uri closed the connection without answering: $e")
-            throw QuackWireError.Transient(QuackProtocol.ConnectionLost)
-      // Any other status reaches clients too: the text names the status, the log the address.
+      builder.build()
+
+    // Refused or timed out while connecting: nothing reached the node, so the call is safe to
+    // retry, as the Transient contract above says (a node still starting, or one that died).
+    // The message reaches clients, so it names no node address: that goes to the log. A bounded
+    // request with no answer in time is Transient too: the node may serve later, and nothing
+    // says it refused. The connection ended with no answer: the node closed it, or was killed (an
+    // OOM kill reads "HTTP/1.1 header parser received no bytes"). Transient, never the node's
+    // refusal: the router retries a lone read elsewhere and answers a write whose outcome is
+    // unknown. Anything else is left as it is.
+    private def thrown(uri: URI, e: Throwable): Throwable = e match
+      case e @ (_: java.net.ConnectException | _: java.net.http.HttpConnectTimeoutException) =>
+        logger.warn(s"cannot connect to Quack node at $uri: $e")
+        QuackWireError.Transient(QuackProtocol.CannotConnect)
+      case e: java.net.http.HttpTimeoutException =>
+        logger.warn(s"Quack node at $uri did not answer in time: $e")
+        QuackWireError.Transient(QuackProtocol.NoAnswer)
+      case e: java.io.IOException =>
+        logger.warn(s"Quack node at $uri closed the connection without answering: $e")
+        QuackWireError.Transient(QuackProtocol.ConnectionLost)
+      case other => other
+
+    // Any other status reaches clients too: the text names the status, the log the address.
+    private def answered(uri: URI, resp: HttpResponse[Array[Byte]]): Array[Byte] =
       resp.statusCode() match
         case 200                         => resp.body()
         case sc if sc >= 500 && sc < 600 =>
@@ -270,7 +295,48 @@ object QuackProtocol:
         case sc =>
           logger.warn(s"Quack node at $uri answered HTTP $sc")
           throw QuackWireError.Permanent(QuackProtocol.nodeAnswered(sc))
+
+    def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.blocking {
+      val resp =
+        try exchange(request(uri, HttpRequest.BodyPublishers.ofByteArray(body)))
+        catch case e: java.io.IOException => throw thrown(uri, e)
+      answered(uri, resp)
     }
+
+    /** The exchange cancelled with its caller (the JDK aborts it and closes its connection), so a
+      * kill or a cancel never waits for a FETCH in flight (plan E, decision 10). Under `within` it
+      * is bounded over the whole exchange, as [[post]] is: past it the exchange is cancelled and
+      * the call fails as [[QuackProtocol.NoAnswer]].
+      */
+    override def send(uri: URI, body: Array[Byte]): IO[Array[Byte]] =
+      val exchange = IO.async[HttpResponse[Array[Byte]]] { cb =>
+        IO {
+          val cf = http.sendAsync(
+            request(uri, HttpRequest.BodyPublishers.ofByteArray(body)),
+            HttpResponse.BodyHandlers.ofByteArray()
+          )
+          cf.whenComplete { (resp, e) =>
+            if e == null then cb(Right(resp))
+            else
+              cb(
+                Left(e match
+                  case c: java.util.concurrent.CompletionException if c.getCause != null =>
+                    c.getCause
+                  case other => other)
+              )
+          }
+          Some(IO(cf.cancel(true)).void)
+        }
+      }
+      within
+        .fold(exchange)(w =>
+          exchange.timeoutTo(
+            w,
+            IO.raiseError(new java.net.http.HttpTimeoutException(s"no whole answer within $w"))
+          )
+        )
+        .adaptError { case e => thrown(uri, e) }
+        .flatMap(resp => IO(answered(uri, resp)))
 
     /** `req`'s exchange, whole: under `within`, an answer that is not complete by then throws
       * [[java.net.http.HttpTimeoutException]] and the exchange is cancelled. Otherwise, or when the

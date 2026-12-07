@@ -1,7 +1,7 @@
 package ai.starlake.quack.ondemand.api
 
 import ai.starlake.quack.edge.adapter.{EngineStatsTracker, NodeLoadTracker}
-import ai.starlake.quack.model.{AutoscaleBand, PoolKey, QuantitySyntax}
+import ai.starlake.quack.model.{AutoscaleBand, PoolKey, QuantitySyntax, SplitSettings}
 import ai.starlake.quack.route.{NodeLoad, NodeUnhealthy}
 import ai.starlake.quack.ondemand.{PoolState, PoolSupervisor, SupervisorError}
 import ai.starlake.quack.ondemand.auth.SessionScope
@@ -82,7 +82,8 @@ final class PoolHandlers(
       val block =
         if viewer.superuser then sup.poolBlockReason(key) else sup.poolBlockReasonForTenant(key)
       // Set for a node the health probe holds out of routing, which `status` does not say.
-      val held = p.nodes.flatMap(n => tracker.snapshot(n).localFilesNotOff)
+      val held  = p.nodes.flatMap(n => tracker.snapshot(n).localFilesNotOff)
+      val split = sup.splitSettings(key).getOrElse(SplitSettings.Default)
       PoolResponse(
         tenant = key.tenant,
         tenantDb = key.tenantDb,
@@ -152,7 +153,8 @@ final class PoolHandlers(
         pending = sup.pendingCount(key),
         pendingReason = sup.pendingReason(key),
         pendingDetail = sup.pendingDetail(key),
-        initSqlTrusted = sup.poolId(key).flatMap(sup.poolEntity).exists(_.initSqlTrusted)
+        initSqlTrusted = sup.poolId(key).flatMap(sup.poolEntity).exists(_.initSqlTrusted),
+        split = split.enabled
       )
     }
 
@@ -347,6 +349,7 @@ final class PoolHandlers(
                         podTemplateYaml = req.podTemplateYaml,
                         minNodes = req.minNodes,
                         maxNodes = req.maxNodes,
+                        split = SplitSettings(enabled = req.split),
                         // -1 is the DTO's "not provided" sentinel: inherit the manager-wide
                         // hibernation default. 0 opts the pool out; positive sets its window.
                         idleTimeoutSec = Some(req.idleTimeoutSec).filter(_ >= 0),
@@ -1037,6 +1040,52 @@ final class PoolHandlers(
                       )
                     )
             }
+
+  /** Turns a pool's distributed queries on or off (the update applies under the pool's lock). A
+    * tenant admin of the pool's tenant or a superuser.
+    */
+  def setPoolSplit(req: SetPoolSplitRequest, apiKey: Option[String])(
+      scopeOf: SessionScope.Resolver
+  ): Out[PoolResponse] =
+    TenantScopeCheck.reject(apiKey, req.tenant)(scopeOf) match
+      case Some(err) =>
+        audit.rest(
+          apiKey,
+          "control-plane",
+          AuditActions.PoolSetSplit,
+          "denied",
+          tenant = Some(req.tenant)
+        )
+        IO.pure(Left(err))
+      case None =>
+        val key = PoolKey(req.tenant, req.tenantDb, req.pool)
+        sup
+          .setPoolSplit(key, _.copy(enabled = req.split))
+          .map {
+            case Left(err: SupervisorError.NotFound) =>
+              Left((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
+            case Left(err) =>
+              Left((StatusCode.Conflict, ErrorResponse("update_failed", err.message)))
+            case Right(pool) =>
+              audit.rest(
+                apiKey,
+                "control-plane",
+                AuditActions.PoolSetSplit,
+                "ok",
+                tenant = Some(req.tenant),
+                target = Some(key.toString),
+                detail = Map("split" -> pool.split.enabled.toString)
+              )
+              respond(key, Map.empty, scopeOf(apiKey)) match
+                case Some(r) => Right(r)
+                case None    =>
+                  Left(
+                    (
+                      StatusCode.NotFound,
+                      ErrorResponse("not_found", s"pool $key disappeared after update")
+                    )
+                  )
+          }
 
 object PoolHandlers:
 

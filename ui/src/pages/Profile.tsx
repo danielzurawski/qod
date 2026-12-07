@@ -8,17 +8,12 @@ import {
   profileSectionVisible,
 } from './profileSections';
 import { api, ApiError, errorMessage } from '../api/client';
-import type { UsageDayEntry, StatementHistoryEntry } from '../api/types';
+import type { UsageDayEntry, StatementHistoryRowEntry } from '../api/types';
+import { StatementTable } from '../components/StatementTable';
+import { StatementDrawer } from '../components/StatementDrawer';
 import { PatSection } from '../components/PatSection';
 import { S3CredentialsSection } from '../components/S3CredentialsSection';
 import { RecoverTablesSection } from '../components/RecoverTablesSection';
-
-function shortTs(iso: string): string {
-  try {
-    const d = new Date(iso);
-    return d.toLocaleDateString() + ' ' + d.toLocaleTimeString();
-  } catch { return iso; }
-}
 
 // The profile usage endpoint groups by user only (never by pool), so it
 // normally returns at most one group for a tenant-scoped session - but sum
@@ -85,7 +80,10 @@ export default function Profile() {
 
   // ---- usage + statement stats ----
   const [days, setDays] = useState<UsageDayEntry[]>([]);
-  const [statements, setStatements] = useState<StatementHistoryEntry[]>([]);
+  const [statements, setStatements] = useState<StatementHistoryRowEntry[]>([]);
+  const [selected, setSelected] = useState<string | null>(null);
+  const selectedIndex = selected === null ? -1 : statements.findIndex(h => h.id === selected);
+  const selectedRow = selectedIndex >= 0 ? statements[selectedIndex] : null;
   const [statsErr, setStatsErr] = useState('');
   const [statsLoading, setStatsLoading] = useState(true);
 
@@ -227,43 +225,26 @@ export default function Profile() {
           <p className="muted">No statement history yet.</p>
         )}
         {statements.length > 0 && (
-          <table>
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Pool</th>
-                <th style={{ textAlign: 'right' }}>Duration</th>
-                <th>SQL</th>
-              </tr>
-            </thead>
-            <tbody>
-              {statements.map((s, i) => (
-                <tr key={`${s.ts}-${i}`}>
-                  <td className="subtle"><code title={s.ts}>{shortTs(s.ts)}</code></td>
-                  <td>{s.pool}</td>
-                  <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>{s.durationMs} ms</td>
-                  <td>
-                    <code
-                      title={s.sql}
-                      style={{
-                        display: 'block',
-                        maxWidth: 500,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {s.sql.trim()}
-                    </code>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <StatementTable
+            rows={statements}
+            columns={{ user: false, tenant: false, node: false }}
+            selectedId={selected}
+            onSelect={setSelected}
+            emptyText="No statement history yet."
+          />
+        )}
+        {selectedRow && (
+          <StatementDrawer
+            row={selectedRow}
+            fetchRun={api.profileStatementRun}
+            onClose={() => setSelected(null)}
+            onPrev={selectedIndex > 0 ? () => setSelected(statements[selectedIndex - 1].id) : undefined}
+            onNext={selectedIndex < statements.length - 1 ? () => setSelected(statements[selectedIndex + 1].id) : undefined}
+          />
         )}
         <p className="subtle" style={{ textAlign: 'right', marginTop: 8, marginBottom: 0 }}>
-          Newest first, up to 50 shown - the manager keeps a rolling window of your most recent
-          activity, not a full history.
+          Newest first, up to 50 shown, from statement history (a statement shows here a few seconds
+          after it ran) · click a row for its detail
         </p>
       </div>
       )}

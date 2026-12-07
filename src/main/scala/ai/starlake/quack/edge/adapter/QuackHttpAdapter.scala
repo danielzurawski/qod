@@ -1,6 +1,6 @@
 package ai.starlake.quack.edge.adapter
 
-import ai.starlake.quack.edge.authz.{MintedHandle, NodeHandles, NodeKeys, NodePrincipal}
+import ai.starlake.quack.edge.authz.{MintedHandle, NodeHandles, NodeKeys, NodePrincipal, NodeTask}
 import ai.starlake.quack.model.RunningNode
 import ai.starlake.quack.route.NodeUnhealthy
 import cats.effect.{IO, Outcome}
@@ -110,15 +110,16 @@ final class QuackHttpAdapter(
 
   /** The prelude producer for statements of `principal` on `node`: a fresh session handle each
     * call, so a PREPARE sent long after another (a COMMIT) still carries a valid one. `onMint` is
-    * told each handle minted.
+    * told each handle minted; `task` is the handle's task (a facts call's is [[NodeTask.Facts]]).
     */
   def authorizer(
       node: RunningNode,
       principal: NodePrincipal,
-      onMint: MintedHandle => Unit = _ => ()
+      onMint: MintedHandle => Unit = _ => (),
+      task: NodeTask = NodeTask.Statement
   ): () => String =
     () =>
-      val minted = keys.mint(node, principal)
+      val minted = keys.mint(node, principal, task)
       onMint(minted)
       NodeHandles.prelude(minted.text)
 
@@ -182,6 +183,12 @@ final class QuackHttpAdapter(
 
   private def bookkeep(node: RunningNode, out: NodeOutcome[?]): Unit =
     tracker.onFinish(node.nodeId, out.latency)
+    health(node, out)
+
+  /** What a call's outcome says of its node's health: Ok clears it, a transient failure marks the
+    * node unhealthy unless the replica could not serve the session's policy snapshot.
+    */
+  private def health(node: RunningNode, out: NodeOutcome[?]): Unit =
     out match
       case NodeOutcome.Ok(_, _, _) => tracker.served(node)
       // The replica could not serve the session's policy snapshot: nothing is wrong with the node,
@@ -190,6 +197,19 @@ final class QuackHttpAdapter(
       case NodeOutcome.Transient(m, _, notSent)                              =>
         tracker.lost(node, ProbeVerdict.sendCause(node, m, notSent), System.currentTimeMillis())
       case NodeOutcome.Permanent(_, _) => ()
+
+  /** Book a call's outcome on the statement's slot (plan E: [[NodeLoadTracker.tryReserve]], taken
+    * at the pick), as [[withLoad]] books a call it admitted: the latency and the served count, then
+    * health, once per slot. A call the native front door refused because the node drains (its
+    * admission, nothing sent) gives the slot back with no outcome, as a refused admission books
+    * nothing.
+    */
+  def book(node: RunningNode, slot: NodeSlot, out: NodeOutcome[?]): Unit =
+    require(slot.nodeId == node.nodeId, "a slot is booked on the node it was taken on")
+    out match
+      case NodeOutcome.Transient(m, _, true) if m == QuackHttpAdapter.draining(node.nodeId) =>
+        slot.abort()
+      case _ => if slot.finish(out.latency) then health(node, out)
 
   /** Liveness and enforcement probe, as the system principal: [[ProbeVerdict.Ok]] iff `sql` runs
     * AND the node refuses a statement with no session handle (the canary). A node that refuses the
@@ -312,6 +332,138 @@ final class QuackHttpAdapter(
       }
       .handleError(_ => false)
 
+  /** The distributed engine's facts call on `node`: `use` (the pool's USE prelude) under a
+    * statement handle, then `sql` as `principal` under a `facts` task handle, on one connection, so
+    * the node answers the statement's plan facts (one row, one JSON cell) instead of its rows, once
+    * it was decided like any other statement of `principal`. Every request and the call are bounded
+    * by `within`, and so is the call: past it the answer is [[PlanningAnswer.TimedOut]] and the
+    * call is cancelled in the background, and a cancel of the caller cancels the call too. Once the
+    * node's response is in hand, reading its cell and closing its reader are uncancelable, so a
+    * cancel landing then never leaks the node connection (whose heartbeat lease would keep it
+    * open). No load, latency or health bookkeeping: the statement itself runs on a node next. The
+    * answer's text is never logged, and an exception is handed to `onFailure`, never logged here.
+    */
+  def factsCall(
+      node: RunningNode,
+      use: Option[String],
+      sql: String,
+      principal: NodePrincipal,
+      within: FiniteDuration,
+      onFailure: Throwable => Unit
+  ): IO[PlanningAnswer] = planned(node, use, sql, principal, within, onFailure, NodeTask.Facts)
+
+  private def planned(
+      node: RunningNode,
+      use: Option[String],
+      sql: String,
+      principal: NodePrincipal,
+      within: FiniteDuration,
+      onFailure: Throwable => Unit,
+      task: NodeTask
+  ): IO[PlanningAnswer] =
+    boundedPlanQuery(
+      node,
+      use.map(statement => statement -> authorizer(node, principal)).toList,
+      sql,
+      authorizer(node, principal, task = task),
+      within
+    )(
+      read = rows =>
+        QuackHttpAdapter.firstCell(rows) match
+          case Some(text) => PlanningAnswer.Answered(text)
+          case None       => PlanningAnswer.Failed,
+      refused = _ => PlanningAnswer.Refused,
+      failed = PlanningAnswer.Failed,
+      timedOut = PlanningAnswer.TimedOut,
+      raised = e =>
+        QuackHttpAdapter.report(onFailure, e)
+        PlanningAnswer.Failed
+    )
+
+  /** One statement of the manager's own on `node`, as the system principal, every row of its answer
+    * read back ([[EngineRows]]): the distributed engine's writer (`qod_plan_write`), an exchange's
+    * open and close. `use` (the pool's USE prelude) runs first on the same connection, under a
+    * system handle of its own: the writer binds the caller's statement, whose unqualified names
+    * resolve on the session's path. Bounded and cancelled as [[factsCall]]; the text is never
+    * logged. More rows than [[EngineRows.MaxRows]] is [[SystemRows.Failed]], handed to `onFailure`
+    * as a read that failed.
+    */
+  def systemRows(
+      node: RunningNode,
+      use: Option[String],
+      sql: String,
+      within: FiniteDuration,
+      onFailure: Throwable => Unit
+  ): IO[SystemRows] =
+    boundedPlanQuery(
+      node,
+      use.map(statement => statement -> authorizer(node, NodePrincipal.System)).toList,
+      sql,
+      authorizer(node, NodePrincipal.System),
+      within
+    )(
+      read = rows =>
+        EngineRows.read(rows) match
+          case Right(read) => SystemRows.Answered(read)
+          case Left(why)   =>
+            QuackHttpAdapter.report(onFailure, new IllegalStateException(why))
+            SystemRows.Failed,
+      refused = SystemRows.Refused(_),
+      failed = SystemRows.Failed,
+      timedOut = SystemRows.TimedOut,
+      raised = e =>
+        QuackHttpAdapter.report(onFailure, e)
+        SystemRows.Failed
+    )
+
+  /** The bracket [[factsCall]] and [[systemRows]] share: `sql` through `queryPlan` (`setup` first,
+    * every request bounded by `within`), the response read by `read` on a blocking thread with its
+    * reader closed after, the whole call run on its own fiber that is cancelled in the background
+    * when `within` passes or the caller is cancelled. Once the response is in hand, its reading and
+    * closing are uncancelable, so a cancel landing then never leaks the connection.
+    */
+  private def boundedPlanQuery[A](
+      node: RunningNode,
+      setup: List[(String, () => String)],
+      sql: String,
+      authorize: () => String,
+      within: FiniteDuration
+  )(
+      read: org.apache.arrow.vector.ipc.ArrowReader => A,
+      refused: String => A,
+      failed: A,
+      timedOut: A,
+      raised: Throwable => A
+  ): IO[A] =
+    val call = IO
+      .uncancelable { poll =>
+        poll(
+          client.queryPlan(
+            s"quack:${node.host}:${node.port}",
+            node.token,
+            setup,
+            sql,
+            authorize,
+            within
+          )
+        ).flatMap {
+          case QuackResponse.Ok(rows, _, close) =>
+            IO.blocking {
+              try read(rows)
+              finally close()
+            }
+          case QuackResponse.Failed(QuackError.Permanent(m), _) => IO.pure(refused(m))
+          case QuackResponse.Failed(_, _)                       => IO.pure(failed)
+        }
+      }
+      .handleError(raised)
+    IO.uncancelable { poll =>
+      call.start.flatMap { fiber =>
+        poll(fiber.joinWithNever.timeoutTo(within, fiber.cancel.start.as(timedOut)))
+          .onCancel(fiber.cancel.start.void)
+      }
+    }
+
   /** Node ids whose canary ran: reported once until they enforce again. */
   private val unenforced = scala.collection.concurrent.TrieMap.empty[String, Unit]
 
@@ -415,6 +567,12 @@ object QuackHttpAdapter:
     * empty result, another shape or a read that fails.
     */
   private[adapter] def firstCell(reader: org.apache.arrow.vector.ipc.ArrowReader): Option[String] =
+    firstCellRead(reader).toOption.flatten
+
+  /** [[firstCell]], telling no row (`Right(None)`) from a read that failed (`Left`). */
+  private[adapter] def firstCellRead(
+      reader: org.apache.arrow.vector.ipc.ArrowReader
+  ): Either[Throwable, Option[String]] =
     def firstRow(): Option[String] =
       if !reader.loadNextBatch() then None
       else
@@ -423,8 +581,13 @@ object QuackHttpAdapter:
           Option(root.getFieldVectors.get(0).getObject(0)).map(_.toString)
         else if root.getRowCount == 0 then firstRow()
         else None
-    try firstRow()
-    catch case _: Throwable => None
+    try Right(firstRow())
+    catch case scala.util.control.NonFatal(e) => Left(e)
+
+  /** Hand `e` to a caller's `onFailure`, which never fails this call. */
+  private[adapter] def report(onFailure: Throwable => Unit, e: Throwable): Unit =
+    try onFailure(e)
+    catch case scala.util.control.NonFatal(_) => ()
 
   /** Why a call to a draining node was refused before anything was sent: Transient, so the router
     * tries another node.

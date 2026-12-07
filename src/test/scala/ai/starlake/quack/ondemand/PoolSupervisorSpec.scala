@@ -10,6 +10,7 @@ import ai.starlake.quack.model.{
   Role,
   RoleDistribution,
   RunningNode,
+  SplitSettings,
   Tenant,
   TenantDb,
   TenantDbKind
@@ -723,6 +724,89 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       .setPoolAutoscale(PoolKey("no", "such", "pool"), Some((1, 2)))
       .unsafeRunSync()
       .isLeft shouldBe true
+
+  // ---- splitSettings / setPoolSplit: the pool's distributed-query settings ----
+
+  "PoolSupervisor.splitSettings" should "default to split off and persist a create's settings" in:
+    val (sup, _, st) = freshSupervisorWithStore()
+    sup.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
+    sup.splitSettings(key) shouldBe Some(SplitSettings.Default)
+    val other  = PoolKey(key.tenant, key.tenantDb, "other")
+    val chosen = SplitSettings(enabled = true)
+    sup
+      .createPool(other, RoleDistribution(0, 1, 0), split = chosen)
+      .unsafeRunSync()
+    sup.splitSettings(other) shouldBe Some(chosen)
+    sup.splitSettings(PoolKey("no", "such", "pool")) shouldBe None
+    val stored = storedPools(st).map(p => p.name -> p.split).toMap
+    stored(key.pool) shouldBe SplitSettings.Default
+    stored(other.pool) shouldBe chosen
+
+  private def storedPools(st: InMemoryControlPlaneStore): List[ai.starlake.quack.model.Pool] =
+    st.listTenants().flatMap(t => st.listTenantDbs(t.id)).flatMap(db => st.listPools(db.id))
+
+  "PoolSupervisor.setPoolSplit" should "apply an update to the stored settings" in:
+    val sup = freshSupervisor()
+    sup.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
+    sup.setPoolSplit(key, _.copy(enabled = true)).unsafeRunSync().map(_.split) shouldBe
+      Right(SplitSettings(enabled = true))
+    sup.setPoolSplit(key, _.copy(enabled = false)).unsafeRunSync().isRight shouldBe true
+    sup.splitSettings(key) shouldBe Some(SplitSettings(enabled = false))
+
+  it should "apply an update to the stored row, which a peer replica may have changed" in:
+    val (sup, _, st) = freshSupervisorWithStore()
+    sup.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
+    val peer = SplitSettings(enabled = true)
+    // a peer replica wrote the row; this supervisor's cache is stale
+    st.setPoolSplit(storedPools(st).find(_.name == key.pool).get.id, peer)
+    sup.splitSettings(key) shouldBe Some(SplitSettings.Default)
+    // the update flips what it is given: applied to the stored row (on) it turns split off,
+    // applied to the stale cache (off) it would turn it on
+    val expected = SplitSettings(enabled = false)
+    sup
+      .setPoolSplit(key, s => s.copy(enabled = !s.enabled))
+      .unsafeRunSync()
+      .map(_.split) shouldBe Right(expected)
+    storedPools(st).find(_.name == key.pool).map(_.split) shouldBe Some(expected)
+    sup.splitSettings(key) shouldBe Some(expected)
+
+  it should "not be reverted by another setter writing back this replica's cached row" in:
+    val (sup, _, st) = freshSupervisorWithStore()
+    sup.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
+    val peer = SplitSettings(enabled = true)
+    st.setPoolSplit(storedPools(st).find(_.name == key.pool).get.id, peer)
+    sup.splitSettings(key) shouldBe Some(SplitSettings.Default)
+    sup.setPoolAutoscale(key, Some((1, 3))).unsafeRunSync().isRight shouldBe true
+    storedPools(st).find(_.name == key.pool).map(_.split) shouldBe Some(peer)
+
+  it should "return NotFound for an unknown pool" in:
+    val sup = freshSupervisor()
+    val r   = sup.setPoolSplit(PoolKey("no", "such", "pool"), identity).unsafeRunSync()
+    r should matchPattern { case Left(_: SupervisorError.NotFound) => }
+
+  it should "reach a peer replica through the topology notice it publishes" in:
+    val st     = new InMemoryControlPlaneStore()
+    val peer   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, st)
+    val notify = new ai.starlake.quack.ondemand.ha.StateChangePublisher:
+      def topologyChanged(): Unit = peer.restore()
+      def rbacChanged(): Unit     = ()
+    val writer = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, st, publish = notify)
+    writer.createTenant(Tenant("acme")).unsafeRunSync()
+    writer
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+    writer.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
+    peer.restore()
+    peer.splitSettings(key) shouldBe Some(SplitSettings.Default)
+    writer.setPoolSplit(key, _.copy(enabled = true)).unsafeRunSync().isRight shouldBe true
+    peer.splitSettings(key).map(_.enabled) shouldBe Some(true)
 
   // ---- initSql: free-form per-pool SQL, on its own beside the federation blob ----
   //

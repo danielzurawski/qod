@@ -1,5 +1,7 @@
 #include "options.hpp"
 
+#include "build_info.hpp"
+
 #include "spill_dir.hpp"
 
 #include <stdexcept>
@@ -45,6 +47,11 @@ NodeOptions ParseOptions(const std::vector<std::string> &args) {
 			options.mode = NodeOptions::Mode::CHECK_INIT;
 		} else if (arg == "--port") {
 			options.port = static_cast<int>(Number(arg, Value(args, i), 1, 65535));
+		} else if (arg == "--exchange-port") {
+			options.exchange_port = static_cast<int>(Number(arg, Value(args, i), 1, 65535));
+			if (!ExchangeBuilt()) {
+				throw std::invalid_argument("--exchange-port: this build does not serve the exchange (exchange=false)");
+			}
 		} else if (arg == "--bind") {
 			options.bind = Value(args, i);
 		} else if (arg == "--secrets-dir") {
@@ -97,14 +104,17 @@ NodeOptions ParseOptions(const std::vector<std::string> &args) {
 		if (options.node_dir.empty()) {
 			throw std::invalid_argument("--node-dir is required");
 		}
+		if (options.exchange_port == options.port) {
+			throw std::invalid_argument("--exchange-port must differ from --port");
+		}
 	}
 	return options;
 }
 
 std::string Usage() {
 	return "usage:\n"
-	       "  qod-node --port <port> [--bind <address>] --secrets-dir <dir> [--secrets-ephemeral]\n"
-	       "           --secret-directory <path> --node-id <id> --spill-dir <dir> --node-dir <dir>\n"
+	       "  qod-node --port <port> [--exchange-port <port>] [--bind <address>] --secrets-dir <dir>\n"
+	       "           [--secrets-ephemeral] --secret-directory <path> --node-id <id> --spill-dir <dir> --node-dir <dir>\n"
 	       "           [--marker <marker>] [--init <file>|-]... [--parent-pid <pid>] [<extension flag>]...\n"
 	       "  qod-node --build-info\n"
 	       "  qod-node --list-settings [--init <file>|-]... [<extension flag>]...\n"

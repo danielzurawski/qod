@@ -31,8 +31,8 @@ import scala.util.Try
 
 /** End-to-end smoke of local nodes on qod-node: a real manager booted in-process with
   * `runtimeType = local` resolves its qod-node at boot ([[QodNodeBinary]]: `QOD_NODE_BIN`, which
-  * build.sbt points at this checkout's build, else the binary vendored for this platform), a pool
-  * of one starts a node through the real spawn script, `SELECT 42` reaches it through the FlightSQL
+  * build.sbt points at this checkout's build, else the binary bundled for this platform), a pool of
+  * one starts a node through the real spawn script, `SELECT 42` reaches it through the FlightSQL
   * edge, and the node stays healthy and routable once a health tick (every 2 s here) has probed it.
   *
   * Manager on 20952 (REST) / 31352 (FlightSQL, plain gRPC), native front door off, nodes on

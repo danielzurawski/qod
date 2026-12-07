@@ -10,6 +10,13 @@
 #include "locations.hpp"
 #include "row_policies.hpp"
 #include "screen_rules.hpp"
+#ifdef QOD_NODE_ENGINE
+// The distributed engine's: a build without it (QOD_NODE_ENGINE off, every Windows build) has none of it.
+#include "facts_plan.hpp"
+#include "plan_facts.hpp"
+#include "plan_write.hpp"
+#include "stage_functions.hpp"
+#endif
 
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
@@ -31,7 +38,9 @@
 #include "duckdb/planner/expression/bound_subquery_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/planner/operator/logical_copy_to_file.hpp"
+#include "duckdb/planner/operator/logical_column_data_get.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_prepare.hpp"
 #include "duckdb/planner/planner_extension.hpp"
@@ -92,6 +101,21 @@ class SessionState : public ClientContextState {
 public:
 	static constexpr const char *kKey = "qod_node_session";
 
+	//! Gives no pin's settings back. The state goes with its ClientContext's registered_state, which is declared
+	//! before config and transaction and so outlives them (client_context.hpp); a context that ends normally ended
+	//! its query first (Destroy, then QueryEnd, which drops the pins), but on an exception unwind ~ClientContext skips
+	//! Destroy, and a pin still held would restore into members already destroyed.
+	~SessionState() override {
+#ifdef QOD_NODE_ENGINE
+		if (settings_pin_) {
+			settings_pin_->Release();
+		}
+		if (clock_pin_) {
+			clock_pin_->Release();
+		}
+#endif
+	}
+
 	//! Installs or refreshes `handle` (already verified for this node). Throws PermissionException
 	//! when it may not install here, or was used before.
 	void Install(NodeAuthz &authz, const Handle &handle, const std::string &text) {
@@ -117,7 +141,9 @@ public:
 		                      handle.path,
 		                      handle.read_only,
 		                      handle.row_policies,
-		                      handle.column_policies};
+		                      handle.column_policies,
+		                      handle.task,
+		                      handle.stage};
 		installed_ = true;
 		authz_ = &authz;
 	}
@@ -255,7 +281,9 @@ public:
 		                     kNeverExpires,
 		                     current_.read_only,
 		                     current_.row_policies,
-		                     current_.column_policies};
+		                     current_.column_policies,
+		                     current_.task,
+		                     current_.stage};
 	}
 
 	//! True when the current statement already runs under a verdict for the plan `fingerprint`
@@ -273,17 +301,73 @@ public:
 		return true;
 	}
 
+	//! The plan a facts call answers with (AnswerInstead): pre_optimize leaves it alone once (TakeAnswer),
+	//! since it reads nothing and the statement it replaced was already decided.
+	void RecordAnswer(const LogicalOperator *answer) {
+		std::lock_guard<std::mutex> guard(lock_);
+		answer_ = answer;
+	}
+
+	//! Whether `plan` is the answer RecordAnswer recorded, which the first match consumes. Only a childless
+	//! LogicalColumnDataGet, which reads nothing, passes: a plan that took the freed answer's address, or an
+	//! answer an extension gave children, is checked like any other.
+	bool TakeAnswer(const LogicalOperator *plan) {
+		std::lock_guard<std::mutex> guard(lock_);
+		if (!plan || plan != answer_) {
+			return false;
+		}
+		answer_ = nullptr;
+		return plan->type == LogicalOperatorType::LOGICAL_CHUNK_GET && plan->children.empty();
+	}
+
+	//! A stage task's statement runs under its directive's clock (StageClock), from its start to its end: every
+	//! task of a run reads now() and its kin at the facts call's instant, and binds casts and hashes under its
+	//! TimeZone and Calendar, so that two workers put one key in one partition; it reads every setting of
+	//! StageSettings() at DuckDB's default, the default collation's none included (SettingsPin), whatever the
+	//! session's or the node's GLOBAL value. The session's own settings are back once the statement ends. A pin that
+	//! cannot be made leaves the connection unready: the statement is refused like one with no principal, until a
+	//! prelude succeeds again.
 	void QueryBegin(ClientContext &context) override {
 		std::lock_guard<std::mutex> guard(lock_);
 		query_active_ = true;
 		pending_.reset();
+		answer_ = nullptr;
+#ifdef QOD_NODE_ENGINE
+		settings_pin_.reset();
+		clock_pin_.reset();
+		if (installed_ && ready_ && authz_ && current_.task == "stage" && current_.exp > authz_->Now()) {
+			try {
+				clock_pin_ = std::make_unique<ClockPin>(context, StageFactsClock(current_.stage.clock));
+				settings_pin_ = std::make_unique<SettingsPin>(context);
+			} catch (std::exception &) {
+				settings_pin_.reset();
+				clock_pin_.reset();
+				ready_ = false;
+			}
+		}
+#endif
 	}
 
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
 		std::lock_guard<std::mutex> guard(lock_);
 		query_active_ = false;
 		pending_.reset();
+		answer_ = nullptr;
+#ifdef QOD_NODE_ENGINE
+		settings_pin_.reset();
+		clock_pin_.reset();
+#endif
 	}
+
+#ifdef QOD_NODE_ENGINE
+	static FactsClock StageFactsClock(const StageClock &clock) {
+		FactsClock out;
+		out.start = clock.start;
+		out.time_zone = clock.time_zone;
+		out.calendar = clock.calendar;
+		return out;
+	}
+#endif
 
 	//! A statement that failed to bind, for a principal that is neither superuser nor system: the
 	//! call-name walk's refusal replaces the binder's error, which can quote the value of a call DuckDB
@@ -315,6 +399,9 @@ public:
 	RebindQueryInfo OnFinalizePrepare(ClientContext &context, PreparedStatementData &prepared_statement,
 	                                  PreparedStatementMode mode) override {
 		std::lock_guard<std::mutex> guard(lock_);
+		// The statement is planned: its answer, if it had one, is freed with its logical plan, and a prepare
+		// runs no QueryBegin that would forget it.
+		answer_ = nullptr;
 		auto privileged = installed_ && (current_.principal.superuser || current_.principal.system);
 		// A verdict for this session, still valid: not one left by another principal, policy version or
 		// context, nor one that expired.
@@ -371,7 +458,15 @@ private:
 	//! The node's checks (its clock), set at the first install; outlives the connection.
 	NodeAuthz *authz_ = nullptr;
 	bool query_active_ = false;
+	//! The current statement's facts-call answer, if it is one (RecordAnswer).
+	const LogicalOperator *answer_ = nullptr;
 	std::optional<Admitted> pending_;
+#ifdef QOD_NODE_ENGINE
+	//! The clock of the stage task statement running now (QueryBegin), none otherwise.
+	std::unique_ptr<ClockPin> clock_pin_;
+	//! The default settings of the stage task statement running now (QueryBegin), none otherwise.
+	std::unique_ptr<SettingsPin> settings_pin_;
+#endif
 	std::map<const PreparedStatementData *, Stored> prepared_;
 	//! The digest the user credential secrets were last made from, their prints (UserSecretPrints)
 	//! and their scopes.
@@ -450,6 +545,37 @@ unique_ptr<FunctionData> SessionBind(ClientContext &context, TableFunctionBindIn
 		throw PermissionException("QoD: policy snapshot unavailable; retry" +
 								  UnavailableMarker(authz.NodeKey(), handle.nonce));
 	}
+#ifdef QOD_NODE_ENGINE
+	if (handle.task == "stage") {
+		// The clock every statement of the task will run under (SessionState::QueryBegin): refused here when its
+		// zone or calendar cannot be set, so that no statement of the task runs under the session's own.
+		try {
+			ClockPin check(context, SessionState::StageFactsClock(handle.stage.clock));
+		} catch (std::exception &) {
+			throw PermissionException(kHandleRefused + std::string("its stage clock cannot be set"));
+		}
+		// The settings every statement of the task reads at their defaults (StageSettings), refused here likewise:
+		// one the node cannot set, or one the parser reads that the session or the node holds at another value.
+		try {
+			SettingsPin check(context);
+		} catch (StageSettingError &error) {
+			throw PermissionException(kHandleRefused +
+			                          std::string(error.setting == "default_collation"
+			                                          ? "its stage collation cannot be set"
+			                                          : "its stage settings cannot be set"));
+		} catch (std::exception &) {
+			throw PermissionException(kHandleRefused + std::string("its stage settings cannot be set"));
+		}
+	}
+#else
+	// A build without the distributed engine (every Windows build) answers no facts call and runs no stage task.
+	// The manager sends neither to a node that serves no exchange; such a handle is refused here, so that no
+	// statement runs under it as an ordinary one.
+	if (!handle.task.empty()) {
+		throw PermissionException(kHandleRefused +
+		                          std::string("its task needs the distributed engine, which this node was built without"));
+	}
+#endif
 	session->Install(authz, handle, text);
 	// Decision 16: no replacement scan for a user session, whatever the spelling (FROM 'x.parquet',
 	// FROM "s3://b/x"); such a user reads a file through a reader function, which the parse screen
@@ -486,16 +612,27 @@ void SessionScan(ClientContext &context, TableFunctionInput &input, DataChunk &o
 //! The refusal of qod_authz_stats() to every principal but the system's (decision 26).
 constexpr const char *kStatsRefused = "QoD: function qod_authz_stats is superuser-only";
 
+//! qod_authz_stats()'s registration: the node's authorization and its exchange, whose holdings it reports.
+struct StatsTableInfo : public AuthzTableInfo {
+	StatsTableInfo(std::shared_ptr<NodeAuthz> authz_p, std::shared_ptr<ExchangeNode> exchange_p)
+	    : AuthzTableInfo(std::move(authz_p)), exchange(std::move(exchange_p)) {
+	}
+	std::shared_ptr<ExchangeNode> exchange;
+};
+
 struct StatsBindData : public TableFunctionData {
-	explicit StatsBindData(std::shared_ptr<NodeAuthz> authz_p) : authz(std::move(authz_p)) {
+	StatsBindData(std::shared_ptr<NodeAuthz> authz_p, std::shared_ptr<ExchangeNode> exchange_p)
+	    : authz(std::move(authz_p)), exchange(std::move(exchange_p)) {
 	}
 	std::shared_ptr<NodeAuthz> authz;
+	std::shared_ptr<ExchangeNode> exchange;
 
 	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<StatsBindData>(authz);
+		return make_uniq<StatsBindData>(authz, exchange);
 	}
 	bool Equals(const FunctionData &other) const override {
-		return authz == other.Cast<StatsBindData>().authz;
+		auto &that = other.Cast<StatsBindData>();
+		return authz == that.authz && exchange == that.exchange;
 	}
 };
 
@@ -509,7 +646,8 @@ struct StatsScanState : public GlobalTableFunctionState {
 //! needed, and a superuser has no business with another tenant's traffic counts).
 unique_ptr<FunctionData> StatsBind(ClientContext &context, TableFunctionBindInput &input,
                                    vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto authz = input.info->Cast<AuthzTableInfo>().authz;
+	auto &info = input.info->Cast<StatsTableInfo>();
+	auto authz = info.authz;
 	auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
 	Installed installed;
 	if (!IsQuackSession(context) || !session || !session->Snapshot(authz->Now(), installed) ||
@@ -520,16 +658,24 @@ unique_ptr<FunctionData> StatsBind(ClientContext &context, TableFunctionBindInpu
 		return_types.push_back(LogicalType::BIGINT);
 		names.emplace_back(column);
 	}
-	return make_uniq<StatsBindData>(std::move(authz));
+	return make_uniq<StatsBindData>(std::move(authz), info.exchange);
 }
 
 //! Read when the statement runs, not at bind: a prepared statement executed again reads them again.
 unique_ptr<GlobalTableFunctionState> StatsInit(ClientContext &context, TableFunctionInitInput &input) {
 	auto state = make_uniq<StatsScanState>();
-	auto &authz = *input.bind_data->Cast<StatsBindData>().authz;
+	auto &bound = input.bind_data->Cast<StatsBindData>();
+	auto &authz = *bound.authz;
 	AuthzStatsSizes sizes;
 	sizes.verdict_cache_size = static_cast<int64_t>(authz.Decider().Cache().Size());
 	sizes.credential_sets_size = static_cast<int64_t>(authz.Credentials().CachedSets());
+	// The exchange store's holdings. A build without the engine (Windows) holds no store: both read 0, and the
+	// manager's probe reads every column on every node.
+#ifdef QOD_NODE_ENGINE
+	auto held = bound.exchange->Store().Holding();
+	sizes.exchange_runs = held.runs;
+	sizes.exchange_partitions = held.partitions;
+#endif
 	state->values = AuthzStatsValues(authz.Stats(), sizes);
 	return std::move(state);
 }
@@ -584,11 +730,18 @@ std::string LocalRefusal(NodeAuthz &authz, std::string refusal) {
 }
 
 //! The parse screen's content rules for a statement on a connection whose principal is current
-//! (`recorded`): nothing for a superuser or the manager itself; else ScreenStatement, then, when the
+//! (`recorded`): a catalog name QoD keeps for itself (ReservedCatalogNamed), refused to every principal but
+//! the manager itself; then nothing more for a superuser or the manager; else ScreenStatement, then, when the
 //! statement names locations, a refusal of any s3:// one a node secret would sign over the user's own
 //! (decision 23), then a screen verdict from the replica that minted the connection's handle
 //! (never cached: a new database can claim a folder at any time). Empty to admit, else the refusal.
 std::string ScreenContent(ClientContext &context, NodeAuthz &authz, const Installed &recorded, const string &sql) {
+	if (!recorded.principal.system) {
+		auto reserved = ReservedCatalogRefusal({ReservedCatalogNamed(sql)}, false);
+		if (!reserved.empty()) {
+			return LocalRefusal(authz, reserved);
+		}
+	}
 	if (recorded.principal.superuser || recorded.principal.system) {
 		return "";
 	}
@@ -852,7 +1005,8 @@ std::string RefusalMessage(const DecideResult &decided, const NodeAuthz &authz, 
 Admitted Decide(Gate &gate, const Installed &installed, const Described &described) {
 	Admitted admitted {
 	    described.fingerprint, installed.principal.id, installed.policy_version, installed.ctx,
-	    kNeverExpires,         installed.read_only,    installed.row_policies,   installed.column_policies};
+	    kNeverExpires,         installed.read_only,    installed.row_policies,   installed.column_policies,
+	    installed.task,        installed.stage};
 	if (installed.principal.superuser || installed.principal.system) {
 		return admitted;
 	}
@@ -961,6 +1115,12 @@ void Enforce(ClientContext &context, Gate &gate, LogicalOperator &plan) {
 		if (!read_only.empty()) {
 			throw PermissionException(read_only);
 		}
+		// QoD's own catalog names (node protocol 13), which only the manager's own statements (the system
+		// principal) use, refused to every other principal before any verdict.
+		auto reserved = ReservedCatalogRefusal(described.catalogs, installed.principal.system);
+		if (!reserved.empty()) {
+			throw PermissionException(reserved);
+		}
 		if (!privileged) {
 			RefuseForeignCopyFunction(context, plan);
 		}
@@ -979,6 +1139,27 @@ void Enforce(ClientContext &context, Gate &gate, LogicalOperator &plan) {
 	session->Admit(Decide(gate, installed, described), plan);
 }
 
+#ifdef QOD_NODE_ENGINE
+//! Replaces `statement` with one row holding `answer` under the column `column`: what a facts call
+//! (kPlanFactsColumn, plan_facts.hpp) answers instead of running the statement.
+void AnswerInstead(PlannerExtensionInput &input, BoundStatement &statement, const std::string &answer,
+                   SessionState &session, const char *column) {
+	auto &context = input.context;
+	vector<LogicalType> types {LogicalType::VARCHAR};
+	auto collection = make_uniq<ColumnDataCollection>(Allocator::Get(context), types);
+	DataChunk chunk;
+	chunk.Initialize(Allocator::Get(context), types);
+	chunk.SetValue(0, 0, Value(answer));
+	chunk.SetCardinality(1);
+	collection->Append(chunk);
+	auto get = make_uniq<LogicalColumnDataGet>(input.binder.GenerateTableIndex(), types, std::move(collection));
+	session.RecordAnswer(get.get());
+	statement.plan = std::move(get);
+	statement.types = types;
+	statement.names = {Identifier(column)};
+}
+#endif
+
 void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	auto &context = input.context;
 	if (!IsQuackSession(context)) {
@@ -993,7 +1174,21 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 		return;
 	}
 	Installed installed;
-	if (SessionSnapshot(context, gate.authz->Now(), installed) && !IsPrelude(*statement.plan)) {
+	auto current = SessionSnapshot(context, gate.authz->Now(), installed);
+#ifdef QOD_NODE_ENGINE
+	// A facts call (the distributed engine's plan facts v2): the statement is decided below like any other; only
+	// then is its text planned again, without the node's policies, and answered in place of its rows.
+	auto facts_task = current && installed.task == "facts" && !IsPrelude(*statement.plan);
+	std::optional<std::string> facts_text;
+	if (facts_task) {
+		auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
+		facts_text = session ? session->StatementText(context) : std::nullopt;
+		if (!facts_text) {
+			throw PermissionException("QoD: a facts call needs its statement's text");
+		}
+	}
+#endif
+	if (current && !IsPrelude(*statement.plan)) {
 		auto privileged = installed.principal.superuser || installed.principal.system;
 		// Placement errors happen before Enforce's description/verification boundary. Count
 		// them here, and leave later refusals to Enforce so every refusal increments once.
@@ -1028,6 +1223,16 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	if (!ReadsLocations(context, *gate.authz)) {
 		HideScanLocations(*statement.plan);
 	}
+#ifdef QOD_NODE_ENGINE
+	if (facts_task) {
+		// A privileged principal reads under no column policy (above), so its facts mark no column masked.
+		auto privileged = installed.principal.superuser || installed.principal.system;
+		AnswerInstead(input, statement,
+		              AnswerPlanFacts(context, *facts_text,
+		                              privileged ? std::vector<ColumnPolicy> {} : installed.column_policies),
+		              *context.registered_state->Get<SessionState>(SessionState::kKey), kPlanFactsColumn);
+	}
+#endif
 }
 
 //! Extensions loaded after qod-node may register a post_bind of their own that changes the plan
@@ -1035,6 +1240,10 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 void PreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &context = input.context;
 	if (!plan || !IsQuackSession(context)) {
+		return;
+	}
+	auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
+	if (session && session->TakeAnswer(plan.get())) {
 		return;
 	}
 	Enforce(context, *static_cast<GateOptimizerInfo &>(*input.info).gate, *plan);
@@ -1053,21 +1262,41 @@ void PostOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &p
 
 } // namespace
 
+bool InQuackSession(ClientContext &context) {
+	return IsQuackSession(context);
+}
+
 bool SessionSnapshot(ClientContext &context, int64_t now_ms, Installed &out) {
 	auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
 	return session && session->Snapshot(now_ms, out);
 }
 
-void RegisterNodeAuthz(DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz, PlanDecider decider) {
+std::shared_ptr<ExchangeNode> RegisterNodeAuthz(DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz,
+                                               PlanDecider decider) {
 	ExtensionLoader loader(db, "qod_node");
 
 	TableFunction session("qod_session", {LogicalType::VARCHAR}, SessionScan, SessionBind, SessionInit);
 	session.function_info = make_shared_ptr<AuthzTableInfo>(authz);
 	loader.RegisterFunction(session);
 
+	// The distributed engine's exchange over this database's exchange store, which qod_authz_stats reports on; none
+	// in a build without the engine (Windows).
+	std::shared_ptr<ExchangeNode> exchange;
+#ifdef QOD_NODE_ENGINE
+	auto clock = [authz]() { return authz->Now(); };
+	exchange =
+	    std::make_shared<ExchangeNode>(authz->NodeId(), authz->NodeKey(), clock, std::make_shared<ExchangeStore>(db));
+#endif
+
 	TableFunction stats("qod_authz_stats", vector<LogicalType>(), StatsScan, StatsBind, StatsInit);
-	stats.function_info = make_shared_ptr<AuthzTableInfo>(authz);
+	stats.function_info = make_shared_ptr<StatsTableInfo>(authz, exchange);
 	loader.RegisterFunction(stats);
+
+#ifdef QOD_NODE_ENGINE
+	// The distributed engine's task relations, exchange calls and writer.
+	RegisterStageFunctions(loader, authz, exchange);
+	RegisterPlanWrite(loader, authz);
+#endif
 
 	ScalarFunction screen("qod_screen", {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
 	                      ScreenFunction, nullptr, nullptr, nullptr, LogicalType(LogicalTypeId::INVALID),
@@ -1095,6 +1324,7 @@ void RegisterNodeAuthz(DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz, P
 	optimizer.optimize_function = PostOptimize;
 	optimizer.optimizer_info = make_shared_ptr<GateOptimizerInfo>(gate);
 	OptimizerExtension::Register(DBConfig::GetConfig(db), optimizer);
+	return exchange;
 }
 
 } // namespace qod

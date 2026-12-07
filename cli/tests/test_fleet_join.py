@@ -179,6 +179,7 @@ def test_assignment_starts_node_with_spawn_contract_and_reports_running(tmp_path
     assert secrets == {"pgPassword": "pw", "QOD_NODE_TOKEN": "tok", "QOD_NODE_AUTHZ_KEY": "ab" * 32}
     assert env["QOD_NODE_BIND"] == "10.0.0.7" and env["QOD_SECRETS_DIR_EPHEMERAL"] == "1"
     assert env["QOD_NODE_ID"] == "quack-acme-db-bi-1"
+    assert env["QOD_EXCHANGE_PORT"] == "21901"
     assert kw["start_new_session"] is True
     assert (tmp_path / "state" / "node.pid").read_text().strip() == "4242"
     member.run_once()

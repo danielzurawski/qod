@@ -4,6 +4,11 @@
 
 ### Upgrading
 
+- **Restart every node after upgrading: this release speaks node protocol 13** (session handle
+  version 11). A node an earlier release started refuses this manager's handles, the health probe's
+  included, so it is never routed to until it restarts; on Kubernetes pull this release's node
+  image, and fleet servers need this release's `qod fleet join`. Only a node of this protocol reads
+  the task a handle now carries, which is why an older one may not serve.
 - **Liquibase 0062 names every stored row policy and is one way.** Each policy becomes `<role>_all`
   (the role name lowercased, cut to 50 characters; `_2`, `_3` on a clash within a table). Rolling
   back needs a restore, so back up the control-plane database first.
@@ -28,6 +33,12 @@
 
 ### Breaking
 
+- **Git no longer holds the qod-node binaries.** CI builds them for every release, snapshot and
+  image, so released jars, wheels and images still bundle them. A jar, qod wheel or image built from
+  a checkout bundles them only after `scripts/dev/fetch-qod-node-binaries.sh` (which downloads the
+  ones CI built for that commit) or, for the host's platform alone, `QOD_VERSION=BUILD
+  ./scripts/run-jar.sh`; without either, its manager boots only with `QOD_NODE_BIN` and says so.
+  `scripts/release/refresh-qod-node-binaries.sh` is gone.
 - **Intel Macs (osx-x86_64) are no longer supported.** No libquackwire, qod-node or embedded
   Postgres is built for them any more. On an Intel Mac, `qod start`, `qod serve`, `qod fleet join`,
   `scripts/run-jar.sh` and the manager jar refuse at once, before any download, and point to the
@@ -47,6 +58,36 @@
 
 ### Added
 
+- **Distributed queries.** A lone `SELECT` over a pool's DuckLake tables can run on several idle
+  nodes of the pool at once. The manager asks one node for DuckDB's optimized plan of the statement,
+  plans it into stages whose tasks each read a range of a table's files and send each other rows
+  node to node over Arrow Flight, and runs it so only when it predicts a gain
+  (`QOD_SPLIT_MIN_SECONDS`, `QOD_SPLIT_MIN_GAIN`, learned rates). Every task runs as the caller,
+  under the caller's grants and column and row policies, and reads the same DuckLake snapshot; a
+  run that fails before its answer's first byte reruns the statement on one node. Off by default,
+  per pool: `qod pool set-split --split`, `POST /api/pool/setSplit`, MCP `set_pool_split`, or
+  `split` on `pool/create`; `QOD_SPLIT_ENABLED=false` turns it off on every pool. Settings in the
+  `split` (`QOD_SPLIT_*`) and `engine` (`QOD_ENGINE_*`) blocks, metrics `qod_split_*` and
+  `qod_engine_*`. Nodes exchange rows on their node port plus one: on a fleet, open it between the
+  servers (a worker container publishes both ports); the chart's NetworkPolicies open it between
+  node pods; the local runtime leases node ports in pairs. Linux and macOS nodes only: a pool with a
+  Windows reader never distributes.
+- **How a statement ran, in the console.** A click on a statement in Audit > Statements or Profile >
+  Recent statements opens a detail drawer: who ran it, its timings and error, its SQL as sent (a
+  "show as sent" box, checked by default, lays it out on several lines when cleared; a copy button)
+  and, for a distributed run, its stage graph (each stage's operators, cuts and tasks, the exchanges
+  between stages with the bytes they moved) above a node timeline of every task, the two linked by
+  selection. Up and Down move through the list, Esc closes. The list keeps each statement on one
+  line, with a pill for a distributed run.
+  Statement history records the profile of each distributed run (a new `run_profile` column), except
+  for a principal holding column or row policies, whose run shape stays withheld. New routes `GET
+  /api/history/statements/{id}/run` (admins, tenant-scoped) and `GET /api/profile/statements/{id}/run`
+  (the caller's own statements), and the commands `qod history run <id>` and `qod profile statement-run
+  <id>`.
+- **Profile > Recent statements reads statement history**, like the admin list, so every replica answers
+  the same list and each row opens its detail; a statement shows there a few seconds after it ran, and
+  the list is empty with `QOD_TELEMETRY_STORE=none`. `GET /api/profile/statements` (and MCP `my_usage`)
+  now answer the admin list's rows (`username`, `id`, the run fields) instead of the ring's.
 - **Row policy names in the console, MCP and CLI.** The role's row-policy section shows name and
   command, and the edit form renames a policy, moves it to another role and changes its predicate.
   `update_row_policy` (MCP) and `qod role row-policy update` take `name` and `role_id` beside the
@@ -56,6 +97,7 @@
   waits for, have not completed) and `qod_ha_leader_term` (how many times it has won the leader
   lock since it started, 0 while it follows, 1 on a single manager; not comparable across
   replicas), so a reconcile held back after a leader change shows without INFO or WARN logging.
+- Signal received.
 
 ### Changed
 

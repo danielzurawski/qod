@@ -11,6 +11,7 @@
 
 #include <set>
 #include <string>
+#include <vector>
 
 namespace qod {
 
@@ -27,6 +28,10 @@ struct Described {
 	//! rule reads (decision 24, ReadOnlyRefusal). Not part of the description: never sent, never
 	//! fingerprinted.
 	std::set<std::string> written_catalogs;
+	//! Every catalog the plan names: those of the objects it reads, writes, creates, drops or alters,
+	//! and the written ones, lowercased: what the reserved catalog rule reads (ReservedCatalogRefusal).
+	//! Not part of the description: never sent, never fingerprinted.
+	std::set<std::string> catalogs;
 };
 
 //! What the describer does with one operator type or expression class. A value a DuckDB upgrade
@@ -92,6 +97,22 @@ Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan
                    const std::vector<RowPolicy> *row_policies = nullptr,
                    const std::vector<ColumnPolicy> *column_policies = nullptr);
 
+//! A call a statement reaches: its name, lowercased, and its argument count as written.
+struct ReachedCall {
+	std::string name;
+	duckdb::idx_t arguments = 0;
+};
+
+//! Every call `sql` reaches as the item 32 B walk reaches them (the walk Describe runs for a non-superuser),
+//! for the facts call: in its own text, a query() literal included, and transitively in every view, built-in
+//! macro and table macro and stored expression it reaches, a built-in macro listed with the calls of its body,
+//! and an unqualified column name the binder may bind as a call (current_schema, current_catalog:
+//! SqlValueFunction) as that call, whether or not a column holds the name. It throws where it cannot list them
+//! all (a statement the parse screen refuses, a macro that is not DuckDB's own, whose body it does not read) and
+//! where Describe would refuse a non-superuser (an unclassified name in a view's body, a shape it does not know):
+//! a caller treats a throw as calls it cannot know.
+std::vector<ReachedCall> ReachedCalls(duckdb::ClientContext &context, const std::string &sql);
+
 //! CONTRACT Addendum 4 item 32 B, for a statement that failed to bind (ClientContextState::OnPlanningError):
 //! the call names `statement` reaches, and the definitions of the views it reads, judged on `context` as
 //! Describe judges them for a non-superuser. Throws duckdb::PermissionException with the refusal, so it
@@ -99,6 +120,12 @@ Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan
 //! of current_setting(...) that fails). When the walk itself cannot resolve a name, returns: the binder's
 //! error stands.
 void JudgeFailedStatement(duckdb::ClientContext &context, duckdb::SQLStatement &statement);
+
+//! The first name of `sql` that qualifies another and IsReservedCatalog (authz.hpp), lowercased: an identifier a '.'
+//! follows, read from DuckDB's tokens, so before anything binds and in a view's body too. A table alias so named
+//! reads as one, which only refuses more. Empty when there is none. An ATTACH or DETACH naming such a catalog
+//! without a qualifier is refused when it binds (Described::catalogs).
+std::string ReservedCatalogNamed(const std::string &sql);
 
 //! `given` as a description carries it, rendered as the parse screen renders it (MakeLocation): an
 //! s3:// URL naming a bucket unchanged, an absolute local path as ResolveLocalPath resolves it. Anything

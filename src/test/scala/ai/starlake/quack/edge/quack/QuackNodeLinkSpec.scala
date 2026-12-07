@@ -12,6 +12,7 @@ import java.net.URI
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.duration.*
 
 class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
 
@@ -238,6 +239,21 @@ class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
     val relayed = frame(t.posted(1)._2).toOption.get
     relayed.header shouldBe Header(Type.FetchRequest, "NODE1", 3L)
     decodeFetchRequest(relayed) shouldBe Right(FetchRequest(Hugeint(1L, 2L), 4L, 3L))
+
+  it should "answer the transport's own IllegalArgumentException as Transient, as any other failure of it" in:
+    val t = new FakeTransport(
+      connResp("NODE1"),
+      new IllegalArgumentException("invalid header field value")
+    )
+    val link = QuackNodeLink
+      .open(t, node, hello, 1L, authorize, NodeHold.none, QuackNodeLink.AlwaysServes)
+      .unsafeRunSync()
+      .toOption
+      .get
+      ._1
+    val clientFetch = frame(encodeFetchRequest("CLIENT", 3L, Hugeint(1L, 2L), 4L)).toOption.get
+    link.forward(clientFetch).unsafeRunSync() shouldBe
+      Left(LinkFailure.Transient("invalid header field value"))
 
   "forward" should "never relay a PREPARE" in:
     val t    = new FakeTransport(connResp("NODE1"))
@@ -506,3 +522,121 @@ class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
       "NODE1",
       InvalidIndex
     )
+
+  // ---- plan E: a cancelable link's heartbeat and cancel
+
+  private def opened(t: FakeTransport): QuackNodeLink =
+    QuackNodeLink
+      .open(
+        t,
+        node,
+        hello,
+        5L,
+        authorize,
+        NodeHold.none,
+        QuackNodeLink.AlwaysServes,
+        cancelable = true
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
+      ._1
+
+  /** A link as the native front door opens it: not cancelable. */
+  private def openedPlain(t: FakeTransport): QuackNodeLink =
+    QuackNodeLink
+      .open(t, node, hello, 5L, authorize, NodeHold.none, QuackNodeLink.AlwaysServes)
+      .unsafeRunSync()
+      .toOption
+      .get
+      ._1
+
+  private val refused = Left(LinkFailure.Permanent(QuackNodeLink.NeedsCancelable))
+
+  "a link that is not cancelable" should "refuse a heartbeat, sending nothing" in:
+    val t    = new FakeTransport(connResp("NODE1"))
+    val link = openedPlain(t)
+    link.heartbeat().unsafeRunSync() shouldBe refused
+    t.posted should have size 1
+
+  it should "send nothing on cancel, and never fail its caller" in:
+    val t    = new FakeTransport(connResp("NODE1"))
+    val link = openedPlain(t)
+    link.cancel(1.second).attempt.unsafeRunSync() shouldBe Right(())
+    t.posted should have size 1
+
+  "heartbeat" should "renew the lease on the link's connection" in:
+    val t    = new FakeTransport(connResp("NODE1"), QuackWire.encodeSuccess())
+    val link = opened(t)
+    link.heartbeat().unsafeRunSync() shouldBe Right(())
+    frame(t.posted.last._2).toOption.get.header shouldBe
+      Header(Type.HeartbeatRequest, "NODE1", InvalidIndex)
+
+  "cancel" should "send a CANCEL_REQUEST for every query of the connection" in:
+    val t    = new FakeTransport(connResp("NODE1"), QuackWire.encodeSuccess())
+    val link = opened(t)
+    link.cancel(1.second).unsafeRunSync()
+    frame(t.posted.last._2).toOption.get.header shouldBe
+      Header(Type.CancelRequest, "NODE1", InvalidIndex)
+
+  it should "never fail its caller" in:
+    val t    = new FakeTransport(connResp("NODE1"), new java.io.IOException("gone"))
+    val link = opened(t)
+    link.cancel(1.second).attempt.unsafeRunSync() shouldBe Right(())
+
+  it should "return within its bound on a link whose transport never answers" in:
+    final class Silent extends QuackTransport:
+      private val first = new java.util.concurrent.atomic.AtomicBoolean(true)
+      def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] =
+        IO.raiseError(new IllegalStateException)
+      override def send(u: URI, b: Array[Byte]): IO[Array[Byte]] =
+        if first.getAndSet(false) then IO.pure(connResp("NODE1")) else IO.never
+    val link = QuackNodeLink
+      .open(
+        new Silent,
+        node,
+        hello,
+        5L,
+        authorize,
+        NodeHold.none,
+        QuackNodeLink.AlwaysServes,
+        cancelable = true
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
+      ._1
+    val started = System.nanoTime()
+    link.cancel(200.millis).timeout(5.seconds).unsafeRunSync()
+    (System.nanoTime() - started).nanos should be < 3.seconds
+
+  /** A transport that records each `send` and refuses `post`. */
+  private final class SendOnlyTransport(script: Array[Byte]*) extends QuackTransport:
+    private val queue                                      = script.iterator
+    val sent: ArrayBuffer[Array[Byte]]                     = ArrayBuffer.empty
+    def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] =
+      IO.raiseError(new IllegalStateException("posted"))
+    override def send(uri: URI, body: Array[Byte]): IO[Array[Byte]] =
+      IO { sent += body.clone(); queue.next() }
+
+  "a cancelable link" should "send every request through send, never post" in:
+    val t    = new SendOnlyTransport(connResp("NODE1"), QuackWire.encodeSuccess())
+    val link = QuackNodeLink
+      .open(
+        t,
+        node,
+        hello,
+        5L,
+        authorize,
+        NodeHold.none,
+        QuackNodeLink.AlwaysServes,
+        cancelable = true
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
+      ._1
+    link.heartbeat().unsafeRunSync() shouldBe Right(())
+    t.sent should have size 2
+    frame(t.sent(1)).toOption.get.header shouldBe
+      Header(Type.HeartbeatRequest, "NODE1", InvalidIndex)

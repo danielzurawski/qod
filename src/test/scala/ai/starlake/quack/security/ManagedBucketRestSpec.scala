@@ -2,6 +2,8 @@ package ai.starlake.quack.security
 
 import ai.starlake.quack.ManagedObjectStoreConfig
 import ai.starlake.quack.edge.StatementRecord
+import ai.starlake.quack.ondemand.telemetry.StatementEvent
+import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import ai.starlake.quack.model.{PoolKey, RoleDistribution, TenantDbKind}
 import ai.starlake.quack.ondemand.auth.PatAuthenticator
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
@@ -74,6 +76,7 @@ class ManagedBucketRestSpec
           fix.store,
           supervisorDefaults = defaults,
           managedStore = Some(cfg),
+          telemetryStore = new RecordingTelemetryStore,
           patStore = Some(pats),
           patUserOf =
             Some((tenant, username) => users.userIdOf(tenant, username).flatMap(users.userById)),
@@ -90,7 +93,8 @@ class ManagedBucketRestSpec
         ManagerServerHarness.boot(
           fix.store,
           supervisorDefaults = defaults,
-          managedStore = Some(cfg)
+          managedStore = Some(cfg),
+          telemetryStore = new RecordingTelemetryStore
         )
     val td = h.supervisor
       .createTenantDb(
@@ -141,6 +145,25 @@ class ManagedBucketRestSpec
         "permanent",
         Some(s"IO Error: HTTP GET error on 'http://127.0.0.1:19000/qod-managed/${prefix}t.parquet'")
       )
+    )
+    // The profile's statement list reads history (the telemetry store): the same two rows there.
+    h.telemetryStore.appendStatements(
+      h.stmtHistory
+        .snapshot(10)
+        .map(r =>
+          StatementEvent(
+            r.ts,
+            r.user,
+            r.tenant,
+            r.pool,
+            r.nodeId,
+            r.sql,
+            r.durationMs,
+            None,
+            r.status,
+            r.error
+          )
+        )
     )
     (h, td.dataPath)
 

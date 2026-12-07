@@ -7,7 +7,7 @@
 
 # Quack on Demand
 
-**The open-source, agent-safe data plane for DuckDB and DuckLake.** One governed endpoint for people, BI tools and AI agents: table, row and column level security decided inside the engine, branch-based writes a human merges, and Arrow Flight SQL, ADBC, MCP and native DuckDB on the wire, on any cloud or on-prem.
+**The open-source, agent-safe data plane for DuckDB and DuckLake.** One governed endpoint for people, BI tools and AI agents: table, row and column level security decided inside the engine, branch-based writes a human merges, heavy queries split across the DuckDB nodes of a pool, and Arrow Flight SQL, ADBC, MCP and native DuckDB on the wire, on any cloud or on-prem.
 
 [![Build](https://github.com/starlake-ai/qod/actions/workflows/snapshot.yml/badge.svg)](https://github.com/starlake-ai/qod/actions/workflows/snapshot.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/starlake-ai/qod?label=release)](https://github.com/starlake-ai/qod/releases/latest)
@@ -139,13 +139,27 @@ With a managed load balancer, route the same prefix and nothing else:
 
 Managed load balancers do not refuse dot segments and encoded slashes the way the nginx `$request_uri` check does; the edge's claim of every request under `/data/` is the backstop. Rate limiting per client and per `Authorization` value then belongs to the load balancer's WAF or the controller.
 
+### Distributed queries: one SELECT across several nodes
+
+A pool normally runs each statement on one DuckDB node. Turn distributed queries on for a pool and a large `SELECT` over its DuckLake tables can run on several of its idle nodes at once: each node reads its own range of a table's files, the nodes send each other the rows a join or an aggregate needs over Arrow Flight, and one node answers. The client sends one statement and gets one result, as from a single node.
+
+```bash
+qod pool set-split --tenant acme --db sales --pool bi --split   # off by default, per pool
+```
+
+- **Only when it pays.** The manager asks a node for DuckDB's own optimized plan, prices one node against the best distributed plan from the tables' sizes and rates it learns from past runs, and splits only when one node is predicted to take at least 5 s and the split to be at least 1.5 times faster. Everything else runs on one node, as before.
+- **Same answer, same rights.** Every task runs as the caller, under the caller's grants and row and column policies, and every task reads the same DuckLake snapshot. A run that fails before its first result byte reruns the statement on one node: the client loses time, never an answer.
+- **Visible.** In the console, a distributed statement's detail shows its stage graph (operators, cuts, exchanges and the bytes they moved) above a timeline of every task on every node; `qod history run <id>` prints the same profile.
+
+On TPC-H at scale factor 1000, eight nodes ran the 22 queries 4.1 times faster than one, and every answer matched ([how it works, and the benchmark](https://blog.starlake.ai/qod-distributed-queries)). It distributes a lone `SELECT` over the pool's DuckLake catalog on Linux and macOS nodes; writes, transactions and queries over other catalogs run on one node. Nodes exchange rows on their node port plus one, which a fleet must open between its servers. Setup, settings and the reasons a statement stays on one node: [Distributed queries](https://docs.starlake.ai/qod/next/operating/distributed-queries).
+
 ![Admin console - live per-node metrics, statement history, Users page](assets/metrics.jpg)
 
 ## The missing serving layer
 
 DuckLake gives you a Postgres-backed lakehouse catalog. DuckDB gives you the engine. Between them and a room full of analysts sits the part DuckLake [explicitly leaves out](https://ducklake.select/faq) by design: concurrent users, authentication, authorization, and connection routing.
 
-Quack on Demand is that part. It turns a DuckLake lakehouse into a multi-tenant SQL warehouse your whole org can query: on-demand DuckDB nodes, least-loaded routing, table-level RBAC with column-level security and dynamic data masking, and Arrow Flight SQL on the wire so Power BI, Tableau, DBeaver, and any JDBC / ODBC / ADBC client just connect. AI agents get the same identity and grants over MCP, and write on branches that a human merges. It runs on your own infrastructure, on any cloud or on-prem, and your bucket stays yours. Single binary.
+Quack on Demand is that part. It turns a DuckLake lakehouse into a multi-tenant SQL warehouse your whole org can query: on-demand DuckDB nodes, least-loaded routing, queries split across nodes when it pays, table-level RBAC with column-level security and dynamic data masking, and Arrow Flight SQL on the wire so Power BI, Tableau, DBeaver, and any JDBC / ODBC / ADBC client just connect. AI agents get the same identity and grants over MCP, and write on branches that a human merges. It runs on your own infrastructure, on any cloud or on-prem, and your bucket stays yours. Single binary.
 
 ## Who is this for?
 
@@ -158,7 +172,7 @@ Quack on Demand is that part. It turns a DuckLake lakehouse into a multi-tenant 
 **Look elsewhere if you:**
 
 - Just need a single embedded DuckDB inside one application: use DuckDB directly
-- Need a distributed query engine with cross-node shuffles and joins on TB-scale tables: look at Trino / Dremio / StarRocks. Quack on Demand routes each statement to a single node; it doesn't fan out across them
+- Need a distributed engine for hundreds of workers, with task-level retries and distributed writes: look at Trino / Dremio / StarRocks. Quack on Demand distributes a lone `SELECT` over a pool's DuckLake tables across a few nodes up to a few dozen, and reruns a failed run on one node; writes run on one node
 
 ---
 
@@ -317,6 +331,7 @@ Each table lists what Quack on Demand adds on top of a bare DuckDB process plus 
 | Cache-aware routing | Reader affinity so repeated scans hit warm nodes | Better cache hit rates than random placement across N processes |
 | Self-healing on restart | The registry is reconciled against the runtime backend; dead nodes are respawned before the edge accepts traffic. Full matrix in [Resilience](https://docs.starlake.ai/qod/operating/resilience) | Nothing in DuckDB restarts a crashed engine for you |
 | Resume-on-query | A suspended pool wakes on the first statement with a bounded hold | Scale-to-zero without client-side retry logic |
+| Distributed queries | Per pool (`qod pool set-split`, off by default): a large lone `SELECT` over the pool's DuckLake tables runs on several idle nodes as stages that read ranges of the tables' files and exchange rows node to node over Arrow Flight, when the planner predicts a gain. Every task runs as the caller on one DuckLake snapshot; a failed run reruns on one node. The console shows each run's stage graph and node timeline | One DuckDB process uses one machine. QoD turns a pool's idle nodes into one faster query, under the same grants and policies |
 
 Non-force scale-down, stop, delete and suspension wait for the current manager's work on the
 draining nodes to finish: FlightSQL statements in flight and, except on suspension, native front
@@ -396,7 +411,7 @@ answered.
 | Configuration | Every config key is overridable via a `QOD_*` env var | Twelve-factor deployment out of the box |
 | Distribution | Single binary or Docker, native Linux / Apple Silicon macOS / Windows including ARM, GitHub Releases, Claude Code plugin with the operator runbook | Install path measured in one command |
 
-What QoD deliberately does not add: distributed joins across nodes. Each statement runs on exactly one DuckDB node, so TB-scale shuffle workloads still belong to Trino or Dremio.
+What QoD does not do yet: task-level retries and a shuffle through object storage. A distributed run streams rows between a few nodes up to a few dozen and reruns on one node when it fails, so workloads that need hundreds of workers still belong to Trino or Dremio.
 
 ---
 

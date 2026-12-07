@@ -58,7 +58,7 @@ def join(
     # fleet listing is how an operator spots a stale engine. None when it cannot start here.
     try:
         version = qod_node.probe_version(exe)
-    except qod_node.WrongProtocol as e:
+    except (qod_node.WrongProtocol, qod_node.NoExchange) as e:
         typer.echo(str(e), err=True)
         raise typer.Exit(2)
     adv = advertise_host or default_advertise_host()

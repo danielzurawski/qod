@@ -908,6 +908,11 @@ fi
 if [[ "${QOD_SECRETS_DIR_EPHEMERAL:-}" == "1" ]]; then
   NODE_ARGS+=(--secrets-ephemeral)
 fi
+# QOD_EXCHANGE_PORT: where the node serves the distributed engine's exchange, beside quack on the same
+# address (the launcher sets it only for a qod-node built with the exchange; qod-node refuses it otherwise).
+if [[ -n "${QOD_EXCHANGE_PORT:-}" ]]; then
+  NODE_ARGS+=(--exchange-port "$QOD_EXCHANGE_PORT")
+fi
 # Decision 17: qod-node fixes allow_community_extensions, allow_unsigned_extensions and
 # autoinstall_known_extensions before its database opens, each off unless the manager's
 # quack-on-demand.nodeExtensions turns it on (every launcher sets all three variables). Only the exact

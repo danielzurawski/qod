@@ -3,7 +3,7 @@ package ai.starlake.quack.mcp
 
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.edge.{ActiveStatementRegistry, StatementHistoryStore}
-import ai.starlake.quack.model.{PoolKey, RoleDistribution, Tenant, TenantDbKind}
+import ai.starlake.quack.model.{PoolKey, RoleDistribution, SplitSettings, Tenant, TenantDbKind}
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.{
   ActiveStatementHandlers,
@@ -151,6 +151,26 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
       "dual"     -> Json.fromInt(5)
     )
     out.swap.toOption.get should include("outside_band")
+  }
+
+  "set_pool_split" should "turn distributed queries on and off for a pool, and require split" in {
+    val f                           = new Fixture
+    def set(split: Option[Boolean]) =
+      f.call(
+        "set_pool_split",
+        McpSuperuserPat.principal,
+        (List(
+          "tenant"   -> Json.fromString(Tenant0),
+          "database" -> Json.fromString(TenantDb),
+          "pool"     -> Json.fromString(Pool)
+        ) ++ split.map(b => "split" -> Json.fromBoolean(b)))*
+      )
+    set(Some(true)).isRight shouldBe true
+    f.sup.splitSettings(Key) shouldBe Some(SplitSettings(enabled = true))
+    set(Some(false)).isRight shouldBe true
+    f.sup.splitSettings(Key) shouldBe Some(SplitSettings(enabled = false))
+    set(None).swap.toOption.get should include("'split' argument is required")
+    f.sup.splitSettings(Key) shouldBe Some(SplitSettings(enabled = false))
   }
 
   // ------------------------------------------------------------------
@@ -360,6 +380,22 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
     )
     out.isRight shouldBe true
     f.sup.get(PoolKey(Tenant0, TenantDb, "etl")).isDefined shouldBe true
+  }
+
+  it should "create a pool with the split settings it names" in {
+    val f   = new Fixture
+    val out = f.call(
+      "create_pool",
+      McpSuperuserPat.principal,
+      "tenant"   -> Json.fromString(Tenant0),
+      "database" -> Json.fromString(TenantDb),
+      "pool"     -> Json.fromString("etl"),
+      "dual"     -> Json.fromInt(1),
+      "split"    -> Json.True
+    )
+    out.isRight shouldBe true
+    f.sup.splitSettings(PoolKey(Tenant0, TenantDb, "etl")) shouldBe
+      Some(SplitSettings(enabled = true))
   }
 
   it should "refuse a name the rule refuses, an internal one included, and a read-alike sibling" in {

@@ -1,10 +1,9 @@
 package ai.starlake.quack.ondemand.api
 
-import ai.starlake.quack.edge.StatementHistoryStore
 import ai.starlake.quack.model.{Tenant, TenantDb}
 import ai.starlake.quack.ondemand.{PoolState, PoolSupervisor}
 import ai.starlake.quack.ondemand.rbac.HandshakeDenial
-import ai.starlake.quack.ondemand.telemetry.{TelemetryStore, UsageQuery}
+import ai.starlake.quack.ondemand.telemetry.{StatementQuery, TelemetryStore, UsageQuery}
 import cats.effect.IO
 import sttp.model.StatusCode
 
@@ -40,7 +39,6 @@ import java.time.temporal.ChronoUnit
 final class ProfileHandlers(
     sessionOf: String => Option[SessionTokenStore.Session],
     telemetry: TelemetryStore,
-    stmtHistory: StatementHistoryStore,
     tenantById: String => Option[Tenant],
     // The pool listing: the supervisor's pools and handshake decision, and the resolver that
     // turns the bearer into the caller the routed executor would run (session or PAT).
@@ -100,18 +98,37 @@ final class ProfileHandlers(
     }
   }
 
-  def statements(limit: Option[Int], token: Option[String]): Out[StatementHistoryResponse] =
-    IO.delay {
+  /** `GET /api/profile/statements`: the caller's own statements from statement history, newest
+    * first: their user name, within the tenants the session may see (every tenant for a superuser).
+    * History is written through the telemetry journal, so a statement shows here seconds after it
+    * ran, the same on every replica.
+    */
+  def statements(limit: Option[Int], token: Option[String]): Out[StatementSearchResponse] =
+    IO.blocking {
       requireSession(token).map { s =>
-        val n       = clamp(limit, DefaultLimit, MaxStatements)
+        val rows = telemetry.searchStatements(
+          StatementQuery(
+            tenants = visibleTenantAliases(s),
+            user = Some(s.profile.username),
+            limit = clamp(limit, DefaultLimit, MaxStatements)
+          )
+        )
+        StatementSearchResponse(rows.map(HistoryHandlers.rowEntry), nextBefore = None)
+      }
+    }
+
+  /** `GET /api/profile/statements/{id}/run`: how one of the caller's own distributed statements
+    * ran. A row of another user or of a tenant the session does not see answers the same 404 as a
+    * missing one.
+    */
+  def statementRun(id: String, token: Option[String]): Out[StatementRunResponse] =
+    IO.blocking {
+      requireSession(token).flatMap { s =>
         val aliases = visibleTenantAliases(s)
-        // Snapshot the FULL window and filter before capping, so a noisier
-        // neighbour in the shared ring cannot consume the caller's budget.
-        val mine = stmtHistory
-          .snapshot(MaxStatements)
-          .filter(r => r.user == s.profile.username && aliases.forall(_.contains(r.tenant)))
-          .take(n)
-        StatementHistoryResponse(mine.map(StatementHistoryHandlers.toDto))
+        HistoryHandlers.runOf(
+          id.toLongOption.flatMap(telemetry.statementById),
+          r => r.event.username == s.profile.username && aliases.forall(_.contains(r.event.tenant))
+        )
       }
     }
 

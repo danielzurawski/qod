@@ -255,6 +255,7 @@ final class ManagerServer(
     */
   private def isProfileApi(path: String, segments: Vector[String]): Boolean =
     isExactly(profileApiSegments, path, segments) ||
+      ManagerServer.isProfileRoute(segments, path.endsWith("/")) ||
       // Starlake SSO ticket mint: any valid session may hand its own grant to
       // Starlake, admin or not -- the minted grant mirrors the session's own
       // admin-ness, it grants nothing new. Gated on the integration flag: with
@@ -962,6 +963,7 @@ final class ManagerServer(
       // Self-scoped: identity comes from the token, never from a request param.
       ProfileEndpoints.usage.serverLogic(profile.usage(_, _)),
       ProfileEndpoints.statements.serverLogic(profile.statements(_, _)),
+      ProfileEndpoints.statementRun.serverLogic(profile.statementRun(_, _)),
       ProfileEndpoints.pools.serverLogic(profile.pools),
       ProfileEndpoints.databases.serverLogic(profile.databases),
       NodeEndpoints.statementHistory.scoped(statementHistory.recent(_, _)),
@@ -989,6 +991,9 @@ final class ManagerServer(
           history.statements(from, to, tenant, pool, user, status, q, limit, before, token, after)(
             scopeOfToken
           )
+      },
+      TelemetryEndpoints.historyStatementRun.serverLogic { case (id, token) =>
+        history.statementRun(id, token)(scopeOfToken)
       },
       TelemetryEndpoints.usage.scoped(usage.usage(_, _, _, _, _, _)),
       AuthEndpoints.oidcStart.serverLogic(auth.oidcStart(_, _, _)),
@@ -1134,6 +1139,7 @@ final class ManagerServer(
       PoolEndpoints.setPoolResources.scoped(pools.setResources(_, _)),
       PoolEndpoints.setPoolTemplate.scoped(pools.setPodTemplate(_, _)),
       PoolEndpoints.setPoolAutoscale.scoped(pools.setPoolAutoscale(_, _)),
+      PoolEndpoints.setPoolSplit.scoped(pools.setPoolSplit(_, _)),
       NodeEndpoints.setMaxConcurrent.scoped(nodes.setMaxConcurrent(_, _)),
       NodeEndpoints.quarantineNode.scoped(nodes.quarantineNode(_, _)),
       NodeEndpoints.unquarantineNode.scoped(nodes.unquarantineNode(_, _)),
@@ -1469,6 +1475,21 @@ object ManagerServer extends com.typesafe.scalalogging.LazyLogging:
     Method.GET  -> "/api/branch/tenant/{tenant}/database/{database}/branches/{branch}/diff",
     Method.GET  -> "/api/branch/tenant/{tenant}/database/{database}/branches/{branch}/schema-diff"
   ).map((m, path) => m -> path.stripPrefix("/").split('/').toVector)
+
+  /** The profile routes whose path holds a capture, as templates matched on whole segments: a
+    * capture takes any one non-empty segment, never a prefix. Every one is the caller's own data
+    * (the handler scopes it to the session's user).
+    */
+  private[ondemand] val ProfileApiRoutes: List[Vector[String]] = List(
+    "/api/profile/statements/{id}/run"
+  ).map(_.split('/').toVector.filter(_.nonEmpty))
+
+  /** Whether `segments` are one of [[ProfileApiRoutes]]; never with a trailing slash. */
+  private[ondemand] def isProfileRoute(segments: Vector[String], endsWithSlash: Boolean): Boolean =
+    !endsWithSlash && ProfileApiRoutes.exists(template =>
+      template.length == segments.length &&
+        template.lazyZip(segments).forall((t, s) => if isPlaceholder(t) then s.nonEmpty else t == s)
+    )
 
   private[ondemand] def isPlaceholder(segment: String): Boolean =
     segment.length > 2 && segment.startsWith("{") && segment.endsWith("}")

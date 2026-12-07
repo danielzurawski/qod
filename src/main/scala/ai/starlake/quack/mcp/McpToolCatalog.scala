@@ -125,6 +125,7 @@ object McpToolCatalog:
     admin("set_pool_init_sql", "Replace a pool's init SQL."),
     admin("set_pool_pod_template", "Set a pool's Kubernetes pod template (superuser only)."),
     admin("set_pool_autoscale", "Set or clear a pool's autoscale band."),
+    admin("set_pool_split", "Turn a pool's distributed queries on or off."),
     admin("set_node_max_concurrent", "Set one node's max concurrent statements."),
     admin("create_database", "Register a database (tenant-db) in a tenant."),
     admin("list_databases_admin", "Admin view of a tenant's databases and their config."),

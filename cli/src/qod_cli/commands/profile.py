@@ -19,8 +19,15 @@ def usage(ctx: typer.Context, days: int = typer.Option(None, "--days", help="Win
 @app.command()
 @covers("GET", "/api/profile/statements", {"limit": "--limit"})
 def statements(ctx: typer.Context, limit: int = typer.Option(None, "--limit", help="Max rows (default 50).")):
-    """Your own most recent statements."""
+    """Your own most recent statements, from statement history."""
     call(ctx, "GET", "/api/profile/statements", params={"limit": limit})
+
+
+@app.command("statement-run")
+@covers("GET", "/api/profile/statements/{id}/run", {"id": "ID"})
+def statement_run(ctx: typer.Context, statement_id: int = typer.Argument(..., metavar="ID", help="The statement's history id.")):
+    """How one of your own distributed statements ran: its stages, exchanges and tasks."""
+    call(ctx, "GET", f"/api/profile/statements/{statement_id}/run")
 
 
 @app.command()

@@ -953,6 +953,9 @@ $nodeArgs = @('--port', "$Port", '--bind', $nodeBind, '--secrets-dir', $secretsD
   '--spill-dir', $spillDir, '--node-dir', $nodeDir, '--init', '-')
 if (-not [string]::IsNullOrEmpty($Marker)) { $nodeArgs += @('--marker', $Marker) }
 if ($secretsEphemeral) { $nodeArgs += '--secrets-ephemeral' }
+# QOD_EXCHANGE_PORT, mirror of spawn-quack-node.sh: Windows builds serve no exchange, so no launcher sets it.
+$exchangePort = [Environment]::GetEnvironmentVariable('QOD_EXCHANGE_PORT')
+if (-not [string]::IsNullOrEmpty($exchangePort)) { $nodeArgs += @('--exchange-port', $exchangePort) }
 # Decision 17, mirror of spawn-quack-node.sh: each extension flag only for the exact string "true"
 # (-ceq is case-sensitive like bash's ==).
 if ([Environment]::GetEnvironmentVariable('QOD_NODE_ALLOW_COMMUNITY_EXTENSIONS') -ceq 'true') {

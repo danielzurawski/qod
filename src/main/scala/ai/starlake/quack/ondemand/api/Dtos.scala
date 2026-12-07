@@ -83,7 +83,9 @@ final case class CreatePoolRequest(
       * clears them).
       */
     minNodes: Option[Int] = None,
-    maxNodes: Option[Int] = None
+    maxNodes: Option[Int] = None,
+    // Distributed queries: off by default.
+    split: Boolean = false
 )
 
 /** One declared catalog that is not attached on a node, with the DuckDB error that says why.
@@ -185,7 +187,9 @@ final case class PoolResponse(
     // local data path with local files off as `blocked`, as it reads that from the row.
     // With any other `status`: each node the health probe holds out of routing, as it did not show
     // local files off (QOD_NODE_ALLOW_LOCAL_FILES=false), and the fix. Replica-local too.
-    statusDetail: Option[String] = None
+    statusDetail: Option[String] = None,
+    // Whether the pool's distributed queries are on.
+    split: Boolean = false
 )
 
 /** POST /api/pool/setInitSql: replace a pool's initSql (CONTRACT Addendum 4 item 27). A tenant
@@ -225,6 +229,11 @@ final case class SetPoolAutoscaleRequest(
     minNodes: Option[Int] = None,
     maxNodes: Option[Int] = None
 )
+
+/** POST /api/pool/setSplit: turns a pool's distributed queries on or off. Applies from the pool's
+  * next statement, on every replica.
+  */
+final case class SetPoolSplitRequest(tenant: String, tenantDb: String, pool: String, split: Boolean)
 
 final case class ScalePoolRequest(
     tenant: String,
@@ -1090,6 +1099,9 @@ final case class TrendBucketEntry(
 )
 final case class TrendsResponse(buckets: List[TrendBucketEntry])
 
+/** One task of a distributed run on a history row: node, mode, duration, status; never its SQL. */
+final case class StatementTaskEntry(node: String, mode: String, durationMs: Long, status: String)
+
 final case class StatementHistoryRowEntry(
     id: String,
     ts: String,
@@ -1102,7 +1114,14 @@ final case class StatementHistoryRowEntry(
     prepareMs: Option[Long],
     status: String,
     error: Option[String],
-    patId: Option[String] = None
+    patId: Option[String] = None,
+    shape: Option[String] = None,
+    runMode: String = "one_node",
+    fragments: Option[Int] = None,
+    bytesRead: Option[Long] = None,
+    splitReason: Option[String] = None,
+    tasks: List[StatementTaskEntry] = Nil,
+    computeMs: Option[Long] = None
 )
 final case class StatementSearchResponse(
     statements: List[StatementHistoryRowEntry],
@@ -1110,9 +1129,27 @@ final case class StatementSearchResponse(
     nextAfter: Option[String] = None
 )
 
+/** How one distributed statement ran (`GET /api/history/statements/{id}/run`, `GET
+  * /api/profile/statements/{id}/run`): its run mode, whether its shape was kept (false for a
+  * principal holding column or row policies, whose run keeps none), and its profile
+  * ([[ai.starlake.quack.split.engine.RunProfile]], format v1) when one was recorded.
+  */
+final case class StatementRunResponse(
+    runMode: String,
+    shapeShown: Boolean,
+    profile: Option[io.circe.Json]
+)
+
 // ----- Usage and accounting ------------------------------------------------
 
-final case class UsageDayEntry(day: String, statements: Long, errors: Long, engineMs: Long)
+final case class UsageDayEntry(
+    day: String,
+    statements: Long,
+    errors: Long,
+    engineMs: Long,
+    /** Compute time (plan E): the admin usage's alone, absent from the JSON when None. */
+    computeMs: Option[Long] = None
+)
 final case class UsageGroupEntry(
     tenant: String,
     pool: Option[String],
@@ -1121,7 +1158,9 @@ final case class UsageGroupEntry(
     errors: Long,
     denied: Long,
     engineMs: Long,
-    days: List[UsageDayEntry]
+    days: List[UsageDayEntry],
+    /** Compute time (plan E): the admin usage's alone, absent from the JSON when None. */
+    computeMs: Option[Long] = None
 )
 final case class UsageResponse(
     from: String,
@@ -2048,6 +2087,7 @@ object Dtos:
   given Codec[SetPoolInitSqlRequest]        = deriveCodec
   given Codec[SetPoolTemplateRequest]       = deriveCodec
   given Codec[SetPoolAutoscaleRequest]      = ConfiguredCodec.derived
+  given Codec[SetPoolSplitRequest]          = ConfiguredCodec.derived
   given Codec[PoolListResponse]             = deriveCodec
   given Codec[ProfilePool]                  = deriveCodec
   given Codec[ProfilePoolsResponse]         = deriveCodec
@@ -2139,13 +2179,24 @@ object Dtos:
   // History: trends and statement search
   given Codec[TrendBucketEntry]         = deriveCodec
   given Codec[TrendsResponse]           = deriveCodec
+  given Codec[StatementTaskEntry]       = deriveCodec
   given Codec[StatementHistoryRowEntry] = deriveCodec
   given Codec[StatementSearchResponse]  = deriveCodec
+  given Codec[StatementRunResponse]     = deriveCodec
 
   // Usage and accounting
-  given Codec[UsageDayEntry]   = deriveCodec
-  given Codec[UsageGroupEntry] = deriveCodec
-  given Codec[UsageResponse]   = deriveCodec
+  // computeMs is the admin usage's (decision 25): absent, never null, where it is not filled.
+  given Codec[UsageDayEntry] = Codec.from(
+    deriveDecoder[UsageDayEntry],
+    deriveEncoder[UsageDayEntry]
+      .mapJsonObject(o => if o("computeMs").exists(_.isNull) then o.remove("computeMs") else o)
+  )
+  given Codec[UsageGroupEntry] = Codec.from(
+    deriveDecoder[UsageGroupEntry],
+    deriveEncoder[UsageGroupEntry]
+      .mapJsonObject(o => if o("computeMs").exists(_.isNull) then o.remove("computeMs") else o)
+  )
+  given Codec[UsageResponse] = deriveCodec
 
   // Audit log
   given Codec[AuditEventEntry]      = deriveCodec

@@ -209,10 +209,12 @@ cmd_scale() {
 
   # --- add ------------------------------------------------------------------------------------
   if (( n > ${#ids[@]} )); then
-    local max=0 added=() services=()
+    local max=0 added=() services=() p
     for i in "${ids[@]}"; do (( i > max )) && max="$i"; done
     for (( i = max + 1; ${#ids[@]} + ${#added[@]} < n; i++ )); do
-      [[ -z "$(ss -Hltn "sport = :$(worker_port "$i")" 2>/dev/null)" ]] || die "port $(worker_port "$i") is in use"
+      for p in $(worker_ports "$i"); do
+        [[ -z "$(ss -Hltn "sport = :$p" 2>/dev/null)" ]] || die "port $p is in use"
+      done
       added+=("$i"); services+=("$(worker_service "$i")")
       make_spill_dir "$i"
     done

@@ -1227,3 +1227,57 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
         transport.count(MessageType.PrepareRequest) shouldBe 1
       finally allocator.close()
     }
+
+  describe("queryPlan (the split planning call)"):
+    val noRows =
+      QuackTestFixtures.serializeSamplePrepareResponse(BigInt(1).bigInteger, false, false)
+    val useHandle: () => String  = () => "CALL system.main.qod_session('use1')"
+    val planHandle: () => String = () => "CALL system.main.qod_session('plan1')"
+
+    it("sends each setup statement after its own handle, then the statement after its own") {
+      val transport = ScriptedTransport(n => IO(if n == 1 then noRows else prepareOk))
+      val allocator = new RootAllocator()
+      try
+        val client = clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
+        client
+          .queryPlan(
+            endpoint,
+            token,
+            List("USE lake.main" -> useHandle),
+            "SELECT 1",
+            planHandle,
+            5.seconds
+          )
+          .unsafeRunSync() match
+          case ok: QuackResponse.Ok => ok.close()
+          case other                => unexpected(other, "Ok")
+        transport.steps.take(5) shouldBe List("connect", "handle", "prepare", "handle", "prepare")
+        transport.handles shouldBe List("use1", "plan1")
+      finally allocator.close()
+    }
+
+    it("never sends the statement when a setup statement fails") {
+      val transport = ScriptedTransport(n =>
+        if n == 1 then IO.raiseError(QuackWireError.Permanent("Catalog Error: no schema"))
+        else IO(prepareOk)
+      )
+      val allocator = new RootAllocator()
+      try
+        val client = clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
+        client
+          .queryPlan(
+            endpoint,
+            token,
+            List("USE lake.nope" -> useHandle),
+            "SELECT 1",
+            planHandle,
+            5.seconds
+          )
+          .unsafeRunSync() match
+          case QuackResponse.Failed(QuackError.Permanent(_), _) => ()
+          case other => unexpected(other, "Failed(Permanent)")
+        transport.count(MessageType.PrepareRequest) shouldBe 1
+        transport.handles shouldBe List("use1")
+        transport.steps.last shouldBe "disconnect"
+      finally allocator.close()
+    }

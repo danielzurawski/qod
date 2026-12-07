@@ -272,6 +272,9 @@ final class FleetQuackBackend(
       .byNodeId(nodeId)
       .exists(r => livenessOf(r) == ServerLiveness.Reachable && r.nodeState == "running")
 
+  /** `qod fleet join` runs only a qod-node that serves the exchange, beside the node's port. */
+  override def exchangePort(node: RunningNode): Option[Int] = Some(ExchangePort.of(node.port))
+
   /** The server holding `node`'s assignment is the truth: `start` writes its address and the
     * assignment's token into the node, but a manager that dies between the claim and the node row
     * write leaves the row naming the previous server.

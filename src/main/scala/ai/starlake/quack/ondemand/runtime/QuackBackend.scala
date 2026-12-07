@@ -75,3 +75,9 @@ trait QuackBackend:
     * and never prunes or respawns on it.
     */
   def liveNodeIds(key: PoolKey): IO[Option[Set[String]]] = IO.pure(None)
+
+  /** The port `node` serves the distributed engine's exchange on, at `node.host`
+    * ([[ExchangePort]]), None when its qod-node serves none (a Windows build, or a local
+    * `QOD_NODE_BIN` built without it): a pool holding such a node runs every statement on one node.
+    */
+  def exchangePort(node: RunningNode): Option[Int] = None

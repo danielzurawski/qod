@@ -25,6 +25,9 @@ struct NodeOptions {
 	//! quack_serve's port and bind address.
 	int port = 0;
 	std::string bind = "0.0.0.0";
+	//! The Flight exchange's port, on the same address (--exchange-port); 0: no exchange served. Only a build
+	//! with the exchange (ExchangeBuilt) takes one.
+	int exchange_port = 0;
 	//! The node's secrets directory ($QOD_SECRETS_DIR); qod-node reads its own keys there.
 	std::string secrets_dir;
 	//! Remove the secrets directory once read (local and fleet launchers create a private one per

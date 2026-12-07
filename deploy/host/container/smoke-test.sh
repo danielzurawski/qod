@@ -40,8 +40,9 @@ manager_checks() {
   local p
   for p in 20900 20901; do check "port $p listens on loopback only" loopback_only "$p"; done
   for i in $WORKER_IDS; do
-    p="$(worker_port "$i")"
-    if [[ -n "$(listen_addrs "$p")" ]]; then check "node port $p listens on loopback only" loopback_only "$p"; fi
+    for p in $(worker_ports "$i"); do
+      if [[ -n "$(listen_addrs "$p")" ]]; then check "node port $p listens on loopback only" loopback_only "$p"; fi
+    done
   done
   [[ "$POSTGRES" == bundled ]] && check "PostgreSQL :5432 listens on loopback only" loopback_only 5432
   local published

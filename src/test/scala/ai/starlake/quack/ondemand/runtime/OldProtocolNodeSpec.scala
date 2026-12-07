@@ -10,13 +10,14 @@ import org.scalatest.matchers.should.Matchers
 
 import java.nio.file.{Files, Path, Paths}
 
-/** A node one protocol behind, started from the vendored binary (native/qod-node/binaries), which
-  * this build's manager reaches with its own handles. Such a node enforces nothing in the engine
-  * and reads only the handle members it names, so nothing it does with a handle can be trusted: it
-  * must refuse every handle this manager mints, the probe's system handle included, and so stay
-  * unhealthy and never routed to on every backend (Kubernetes pods and fleet servers are not
-  * checked by QodNodeBinary). Cancelled where nothing is vendored for this platform, or once the
-  * vendored binary speaks this build's protocol.
+/** A node one protocol behind, started from the binary staged under native/qod-node/binaries (CI's,
+  * which git does not track; an older one placed there by hand), which this build's manager reaches
+  * with its own handles. Such a node enforces nothing in the engine and reads only the handle
+  * members it names, so nothing it does with a handle can be trusted: it must refuse every handle
+  * this manager mints, the probe's system handle included, and so stay unhealthy and never routed
+  * to on every backend (Kubernetes pods and fleet servers are not checked by QodNodeBinary).
+  * Cancelled where nothing is staged for this platform, or when the staged binary speaks this
+  * build's protocol, as CI's of the same commit does.
   */
 class OldProtocolNodeSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
 
@@ -24,7 +25,7 @@ class OldProtocolNodeSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
   private val client            = new QuackHttpClient(allocator)
   private var dir: Path         = null
   private var live: LiveQodNode = null
-  private var skipped           = "no qod-node is vendored for this platform"
+  private var skipped           = "no qod-node is staged for this platform"
   private val keys              = NodeKeys.ephemeral()
   private val Alice             =
     NodePrincipal("u-1", "alice", Some("acme"), superuser = false, system = false)
@@ -42,8 +43,8 @@ class OldProtocolNodeSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
           QodNodeBinary.runBuildInfo(bin).toOption.flatMap(QodNodeBinary.parseMarker) match
             case Some(info) if info.protocol < QodNodeBinary.Protocol =>
               // LiveQodNode.start passes --spill-dir and --node-dir, which assume node protocol 6: an
-              // earlier vendored build refuses them, so a vendored protocol below 6 needs a start
-              // without them. Today the vendored protocol is 6 and this branch never runs.
+              // earlier build refuses them, so one below protocol 6 would need a start without
+              // them. This branch assumes protocol 6 or later.
               live = LiveQodNode.start(
                 dir,
                 "CREATE TABLE answers AS SELECT 42 AS v;\n",
@@ -51,8 +52,8 @@ class OldProtocolNodeSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
                 bin = Some(bin)
               )
             case Some(info) =>
-              skipped = s"the vendored qod-node speaks node protocol ${info.protocol}"
-            case None => skipped = s"the vendored qod-node does not start here"
+              skipped = s"the staged qod-node speaks node protocol ${info.protocol}"
+            case None => skipped = s"the staged qod-node does not start here"
     }
 
   override def afterAll(): Unit =

@@ -2759,6 +2759,45 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/history/statements/{id}/run:
+    get:
+      operationId: getApiHistoryStatementsIdRun
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatementRunResponse'
+        '400':
+          description: 'Invalid value for: header X-API-Key, Invalid value for: cookie
+            qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/history/statements:
     get:
       operationId: getApiHistoryStatements
@@ -3535,6 +3574,45 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/profile/statements/{id}/run:
+    get:
+      operationId: getApiProfileStatementsIdRun
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatementRunResponse'
+        '400':
+          description: 'Invalid value for: header X-API-Key, Invalid value for: cookie
+            qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/profile/statements:
     get:
       operationId: getApiProfileStatements
@@ -3561,7 +3639,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StatementHistoryResponse'
+                $ref: '#/components/schemas/StatementSearchResponse'
         '400':
           description: 'Invalid value for: query parameter limit, Invalid value for:
             header X-API-Key, Invalid value for: cookie qod_session'
@@ -7054,6 +7132,46 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/pool/setSplit:
+    post:
+      operationId: postApiPoolSetsplit
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetPoolSplitRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PoolResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/pool/stop:
     post:
       operationId: postApiPoolStop
@@ -9240,6 +9358,7 @@ components:
       - cpu
       - memory
       - podTemplateYaml
+      - split
       properties:
         tenant:
           type: string
@@ -9280,6 +9399,8 @@ components:
         maxNodes:
           type: integer
           format: int32
+        split:
+          type: boolean
     CreateRowPolicyRequest:
       title: CreateRowPolicyRequest
       type: object
@@ -11076,6 +11197,7 @@ components:
       - memory
       - pending
       - initSqlTrusted
+      - split
       properties:
         tenant:
           type: string
@@ -11126,6 +11248,8 @@ components:
           type: string
         statusDetail:
           type: string
+        split:
+          type: boolean
     PreviewColumn:
       title: PreviewColumn
       type: object
@@ -11794,6 +11918,23 @@ components:
           type: string
         memory:
           type: string
+    SetPoolSplitRequest:
+      title: SetPoolSplitRequest
+      type: object
+      required:
+      - tenant
+      - tenantDb
+      - pool
+      - split
+      properties:
+        tenant:
+          type: string
+        tenantDb:
+          type: string
+        pool:
+          type: string
+        split:
+          type: boolean
     SetPoolTemplateRequest:
       title: SetPoolTemplateRequest
       type: object
@@ -11957,6 +12098,7 @@ components:
       - sql
       - durationMs
       - status
+      - runMode
       properties:
         id:
           type: string
@@ -11984,6 +12126,37 @@ components:
           type: string
         patId:
           type: string
+        shape:
+          type: string
+        runMode:
+          type: string
+        fragments:
+          type: integer
+          format: int32
+        bytesRead:
+          type: integer
+          format: int64
+        splitReason:
+          type: string
+        tasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/StatementTaskEntry'
+        computeMs:
+          type: integer
+          format: int64
+    StatementRunResponse:
+      title: StatementRunResponse
+      type: object
+      required:
+      - runMode
+      - shapeShown
+      properties:
+        runMode:
+          type: string
+        shapeShown:
+          type: boolean
+        profile: {}
     StatementSearchResponse:
       title: StatementSearchResponse
       type: object
@@ -11995,6 +12168,24 @@ components:
         nextBefore:
           type: string
         nextAfter:
+          type: string
+    StatementTaskEntry:
+      title: StatementTaskEntry
+      type: object
+      required:
+      - node
+      - mode
+      - durationMs
+      - status
+      properties:
+        node:
+          type: string
+        mode:
+          type: string
+        durationMs:
+          type: integer
+          format: int64
+        status:
           type: string
     StopPoolRequest:
       title: StopPoolRequest
@@ -12503,6 +12694,9 @@ components:
         engineMs:
           type: integer
           format: int64
+        computeMs:
+          type: integer
+          format: int64
     UsageGroupEntry:
       title: UsageGroupEntry
       type: object
@@ -12535,6 +12729,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/UsageDayEntry'
+        computeMs:
+          type: integer
+          format: int64
     UsageResponse:
       title: UsageResponse
       type: object

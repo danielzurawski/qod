@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.telemetry
 
+import ai.starlake.quack.model.PoolKey
 import ai.starlake.quack.ondemand.state.LiquibaseRunner
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres.*
@@ -158,3 +159,127 @@ class PostgresStatementStoreSpec extends AnyFlatSpec with Matchers:
       remaining.size shouldBe 1
       remaining.head.event.ts shouldBe t0
     }
+
+  "statement history" should "keep a statement's tenant-db, shape, run mode, fragments, bytes read and split reason" in withStore {
+    s =>
+      s.appendStatements(
+        List(
+          ev("SELECT 1").copy(
+            tenantDb = Some("tpch"),
+            shape = Some("ab12"),
+            bytesRead = Some(4096L),
+            splitReason = Some("not_worth_it"),
+            pipelineBreaker = true
+          ),
+          ev("SELECT 2", ts = t1).copy(runMode = "split", fragments = Some(4)),
+          ev("SELECT 3", ts = t2)
+        )
+      )
+      val rows = s.searchStatements(StatementQuery()).map(r => r.event.sql -> r.event).toMap
+      rows("SELECT 1").tenantDb shouldBe Some("tpch")
+      rows("SELECT 1").shape shouldBe Some("ab12")
+      rows("SELECT 1").runMode shouldBe "one_node"
+      rows("SELECT 1").bytesRead shouldBe Some(4096L)
+      rows("SELECT 1").splitReason shouldBe Some("not_worth_it")
+      rows("SELECT 1").fragments shouldBe None
+      rows("SELECT 1").pipelineBreaker shouldBe true
+      rows("SELECT 2").pipelineBreaker shouldBe false
+      rows("SELECT 2").runMode shouldBe "split"
+      rows("SELECT 2").fragments shouldBe Some(4)
+      rows("SELECT 3").tenantDb shouldBe None
+      rows("SELECT 3").shape shouldBe None
+      rows("SELECT 3").bytesRead shouldBe None
+      rows("SELECT 3").splitReason shouldBe None
+  }
+
+  "recentMeasuredRuns" should "answer each pool's and shape's latest measured one-node runs, oldest first" in withStore {
+    s =>
+      def run(
+          shape: Option[String],
+          ms: Long,
+          bytes: Option[Long],
+          second: Long,
+          status: String = "ok",
+          mode: String = "one_node",
+          tenantDb: Option[String] = Some("tpch"),
+          breaker: Boolean = true
+      ) =
+        ev(s"SELECT $second", durationMs = ms, status = status, ts = t0.plusSeconds(second))
+          .copy(
+            tenantDb = tenantDb,
+            shape = shape,
+            bytesRead = bytes,
+            runMode = mode,
+            pipelineBreaker = breaker
+          )
+      s.appendStatements(
+        List(
+          run(Some("a"), 10L, Some(100L), 1),
+          run(Some("a"), 20L, Some(100L), 2),
+          run(Some("a"), 30L, Some(100L), 3),
+          run(Some("b"), 40L, Some(100L), 4),
+          run(Some("b"), 50L, Some(0L), 5),
+          run(Some("b"), 60L, Some(100L), 6, status = "error"),
+          run(Some("b"), 70L, Some(100L), 7, mode = "split"),
+          run(None, 80L, Some(100L), 8),
+          // Another database's pool of the same name keeps its own runs of the same shape.
+          run(Some("a"), 90L, Some(100L), 9, tenantDb = Some("sales")),
+          // A row with no tenant-db (none is written after 0065) is never loaded.
+          run(Some("c"), 100L, Some(100L), 10, tenantDb = None),
+          // A streaming statement (not a pipeline breaker) never teaches a rate.
+          run(Some("d"), 110L, Some(100L), 11, breaker = false)
+        )
+      )
+      val runs = s.recentMeasuredRuns(perShape = 2, limit = 100)
+      runs.map(r => (r.tenantDb, r.shape, r.durationMs)) shouldBe List(
+        ("tpch", "a", 20L),
+        ("tpch", "a", 30L),
+        ("tpch", "b", 40L),
+        ("sales", "a", 90L)
+      )
+      runs.head shouldBe MeasuredRun("acme", "tpch", "bi", "a", 20L, 100L)
+      runs.head.poolKey shouldBe PoolKey("acme", "tpch", "bi")
+      s.recentMeasuredRuns(perShape = 2, limit = 1).map(_.durationMs) shouldBe List(90L)
+  }
+  it should "keep a distributed run's tasks and compute time" in withStore { s =>
+    val tasks = List(
+      StatementTask("n1", StatementTask.Stage, 120L, "ok"),
+      StatementTask("n2", StatementTask.Stage, 140L, "ok"),
+      StatementTask("n1", StatementTask.Final, 15L, "ok")
+    )
+    s.appendStatements(
+      List(
+        ev("SELECT 1").copy(
+          runMode = "engine",
+          fragments = Some(2),
+          tasks = tasks,
+          computeMs = Some(275L)
+        ),
+        ev("SELECT 2", ts = t1)
+      )
+    )
+    val rows = s.searchStatements(StatementQuery()).map(r => r.event.sql -> r.event).toMap
+    rows("SELECT 1").tasks shouldBe tasks
+    rows("SELECT 1").computeMs shouldBe Some(275L)
+    rows("SELECT 2").tasks shouldBe Nil
+    rows("SELECT 2").computeMs shouldBe None
+  }
+
+  it should "keep a distributed run's profile, read back by id only" in withStore { s =>
+    val profile = """{"v":1,"wallMs":1400,"stages":[],"exchanges":[],"tasks":[]}"""
+    s.appendStatements(
+      List(
+        ev("SELECT 1").copy(runMode = "engine", fragments = Some(3), runProfile = Some(profile)),
+        ev("SELECT 2")
+      )
+    )
+    val listed = s.searchStatements(StatementQuery())
+    listed.map(_.event.runProfile).distinct shouldBe List(None)
+    val ids = listed.map(r => r.event.sql -> r.id).toMap
+    val one = s.statementById(ids("SELECT 1")).get
+    one.event.sql shouldBe "SELECT 1"
+    one.event.runMode shouldBe "engine"
+    io.circe.parser.parse(one.event.runProfile.get) shouldBe io.circe.parser.parse(profile)
+    s.statementById(ids("SELECT 2")).get.event.runProfile shouldBe None
+    s.statementById(ids.values.max + 1000L) shouldBe None
+  }

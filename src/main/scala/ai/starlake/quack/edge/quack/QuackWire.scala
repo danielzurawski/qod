@@ -520,6 +520,22 @@ object QuackWire:
   def encodeDisconnect(connectionId: String): Array[Byte] =
     header(new Writer, Header(Type.Disconnect, connectionId, InvalidIndex)).end().bytes
 
+  /** A HEARTBEAT_REQUEST, which renews the connection's lease (upstream answers SUCCESS_RESPONSE).
+    */
+  def encodeHeartbeat(connectionId: String): Array[Byte] =
+    header(new Writer, Header(Type.HeartbeatRequest, connectionId, InvalidIndex)).end().bytes
+
+  /** A CANCEL_REQUEST (upstream `CancelRequestMessage`, field 1 the query uuid, always written):
+    * the wildcard uuid {0, 0} cancels every query of the connection, interrupting a FETCH in
+    * flight, where a DISCONNECT waits for it (decision 10). Upstream answers SUCCESS_RESPONSE.
+    */
+  def encodeCancel(connectionId: String): Array[Byte] =
+    header(new Writer, Header(Type.CancelRequest, connectionId, InvalidIndex))
+      .u16(1)
+      .hugeint(Hugeint(0L, 0L))
+      .end()
+      .bytes
+
   def encodeConnectionResponse(connectionId: String, r: ConnectionResponse): Array[Byte] =
     val w = header(new Writer, Header(Type.ConnectionResponse, connectionId, InvalidIndex))
     if r.serverDuckdbVersion.nonEmpty then w.u16(1).string(r.serverDuckdbVersion)

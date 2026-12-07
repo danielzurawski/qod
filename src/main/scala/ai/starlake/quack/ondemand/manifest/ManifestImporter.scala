@@ -13,6 +13,7 @@ import ai.starlake.quack.model.{
   Pool,
   PoolCohort,
   RoleDistribution,
+  SplitSettings,
   Tenant,
   TenantAcl,
   TenantDb,
@@ -629,6 +630,7 @@ object ManifestImporter extends LazyLogging:
         }
         namesANewCreateWouldRefuse(m).foreach(line => logger.error(line))
         defaultDatabasesDropped(m).foreach(line => logger.error(line))
+        reservedAliases(m).foreach(line => logger.error(line))
         applied
       catch case ApplyRefused(errs) => Left(errs)
     }
@@ -712,6 +714,23 @@ object ManifestImporter extends LazyLogging:
         }
       tenantLine.toList ++ dbLines ++ poolLines ++ readAlike
     }
+
+  /** One line per catalog alias of a database (`catalogAlias`, else `dbName`) and per federated
+    * source alias of `m` starting with QoD's reserved prefix (decision 15), which a new create
+    * refuses: the import keeps them, so a backup always restores, and an operator hears about them.
+    * No node attaches such a catalog (node protocol 13): its database is blocked, its source
+    * skipped.
+    */
+  private[quack] def reservedAliases(m: ConfigManifest): List[String] =
+    val Kept =
+      "imported as it is, but a new create would refuse it and no node attaches it: names " +
+        s"starting with ${ai.starlake.quack.model.DuckDbCatalogs.ReservedPrefix} are QoD's own catalogs"
+    for
+      t     <- m.tenants
+      db    <- t.tenantDbs
+      alias <- TenantDb.catalogAlias(db.metastore) :: db.federatedSources.map(_.alias)
+      if ai.starlake.quack.model.DuckDbCatalogs.isReserved(alias)
+    yield s"alias '$alias' of database '${db.name}' of tenant '${t.name}': $Kept"
 
   private final case class ApplyRefused(errs: List[String])
       extends RuntimeException(errs.mkString("; "), null, false, false)
@@ -1125,9 +1144,12 @@ object ManifestImporter extends LazyLogging:
               memory = mp.memory,
               podTemplateYaml = mp.podTemplateYaml,
               minNodes = mp.minNodes,
-              maxNodes = mp.maxNodes
+              maxNodes = mp.maxNodes,
+              split = SplitSettings(enabled = mp.split)
             )
             store.upsertPool(upserted)
+            // upsertPool leaves the split columns of an existing pool alone.
+            store.setPoolSplit(upserted.id, upserted.split)
             localPools.put(mp.name, upserted)
         }
       }

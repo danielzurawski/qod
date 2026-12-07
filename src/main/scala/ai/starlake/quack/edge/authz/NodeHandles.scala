@@ -14,6 +14,21 @@ import javax.crypto.spec.SecretKeySpec
   */
 final case class MintedHandle(text: String, nonce: String, expiresAt: Long)
 
+/** What the manager sends a handle for (node protocol 12), as the handle's `task` carries it: an
+  * ordinary statement; the facts call of the distributed engine, which qod-node answers with the
+  * statement's plan facts v2 (native/qod-node/src/plan_facts.hpp), once the statement was decided
+  * like any other; or a stage task of a distributed run, whose handle carries its
+  * [[StageDirective]] as `stage`. A `plan` task (plan E's planning call) verifies nowhere: qod-node
+  * refuses it since node protocol 13, and so does this manager.
+  */
+enum NodeTask(val wire: String):
+  case Statement extends NodeTask("")
+  case Facts     extends NodeTask("facts")
+  case Stage     extends NodeTask("stage")
+
+object NodeTask:
+  def fromWire(wire: String): Option[NodeTask] = NodeTask.values.find(_.wire == wire)
+
 /** A handle this manager minted, as [[NodeHandles.verify]] reads it back for a node's call. */
 final case class VerifiedHandle(
     node: String,
@@ -28,7 +43,8 @@ final case class VerifiedHandle(
     readOnly: List[String],
     rowPolicies: List[NodeRowPolicy] = Nil,
     columnPolicies: List[NodeColumnPolicy] = Nil,
-    policyBundle: String = ""
+    policyBundle: String = "",
+    task: NodeTask = NodeTask.Statement
 )
 
 /** Session handles: who a statement on a node runs for, vouched for by the manager (design:
@@ -37,7 +53,7 @@ final case class VerifiedHandle(
   * The manager sends one as [[prelude]], its own PREPARE right before every statement on a node
   * connection; qod-node verifies it and installs the principal on that connection. A handle is
   * `<base64url(payload)>.<hex HMAC-SHA256(node key, payload bytes)>`, the payload a JSON object
-  * (`v`, `node`, `replica`, `principal`, `pool`, `policyVersion`, `ctx`, `creds`, `path`,
+  * (`v`, `node`, `replica`, `principal`, `pool`, `policyVersion`, `ctx`, `creds`, `path`, `task`,
   * `readOnly`, `rowPolicies`, `policyBundle`, `columnPolicies`, `nonce`, `exp`): the MAC covers the
   * bytes as sent, so the two sides never have to agree on a canonical form.
   * native/qod-node/src/handle.cpp reads it; a nonce makes it single-use and `exp` bounds it to
@@ -60,11 +76,17 @@ object NodeHandles:
     * table's grant could cover it: review M1). Version 4 is protocol 6's, without native RLS.
     * Version 7 requires signed row-policy snapshots; version 8 also requires native CLS. Version 9
     * is node protocol 11's: an older node neither refuses DuckLake's `filename` (a data file's URL,
-    * the operator's bucket for a managed database) nor hides the files EXPLAIN ANALYZE lists. This
-    * keeps an older node unhealthy and never routed to on every backend (Kubernetes pods and fleet
-    * servers are not checked by [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
+    * the operator's bucket for a managed database) nor hides the files EXPLAIN ANALYZE lists.
+    * Version 10 is node protocol 12's: a required `task` ([[NodeTask]]), so an older node, which
+    * would run a facts call as an ordinary statement (the whole query, on one node), never serves.
+    * Version 11 is node protocol 13's: no planning call, no `__qod_split` catalog attached at a
+    * node's start, and no catalog whose name starts with `__qod_` named by any principal but the
+    * system one, so a protocol 12 node, which attaches that catalog and lets a superuser attach
+    * another under the prefix, never serves. This keeps an older node unhealthy and never routed to
+    * on every backend (Kubernetes pods and fleet servers are not checked by
+    * [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
     */
-  val Version: Int = 9
+  val Version: Int = 11
 
   /** A wire/memory bound, not a policy-count limit across the user's databases. */
   val MaxPayloadBytes: Int         = 2 * 1024 * 1024
@@ -161,7 +183,8 @@ object NodeHandles:
     * (`FlightSqlRouter.usePath`, the target of the pool's USE prelude; empty when the router sends
     * none) and the pool's read-only catalogs `readOnly` ([[ReadOnlyCatalogs]], decision 24: the
     * node refuses every principal's write into them), written sorted. Refuses
-    * [[NodePrincipal.Unbound]]: there is no one to vouch for.
+    * [[NodePrincipal.Unbound]]: there is no one to vouch for. `stage` is a stage task's directive,
+    * given exactly when `task` is [[NodeTask.Stage]] and kept to [[StageDirective.check]].
     */
   def mint(
       secret: String,
@@ -179,9 +202,15 @@ object NodeHandles:
       rowPolicies: List[NodeRowPolicy] = Nil,
       columnPolicies: List[NodeColumnPolicy] = Nil,
       preparedPolicies: Option[NodePolicySnapshot] = None,
-      policyBundle: String = ""
+      policyBundle: String = "",
+      task: NodeTask = NodeTask.Statement,
+      stage: Option[StageDirective] = None
   ): MintedHandle =
     require(principal.id.nonEmpty, "no principal is bound to this statement")
+    require((task == NodeTask.Stage) == stage.isDefined, "a stage task, and only one, has a stage")
+    stage
+      .flatMap(StageDirective.check)
+      .foreach(rule => throw IllegalArgumentException(s"bad stage directive: $rule"))
     require(policyVersion >= 0L, "a policy version is never negative")
     require(ContextDigestPattern.matches(ctx), "ctx must be 64 lowercase hex digits")
     require(CredsPattern.matches(creds), "creds must be empty or 64 lowercase hex digits")
@@ -219,6 +248,7 @@ object NodeHandles:
         "ctx"            -> Json.fromString(ctx),
         "creds"          -> Json.fromString(creds),
         "path"           -> Json.fromString(path),
+        "task"           -> Json.fromString(task.wire),
         "readOnly"       -> Json.arr(readOnly.toList.sorted.map(Json.fromString)*),
         "rowPolicies"    -> policies.rowJson,
         "columnPolicies" -> policies.columnJson,
@@ -226,6 +256,7 @@ object NodeHandles:
         "nonce"          -> Json.fromString(nonce),
         "exp"            -> Json.fromLong(exp)
       )
+      .deepMerge(Json.fromFields(stage.map(d => "stage" -> d.json)))
       .noSpaces
       .getBytes(StandardCharsets.UTF_8)
     require(payload.length <= MaxPayloadBytes, "node policy handle exceeds the payload byte budget")
@@ -341,6 +372,15 @@ object NodeHandles:
               _ <- Either.cond(ContextDigestPattern.matches(ctx), (), "malformed handle payload")
               creds    <- field[String](c, "creds")
               _        <- Either.cond(CredsPattern.matches(creds), (), "malformed handle payload")
+              taskWire <- field[String](c, "task")
+              task     <- NodeTask.fromWire(taskWire).toRight("malformed handle payload")
+              _        <- Either.cond(
+                c.downField("stage")
+                  .focus
+                  .fold(task != NodeTask.Stage)(s => task == NodeTask.Stage && s.isObject),
+                (),
+                "malformed handle payload"
+              )
               readOnly <- field[List[String]](c, "readOnly")
               _        <- Either.cond(wellFormedReadOnly(readOnly), (), "malformed handle payload")
               bundle   <- field[String](c, "policyBundle")
@@ -380,7 +420,8 @@ object NodeHandles:
               readOnly,
               rows,
               columns,
-              bundle
+              bundle,
+              task
             )
         }
 

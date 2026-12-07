@@ -9,8 +9,8 @@ are retired. Metadata filtering and historical-name checks remain.
 
 Node protocol **10** and signed handle version **8** are mandatory, the same generation as
 [native row security](node-row-security.md).
-Rebuild and vendor every platform's node binary, deploy matching node images and
-fleet launchers, and restart the nodes. Earlier nodes and handles refuse.
+Run this release's node binary on every platform (the jar and the qod wheel bundle it), deploy
+matching node images and fleet launchers, and restart the nodes. Earlier nodes and handles refuse.
 No policy-table or DuckLake metadata migration is needed.
 
 The contract is: apply the policies correctly or refuse. SQL still binds against

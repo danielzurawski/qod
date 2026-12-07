@@ -56,6 +56,7 @@ object AuditActions:
   val PoolSetInitSql       = "pool.setInitSql"
   val PoolSetPodTemplate   = "pool.setPodTemplate"
   val PoolSetAutoscale     = "pool.setAutoscale"
+  val PoolSetSplit         = "pool.setSplit"
   val PoolPermissionGrant  = "pool.permission.grant"
   val PoolPermissionRevoke = "pool.permission.revoke"
   // users, roles, groups
@@ -186,6 +187,7 @@ object AuditActions:
     PoolSetInitSql,
     PoolSetPodTemplate,
     PoolSetAutoscale,
+    PoolSetSplit,
     PoolPermissionGrant,
     PoolPermissionRevoke,
     UserCreate,

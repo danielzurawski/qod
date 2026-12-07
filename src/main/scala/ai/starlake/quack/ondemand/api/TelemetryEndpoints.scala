@@ -128,6 +128,20 @@ object TelemetryEndpoints:
       .in(authToken)
       .out(jsonBody[StatementSearchResponse])
 
+  /** How one distributed statement ran: its run mode and its profile for the console's diagram. A
+    * missing row, a row of a tenant the caller does not manage and a one-node row answer 404.
+    */
+  val historyStatementRun: PublicEndpoint[
+    (String, Option[String]),
+    (sttp.model.StatusCode, ErrorResponse),
+    StatementRunResponse,
+    Any
+  ] =
+    base.get
+      .in("history" / "statements" / path[String]("id") / "run")
+      .in(authToken)
+      .out(jsonBody[StatementRunResponse])
+
   // Tenant-scoped usage accounting over daily rollups. Defaults: current calendar month (UTC),
   // groupBy=tenant. groupBy must be tenant | pool | user (400 invalid_group_by otherwise);
   // from/to must be ISO-8601 instants (400 invalid_time).

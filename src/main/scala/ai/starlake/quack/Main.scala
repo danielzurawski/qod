@@ -108,6 +108,8 @@ object Main extends IOApp with LazyLogging:
   given ProductHint[CatalogConfig]             = ProductHint[CatalogConfig](camelMapping)
   given ProductHint[RoutingConfig]             = ProductHint[RoutingConfig](camelMapping)
   given ProductHint[AutoscaleConfig]           = ProductHint[AutoscaleConfig](camelMapping)
+  given ProductHint[SplitConfig]               = ProductHint[SplitConfig](camelMapping)
+  given ProductHint[EngineConfig]              = ProductHint[EngineConfig](camelMapping)
   given ProductHint[TenantFilesConfig]         = ProductHint[TenantFilesConfig](camelMapping)
   given ProductHint[UserS3Config]              = ProductHint[UserS3Config](camelMapping)
   given ProductHint[BranchingConfig]           = ProductHint[BranchingConfig](camelMapping)
@@ -150,6 +152,8 @@ object Main extends IOApp with LazyLogging:
   given ConfigReader[CatalogConfig]            = deriveReader[CatalogConfig]
   given ConfigReader[RoutingConfig]            = deriveReader[RoutingConfig]
   given ConfigReader[AutoscaleConfig]          = deriveReader[AutoscaleConfig]
+  given ConfigReader[SplitConfig]              = deriveReader[SplitConfig]
+  given ConfigReader[EngineConfig]             = deriveReader[EngineConfig]
   given ConfigReader[TenantFilesConfig]        = deriveReader[TenantFilesConfig]
   given ConfigReader[UserS3Config]             = deriveReader[UserS3Config]
   given ConfigReader[ManagedObjectStoreConfig] = deriveReader[ManagedObjectStoreConfig]
@@ -886,6 +890,12 @@ object Main extends IOApp with LazyLogging:
       dbAdmin,
       federationBlobOf,
       federatedTenantDbIds = () => manifestFedStore.map(s => s.tenantDbIdsWithSources()),
+      federatedSourceAliases = () =>
+        manifestFedStore.toList.flatMap(s =>
+          s.tenantDbIdsWithSources()
+            .toList
+            .flatMap(id => s.listEnabledSources(id).map(id -> _.alias))
+        ),
       onTenantDbDeleted = catalogReaders.evict,
       onTenantDbChanged = catalogReaders.evict,
       onPoolTeardown = key => { placementDirectory.clear(key); localityTracker.clear(key) },
@@ -1656,6 +1666,98 @@ object Main extends IOApp with LazyLogging:
         else ai.starlake.quack.spi.ManagerEventSink.fanout((sweepsFed :+ moduleEventBus.sink)*)
       }
 
+      // The snapshots running distributed queries read, kept from expiry.
+      val splitPins =
+        new ai.starlake.quack.ondemand.state.PostgresSplitPinStore(() =>
+          store.jdbcDataSource.getConnection
+        )
+
+      // The distributed-query decision: this replica's shape statistics, loaded from statement
+      // history while the kill switch is on and decisions learn, and the decider every door's
+      // statements ask.
+      val shapeStats = new ai.starlake.quack.split.ShapeStats(learning = mgrCfg.split.learn)
+      if mgrCfg.split.enabled && mgrCfg.split.learn && telemetryStore.enabled then
+        try
+          shapeStats.load(
+            telemetryStore.recentMeasuredRuns(
+              ai.starlake.quack.split.ShapeStats.RunsPerShape,
+              ai.starlake.quack.split.ShapeStats.BootRows
+            )
+          )
+        catch
+          case scala.util.control.NonFatal(e) =>
+            System.err.println(
+              s"WARN: split: shape statistics not loaded from statement history " +
+                s"(${e.getClass.getSimpleName}); rates start from QOD_SPLIT_DEFAULT_SEC_PER_GIB"
+            )
+      // One caller registry and one set of meters for the decision and the run: a caller's
+      // distributed query is gated once, and its decision and run count under the same labels.
+      val splitCallers     = new ai.starlake.quack.split.SplitCallers
+      val splitInstruments =
+        new ai.starlake.quack.observability.metrics.SplitInstruments(metricsReg.composite)
+      // A node's exchange address (its host and the backend's exchange port), None for a node that
+      // serves no exchange: a pool holding such a node runs every statement on one node
+      // (`no_exchange`). The exchange throughput each pool's producer tasks reached, which the
+      // decision's cost model reads and the run teaches, in this replica's memory.
+      val exchangeAddress: RunningNode => Option[String] = n =>
+        backend.exchangePort(n).map(p => ai.starlake.quack.split.engine.RunNode.address(n.host, p))
+      val exchangeRates =
+        new ai.starlake.quack.split.engine.ExchangeRates(learning = mgrCfg.split.learn)
+      val splitDecider = new ai.starlake.quack.split.SplitDecider(
+        cfg = mgrCfg.split,
+        engine = mgrCfg.engine,
+        settingsOf = sup.splitSettings,
+        catalogOf = key => Some(catalogReaders.splitCatalog(key.tenant, key.tenantDb)),
+        planning = adapter.factsCall,
+        exchangeAddress = exchangeAddress,
+        rates = exchangeRates,
+        stats = shapeStats,
+        callers = splitCallers,
+        instruments = splitInstruments
+      )
+      // The engine's run: the writer, the exchange opens and closes as the system principal, each
+      // stage task as the caller under its stage directive over the manager's own cancelable Quack
+      // links (HTTP/1.1 only, as the front door's), the final stage through the door, and the
+      // snapshot pinned in the control plane while the stages run. Every handle signs the
+      // statement's start set (decision 20), so the run makes no policy check of its own. Building
+      // it opens no connection, starts no fiber or thread and takes no slot: its HttpClient, whose
+      // selector is a thread, is built at the first request of the first run. With split off
+      // nothing here runs.
+      val splitRunner = new ai.starlake.quack.split.engine.EngineRunner(
+        split = mgrCfg.split,
+        engine = mgrCfg.engine,
+        nodes = new ai.starlake.quack.edge.quack.QuackEngineNodes(
+          tracker = tracker,
+          authorizer = (n, p) => adapter.authorizer(n, p),
+          systemRows = adapter.systemRows,
+          transport = ai.starlake.quack.edge.adapter.QuackTransport.deferred(
+            new ai.starlake.quack.edge.adapter.QuackProtocol.JdkHttpTransport(
+              java.net.http.HttpClient
+                .newBuilder()
+                .version(java.net.http.HttpClient.Version.HTTP_1_1)
+                .connectTimeout(
+                  java.time.Duration.ofNanos(
+                    ai.starlake.quack.edge.adapter.QuackProtocol.NodeConnectTimeout.toNanos
+                  )
+                )
+                .build()
+            )
+          ),
+          stillServes = n => sup.get(n.poolKey).exists(_.nodes.exists(_.sameProcessAs(n))),
+          nodeLeaseSec = mgrCfg.nodeLeaseSec,
+          allocator = arrowAllocator,
+          failureLog = ai.starlake.quack.split.SplitDecider.FailureLog.run
+        ),
+        signer = ai.starlake.quack.split.engine.ExchangeSigner.of(nodeKeys),
+        exchangeAddress = exchangeAddress,
+        callers = splitCallers,
+        pins = splitPins,
+        feedback = new ai.starlake.quack.split.SplitFeedback(shapeStats, mgrCfg.split),
+        rates = exchangeRates,
+        instruments =
+          new ai.starlake.quack.observability.metrics.EngineInstruments(metricsReg.composite),
+        splitInstruments = splitInstruments
+      )
       val fsRouter = new FlightSqlRouter(
         sup,
         sessions,
@@ -1689,7 +1791,9 @@ object Main extends IOApp with LazyLogging:
         metadataFilterRewriter =
           new ai.starlake.quack.edge.meta.MetadataFilterRewriter(enabled = true),
         protectedWriteGuard = protectedWriteGuard,
-        adminExecutor = adminExecutor
+        adminExecutor = adminExecutor,
+        splitDecisions = splitDecider,
+        splitRunner = splitRunner
       )
       // The OPA dry run reaches a node through the router (decision 25), so its handler is built
       // after it, sharing the one authorizer and the decision endpoint's dry-run results.
@@ -2108,7 +2212,6 @@ object Main extends IOApp with LazyLogging:
         // same self-scoped profile a login session would.
         bearerSessionOf,
         telemetryStore,
-        stmtHistory,
         id => sup.getTenantById(id),
         sup,
         restCaller,
@@ -2689,7 +2792,8 @@ object Main extends IOApp with LazyLogging:
                   isLeader = () => coordinator.forall(_.isLeader),
                   haEnabled = mgrCfg.ha.enabled,
                   audit = auditRecorder,
-                  metrics = new MaintenanceMetrics.Micrometer(metricsReg.composite)
+                  metrics = new MaintenanceMetrics.Micrometer(metricsReg.composite),
+                  splitPins = splitPins
                 )
                 val maintenanceSchedulerFiber = maintenanceWiring.schedulerFiber
                 val maintenanceDrainFiber     = maintenanceWiring.drainFiber

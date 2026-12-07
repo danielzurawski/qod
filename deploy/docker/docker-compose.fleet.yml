@@ -6,7 +6,9 @@
 # The workers sit on their own network: `postgres` and `seaweedfs` do not resolve there, so every
 # path (manager, metastore, object storage, and the manager's dial back to each node) goes through
 # ports published on the host, as it would between real hosts. Each worker publishes the SAME port
-# number it advertises (21901:21901): the advertised node port is the port the node binds.
+# number it advertises (21901:21901): the advertised node port is the port the node binds. It also
+# publishes the port above it, its node's exchange port (the distributed engine's Flight streams
+# between nodes), so two workers' node ports are two apart.
 # Requires FLEET_JOIN_TOKEN in .env (openssl rand -hex 24). Compose v2.24+ (ports: !override).
 
 services:
@@ -82,6 +84,7 @@ services:
       - "host.docker.internal:host-gateway"
     ports:
       - "21901:21901"
+      - "21902:21902"
     environment: &fleet-worker-env
       QOD_FLEET_NAME: fleet-worker-1
       QOD_FLEET_NODE_PORT: "21901"
@@ -98,11 +101,12 @@ services:
     <<: *fleet-worker
     container_name: quack-on-demand-fleet-worker-2
     ports:
-      - "21902:21902"
+      - "21903:21903"
+      - "21904:21904"
     environment:
       <<: *fleet-worker-env
       QOD_FLEET_NAME: fleet-worker-2
-      QOD_FLEET_NODE_PORT: "21902"
+      QOD_FLEET_NODE_PORT: "21903"
       # A label for cohort placement demos: a cohort with nodeSelector disktype=ssd lands here.
       QOD_FLEET_LABELS: disktype=ssd
 

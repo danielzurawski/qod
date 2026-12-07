@@ -140,6 +140,35 @@ def test_fleet_join_refuses_a_qod_node_of_another_protocol(monkeypatch, tmp_path
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="qod fleet join is POSIX-only")
+def test_fleet_join_refuses_a_qod_node_without_the_exchange(monkeypatch, tmp_path):
+    # The manager streams a distributed query's rows to every fleet node's exchange port.
+    import qod_cli.commands.fleet as fleet_cmd
+    started = []
+
+    class FakeMember:
+        def __init__(self, manager, token, **kw):
+            started.append(kw)
+        def run_forever(self):
+            pass
+
+    def no_exchange(binary):
+        raise fleet_cmd.qod_node.NoExchange(f"{binary} does not serve the distributed engine's exchange")
+
+    monkeypatch.setattr(fleet_cmd, "FleetMember", FakeMember)
+    monkeypatch.setattr(fleet_cmd.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(fleet_cmd.launcher, "default_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(fleet_cmd.launcher, "materialize_spawn_scripts",
+                        lambda d: (tmp_path / "spawn.sh", tmp_path / "spawn.ps1"))
+    monkeypatch.setattr(fleet_cmd.qod_node, "probe_version", no_exchange)
+    env = {"QOD_MANAGER_URL": "http://mgr:20900", "QOD_FLEET_JOIN_TOKEN": "tok",
+           "QOD_FLEET_ADVERTISE_HOST": "10.0.0.5"}
+    out = runner.invoke(app, ["fleet", "join", "--insecure", "--qod-node-bin", str(tmp_path / "qod-node")], env=env)
+    assert out.exit_code == 2, out.output
+    assert "does not serve the distributed engine's exchange" in out.output
+    assert started == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="qod fleet join is POSIX-only")
 def test_fleet_join_says_why_it_cannot_provision_libduckdb(monkeypatch, tmp_path):
     # A libduckdb download that fails its pinned sha256 is a one-line refusal, not a traceback.
     import qod_cli.commands.fleet as fleet_cmd

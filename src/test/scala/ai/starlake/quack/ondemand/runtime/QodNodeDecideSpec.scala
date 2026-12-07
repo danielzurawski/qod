@@ -295,6 +295,8 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     reading.map(_.decideCalls).getOrElse(0L) should be > 0L
     // The second statement was answered from the verdict cache, which holds its verdict.
     reading.map(_.verdictCacheSize).getOrElse(0L) should be > 0L
+    // A node that took part in no distributed run holds none.
+    reading.map(r => (r.exchangeRuns, r.exchangePartitions)) shouldBe Some((0L, 0L))
     val stats = new NodeAuthzStatsTracker
     reading.foreach(stats.update(node.node.nodeId, _))
     val registry = new SimpleMeterRegistry
@@ -318,6 +320,11 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       .tags("tenant", "acme", "pool", "bi", "node", onPool.nodeId)
       .gauge()
       .value() should be > 0.0
+    registry
+      .find("qod_node_exchange_runs")
+      .tags("tenant", "acme", "pool", "bi", "node", onPool.nodeId)
+      .gauge()
+      .value() shouldBe 0.0
   }
 
   "native row policies through the real manager" should "filter a signed snapshot and leave no-policy reads unfiltered" in {

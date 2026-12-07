@@ -114,7 +114,9 @@ EOF
 }
 
 worker_name() { echo "${HOST_NAME}-w$1"; }
-worker_port() { echo $(( NODE_PORT_BASE + $1 )); }
+# Worker I's node port, two apart: its node serves the distributed engine's exchange on the port above.
+worker_port() { echo $(( NODE_PORT_BASE + 2 * $1 - 1 )); }
+worker_ports() { local p; p="$(worker_port "$1")"; echo "$p $(( p + 1 ))"; }
 worker_service() { echo "worker-$1"; }
 worker_container() { echo "qod-worker-$1"; }
 

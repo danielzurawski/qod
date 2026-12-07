@@ -1,0 +1,445 @@
+package ai.starlake.quack.it
+
+import ai.starlake.quack.it.EngineBenchmark.*
+import ai.starlake.quack.it.EngineTpchWorld.{coordinatorOf, difference, Timed}
+import ai.starlake.quack.split.engine.{TpchLake, TpchLakePlans}
+import io.circe.Json
+import io.circe.parser.parse
+import org.apache.arrow.flight.sql.FlightSqlClient
+import org.apache.arrow.flight.{
+  CallOption,
+  CallOptions,
+  FlightCallHeaders,
+  FlightClient,
+  FlightRuntimeException,
+  FlightStatusCode,
+  HeaderCallOption,
+  Location
+}
+import org.apache.arrow.memory.RootAllocator
+import org.apache.arrow.vector.FieldVector
+
+import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.net.{InetAddress, InetSocketAddress, NetworkInterface, Socket, URI, URLEncoder}
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, StandardOpenOption}
+import java.time.Duration
+import java.util.concurrent.TimeUnit
+import scala.collection.mutable.ListBuffer
+import scala.jdk.CollectionConverters.*
+import scala.util.Try
+
+/** The benchmark's remote mode: a running manager and one pool of its own, over REST and Flight SQL
+  * as a tenant admin's personal access token `token` (read from `QOD_BENCH_TOKEN` by the caller,
+  * never logged). Every statement of the run first distributed (the pool as it is, split on), each
+  * after `warmups` unmeasured runs, its decision time and streams read from the manager's
+  * `/metrics` around its measured runs; then, with the pool's split turned off (`POST
+  * /api/pool/setSplit`) and back on whatever happens, the same runs on one node, each held to
+  * `boundSec`: past it the statement is killed (`POST /api/statement/kill`) and its runs are not
+  * compared. Answers are compared run by run ([[EngineTpchWorld.difference]]); the decisions are
+  * judged by `expect` ([[EngineBenchmark.decisionMisses]]). Before the runs it checks the
+  * database's default schema is `schema`, that the pool's split is on and, for the pinned
+  * decisions, that the pool runs the nodes they were planned on ([[TpchLakePlans.BenchmarkNodes]]),
+  * lists the schema's data files and times a TCP connect to each node's exchange port (the node's
+  * port + 1) that is not on this host, the round trip the streams are held to. It changes nothing
+  * on the manager but the pool's split flag.
+  */
+final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) extends AutoCloseable:
+
+  private val http =
+    HttpClient
+      .newBuilder()
+      .version(HttpClient.Version.HTTP_1_1)
+      .connectTimeout(Duration.ofSeconds(10))
+      .build()
+
+  private def request(method: String, path: String, body: Option[String]): (Int, String) =
+    val b = HttpRequest
+      .newBuilder(URI.create(r.url + path))
+      .timeout(Duration.ofSeconds(60))
+      .header("Content-Type", "application/json")
+      .header("X-API-Key", token)
+    val req = body match
+      case Some(json) => b.method(method, HttpRequest.BodyPublishers.ofString(json)).build()
+      case None       => b.method(method, HttpRequest.BodyPublishers.noBody()).build()
+    val res = http.send(req, HttpResponse.BodyHandlers.ofString())
+    (res.statusCode(), res.body())
+
+  private def json(method: String, path: String, body: Option[String] = None): Json =
+    val (code, text) = request(method, path, body)
+    if code / 100 != 2 then throw new IllegalStateException(s"$method $path answered $code: $text")
+    parse(text).fold(
+      e => throw new IllegalStateException(s"$method $path: ${e.getMessage}"),
+      identity
+    )
+
+  private def enc(v: String): String = URLEncoder.encode(v, StandardCharsets.UTF_8)
+
+  private def body(fields: (String, Json)*): Option[String] = Some(Json.obj(fields*).noSpaces)
+
+  // ---------- the pool and its database ----------
+
+  private def poolJson(): Json =
+    json("GET", "/api/pool/list").hcursor
+      .downField("pools")
+      .values
+      .getOrElse(Nil)
+      .find(p =>
+        p.hcursor.get[String]("tenant").contains(r.tenant) &&
+          p.hcursor.get[String]("tenantDb").contains(r.database) &&
+          p.hcursor.get[String]("pool").contains(r.pool)
+      )
+      .getOrElse(throw new IllegalStateException(s"no pool ${r.pool} of ${r.database}"))
+
+  /** The pool's nodes, `(host, port)`, as the manager lists them. */
+  def nodes(): List[(String, Int)] =
+    poolJson().hcursor
+      .downField("nodes")
+      .values
+      .getOrElse(Nil)
+      .toList
+      .flatMap(n => n.hcursor.get[String]("host").toOption.zip(n.hcursor.get[Int]("port").toOption))
+
+  def splitOn(): Boolean = poolJson().hcursor.get[Boolean]("split").getOrElse(false)
+
+  def setSplit(on: Boolean): Unit =
+    json(
+      "POST",
+      "/api/pool/setSplit",
+      body(
+        "tenant"   -> Json.fromString(r.tenant),
+        "tenantDb" -> Json.fromString(r.database),
+        "pool"     -> Json.fromString(r.pool),
+        "split"    -> Json.fromBoolean(on)
+      )
+    )
+
+  /** The database's default schema, the session path of every statement on its pools. */
+  def defaultSchema(): Option[String] =
+    json("GET", s"/api/database/list?tenant=${enc(r.tenant)}").hcursor
+      .downField("tenantDbs")
+      .values
+      .getOrElse(Nil)
+      .find(_.hcursor.get[String]("name").contains(r.database))
+      .flatMap(_.hcursor.get[Option[String]]("defaultSchema").toOption.flatten)
+
+  def fileCounts(): Map[String, Int] =
+    EngineBenchmark.fileCounts(
+      json(
+        "GET",
+        s"/api/catalog/tenant/${enc(r.tenant)}/database/${enc(r.database)}/schemas/" +
+          s"${enc(r.schema)}/tables"
+      )
+    )
+
+  /** The median of five TCP connects to each node's exchange port, the median over the nodes that
+    * are not on this host, in ms; None when every node is.
+    */
+  def rttMs(nodes: List[(String, Int)]): Option[Double] =
+    val here = NetworkInterface.getNetworkInterfaces.asScala
+      .flatMap(_.getInetAddresses.asScala)
+      .toSet
+    def local(host: String): Boolean =
+      Try(InetAddress.getAllByName(host).exists(a => a.isLoopbackAddress || here(a)))
+        .getOrElse(false)
+    def connect(host: String, port: Int): Option[Double] =
+      Try {
+        val socket = new Socket()
+        try
+          val start = System.nanoTime()
+          socket.connect(new InetSocketAddress(host, port), 2000)
+          (System.nanoTime() - start) / 1e6
+        finally socket.close()
+      }.toOption
+    def middle(xs: List[Double]): Option[Double] =
+      Option.when(xs.nonEmpty)(xs.sorted.apply((xs.size - 1) / 2))
+    middle(nodes.filterNot((h, _) => local(h)).flatMap { (h, p) =>
+      middle((1 to 5).toList.flatMap(_ => connect(h, p + 1)))
+    })
+
+  // ---------- history, metrics, kills ----------
+
+  private def mark(sql: String): String = sql.linesIterator.next()
+
+  /** The pool's history rows of `sql`, newest first ([[EngineTpchWorld.history]]'s search). */
+  def history(sql: String): List[Json] =
+    json(
+      "GET",
+      s"/api/history/statements?tenant=${enc(r.tenant)}&pool=${enc(r.pool)}&q=${enc(mark(sql))}" +
+        "&limit=500"
+    ).hcursor
+      .downField("statements")
+      .as[List[Json]]
+      .getOrElse(Nil)
+      .filter(_.hcursor.get[String]("sql").exists(_.linesIterator.nextOption().contains(mark(sql))))
+
+  /** The row the run of `sql` added past the `before` rows it had, within 60 s. */
+  private def newRow(sql: String, before: Int): Json =
+    val deadline = System.nanoTime() + 60L * 1000000000L
+    var row      = Option.empty[Json]
+    while row.isEmpty && System.nanoTime() < deadline do
+      val rows = history(sql)
+      row = Option.when(rows.size > before)(rows.head)
+      if row.isEmpty then Thread.sleep(500)
+    row.getOrElse(throw new IllegalStateException(s"no history row of ${mark(sql)}"))
+
+  private var scrapedAt = 0L
+
+  /** The pool's meters as of the last scrape, until a statement runs. */
+  private var current = Option.empty[Meters]
+
+  /** The pool's meters in a `/metrics` scrape taken past [[EngineBenchmark.ScrapeSharedMs]] since
+    * the last one, so never shared; the last scrape's while no statement ran since.
+    */
+  def meters(): Meters =
+    current.getOrElse {
+      val wait = scrapedAt + ScrapeSharedMs - System.currentTimeMillis()
+      if wait > 0 then Thread.sleep(wait)
+      val res = http.send(
+        HttpRequest
+          .newBuilder(URI.create(r.url + "/metrics"))
+          .timeout(Duration.ofSeconds(60))
+          .build(),
+        HttpResponse.BodyHandlers.ofString()
+      )
+      scrapedAt = System.currentTimeMillis()
+      if res.statusCode() != 200 then
+        throw new IllegalStateException(s"GET /metrics answered ${res.statusCode()}")
+      val m = EngineBenchmark.meters(res.body(), r.tenant, r.pool)
+      current = Some(m)
+      m
+    }
+
+  /** Kills every active statement of the pool that opens with `sql`'s first line. */
+  def kill(sql: String): Unit =
+    json("GET", "/api/node/active-statements").hcursor
+      .downField("statements")
+      .values
+      .getOrElse(Nil)
+      .filter(s =>
+        s.hcursor.get[String]("pool").contains(r.pool) &&
+          s.hcursor.get[String]("sql").exists(_.linesIterator.nextOption().contains(mark(sql)))
+      )
+      .flatMap(_.hcursor.get[String]("id").toOption)
+      .foreach(id => request("POST", "/api/statement/kill", body("id" -> Json.fromString(id))))
+
+  // ---------- Flight SQL ----------
+
+  private val allocator = new RootAllocator()
+
+  private val client: FlightClient =
+    val location =
+      if r.tls then Location.forGrpcTls(r.flightHost, r.flightPort)
+      else Location.forGrpcInsecure(r.flightHost, r.flightPort)
+    val builder = FlightClient.builder(allocator, location)
+    if r.tls && !r.verify then builder.verifyServer(false)
+    builder.build()
+
+  private val flight = new FlightSqlClient(client)
+
+  private def headers: HeaderCallOption =
+    val h = new FlightCallHeaders()
+    h.insert("authorization", s"Bearer $token")
+    h.insert("tenant", r.tenant)
+    h.insert("pool", r.pool)
+    new HeaderCallOption(h)
+
+  /** A run's end: its time and rows, past its bound, or failed with the error. */
+  enum Outcome:
+    case Done(t: Timed)
+    case PastBound
+    case Failed(message: String)
+
+  /** `sql` read to its last batch, its rows kept when `keep`; held to `bound` seconds when given.
+    */
+  def query(sql: String, keep: Boolean, bound: Option[Int] = None): Outcome =
+    val options: Array[CallOption] =
+      Array(headers) ++ bound.map(s => CallOptions.timeout(s.toLong, TimeUnit.SECONDS))
+    current = None
+    val start = System.nanoTime()
+    try
+      val info   = flight.execute(sql, options*)
+      val stream = flight.getStream(info.getEndpoints.get(0).getTicket, options*)
+      try
+        var rows = 0L
+        val kept = List.newBuilder[String]
+        while stream.next() do
+          val root = stream.getRoot
+          rows += root.getRowCount
+          if keep then
+            for i <- 0 until root.getRowCount do
+              kept += root.getFieldVectors.asScala
+                .map((v: FieldVector) => String.valueOf(v.getObject(i)))
+                .mkString(",")
+        Outcome.Done(
+          Timed((System.nanoTime() - start) / 1000000L, rows, Option.when(keep)(kept.result()))
+        )
+      finally stream.close()
+    catch
+      case e: FlightRuntimeException
+          if bound.nonEmpty && e.status().code() == FlightStatusCode.TIMED_OUT =>
+        Try(kill(sql))
+        Outcome.PastBound
+      case e: Exception => Outcome.Failed(String.valueOf(e.getMessage))
+
+  // ---------- the run ----------
+
+  /** What a run found: the schema's data files by table, its lines, its verdicts and why it fails,
+    * if it does.
+    */
+  final case class Report(
+      files: Map[String, Int],
+      rows: List[Row],
+      verdicts: List[(String, Verdict)],
+      failures: List[String],
+      lines: List[String]
+  )
+
+  def run(): Report =
+    val chosen  = Statements.filter((name, _) => r.statements.forall(_.contains(name)))
+    val tpch    = TpchLake.Queries.toSet
+    val pool    = nodes()
+    val failure = ListBuffer.empty[String]
+    defaultSchema() match
+      case Some(s) if s == r.schema => ()
+      case other                    =>
+        throw new IllegalStateException(
+          s"the database's default schema is ${other.getOrElse("unset")}, QOD_BENCH_SCHEMA is " +
+            s"${r.schema}: qod database update --tenant ${r.tenant} --name ${r.database} " +
+            s"--default-schema ${r.schema}"
+        )
+    if !splitOn() then
+      throw new IllegalStateException(
+        s"the pool's split is off: qod pool set-split --tenant ${r.tenant} " +
+          s"--db ${r.database} --pool ${r.pool} --split"
+      )
+    val planned = TpchLakePlans.BenchmarkNodes
+    if r.expect == Expect.Pinned && pool.size != planned then
+      throw new IllegalStateException(
+        s"the pool runs ${pool.size} nodes and the pinned decisions were planned on $planned: " +
+          s"qod pool scale --tenant ${r.tenant} --db ${r.database} --pool ${r.pool} " +
+          s"--target-size $planned --dual $planned, or QOD_BENCH_EXPECT=report"
+      )
+    val rtt   = rttMs(pool)
+    val files = fileCounts()
+    val lines = ListBuffer(
+      s"pool ${r.pool}: ${pool.size} nodes; ${rtt.fold("every node on this host")(ms =>
+          f"round trip $ms%.3f ms to the nodes"
+        )}",
+      s"schema ${r.schema}, ${fileLine(files)}"
+    )
+    lines.foreach(log)
+
+    // Distributed, with the pool as it is.
+    final case class Split(row: Json, t: Timed)
+    val split   = scala.collection.mutable.LinkedHashMap.empty[String, List[Split]]
+    val meterOf = scala.collection.mutable.Map.empty[String, StatementMeters]
+    var bases   = Map.empty[String, Double]
+    chosen.foreach { (name, sql) =>
+      val keep = tpch.contains(name)
+      (1 to r.warmups).foreach(_ => query(sql, keep = false))
+      val before = meters()
+      val runs   = (1 to r.runs).toList.flatMap { run =>
+        val seen = history(sql).size
+        query(sql, keep) match
+          case Outcome.Done(t) => Some(Split(newRow(sql, seen), t))
+          case other           =>
+            failure += s"$name run $run distributed: $other"
+            None
+      }
+      val delta = meters().minus(before)
+      bases = (bases.keySet ++ delta.bases.keySet)
+        .map(b => b -> (bases.getOrElse(b, 0.0) + delta.bases.getOrElse(b, 0.0)))
+        .toMap
+      split(name) = runs
+      meterOf(name) = delta.of(runs.size)
+      log(s"$name distributed: ${runs.map(_.t.ms).mkString(", ")} ms")
+    }
+
+    // On one node: the same pool with its split off, back on whatever happens.
+    val one = scala.collection.mutable.Map.empty[String, List[Option[Timed]]]
+    setSplit(false)
+    try
+      chosen.foreach { (name, sql) =>
+        val keep = tpch.contains(name)
+        var past = false
+        one(name) = (1 to r.runs).toList.map { run =>
+          if past then None
+          else
+            query(sql, keep, Some(r.boundSec)) match
+              case Outcome.Done(t)   => Some(t)
+              case Outcome.PastBound =>
+                past = true
+                log(s"$name on one node: past ${r.boundSec} s, not compared")
+                None
+              case Outcome.Failed(m) =>
+                failure += s"$name run $run on one node: $m"
+                None
+        }
+      }
+    finally setSplit(true)
+
+    val answers = scala.collection.mutable.Map.empty[String, List[String]]
+    val rows    = chosen.flatMap { (name, _) =>
+      split.getOrElse(name, Nil).zipWithIndex.map { (s, i) =>
+        val o = one.getOrElse(name, Nil).lift(i).flatten
+        o.foreach { t =>
+          if s.t.rows != t.rows then
+            answers(name) = answers.getOrElse(name, Nil) :+
+              s"run ${i + 1}: ${s.t.rows} rows against ${t.rows}"
+          for a <- s.t.answer; b <- t.answer; d <- difference(a, b) do
+            answers(name) = answers.getOrElse(name, Nil) :+ s"run ${i + 1}: $d"
+        }
+        Row(
+          "remote",
+          r.scale,
+          r.schema,
+          "",
+          r.pass,
+          pool.size,
+          None,
+          rtt.getOrElse(0.0),
+          name,
+          i + 1,
+          s.t.ms,
+          o.map(_.ms),
+          coordinatorOf(s.row),
+          EngineTpchWorld.runMode(s.row),
+          EngineTpchWorld.reason(s.row),
+          EngineTpchWorld.stages(s.row),
+          EngineTpchWorld.tasks(s.row).size,
+          EngineTpchWorld.bytesRead(s.row),
+          None,
+          meterOf.getOrElse(name, StatementMeters.Empty),
+          s.t.rows
+        )
+      }
+    }
+    write(rows)
+    val pinned   = if r.expect == Expect.Pinned then pins(r.schema) else Map.empty
+    val verdicts = EngineBenchmark.verdicts(
+      chosen.map(_._1),
+      decisionMisses(r.expect, pinned, rows),
+      answers.toMap,
+      rows
+    )
+    if r.expect == Expect.Pinned && learned(bases).nonEmpty then
+      failure += s"decisions used learned rates (${learned(bases).mkString(", ")}): run a pinned " +
+        "pass on a manager started with QOD_SPLIT_LEARN=false"
+    verdicts.collect { case (n, Verdict.Fail(why)) => failure += s"$n: ${why.mkString("; ")}" }
+    val out = lines.toList ++ summary(rows, bases) :+ acceptanceLine(verdicts) :+ s"CSV: ${r.out}"
+    Report(files, rows, verdicts, failure.toList, out)
+
+  private def write(rows: List[Row]): Unit =
+    val out = r.out.toAbsolutePath
+    Option(out.getParent).foreach(Files.createDirectories(_))
+    val fresh  = !Files.exists(out)
+    val writer = Files.newBufferedWriter(out, StandardOpenOption.CREATE, StandardOpenOption.APPEND)
+    try
+      if fresh then writer.write(Header + "\n")
+      rows.foreach(row => writer.write(csv(row) + "\n"))
+    finally writer.close()
+
+  def close(): Unit =
+    Try(client.close())
+    allocator.close()

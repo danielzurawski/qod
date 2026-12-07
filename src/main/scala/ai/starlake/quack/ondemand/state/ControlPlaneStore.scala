@@ -84,6 +84,12 @@ trait ControlPlaneStore:
   def deleteTenantDb(id: String): Unit
 
   def upsertPool(p: Pool): Unit
+
+  /** The only writer of a pool's split columns after its INSERT (`upsertPool` leaves them alone on
+    * conflict, so a setter writing back a cached row cannot revert a peer's change). True when a
+    * row was updated.
+    */
+  def setPoolSplit(poolId: String, split: ai.starlake.quack.model.SplitSettings): Boolean
   def listPools(tenantDbId: String): List[Pool]
   def deletePool(id: String): Unit
 

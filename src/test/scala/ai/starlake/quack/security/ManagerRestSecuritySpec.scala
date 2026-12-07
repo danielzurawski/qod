@@ -490,6 +490,38 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
     finally h.shutdown()
   }
 
+  it should "let a non-admin session reach its own statement run, on whole segments only" in {
+    val fix = SecurityFixtures.freshStore()
+    val h   = ManagerServerHarness.boot(fix.store)
+    try
+      val token = h.mintToken(
+        SecurityFixtures.BobUsername,
+        SecurityFixtures.BobPassword,
+        tenant = Some(SecurityFixtures.TenantId)
+      )
+      // The handler answers (no history here: 404 not_found), so the guard admitted it.
+      val own =
+        get(h.httpClient, s"${h.baseUrl}/api/profile/statements/12/run", apiKey = Some(token))
+      withClue(own.body()) {
+        own.statusCode() shouldBe 404
+        errorCode(own.body()) should contain("not_found")
+      }
+      for path <- List(
+          "/api/profile/statements/12/run/x",
+          "/api/profile/statements/12/run/",
+          "/api/profile/statements//run",
+          "/api/profile/statements/12",
+          "/api/history/statements/12/run"
+        )
+      do
+        val r = get(h.httpClient, s"${h.baseUrl}$path", apiKey = Some(token))
+        withClue(s"$path: ${r.body()}") {
+          r.statusCode() shouldBe 403
+          errorCode(r.body()) should contain("admin_required")
+        }
+    finally h.shutdown()
+  }
+
   it should "list a member only the databases it holds a grant on, never another tenant's" in {
     val fix = SecurityFixtures.freshStore()
     SecurityFixtures.addTenantB(fix)

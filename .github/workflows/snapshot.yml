@@ -1,6 +1,10 @@
 name: snapshot
 
 # Build + publish snapshot artifacts:
+#   0. qod-node      - qod-node.yml, called: this commit's qod-node built and tested on its six
+#                      platforms. The jar and the image bundle its Linux and macOS binaries (git
+#                      tracks none); qod-node-windows-assets uploads its Windows ones to the
+#                      snapshot pre-release.
 #   1. publish-jar   - assembly uber-jar -> Sonatype OSSRH snapshots
 #                      (https://s01.oss.sonatype.org/content/repositories/snapshots/ai/starlake/...)
 #   2. docker-build  - multi-arch Docker image (linux/amd64 + linux/arm64),
@@ -50,9 +54,55 @@ env:
 jobs:
 
   # -----------------------------------------------------------------------
+  # 0. qod-node of this commit (the jar and the image bundle its binaries)
+  # -----------------------------------------------------------------------
+  qod-node:
+    if: ${{ github.event.workflow_run.conclusion != 'failure' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/qod-node.yml
+
+  # -----------------------------------------------------------------------
+  # 0b. The rolling `snapshot` pre-release (QOD_VERSION=latest-snapshot) carries the Windows
+  #     qod-node.exe of main, under the release asset names, from the qod-node job's artifacts.
+  #     Only for a push to main; a release takes its own from its tag (release.yml).
+  # -----------------------------------------------------------------------
+  qod-node-windows-assets:
+    needs: qod-node
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: qod-node-windows-*
+          path: qod-node
+      - name: Upload to the snapshot pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          assets=()
+          for arch in x86_64 aarch64; do
+            exe="qod-node-windows-$arch.exe"
+            cp "qod-node/qod-node-windows-$arch/qod-node.exe" "$exe"
+            shasum -a 256 "$exe" > "$exe.sha256"
+            assets+=("$exe" "$exe.sha256")
+          done
+          if ! gh release view snapshot >/dev/null 2>&1; then
+            gh release create snapshot --prerelease --title "snapshot" \
+              --notes "Rolling snapshot of main. Assets are overwritten on every push to main; see the VERSION asset for the exact version, commit, and build time. Consumed by QOD_VERSION=latest-snapshot."
+          fi
+          gh release upload snapshot --clobber "${assets[@]}"
+
+  # -----------------------------------------------------------------------
   # 1. Sonatype OSSRH snapshot publish
   # -----------------------------------------------------------------------
   publish-jar:
+    needs: qod-node
     # Skip if a workflow_run trigger fired from a FAILED quackwire run.
     # push / workflow_dispatch leave `github.event.workflow_run` unset, so
     # the check defaults to "not failure" and runs normally.
@@ -79,13 +129,16 @@ jobs:
           source scripts/release/release-lib.sh
           verify_quackwire_binaries
 
-      # Same for qod-node, the process every local node runs: the jar bundles one per Linux and
-      # macOS platform, and a stale one would be refused at the manager's boot.
-      - name: Verify vendored qod-node binaries match the pin
-        run: |
-          set -euo pipefail
-          source scripts/release/release-lib.sh
-          verify_qod_node_binaries
+      # The Linux and macOS qod-node binaries this jar bundles: this run's (the qod-node job),
+      # checked against this commit's pin and placed where build.sbt reads them. Git tracks none.
+      - name: Download this run's qod-node binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: qod-node-{linux,osx}-*
+          path: ${{ runner.temp }}/qod-node
+
+      - name: Stage the qod-node binaries
+        run: scripts/release/stage-qod-node-binaries.sh "$RUNNER_TEMP/qod-node"
 
       - name: Set up Temurin 21
         uses: actions/setup-java@v5
@@ -158,7 +211,7 @@ jobs:
   # 2. Docker image build (per platform, push by digest)
   # -----------------------------------------------------------------------
   docker-build:
-    needs: publish-jar
+    needs: [publish-jar, qod-node]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     # Each platform builds on its own native runner - `ubuntu-latest` is
@@ -185,6 +238,17 @@ jobs:
         run: |
           platform=${{ matrix.platform }}
           echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
+
+      # The Linux and macOS qod-node binaries this image bundles: this run's (the qod-node job),
+      # checked against this commit's pin and placed where the Dockerfile reads them. Git tracks none.
+      - name: Download this run's qod-node binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: qod-node-{linux,osx}-*
+          path: ${{ runner.temp }}/qod-node
+
+      - name: Stage the qod-node binaries
+        run: scripts/release/stage-qod-node-binaries.sh "$RUNNER_TEMP/qod-node"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4

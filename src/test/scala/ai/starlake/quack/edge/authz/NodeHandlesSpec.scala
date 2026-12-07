@@ -28,7 +28,7 @@ class NodeHandlesSpec extends AnyFlatSpec with Matchers:
 
   private def golden(key: String): String =
     Files
-      .readAllLines(Paths.get("native/qod-node/tests/golden/handle-v9.txt"))
+      .readAllLines(Paths.get("native/qod-node/tests/golden/handle-v11.txt"))
       .asScala
       .collectFirst { case l if l.startsWith(s"$key=") => l.drop(key.length + 1) }
       .get
@@ -68,13 +68,55 @@ class NodeHandlesSpec extends AnyFlatSpec with Matchers:
     golden("readOnly") shouldBe "crm,erp_pg"
   }
 
-  it should "write handle version 9, which a node without the filename refusal refuses" in {
-    // A protocol-5 node describes a DuckLake read at an earlier snapshot under the name it had then,
-    // so another table's grant could cover it (review M1); it refuses every handle whose v is not 3,
-    // the probe's included: so it stays unroutable.
+  it should "write handle version 11, which a node that runs a planning call refuses" in {
+    // A protocol 12 node runs plan E's planning call and attaches `__qod_split` at start; it refuses
+    // every handle whose v is not 10, the probe's included: so it stays unroutable.
     val minted =
       NodeHandles.mint("s" * 32, "n", "r", Alice, "p", 0L, Ctx0, "", "", Set.empty, 1000L)
-    HandleInspector.payload(minted.text).hcursor.get[Int]("v") shouldBe Right(9)
+    HandleInspector.payload(minted.text).hcursor.get[Int]("v") shouldBe Right(11)
+  }
+
+  it should "write an ordinary statement's task as empty, and a planning call's as plan" in {
+    val plain = NodeHandles.mint("s" * 32, "n", "r", Alice, "p", 0L, Ctx0, "", "", Set.empty, 1000L)
+    HandleInspector.payload(plain.text).hcursor.get[String]("task") shouldBe Right("")
+    val plan = NodeHandles.mint(
+      "s" * 32,
+      "n",
+      "r",
+      Alice,
+      "p",
+      0L,
+      Ctx0,
+      "",
+      "",
+      Set.empty,
+      1000L,
+      task = NodeTask.Facts
+    )
+    HandleInspector.payload(plan.text).hcursor.get[String]("task") shouldBe Right("facts")
+    val key = NodeHandles.nodeKey("s" * 32, "n")
+    NodeHandles.verify(plain.text, key, "n", 1000L).map(_.task) shouldBe Right(NodeTask.Statement)
+    NodeHandles.verify(plan.text, key, "n", 1000L).map(_.task) shouldBe Right(NodeTask.Facts)
+  }
+
+  it should "write a facts call's task as facts" in {
+    val facts = NodeHandles.mint(
+      "s" * 32,
+      "n",
+      "r",
+      Alice,
+      "p",
+      0L,
+      Ctx0,
+      "",
+      "",
+      Set.empty,
+      1000L,
+      task = NodeTask.Facts
+    )
+    HandleInspector.payload(facts.text).hcursor.get[String]("task") shouldBe Right("facts")
+    val key = NodeHandles.nodeKey("s" * 32, "n")
+    NodeHandles.verify(facts.text, key, "n", 1000L).map(_.task) shouldBe Right(NodeTask.Facts)
   }
 
   it should "carry the read-only catalogs sorted, and an empty array for none" in {
@@ -480,4 +522,12 @@ class NodeHandlesSpec extends AnyFlatSpec with Matchers:
     (NodeHandles.KeyMismatchRefusal :: NodeHandles.ClockRefusals).foreach(m =>
       verify should include(m)
     )
+  }
+
+  "NodeTask" should "read back only the tasks qod-node knows" in {
+    NodeTask.fromWire("") shouldBe Some(NodeTask.Statement)
+    NodeTask.fromWire("facts") shouldBe Some(NodeTask.Facts)
+    NodeTask.fromWire("stage") shouldBe Some(NodeTask.Stage)
+    NodeTask.fromWire("plan") shouldBe None
+    NodeTask.fromWire("fragment") shouldBe None
   }

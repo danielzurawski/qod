@@ -350,19 +350,21 @@ class PoolSupervisorRestoreLockSpec extends AnyFlatSpec with Matchers:
       val go        = new CountDownLatch(1)
       val stop      = new AtomicBoolean(false)
       val attempted = new AtomicInteger(0)
-      // A slow createTenantDb: one mutation holding its permit past every restore's wait.
-      val long = Future(sup.mutationForTest {
+      // A slow createTenantDb: one mutation holding its permit past every restore's wait. Both
+      // bodies below hold a thread: `blocking` lets the global pool add one, so the unrelated
+      // write still gets a thread on a runner with two cores.
+      val long = Future(blocking(sup.mutationForTest {
         held.countDown()
         go.await(30, TimeUnit.SECONDS)
         ()
-      })
+      }))
       held.await(10, TimeUnit.SECONDS) shouldBe true
       // Restores attempted one after another, as the NOTIFY handlers and the refresh do.
-      val restoring = Future {
+      val restoring = Future(blocking {
         while !stop.get do
           sup.tryRestore()
           attempted.incrementAndGet()
-      }
+      })
       try
         awaitThat("the first restore to time out")(attempted.get >= 1)
         awaitThat("the next restore to queue")(sup.restoresQueuedForTest == 1)

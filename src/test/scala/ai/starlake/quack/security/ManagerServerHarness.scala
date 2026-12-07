@@ -664,7 +664,6 @@ object ManagerServerHarness:
       // Mirror Main: session JWT first, then PAT.
       bearerSessionOf,
       telemetryStore,
-      statementStore,
       id => sup.getTenantById(id),
       sup,
       restCaller,

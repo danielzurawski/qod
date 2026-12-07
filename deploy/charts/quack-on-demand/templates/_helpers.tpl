@@ -193,6 +193,14 @@ one port the NetworkPolicies open from the manager to the nodes.
 {{- $port -}}
 {{- end -}}
 
+{{/*
+The node pods' exchange port (ExchangePort.of in the manager): their port plus one, where the
+nodes of a pool stream a distributed query's rows to each other.
+*/}}
+{{- define "qod.nodeExchangePort" -}}
+{{- add1 (atoi (include "qod.nodePort" .)) -}}
+{{- end -}}
+
 {{- define "qod.validateValues" -}}
 {{- $azAccount := "" }}{{- with .Values.azure }}{{- $azAccount = toString (.accountName | default "") }}{{- end }}
 {{- $azChain := include "qod.azureChain" . }}

@@ -1,5 +1,6 @@
 #include "describer.hpp"
 #include "row_policies.hpp"
+#include "authz.hpp"
 #include "protected_scan.hpp"
 
 #include "crypto.hpp"
@@ -719,6 +720,12 @@ public:
 	    : context_(context), row_policies_(policies), column_policies_(columns) {
 	}
 
+	//! Records every call the walk reaches, as a facts call reads them (ReachedCalls): its lowercased name and
+	//! its argument count as written. Judges nothing more.
+	void Collect(std::vector<ReachedCall> *calls) {
+		calls_ = calls;
+	}
+
 	//! Every statement of `sql`.
 	void Sql(const std::string &sql) {
 		Parser parser(context_);
@@ -733,7 +740,22 @@ public:
 	//! the client's context, judged here, and the definitions of the views it reads, walked in full.
 	void Statement(SQLStatement &statement) {
 		CatalogEntryRetriever session(context_);
-		for (auto &reached : ReachedNames(context_, statement)) {
+		std::vector<ReachedName> all;
+		if (calls_) {
+			// Collecting needs every name: a statement the screen would refuse midway is one it cannot list.
+			auto complete = AllReachedNames(context_, statement);
+			if (!complete) {
+				Unsupported("a statement the parse screen refuses, whose calls the facts call cannot all name");
+			}
+			all = std::move(*complete);
+		} else {
+			all = ReachedNames(context_, statement);
+		}
+		for (auto &reached : all) {
+			if (reached.kind == ReachedName::Kind::VALUE_CALL && !calls_) {
+				// The facts call's alone: the node's own walk judges no column name.
+				continue;
+			}
 			Reached(reached, session);
 			if (!reached.scoped) {
 				continue;
@@ -782,10 +804,14 @@ private:
 			Written(reached.name, retriever, Write::MERGE);
 			break;
 		case ReachedName::Kind::TABLE_CALL:
-			Resolution(reached.name, CatalogType::TABLE_FUNCTION_ENTRY, retriever);
+			Resolution(reached.name, reached.arguments, CatalogType::TABLE_FUNCTION_ENTRY, retriever);
+			break;
+		case ReachedName::Kind::VALUE_CALL:
+			// A column name the binder may bind as a call: Statement passes one only when collecting.
+			Resolution(reached.name, 0, CatalogType::SCALAR_FUNCTION_ENTRY, retriever);
 			break;
 		default:
-			Resolution(reached.name, CatalogType::SCALAR_FUNCTION_ENTRY, retriever);
+			Resolution(reached.name, reached.arguments, CatalogType::SCALAR_FUNCTION_ENTRY, retriever);
 			break;
 		}
 	}
@@ -838,13 +864,16 @@ private:
 		}
 	}
 
-	//! A classified name resolving to an entry that is not DuckDB's own is refused.
-	void Resolution(const QualifiedName &name, CatalogType type, CatalogEntryRetriever &retriever) {
+	//! A classified name resolving to an entry that is not DuckDB's own is refused. A walk that collects calls
+	//! (Collect) resolves every name, classified or not, since it must know them all: one that is not DuckDB's
+	//! own (a superuser's macro, whose body it does not read) is refused there too.
+	void Resolution(const QualifiedName &name, idx_t arguments, CatalogType type, CatalogEntryRetriever &retriever) {
 		auto lower = StringUtil::Lower(Text(name.Name()));
 		RefuseUnfilteredChangeFeed(lower);
-		if (!IsClassifiedFunction(lower)) {
+		if (!IsClassifiedFunction(lower) && !calls_) {
 			return;
 		}
+		Note(lower, arguments);
 		auto entry = Resolved(name, type, retriever);
 		if (entry && !BuiltIn(*entry)) {
 			NotOwn(lower, *entry);
@@ -865,9 +894,11 @@ private:
 
 	//! A call inside a view's or a macro's body, which no screen saw: the entry it resolves to, its
 	//! classification, and outside a secure view's boundary its class.
-	void Call(const QualifiedName &name, CatalogType type, CatalogEntryRetriever &retriever, Rules rules) {
+	void Call(const QualifiedName &name, idx_t arguments, CatalogType type, CatalogEntryRetriever &retriever,
+	          Rules rules) {
 		auto lower = StringUtil::Lower(Text(name.Name()));
 		RefuseUnfilteredChangeFeed(lower);
+		Note(lower, arguments);
 		auto entry = Resolved(name, type, retriever);
 		if (rules.secure && lower == "current_setting") {
 			// The plan rule (Walker::AddFunction), for a call DuckDB folded away (reviews m-R7, m-R9).
@@ -1275,7 +1306,8 @@ private:
 			auto &function = ref.Cast<TableFunctionRef>();
 			if (function.function && function.function->GetExpressionClass() == ExpressionClass::FUNCTION) {
 				auto &call = function.function->Cast<FunctionExpression>();
-				Call(call.GetQualifiedName(), CatalogType::TABLE_FUNCTION_ENTRY, retriever, rules);
+				Call(call.GetQualifiedName(), call.GetArguments().size(), CatalogType::TABLE_FUNCTION_ENTRY, retriever,
+				     rules);
 				QueryCall(call, retriever, rules);
 				ParsedExpressionIterator::EnumerateChildren(
 				    call, [&](const ParsedExpression &child) { Expr(child, retriever, rules); });
@@ -1374,14 +1406,27 @@ private:
 			}
 			break;
 		}
-		case ExpressionClass::FUNCTION:
-			Call(expr.Cast<FunctionExpression>().GetQualifiedName(), CatalogType::SCALAR_FUNCTION_ENTRY, retriever,
+		case ExpressionClass::FUNCTION: {
+			auto &call = expr.Cast<FunctionExpression>();
+			Call(call.GetQualifiedName(), call.GetArguments().size(), CatalogType::SCALAR_FUNCTION_ENTRY, retriever,
 			     rules);
 			break;
-		case ExpressionClass::WINDOW:
-			Call(expr.Cast<WindowExpression>().GetQualifiedName(), CatalogType::SCALAR_FUNCTION_ENTRY, retriever,
+		}
+		case ExpressionClass::COLUMN_REF: {
+			// A column name the binder may bind as a call (SqlValueFunction): for the facts call only.
+			auto &column = expr.Cast<ColumnRefExpression>();
+			auto function = column.IsQualified() ? "" : SqlValueFunction(column.GetColumnName().GetIdentifierName());
+			if (calls_ && !function.empty()) {
+				Resolution(QualifiedName(Identifier(function)), 0, CatalogType::SCALAR_FUNCTION_ENTRY, retriever);
+			}
+			break;
+		}
+		case ExpressionClass::WINDOW: {
+			auto &call = expr.Cast<WindowExpression>();
+			Call(call.GetQualifiedName(), call.GetArguments().size(), CatalogType::SCALAR_FUNCTION_ENTRY, retriever,
 			     rules);
 			break;
+		}
 		default:
 			break;
 		}
@@ -1389,9 +1434,17 @@ private:
 		    expr, [&](const ParsedExpression &child) { Expr(child, retriever, rules); });
 	}
 
+	//! A call for Collect. A built-in macro is noted itself, and its body's calls as the walk reads them.
+	void Note(const std::string &lower, idx_t arguments) {
+		if (calls_) {
+			calls_->push_back(ReachedCall {lower, arguments});
+		}
+	}
+
 	ClientContext &context_;
 	const std::vector<RowPolicy> *row_policies_;
 	const std::vector<ColumnPolicy> *column_policies_;
+	std::vector<ReachedCall> *calls_ = nullptr;
 	//! The views and macros on the walk's current path, for cycles.
 	std::set<const CatalogEntry *> path_;
 	//! How deep query() literals nest on the current path.
@@ -1454,6 +1507,11 @@ public:
 	//! The catalogs the walk found written or targeted (Described::written_catalogs).
 	const std::set<std::string> &Written() const {
 		return written_;
+	}
+
+	//! Every catalog an object of the walk lives in (Described::catalogs).
+	const std::set<std::string> &Catalogs() const {
+		return catalogs_;
 	}
 
 private:
@@ -1531,6 +1589,7 @@ private:
 	Elements settings_;
 	Elements control_;
 	std::set<std::string> written_;
+	std::set<std::string> catalogs_;
 	//! Per column binding (table index, column index), the bound column references to it in the whole
 	//! plan, correlated ones (depth > 0) included. Read only once the walk is over: a correlated
 	//! subquery, a LATERAL or an unnest references a scan from a sibling subtree, walked after the scan.
@@ -1559,6 +1618,7 @@ void Walker::AddObject(const std::string &kind, const std::string &access, const
 		Unsupported("a temporary object inside a secure view");
 	}
 	InView(catalog, via);
+	catalogs_.insert(StringUtil::Lower(catalog));
 	if (access != "read") {
 		written_.insert(StringUtil::Lower(catalog));
 	}
@@ -3343,6 +3403,14 @@ void Walker::AddSetting(const Identifier &raw, SetScope scope, const Value *valu
 
 } // namespace
 
+std::vector<ReachedCall> ReachedCalls(ClientContext &context, const std::string &sql) {
+	std::vector<ReachedCall> calls;
+	CallNames names(context);
+	names.Collect(&calls);
+	names.Sql(sql);
+	return calls;
+}
+
 Handling OperatorHandling(LogicalOperatorType type) {
 	switch (type) {
 	case LogicalOperatorType::LOGICAL_PROJECTION:
@@ -3485,6 +3553,7 @@ Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan
                    const std::vector<ColumnPolicy> *column_policies) {
 	std::string canonical;
 	std::set<std::string> written;
+	std::set<std::string> catalogs;
 	try {
 		Walker walker(context, principal, statement_text, plan);
 		walker.Operator(plan, "");
@@ -3498,6 +3567,8 @@ Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan
 		}
 		canonical = walker.Canonical(duckdb::LogicalOperatorToString(plan.type));
 		written = walker.Written();
+		catalogs = walker.Catalogs();
+		catalogs.insert(written.begin(), written.end());
 	} catch (duckdb::PermissionException &) {
 		throw;
 	} catch (std::invalid_argument &) {
@@ -3511,7 +3582,7 @@ Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan
 		// parser, permission... error does): a refusal, plain.
 		throw duckdb::PermissionException("QoD: statement could not be described");
 	}
-	return Described {canonical, Hex(Sha256(canonical)), std::move(written)};
+	return Described {canonical, Hex(Sha256(canonical)), std::move(written), std::move(catalogs)};
 }
 
 void JudgeFailedStatement(duckdb::ClientContext &context, duckdb::SQLStatement &statement) {
@@ -3590,6 +3661,15 @@ std::string CopyFromLiteralPath(duckdb::ClientContext &context, const std::strin
 	}
 	auto &info = *statement->Cast<duckdb::CopyStatement>().info;
 	return info.is_from ? LiteralPath(info) : "";
+}
+
+std::string ReservedCatalogNamed(const std::string &sql) {
+	for (auto &name : QualifiersIn(sql)) {
+		if (IsReservedCatalog(name)) {
+			return name;
+		}
+	}
+	return "";
 }
 
 } // namespace qod

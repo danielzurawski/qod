@@ -39,7 +39,9 @@ final class MaintenanceWiring(
     isLeader: () => Boolean,
     haEnabled: Boolean,
     audit: AuditRecorder,
-    metrics: MaintenanceMetrics
+    metrics: MaintenanceMetrics,
+    // The pins of running distributed queries, which snapshot expiry keeps (plan E).
+    splitPins: ai.starlake.quack.ondemand.state.SplitPinStore
 ) extends LazyLogging:
 
   private val scheduler =
@@ -60,7 +62,7 @@ final class MaintenanceWiring(
       isLeader = isLeader
     )
 
-  private val pinnedSetResolver = new PinnedSetResolver(store)
+  private val pinnedSetResolver = new PinnedSetResolver(store, splitPins)
 
   /** Start a maintenance node and wait until it accepts connections. `start()` returns at fork time
     * on the local backend; the node only listens once DuckDB finishes INSTALL/LOAD + ATTACH, so the

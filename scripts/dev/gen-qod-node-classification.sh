@@ -15,7 +15,9 @@
 # (CMake embeds the two .txt lists, the parse screen includes the .inc) and run FunctionClassesSpec,
 # FunctionClassesHeaderSpec and SettingClassesSpec. Local: it runs
 # the host's qod-node build ($QOD_NODE_BIN, else native/qod-node/build/qod-node), which downloads the
-# extensions into DuckDB's default extension directory when they are missing there.
+# extensions into DuckDB's default extension directory when they are missing there. That build must carry the
+# distributed engine (QOD_NODE_ENGINE, on by default on Linux and macOS): one without it, as every Windows build
+# is, lists none of the engine's functions, which every Linux and macOS node needs classified, so it is refused.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -39,6 +41,7 @@ for e in "${extensions[@]}"; do
   printf 'INSTALL %s;\nLOAD %s;\n' "$e" "$e" >> "$work/init.sql"
 done
 statements=$((2 * ${#extensions[@]}))
+engine_functions=(qod_exchange_close qod_exchange_open qod_exchange_send qod_input qod_plan_write)
 
 # Strict: a listing made without one of the extensions would classify a node that has it wrongly.
 list() {
@@ -51,6 +54,15 @@ list() {
     echo "ERROR: --$mode did not install and load every extension:" >&2
     cat "$work/$mode.err" >&2
     exit 1
+  fi
+  if [[ "$mode" == list-functions ]]; then
+    for f in "${engine_functions[@]}"; do
+      if ! grep -qF "\"name\":\"$f\"" "$work/$mode.json"; then
+        echo "ERROR: $node lists no $f: a qod-node built without the distributed engine (QOD_NODE_ENGINE=OFF)" \
+          "cannot regenerate the classification" >&2
+        exit 1
+      fi
+    done
   fi
   mv "$work/$mode.json" "$out"
 }

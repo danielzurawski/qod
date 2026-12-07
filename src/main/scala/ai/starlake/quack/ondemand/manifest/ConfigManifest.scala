@@ -144,6 +144,9 @@ final case class ManifestPool(
     // all; AutoscaleBand.validate enforces that on import.
     minNodes: Option[Int] = None,
     maxNodes: Option[Int] = None,
+    // Whether the pool's distributed queries are on, round-tripped from Pool.split; an older
+    // manifest has none and imports with split off.
+    split: Boolean = false,
     // Round-tripped from the row's trust flag (who wrote the SQL: a superuser or the manager, or a
     // tenant admin). Absent in a hand-written manifest, a superuser's own text: imported trusted,
     // except that a row whose SQL the manifest leaves unchanged keeps its stored flag

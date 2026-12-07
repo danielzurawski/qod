@@ -1,0 +1,513 @@
+package ai.starlake.quack.it
+
+import ai.starlake.quack.split.engine.{TpchLake, TpchLakePlans, TpchSf1000}
+import io.circe.Json
+
+import java.nio.file.{Files, Path, Paths}
+import scala.util.Try
+
+/** The distributed engine's benchmark: its settings, one CSV line per measurement, what it reads
+  * from `/metrics`, its acceptance and the summary it prints. Two modes share it: local
+  * ([[EngineBenchmarkSpec]], a manager in-process over TPC-H it loads, one pool split and one not)
+  * and remote ([[RemoteBenchmark]], a running manager and one of its pools, measured with
+  * distribution on and then off).
+  */
+object EngineBenchmark:
+
+  enum Profile(val wire: String):
+    /** The product's own split settings. */
+    case Default extends Profile("default")
+
+    /** [[EngineTpchWorld.forced]]: every statement the planner can cut is distributed. */
+    case Forced extends Profile("forced")
+
+  /** What the remote mode accepts of each TPC-H query's decision, measured run by measured run. */
+  enum Expect(val wire: String):
+    /** Distributed, every run. */
+    case Distribute extends Expect("distribute")
+
+    /** As the scale factor 1000 recording of the run's schema pins it under the product's settings
+      * ([[pins]]): distributed, or on one node for the pinned reason.
+      */
+    case Pinned extends Expect("pinned")
+
+    /** Reported, never judged. */
+    case Report extends Expect("report")
+
+  /** What a local run measures (environment variables, defaults in brackets): the scale factor
+    * `QOD_BENCH_SF` [1]; the split settings `QOD_BENCH_PROFILE`, `default` or `forced` [forced];
+    * the runs of each statement on each pool `QOD_BENCH_RUNS` [5, so a median outlasts two
+    * outliers]; the round trips between nodes `QOD_BENCH_RTT_MS`, a comma-separated list, each
+    * measured in turn [0]; the engine's `targetPartitionBytes` `QOD_BENCH_TARGET_PARTITION_BYTES`
+    * [the profile's]; the nodes of the split pool `QOD_BENCH_NODES` [4]; the statements
+    * `QOD_BENCH_STATEMENTS`, names of [[Statements]] [all]; the CSV it appends to `QOD_BENCH_OUT`
+    * [target/engine-benchmark.csv].
+    */
+  final case class Settings(
+      sf: Double,
+      profile: Profile,
+      runs: Int,
+      rttsMs: List[Int],
+      targetPartitionBytes: Option[Long],
+      nodes: Int,
+      statements: Option[List[String]],
+      out: Path
+  )
+
+  /** What a remote run measures. `QOD_BENCH_URL` (one manager's REST address, never a load
+    * balancer: `/metrics` is per manager) turns the remote mode on; `QOD_BENCH_TOKEN`, a personal
+    * access token of a tenant admin, authenticates both REST and Flight SQL and is read by
+    * [[RemoteBenchmark]] alone, never kept here. Then (defaults in brackets): the Flight SQL
+    * address `QOD_BENCH_FLIGHT`, `host:port` [the URL's host, port 31338]; `QOD_BENCH_FLIGHT_TLS`
+    * [true]; `QOD_BENCH_FLIGHT_VERIFY`, false to accept a self-signed certificate [true]; the pool
+    * `QOD_BENCH_TENANT`, `QOD_BENCH_DATABASE`, `QOD_BENCH_POOL` (required); the database's default
+    * schema the run expects `QOD_BENCH_SCHEMA` [by_key]; the acceptance `QOD_BENCH_EXPECT`,
+    * `distribute`, `pinned` or `report` [pinned]; a label of the pass `QOD_BENCH_PASS`, written in
+    * every line [learn-off]; a label of the data's scale `QOD_BENCH_SF` [1000]; the measured runs
+    * of each statement `QOD_BENCH_RUNS` [3] after `QOD_BENCH_WARMUPS` [1]; the bound of a one-node
+    * run `QOD_BENCH_ONE_NODE_BOUND_SEC` [3600]; `QOD_BENCH_STATEMENTS` [all]; `QOD_BENCH_OUT`
+    * [target/engine-benchmark-remote.csv].
+    */
+  final case class Remote(
+      url: String,
+      flightHost: String,
+      flightPort: Int,
+      tls: Boolean,
+      verify: Boolean,
+      tenant: String,
+      database: String,
+      pool: String,
+      schema: String,
+      expect: Expect,
+      pass: String,
+      scale: String,
+      runs: Int,
+      warmups: Int,
+      boundSec: Int,
+      statements: Option[List[String]],
+      out: Path
+  )
+
+  /** The statements measured, by name: the 22 TPC-H queries, then [[TpchLake.Shapes]] (among them
+    * the GROUP BYs on nearly unique keys, `unique_groups` and `unique_text`).
+    */
+  val Statements: List[(String, String)] =
+    TpchLake.Queries.map(q => q -> EngineTpchWorld.marked(q)) ++
+      TpchLake.Shapes.map((name, sql) => name -> EngineTpchWorld.markedAs(name, sql))
+
+  private def reader(env: Map[String, String]) = new EnvReader(env)
+
+  private final class EnvReader(env: Map[String, String]):
+    def apply[A](name: String, default: A)(parse: String => Option[A]): Either[String, A] =
+      env.get(name).map(_.trim).filter(_.nonEmpty) match
+        case None    => Right(default)
+        case Some(v) => parse(v).toRight(s"$name: cannot use $v")
+    def required(name: String): Either[String, String] =
+      env.get(name).map(_.trim).filter(_.nonEmpty).toRight(s"$name is required")
+    def statements: Either[String, Option[List[String]]] =
+      apply("QOD_BENCH_STATEMENTS", Option.empty[List[String]])(v =>
+        val names = v.split(",").toList.map(_.trim)
+        Option.when(names.forall(n => Statements.exists(_._1 == n)))(Some(names))
+      )
+    def path(default: String): Either[String, Path] =
+      apply("QOD_BENCH_OUT", Paths.get(default))(v => Try(Paths.get(v)).toOption)
+    def bool(name: String, default: Boolean): Either[String, Boolean] =
+      apply(name, default)(v => v.toBooleanOption)
+
+  def settings(env: Map[String, String]): Either[String, Settings] =
+    val read = reader(env)
+    for
+      sf      <- read("QOD_BENCH_SF", 1.0)(_.toDoubleOption.filter(_ > 0))
+      profile <- read("QOD_BENCH_PROFILE", Profile.Forced)(v => Profile.values.find(_.wire == v))
+      runs    <- read("QOD_BENCH_RUNS", 5)(_.toIntOption.filter(_ >= 1))
+      rtts    <- read("QOD_BENCH_RTT_MS", List(0))(v =>
+        val parts = v.split(",").toList.map(_.trim.toIntOption)
+        Option.when(parts.forall(_.exists(_ >= 0)))(parts.flatten)
+      )
+      target <- read("QOD_BENCH_TARGET_PARTITION_BYTES", Option.empty[Long])(v =>
+        v.toLongOption.filter(_ > 0).map(Some(_))
+      )
+      nodes      <- read("QOD_BENCH_NODES", 4)(_.toIntOption.filter(_ >= 2))
+      statements <- read.statements
+      out        <- read.path("target/engine-benchmark.csv")
+    yield Settings(sf, profile, runs, rtts, target, nodes, statements, out)
+
+  /** The remote mode's settings, or None when `QOD_BENCH_URL` is not set. */
+  def remote(env: Map[String, String]): Option[Either[String, Remote]] =
+    env.get("QOD_BENCH_URL").map(_.trim).filter(_.nonEmpty).map { url =>
+      val read = reader(env)
+      for
+        base <- Try(java.net.URI.create(url.stripSuffix("/")))
+          .filter(u => Option(u.getHost).nonEmpty && Set("http", "https")(u.getScheme))
+          .toOption
+          .toRight(s"QOD_BENCH_URL: cannot use $url")
+        flight <- read("QOD_BENCH_FLIGHT", (base.getHost, 31338))(v =>
+          v.split(":").toList match
+            case List(h, p) if h.nonEmpty => p.toIntOption.filter(_ > 0).map(h -> _)
+            case _                        => None
+        )
+        tls      <- read.bool("QOD_BENCH_FLIGHT_TLS", true)
+        verify   <- read.bool("QOD_BENCH_FLIGHT_VERIFY", true)
+        tenant   <- read.required("QOD_BENCH_TENANT")
+        database <- read.required("QOD_BENCH_DATABASE")
+        pool     <- read.required("QOD_BENCH_POOL")
+        schema   <- read("QOD_BENCH_SCHEMA", "by_key")(v => Option.when(v.nonEmpty)(v))
+        expect   <- read("QOD_BENCH_EXPECT", Expect.Pinned)(v => Expect.values.find(_.wire == v))
+        _        <- Either.cond(
+          expect != Expect.Pinned || TpchSf1000.Schemas.contains(schema),
+          (),
+          s"QOD_BENCH_EXPECT=pinned: QOD_BENCH_SCHEMA must be one of " +
+            TpchSf1000.Schemas.mkString(", ")
+        )
+        pass       <- read("QOD_BENCH_PASS", "learn-off")(v => Option.when(!v.contains(","))(v))
+        scale      <- read("QOD_BENCH_SF", "1000")(v => Option.when(!v.contains(","))(v))
+        runs       <- read("QOD_BENCH_RUNS", 3)(_.toIntOption.filter(_ >= 1))
+        warmups    <- read("QOD_BENCH_WARMUPS", 1)(_.toIntOption.filter(_ >= 0))
+        bound      <- read("QOD_BENCH_ONE_NODE_BOUND_SEC", 3600)(_.toIntOption.filter(_ >= 1))
+        statements <- read.statements
+        out        <- read.path("target/engine-benchmark-remote.csv")
+      yield Remote(
+        base.toString,
+        flight._1,
+        flight._2,
+        tls,
+        verify,
+        tenant,
+        database,
+        pool,
+        schema,
+        expect,
+        pass,
+        scale,
+        runs,
+        warmups,
+        bound,
+        statements,
+        out
+      )
+    }
+
+  // ---------- one line per measured run ----------
+
+  /** A statement's meters over its measured runs on the split pool ([[Meters.minus]] of the scrapes
+    * around them): the decision time's mean, the decisions timed, and the streams between nodes per
+    * run with their mean rate.
+    */
+  final case class StatementMeters(
+      decideMs: Option[Double],
+      decisions: Long,
+      streamsPerRun: Option[Double],
+      streamMibPerSec: Option[Double]
+  )
+
+  object StatementMeters:
+    val Empty: StatementMeters = StatementMeters(None, 0L, None, None)
+
+  /** One measured run of one statement, distributed and on one node. `oneMs` is None when the
+    * one-node run did not finish within the bound (remote mode): the run is not compared.
+    */
+  final case class Row(
+      mode: String,
+      scale: String,
+      schema: String,
+      profile: String,
+      pass: String,
+      nodes: Int,
+      targetPartitionBytes: Option[Long],
+      rttMs: Double,
+      statement: String,
+      run: Int,
+      splitMs: Long,
+      oneMs: Option[Long],
+      node: String,
+      runMode: String,
+      reason: Option[String],
+      stages: Option[Int],
+      tasks: Int,
+      bytesRead: Option[Long],
+      wireBytes: Option[Long],
+      meters: StatementMeters,
+      rows: Long
+  )
+
+  val Header: String =
+    "mode,scale,schema,profile,pass,nodes,target_partition_bytes,rtt_ms,statement,run,split_ms," +
+      "one_ms,compared,node,run_mode,reason,stages,tasks,bytes_read,wire_bytes,decide_ms," +
+      "decisions,streams_per_run,stream_mib_per_sec,rows"
+
+  private def num(d: Double): String = f"$d%.3f"
+
+  def csv(r: Row): String =
+    List(
+      r.mode,
+      r.scale,
+      r.schema,
+      r.profile,
+      r.pass,
+      r.nodes.toString,
+      r.targetPartitionBytes.fold("")(_.toString),
+      num(r.rttMs),
+      r.statement,
+      r.run.toString,
+      r.splitMs.toString,
+      r.oneMs.fold("")(_.toString),
+      r.oneMs.isDefined.toString,
+      r.node,
+      r.runMode,
+      r.reason.getOrElse(""),
+      r.stages.fold("")(_.toString),
+      r.tasks.toString,
+      r.bytesRead.fold("")(_.toString),
+      r.wireBytes.fold("")(_.toString),
+      r.meters.decideMs.fold("")(num),
+      r.meters.decisions.toString,
+      r.meters.streamsPerRun.fold("")(num),
+      r.meters.streamMibPerSec.fold("")(num),
+      r.rows.toString
+    ).mkString(",")
+
+  /** The unmeasured runs of each statement before its measured ones in the local mode, on the split
+    * pool and on the one-node pool: one per node, so each node has seen the statement (its verdicts
+    * cached, its catalog read) as it has in steady use.
+    */
+  def warmups(s: Settings): (Int, Int) = (s.nodes, 1)
+
+  // ---------- what /metrics says ----------
+
+  /** How long `/metrics` shares one scrape (`MetricsEndpoint.Ttl`, 4 s), with a margin: a scrape
+    * this long after the last is taken afresh.
+    */
+  val ScrapeSharedMs = 5000L
+
+  /** The sum of the samples of `name` whose labels hold every pair of `labels`; 0 with none. */
+  def sampled(scrape: String, name: String, labels: (String, String)*): Double =
+    scrape.linesIterator
+      .filter(l => l.startsWith(s"$name{") && labels.forall((k, v) => l.contains(s"$k=\"$v\"")))
+      .flatMap(l => l.substring(l.lastIndexOf(' ') + 1).toDoubleOption)
+      .sum
+
+  /** The split meters of one pool in a scrape: `qod_split_decide_duration_ms` (sum, count),
+    * `qod_engine_stream_bytes_per_sec` (sum, count) and `qod_split_decisions_total` by basis.
+    */
+  final case class Meters(
+      decideMsSum: Double,
+      decisions: Double,
+      streamRateSum: Double,
+      streams: Double,
+      bases: Map[String, Double]
+  ):
+    def minus(o: Meters): Meters =
+      Meters(
+        decideMsSum - o.decideMsSum,
+        decisions - o.decisions,
+        streamRateSum - o.streamRateSum,
+        streams - o.streams,
+        (bases.keySet ++ o.bases.keySet)
+          .map(b => b -> (bases.getOrElse(b, 0.0) - o.bases.getOrElse(b, 0.0)))
+          .filter(_._2 > 0)
+          .toMap
+      )
+
+    /** These meters of `runs` measured runs. */
+    def of(runs: Int): StatementMeters =
+      StatementMeters(
+        Option.when(decisions > 0)(decideMsSum / decisions),
+        decisions.round,
+        Option.when(runs > 0)(streams / runs),
+        Option.when(streams > 0)(streamRateSum / streams / Mib)
+      )
+
+  val Bases: List[String] =
+    List("shape_rate", "pool_rate", "default_rate", "gate", "cooling_down", "remembered")
+
+  /** The bases only a learned rate gives: a pinned pass must see none of them, as the pins were
+    * planned at the default rate (`QOD_SPLIT_LEARN=false`).
+    */
+  def learned(bases: Map[String, Double]): List[String] =
+    List("shape_rate", "pool_rate").filter(bases.contains)
+
+  def meters(scrape: String, tenant: String, pool: String): Meters =
+    val of = List("tenant" -> tenant, "pool" -> pool)
+    Meters(
+      sampled(scrape, "qod_split_decide_duration_ms_sum", of*),
+      sampled(scrape, "qod_split_decide_duration_ms_count", of*),
+      sampled(scrape, "qod_engine_stream_bytes_per_sec_sum", of*),
+      sampled(scrape, "qod_engine_stream_bytes_per_sec_count", of*),
+      Bases
+        .map(b => b -> sampled(scrape, "qod_split_decisions_total", (of :+ ("basis" -> b))*))
+        .filter(_._2 > 0)
+        .toMap
+    )
+
+  private val Mib = 1024.0 * 1024.0
+
+  /** A stream's flow-control window (plan 4, 4 MiB): no stream outruns a window per round trip. */
+  val WindowBytes: Long = 4L << 20
+
+  /** The rate the window allows one stream at a round trip of `rttMs`, in MiB/s; None at 0. */
+  def windowBoundMibPerSec(rttMs: Double): Option[Double] =
+    Option.when(rttMs > 0)(WindowBytes / Mib / (rttMs / 1000.0))
+
+  // ---------- the tables' files ----------
+
+  /** The data files of each table, from the catalog's table listing (`GET
+    * /api/catalog/tenant/<t>/database/<d>/schemas/<s>/tables`).
+    */
+  def fileCounts(listing: Json): Map[String, Int] =
+    listing.asArray
+      .getOrElse(Vector.empty)
+      .flatMap(t =>
+        t.hcursor.get[String]("name").toOption.zip(t.hcursor.get[Int]("dataFileCount").toOption)
+      )
+      .toMap
+
+  /** The data files of each TPC-H table, in [[TpchLake.Tables]]' order. */
+  def fileLine(counts: Map[String, Int]): String =
+    TpchLake.Tables
+      .map(t => s"${t.table} ${counts.getOrElse(t.table, 0)}")
+      .mkString("files: ", ", ", "")
+
+  // ---------- acceptance ----------
+
+  /** Each TPC-H query's decision under the product's settings on the benchmark's eight nodes as the
+    * scale factor 1000 recording of `schema` pins it: None for distributed, else the reason it
+    * stays on one node.
+    */
+  def pins(schema: String): Map[String, Option[String]] =
+    val nodes = s"n${TpchLakePlans.BenchmarkNodes}"
+    Files
+      .readString(TpchSf1000.Dir.resolve(schema).resolve("outcomes.txt"))
+      .linesIterator
+      .map(_.split(' ').toList)
+      .collect {
+        case name :: _ :: _ :: `nodes` :: "default" :: "split" :: _              => name -> None
+        case name :: _ :: _ :: `nodes` :: "default" :: "one_node" :: reason :: _ =>
+          name -> Some(reason)
+      }
+      .filter((name, _) => TpchLake.Queries.contains(name))
+      .toMap
+
+  /** How each TPC-H query's measured runs miss `expect`, by query: a run that was not distributed
+    * when it should have been, or one distributed, or on one node for another reason, when it is
+    * pinned to one node.
+    */
+  def decisionMisses(
+      expect: Expect,
+      pinned: Map[String, Option[String]],
+      rows: List[Row]
+  ): Map[String, List[String]] =
+    def distributed(r: Row): Boolean = r.runMode == "engine" && r.reason.isEmpty
+    def shown(r: Row): String        =
+      s"run ${r.run}: ${(r.runMode :: r.reason.toList).mkString(" ")}"
+    rows
+      .filter(r => TpchLake.Queries.contains(r.statement))
+      .flatMap { r =>
+        val miss = expect match
+          case Expect.Report     => None
+          case Expect.Distribute =>
+            Option.when(!distributed(r))(s"${shown(r)}, expected distributed")
+          case Expect.Pinned =>
+            pinned.get(r.statement) match
+              case None       => Some(s"${shown(r)}, no pin")
+              case Some(None) =>
+                Option.when(!distributed(r))(s"${shown(r)}, pinned distributed")
+              case Some(Some(why)) =>
+                Option.when(r.runMode == "engine" || !r.reason.contains(why))(
+                  s"${shown(r)}, pinned one node $why"
+                )
+        miss.map(r.statement -> _)
+      }
+      .groupMap(_._1)(_._2)
+
+  enum Verdict:
+    case Pass
+    case Fail(why: List[String])
+
+    /** Decided as expected, but no one-node run finished within the bound: never a pass. */
+    case NotCompared
+
+  /** Each statement's verdict, in `names`' order: a decision miss or a different answer fails it;
+    * otherwise a statement with no compared run is not compared; otherwise it passes.
+    */
+  def verdicts(
+      names: List[String],
+      decisions: Map[String, List[String]],
+      answers: Map[String, List[String]],
+      rows: List[Row]
+  ): List[(String, Verdict)] =
+    names.map { n =>
+      val why = decisions.getOrElse(n, Nil) ++ answers.getOrElse(n, Nil)
+      val ran = rows.filter(_.statement == n)
+      n -> (
+        if why.nonEmpty then Verdict.Fail(why)
+        else if ran.isEmpty || ran.forall(_.oneMs.isEmpty) then Verdict.NotCompared
+        else Verdict.Pass
+      )
+    }
+
+  /** One line over every verdict: the counts, and the statements not compared and failed. */
+  def acceptanceLine(vs: List[(String, Verdict)]): String =
+    val failed = vs.collect { case (n, Verdict.Fail(_)) => n }
+    val notCmp = vs.collect { case (n, Verdict.NotCompared) => n }
+    val passed = vs.count(_._2 == Verdict.Pass)
+    s"acceptance: $passed pass, ${failed.size} fail, ${notCmp.size} not compared" +
+      (if notCmp.isEmpty then "" else notCmp.mkString(" (not compared: ", ", ", ")")) +
+      (if failed.isEmpty then "" else failed.mkString(" (failed: ", ", ", ")"))
+
+  // ---------- the local mode's latency gate ----------
+
+  /** The middle run, or the lower middle of an even count. */
+  def median(xs: Seq[Long]): Long =
+    val sorted = xs.sorted
+    sorted((sorted.size - 1) / 2)
+
+  /** `QOD_SPLIT_MIN_SECONDS`' default, in ms: the statements the latency gate covers are those one
+    * node answers under it.
+    */
+  val MinSecondsMs = 5000L
+
+  def underMinSeconds(one: Seq[Long]): Boolean = median(one) < MinSecondsMs
+
+  /** A statement keeps today's latency on a split-on pool: its median there is within 10 % or 25 ms
+    * of its median on a pool with split off, whichever is larger.
+    */
+  def latencyKept(split: Seq[Long], one: Seq[Long]): Boolean =
+    val o = median(one)
+    median(split) <= math.max(o + o / 10, o + 25)
+
+  // ---------- the summary ----------
+
+  /** One line per round trip and statement: the medians (one node's over the compared runs), the
+    * ratio of one node's time to the distributed one's, the run modes, the decision time, the
+    * streams between nodes and their rate against what the window allows at the round trip; then
+    * the count of plan drifts and the bases of the decisions.
+    */
+  def summary(rows: List[Row], bases: Map[String, Double]): List[String] =
+    val per = rows.groupBy(r => (r.rttMs, r.statement)).toList.sortBy((k, _) => k).map { (k, rs) =>
+      val split = median(rs.map(_.splitMs))
+      val ones  = rs.flatMap(_.oneMs)
+      val one   =
+        if ones.isEmpty then "one node not compared"
+        else
+          val o = median(ones)
+          f"one node $o ms, x${o.toDouble / math.max(split, 1L).toDouble}%.2f"
+      val engine = rs.count(_.runMode == "engine")
+      val others = rs
+        .filter(_.runMode != "engine")
+        .groupBy(r => (r.runMode, r.reason.getOrElse("")))
+        .toList
+        .map { case ((mode, reason), n) => s"$mode $reason ${n.size}".replace("  ", " ") }
+        .sorted
+      val m      = rs.head.meters
+      val decide = m.decideMs.map(d => f"decide $d%.1f ms (${m.decisions})").toList
+      val bound  = windowBoundMibPerSec(k._1).fold("")(b => f" (window $b%.0f MiB/s)")
+      val stream = m.streamMibPerSec
+        .map(r => f"streams ${m.streamsPerRun.getOrElse(0.0)}%.1f a run at $r%.1f MiB/s$bound")
+        .toList
+      (f"rtt ${k._1}%.2f ms ${k._2}: split $split ms, $one, engine $engine/${rs.size}" ::
+        others ++ decide ++ stream).mkString(", ")
+    }
+    val drifts = rows.count(_.reason.contains("plan_drift"))
+    val basis  = bases.toList.sortBy(_._1).map((b, n) => s"$b ${n.round}").mkString(", ")
+    (per :+ s"plan_drift: $drifts of ${rows.size} runs") :+
+      s"decision bases: ${if basis.isEmpty then "none" else basis}"

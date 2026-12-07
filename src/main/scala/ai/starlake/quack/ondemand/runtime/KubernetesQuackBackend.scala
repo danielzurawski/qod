@@ -201,6 +201,11 @@ final class KubernetesQuackBackend(
     portEnv.setName("QOD_NODE_PORT")
     portEnv.setValue(quackPort.toString)
     envs.add(portEnv)
+    // The node image's qod-node (CI's Linux build) serves the distributed engine's exchange.
+    val exchangeEnv = new EnvVar()
+    exchangeEnv.setName(ExchangePort.EnvVar)
+    exchangeEnv.setValue(ExchangePort.of(quackPort).toString)
+    envs.add(exchangeEnv)
     val nodeIdEnv = new EnvVar()
     nodeIdEnv.setName(NodeSecretFiles.NodeIdEnv)
     nodeIdEnv.setValue(spec.nodeId)
@@ -215,7 +220,11 @@ final class KubernetesQuackBackend(
     }
 
     val containerPort = new ContainerPort()
+    containerPort.setName("quack")
     containerPort.setContainerPort(quackPort)
+    val exchangePort = new ContainerPort()
+    exchangePort.setName("exchange")
+    exchangePort.setContainerPort(ExchangePort.of(quackPort))
 
     // Base pod: gated template, else built from scratch.
     val templated =
@@ -246,7 +255,7 @@ final class KubernetesQuackBackend(
     }
     quack.setImage(image)
     quack.setEnv(envs)
-    quack.setPorts(java.util.List.of(containerPort))
+    quack.setPorts(java.util.List.of(containerPort, exchangePort))
 
     // Structured cpu/memory become request=limit on the quack container,
     // overwriting any template resources. Only-provided keys are set.
@@ -453,8 +462,13 @@ final class KubernetesQuackBackend(
 
   private def buildService(spec: NodeSpec): Service =
     val svcPort = new ServicePort()
+    svcPort.setName("quack")
     svcPort.setPort(quackPort)
     svcPort.setTargetPort(new IntOrString(quackPort))
+    val exchangeSvcPort = new ServicePort()
+    exchangeSvcPort.setName("exchange")
+    exchangeSvcPort.setPort(ExchangePort.of(quackPort))
+    exchangeSvcPort.setTargetPort(new IntOrString(ExchangePort.of(quackPort)))
 
     val selector = new java.util.HashMap[String, String]()
     selector.put(labelKey, labelValue)
@@ -467,7 +481,7 @@ final class KubernetesQuackBackend(
 
     val svcSpec = new ServiceSpec()
     svcSpec.setSelector(selector)
-    svcSpec.setPorts(java.util.List.of(svcPort))
+    svcSpec.setPorts(java.util.List.of(svcPort, exchangeSvcPort))
     svcSpec.setType(serviceType)
 
     val svcLabels = new java.util.HashMap[String, String]()
@@ -964,6 +978,9 @@ final class KubernetesQuackBackend(
 
   def isAlive(nodeId: String): Boolean =
     Option(client.pods.inNamespace(namespace).withName(nodeId).get()).exists(readPodReady)
+
+  /** Every pod runs the node image's qod-node, which serves the exchange beside quack. */
+  override def exchangePort(node: RunningNode): Option[Int] = Some(ExchangePort.of(node.port))
 
   /** One labeled pod-list per pool per reconcile pass (never a per-node GET storm). Terminating
     * pods don't count as live. Fails OPEN (None) on any apiserver error: reconcile must not prune

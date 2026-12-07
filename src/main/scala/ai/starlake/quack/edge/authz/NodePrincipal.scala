@@ -6,7 +6,9 @@ import ai.starlake.quack.ondemand.rbac.EffectiveSet
 /** Who a statement on a node runs for, as the manager vouches for it in a session handle
   * ([[NodeHandles]]). `tenant` None for a principal of no tenant. `context` is the session's
   * authorization context, which the handle's `ctx` digests; None (the system principal, and every
-  * principal until the router fills it) digests as `{}`.
+  * principal until the router fills it) digests as `{}`. `stage`, set by [[forStage]], makes every
+  * handle minted for it a stage task's ([[NodeTask.Stage]]): the final stage of a distributed run
+  * goes through a door's own node call, which mints from the principal alone.
   */
 final case class NodePrincipal(
     id: String,
@@ -14,8 +16,14 @@ final case class NodePrincipal(
     tenant: Option[String],
     superuser: Boolean,
     system: Boolean,
-    context: Option[DecideContext] = None
-)
+    context: Option[DecideContext] = None,
+    stage: Option[StageDirective] = None
+):
+
+  /** This principal running one stage task under `directive`: the same context object, so the
+    * statement's "authorization unavailable" markers still read as its own.
+    */
+  def forStage(directive: StageDirective): NodePrincipal = copy(stage = Some(directive))
 
 object NodePrincipal:
 

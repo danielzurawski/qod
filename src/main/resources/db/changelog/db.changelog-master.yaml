@@ -131,3 +131,11 @@ databaseChangeLog:
       file: db/changelog/0062-row-policy-name-command.yaml
   - include:
       file: db/changelog/0063-fleet-heartbeat-node-token.yaml
+  - include:
+      file: db/changelog/0064-pool-split.yaml
+  - include:
+      file: db/changelog/0065-stmt-history-split.yaml
+  - include:
+      file: db/changelog/0066-split-runs.yaml
+  - include:
+      file: db/changelog/0067-stmt-history-run-profile.yaml
