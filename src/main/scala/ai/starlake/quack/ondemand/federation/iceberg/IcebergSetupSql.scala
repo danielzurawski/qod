@@ -189,7 +189,10 @@ object IcebergSetupSql:
     * the chain again. Static keys (`config`) get no `REFRESH`: they have nothing to renew, and
     * `refresh_info` would hold the key values. Residual (DuckDB 2.0.1): the renewed secret is
     * written in the transaction of the statement that triggered it, so a statement that then fails
-    * for another reason rolls it back, and the signer tries again only 300 s later.
+    * for another reason rolls it back, and the signer tries again only 300 s later. Once the node's
+    * init SQL turned external access off, the aws extension refuses that replay, and qod-node
+    * renews the secret itself 15 min before its credentials expire
+    * (native/qod-node/src/credential_refresh.cpp).
     */
   private def awsParams(cfg: IcebergRestConfig): List[String] =
     val creds = cfg.awsCredentials match

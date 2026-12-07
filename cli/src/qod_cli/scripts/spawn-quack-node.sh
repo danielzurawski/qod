@@ -858,10 +858,12 @@ append_closed_sql "${extraSetupSql:-}"
 # quack-on-demand.nodeFiles.allowLocal, set by every launcher: only the exact string "false" turns
 # DuckDB's external access off. Then nothing on this node opens a local path outside DuckDB's own
 # temp directory (spills keep working), whatever a catalog lists, for anyone, and DuckDB refuses to
-# turn it back on while the node runs. Last in the stream, after every legitimate INSTALL, LOAD and
-# ATTACH, since none of those runs past the switch; qod-node loads quack right before the first of
-# these SETs (RestrictsNodeAccess). Kept equal to NodeFilesConfig.InitStatements and the PowerShell
-# script (NodeFilesScriptsSpec).
+# turn it back on while the node runs. The one exception is qod-node's own credential refresh
+# (native/qod-node/src/credential_refresh.cpp): a private database that no statement reaches loads
+# the aws and httpfs extensions and runs the AWS credential chain. Last in the stream, after every
+# legitimate INSTALL, LOAD and ATTACH, since none of those runs past the switch; qod-node loads quack
+# right before the first of these SETs (RestrictsNodeAccess). Kept equal to
+# NodeFilesConfig.InitStatements and the PowerShell script (NodeFilesScriptsSpec).
 #   LOAD httpfs: nothing autoloads past the switch. quack_serve needs its crypto module on a node
 #     that has not loaded it, a user's S3 credential needs its secret type, and DuckDB stores a
 #     scheme as a local path (s3:///) unless the extension of its file system is loaded.

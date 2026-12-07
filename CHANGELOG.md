@@ -123,9 +123,22 @@
   token included in the request is expired" once they expired, while statements that read no table,
   and the health probe, still passed. The secret now has `REFRESH 'auto'`, as `qod_data_s3` already
   had, so the iceberg and httpfs extensions run the chain again before the credentials expire. Static
-  keys (`config`) are unchanged. It applies at each node's next start. A node with
-  `QOD_NODE_ALLOW_LOCAL_FILES=false` still cannot renew them: the aws extension refuses the credential
-  chain once external access is off.
+  keys (`config`) are unchanged. It applies at each node's next start. On a node with
+  `QOD_NODE_ALLOW_LOCAL_FILES=false`, qod-node renews them (next entry).
+- **qod-node renews `credential_chain` secrets under the lock-down.** With
+  `QOD_NODE_ALLOW_LOCAL_FILES=false` a node's init SQL ends by turning external access off, and the
+  aws extension then refuses the credential chain that httpfs and iceberg run to renew a
+  `REFRESH 'auto'` secret. They log that only at DEBUG and keep the expired token, so every read of
+  `qod_data_s3` and of an Iceberg source with `credential_chain` failed once the node's temporary
+  credentials expired, while `SELECT 1` and the health probe still passed. On such a node qod-node now
+  renews these secrets itself, 15 min before their credentials expire: it creates each one again in a
+  private in-memory database that keeps external access and that no statement reaches, and installs
+  the result as a static secret of the same name, type, scope and storage. It logs each renewal
+  (`refreshed the credentials of secret`) and each failure (`cannot refresh the credentials of
+  secret`); a failure keeps the current keys and is retried after a minute. A node that cannot start
+  the renewal (its private database cannot load `aws` or `httpfs`, or such a secret is persistent)
+  does not start: qod-node exits 1 with `starting the credential refresh failed`. Nodes with external
+  access on are unchanged. It applies at each node's next start.
 - **HA: a lost leader no longer keeps the leader lock for hours, and a stuck one stops leading
   (#407).** The coordinator's connection and the pool locks' had no socket timeout and no
   keepalive. After a leader's host or network was lost, Postgres kept its session, with the leader
