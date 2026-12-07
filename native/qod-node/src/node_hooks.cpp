@@ -1225,11 +1225,13 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	}
 #ifdef QOD_NODE_ENGINE
 	if (facts_task) {
-		// A privileged principal reads under no column policy (above), so its facts mark no column masked.
+		// A privileged principal reads under no policy (above), so its facts mark no column masked and refuse no
+		// grouped average for a policy.
 		auto privileged = installed.principal.superuser || installed.principal.system;
 		AnswerInstead(input, statement,
 		              AnswerPlanFacts(context, *facts_text,
-		                              privileged ? std::vector<ColumnPolicy> {} : installed.column_policies),
+		                              privileged ? std::vector<ColumnPolicy> {} : installed.column_policies,
+		                              privileged ? std::vector<RowPolicy> {} : installed.row_policies),
 		              *context.registered_state->Get<SessionState>(SessionState::kKey), kPlanFactsColumn);
 	}
 #endif

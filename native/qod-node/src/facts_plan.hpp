@@ -173,6 +173,10 @@ struct FactsPlan {
 	duckdb::shared_ptr<duckdb::Binder> binder;
 	//! Non-null exactly when `refusal` is empty; its operator types are resolved.
 	duckdb::unique_ptr<duckdb::LogicalOperator> plan;
+	//! Whether the bound plan, before any optimizer, holds a grouped average of an exact type (an integer or a
+	//! DECIMAL). DuckDB may rewrite one to SUM / COUNT, whose double differs, on whether its argument can be NULL,
+	//! which a policy boundary hides on the node: AnswerPlanFacts refuses it under a policy covering a table read.
+	bool grouped_exact_average = false;
 	duckdb::vector<duckdb::Identifier> names;
 	duckdb::vector<duckdb::LogicalType> types;
 	std::vector<TimeValue> time_values;

@@ -4,8 +4,12 @@
 #include "node_hooks.hpp"
 
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/optional.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/column/column_data_scan_states.hpp"
+#include "duckdb/common/types/hugeint.hpp"
+#include "duckdb/common/vector_operations/ternary_executor.hpp"
+#include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -633,6 +637,56 @@ StageCheck::~StageCheck() {
 	context_.registered_state->Remove(kStageCheckKey);
 }
 
+namespace {
+
+void AvgFinalize(DataChunk &args, ExpressionState &, Vector &result) {
+	auto &sum_type = args.data[0].GetType();
+	auto decimal = sum_type.id() == LogicalTypeId::DECIMAL;
+	if (sum_type.InternalType() != PhysicalType::INT128 || (!decimal && sum_type.id() != LogicalTypeId::HUGEINT)) {
+		throw InvalidInputException("%s: the sum is a HUGEINT or a DECIMAL(38, s), not %s", kAvgFinalizeFunction,
+		                            sum_type.ToString());
+	}
+	// GetAverageDivident's factor: the decimal average's bind data holds the scale as a double.
+	optional<double> scale;
+	if (decimal) {
+		scale = Hugeint::Cast<double>(Hugeint::POWERS_OF_TEN[DecimalType::GetScale(sum_type)]);
+	}
+	TernaryExecutor::Execute<hugeint_t, hugeint_t, int32_t, double>(
+	    args.data[0], args.data[1], args.data[2], result,
+	    [&](hugeint_t sum, hugeint_t count, int32_t bits) -> optional<double> {
+		    uint64_t n = 0;
+		    if (!Hugeint::TryCast<uint64_t>(count, n)) {
+			    throw InvalidInputException("%s: a count out of range", kAvgFinalizeFunction);
+		    }
+		    if (n == 0) {
+			    return {};
+		    }
+		    if (bits == 16) {
+			    // IntegerAverageOperation: an int64 state, divided in double.
+			    int64_t value = 0;
+			    if (!Hugeint::TryCast<int64_t>(sum, value)) {
+				    throw OutOfRangeException("%s: a 16-bit average's sum past an int64", kAvgFinalizeFunction);
+			    }
+			    double divident = double(n);
+			    if (scale) {
+				    divident *= *scale;
+			    }
+			    return double(value) / divident;
+		    }
+		    if (bits != 32 && bits != 64 && bits != 128) {
+			    throw InvalidInputException("%s: bits is 16, 32, 64 or 128, not %d", kAvgFinalizeFunction, bits);
+		    }
+		    // IntegerAverageOperationHugeint and HugeintAverageOperation: a 128-bit state, divided in long double.
+		    long double divident = static_cast<long double>(n);
+		    if (scale) {
+			    divident *= *scale;
+		    }
+		    return static_cast<double>(Hugeint::Cast<long double>(sum) / divident);
+	    });
+}
+
+} // namespace
+
 void RegisterStageFunctions(ExtensionLoader &loader, std::shared_ptr<NodeAuthz> authz,
                             std::shared_ptr<ExchangeNode> exchange) {
 	auto info = make_shared_ptr<StageFunctionInfo>(std::move(authz), std::move(exchange));
@@ -657,6 +711,11 @@ void RegisterStageFunctions(ExtensionLoader &loader, std::shared_ptr<NodeAuthz> 
 	TableFunction close(kExchangeCloseFunction, {LogicalType::VARCHAR}, CloseScan, CloseBind, ControlInit);
 	close.function_info = info;
 	loader.RegisterFunction(close);
+
+	// ANY keeps the sum's own type (a HUGEINT or a DECIMAL(38, s)), whose scale the function reads.
+	ScalarFunction finalize(kAvgFinalizeFunction, {LogicalType::ANY, LogicalType::HUGEINT, LogicalType::INTEGER},
+	                        LogicalType::DOUBLE, AvgFinalize);
+	loader.RegisterFunction(finalize);
 }
 
 } // namespace qod

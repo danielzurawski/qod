@@ -251,6 +251,46 @@ int main() {
 	               R"([{"column":"k","op":"<","type":"INTEGER","value":"50"}])",
 	       "the filter on the masked column is not reported");
 
+	// ---- a grouped average over an exact type, under a policy covering a table it reads, is refused: the node puts
+	// that table behind a policy boundary, where DuckDB cannot prove a column holds no NULL, so one node keeps an
+	// average native that the facts (planned without the policies) would turn into SUM / COUNT, whose double differs
+	auto refusal_of = [&](const MintSpec &spec, const std::string &sql, const std::string &what) {
+		auto answer = FactsOf(alice, spec, sql, what);
+		return answer.kind == qod::JsonValue::Kind::OBJECT ? answer.object.at("refusal").string : "no answer";
+	};
+	const std::string grouped_average = "SELECT k % 3 AS g, avg(k) AS a, count(*) AS c FROM t GROUP BY 1";
+	MintSpec row_average = Spec("u-alice", "");
+	row_average.row_policies.push_back({"rl", "memory", "main", "t", "k < 10"});
+	Expect(refusal_of(row_average, grouped_average, "a grouped average under a row policy") == "policy_average",
+	       "a grouped average under a row policy is refused policy_average");
+	MintSpec column_average = Spec("u-alice", "");
+	column_average.column_policies.push_back({"cp", "memory", "main", "t", "v", "mask", "CAST(0 AS DECIMAL(21, 1))"});
+	Expect(refusal_of(column_average, grouped_average, "a grouped average under a column policy") ==
+	           "policy_average",
+	       "a grouped average under a column policy on another column of its table is refused policy_average");
+	Expect(refusal_of(row_average, "SELECT sum(x) AS s FROM (SELECT k % 3 AS g, avg(k) AS x FROM t GROUP BY 1)",
+	                  "a grouped average under a row policy, in a subquery") == "policy_average",
+	       "a grouped average in a subquery is refused too");
+	Expect(refusal_of(Spec("u-alice", ""), grouped_average, "a grouped average under no policy").empty(),
+	       "a grouped average under no policy is planned");
+	Expect(refusal_of(row_average, "SELECT avg(k) AS a, count(*) AS c FROM t", "an average with no group").empty(),
+	       "an average with no group is planned under a policy: DuckDB rewrites it whatever the boundary");
+	Expect(refusal_of(row_average, "SELECT k % 3 AS g, avg(k * 0.5::DOUBLE) AS a FROM t GROUP BY 1",
+	                  "a grouped average of a DOUBLE")
+	           .empty(),
+	       "a grouped average of a DOUBLE is planned under a policy: both forms divide the same sum");
+	Expect(refusal_of(row_average, "SELECT k % 3 AS g, avg(d::TIMESTAMP) AS a FROM t GROUP BY 1",
+	                  "a grouped average of a TIMESTAMP")
+	           .empty(),
+	       "a grouped average of a TIMESTAMP is not refused for a policy: DuckDB never rewrites one");
+	Expect(refusal_of(row_average, "SELECT w, avg(k) AS a FROM u GROUP BY w", "a policy on another table").empty(),
+	       "a grouped average is planned when no policy covers a table it reads");
+	MintSpec other_column = Spec("u-alice", "");
+	other_column.column_policies.push_back({"cp", "memory", "main", "secret", "x", "mask", "0"});
+	Expect(refusal_of(other_column, "SELECT w, avg(k) AS a FROM u GROUP BY w", "a column policy on another table")
+	           .empty(),
+	       "a column policy on another table refuses nothing");
+
 	// ---- refusals come back as facts, not errors
 	auto refused = FactsOf(alice, Spec("u-alice", ""), "SELECT random() AS r", "a volatile statement's facts call");
 	Expect(refused.kind == qod::JsonValue::Kind::OBJECT && refused.object.at("refusal").string == "volatile_function",

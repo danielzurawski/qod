@@ -275,6 +275,24 @@ std::string HashedUnder(const Planned &p, int64_t op, const std::string &key, co
 	                 {{"hash", 0, {{p.Column(child, key), key_type}}, 2, {1}}, {"gather", 1, {}, 1, {2}}});
 }
 
+//! `aggregate` whole, with everything under it, in a stage of `tasks` tasks reading `reads`, gathered into a final
+//! stage holding what sits above it.
+std::string WholeUnderGather(const Planned &p, int64_t aggregate, int64_t tasks,
+                             const std::vector<std::string> &reads) {
+	int64_t parent = -1;
+	for (auto &op : p.ops) {
+		for (auto child : op.children) {
+			if (child == aggregate) {
+				parent = op.id;
+			}
+		}
+	}
+	auto slot = p.SlotOf(parent, aggregate);
+	StageSpec scan {aggregate, tasks, p.Under(aggregate, {}), {}, reads, {}, {0}};
+	StageSpec last {p.root, 1, p.Under(p.root, {{parent, slot}}), {}, {}, {{0, parent, slot}}, {}};
+	return GraphJson({scan, last}, {{"gather", 0, {}, 1, {1}}});
+}
+
 // ---- running ------------------------------------------------------------------------------------------
 
 struct Rendered {
@@ -310,11 +328,13 @@ Rendered Render(duckdb::Connection &planner, const std::string &sql,
 
 bool verbose = std::getenv("QOD_STAGE_SQL_VERBOSE") != nullptr;
 
-//! Renders `sql` cut by `graph_of`, runs every task, and compares the final answer with the statement's own.
+//! Renders `sql` cut by `graph_of`, runs every task, and compares the final answer with the statement's own: a DOUBLE
+//! or a FLOAT cell within a relative 1e-9 (summed in another order), unless `exact`, which compares every cell's text.
 //! `zone`, when given, is the planning session's TimeZone (and the statement's own answer's); the tasks run on a
 //! session set to another, which the stage clock overrides.
-void Composes(Node &node, const std::string &what, const std::string &sql,
-              const std::function<std::string(const Planned &)> &graph_of, bool ordered, const std::string &zone = "") {
+void ComposesAs(Node &node, const std::string &what, const std::string &sql,
+                const std::function<std::string(const Planned &)> &graph_of, bool ordered, const std::string &zone,
+                bool exact) {
 	duckdb::Connection planner(node.db);
 	if (!zone.empty()) {
 		ExpectOk(planner, "SET TimeZone = '" + zone + "'", what + ": the planning zone");
@@ -342,8 +362,34 @@ void Composes(Node &node, const std::string &what, const std::string &sql,
 	}
 	auto expected = ExpectOk(plain, sql, what + ": the statement alone");
 	Expect(!expected.rows.empty(), what + ": the statement answers rows");
-	Expect(SameRows(answer.rows, expected.rows, ordered, rendered.types),
-	       what + ": the stages answer what the statement answers");
+	auto same = exact ? SameRowsBy(answer.rows, expected.rows, ordered,
+	                               [](size_t, const std::string &a, const std::string &b) { return a == b; })
+	                  : SameRows(answer.rows, expected.rows, ordered, rendered.types);
+	std::string shown;
+	if (!same) {
+		for (auto *rows : {&answer.rows, &expected.rows}) {
+			shown += rows == &answer.rows ? " stages:" : "; alone:";
+			for (auto &row : *rows) {
+				shown += " (";
+				for (size_t c = 0; c < row.size(); c++) {
+					shown += (c ? ", " : "") + row[c];
+				}
+				shown += ")";
+			}
+		}
+	}
+	Expect(same, what + ": the stages answer what the statement answers" + shown);
+}
+
+void Composes(Node &node, const std::string &what, const std::string &sql,
+              const std::function<std::string(const Planned &)> &graph_of, bool ordered, const std::string &zone = "") {
+	ComposesAs(node, what, sql, graph_of, ordered, zone, false);
+}
+
+//! Composes, every cell compared exactly: an average must be the very double the statement answers alone.
+void ComposesExactly(Node &node, const std::string &what, const std::string &sql,
+                     const std::function<std::string(const Planned &)> &graph_of, bool ordered) {
+	ComposesAs(node, what, sql, graph_of, ordered, "", true);
 }
 
 void Refused(Node &node, const std::string &what, const std::string &sql,
@@ -375,6 +421,109 @@ int main() {
 		         "CREATE TABLE v AS SELECT i::BIGINT AS a, (CASE WHEN i % 10 = 0 THEN i + 1 ELSE i END)::BIGINT AS b "
 		         "FROM range(0, 1000, 2) r(i)",
 		         "table v");
+	}
+
+	// ---- An average split over an exact type is the double one node computes, whichever form DuckDB gives it there.
+	// One node keeps a grouped average native unless DuckDB rewrites it to SUM(x) / COUNT(x) (no group; a SUM(x) or
+	// COUNT(x) beside it; or x with no NULL beside a count or average whose argument has none). Native, it divides
+	// the exact sum once, in double for a 16-bit argument and in long double for a 32- or 64-bit one; the rewritten
+	// form casts the sum to DOUBLE first. Three 1.41s give 1.41 native and 1.4100000000000001 rewritten.
+	{
+		duckdb::Connection setup(node.db);
+		ExpectOk(setup,
+		         "CREATE TABLE av AS SELECT i::BIGINT AS k, 'g' || (i % 3)::VARCHAR AS g, 1.41::DECIMAL(15,2) AS x, "
+		         "1.41::DECIMAL(4,2) AS s, 1.41::DECIMAL(9,2) AS m, (i % 7)::INTEGER AS n, (i % 5)::TINYINT AS t, "
+		         "1.41::DECIMAL(38,2) AS big, (i * 3)::HUGEINT AS h FROM range(9) r(i)",
+		         "table av");
+		ExpectOk(setup, "CREATE TABLE avn AS SELECT * FROM av UNION ALL SELECT 99, 'gz', NULL, NULL, NULL, NULL, NULL, "
+		                "NULL, NULL",
+		         "table avn, a NULL in a group of its own");
+	}
+	auto split_av = [](const Planned &p) {
+		return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("av"), "k", {3, 6}));
+	};
+	auto split_avn = [](const Planned &p) {
+		return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("avn"), "k", {3, 6}));
+	};
+	for (auto &c : std::vector<std::vector<std::string>> {{"DECIMAL(15,2)", "x"},
+	                                                      {"DECIMAL(4,2)", "s"},
+	                                                      {"DECIMAL(9,2)", "m"},
+	                                                      {"DECIMAL(38,2)", "big"},
+	                                                      {"INTEGER", "n"},
+	                                                      {"TINYINT", "t"},
+	                                                      {"HUGEINT", "h"}}) {
+		ComposesExactly(node, "a lone grouped average of a " + c[0],
+		                "SELECT g, avg(" + c[1] + ") AS a FROM av GROUP BY g", split_av, false);
+	}
+	ComposesExactly(node, "a HAVING on a split average", "SELECT g FROM av GROUP BY g HAVING avg(x) = 1.41", split_av,
+	                false);
+	ComposesExactly(node, "an average beside count(*), no NULL (rewritten on one node)",
+	                "SELECT g, avg(x) AS a, count(*) AS c FROM av GROUP BY g", split_av, false);
+	ComposesExactly(node, "an average beside count(*), a NULL in another group (native on one node)",
+	                "SELECT g, avg(x) AS a, count(*) AS c FROM avn GROUP BY g", split_avn, false);
+	ComposesExactly(node, "an average beside a sum of its argument",
+	                "SELECT g, avg(x) AS a, sum(x) AS t FROM av GROUP BY g", split_av, false);
+	ComposesExactly(node, "an average with no group", "SELECT avg(x) AS a FROM av", split_av, false);
+	ComposesExactly(node, "a sum of a DECIMAL(38,2) and of a HUGEINT",
+	                "SELECT g, sum(big) AS b, sum(h) AS c FROM av GROUP BY g", split_av, false);
+
+	// A whole aggregate's task plans SQL written after the optimizers, which can prove an argument holds no NULL where
+	// the statement did not: a cut's range on it, a filter the optimizer derived from a join on it. A native average
+	// stays native there all the same, so a HAVING on it keeps the group one node keeps.
+	{
+		duckdb::Connection setup(node.db);
+		ExpectOk(setup, "CREATE TABLE aw AS SELECT 1.41::DECIMAL(15,2) AS y", "table aw");
+		ExpectOk(setup, "CREATE TABLE a3 AS SELECT * FROM avn WHERE k < 3 OR k = 99",
+		         "table a3, three 1.41s and a NULL");
+	}
+	ComposesExactly(
+	    node, "a HAVING on a whole average in tasks cut on its argument",
+	    "SELECT x, count(*) AS c FROM a3 GROUP BY x HAVING avg(x) = 1.41",
+	    [](const Planned &p) {
+		    return WholeUnderGather(p, p.Of("aggregate")[0], 3,
+		                            {CutText(p.Get("a3"), "x", "DECIMAL(15,2)", {"1.00", "2.00"})});
+	    },
+	    false);
+	ComposesExactly(
+	    node, "a whole average of a join's key, filtered through the join",
+	    "SELECT a.g, avg(a.x) AS m, count(*) AS c FROM avn a JOIN aw ON a.x = aw.y WHERE aw.y > 1.00 GROUP BY a.g",
+	    [](const Planned &p) {
+		    return WholeUnderGather(p, p.Of("aggregate")[0], 1, {Whole(p.Get("avn")), Whole(p.Get("aw"))});
+	    },
+	    false);
+	auto whole_avn = [](const Planned &p) {
+		return WholeUnderGather(p, p.Of("aggregate")[0], 1, {Whole(p.Get("avn"))});
+	};
+	for (auto &c : std::vector<std::vector<std::string>> {{"DECIMAL(15,2)", "x"},
+	                                                      {"DECIMAL(4,2)", "s"},
+	                                                      {"DECIMAL(9,2)", "m"},
+	                                                      {"DECIMAL(38,2)", "big"},
+	                                                      {"INTEGER", "n"},
+	                                                      {"TINYINT", "t"},
+	                                                      {"HUGEINT", "h"}}) {
+		ComposesExactly(node, "a whole average of a " + c[0] + " beside count(*)",
+		                "SELECT g, avg(" + c[1] + ") AS a, count(*) AS c FROM avn GROUP BY g", whole_avn, false);
+	}
+	ComposesExactly(
+	    node, "a whole aggregate's other calls beside its averages",
+	    "SELECT x, avg(x) FILTER (WHERE k > 0) AS f, avg(DISTINCT x) AS d, min(g) AS mn, string_agg(g, ',' ORDER BY k) "
+	    "AS s, count(*) AS c FROM a3 GROUP BY x",
+	    [](const Planned &p) {
+		    return WholeUnderGather(p, p.Of("aggregate")[0], 3,
+		                            {CutText(p.Get("a3"), "x", "DECIMAL(15,2)", {"1.00", "2.00"})});
+	    },
+	    false);
+
+	// A node whose trusted init SQL turned DuckDB's rewrite off keeps every average native, even one with no group.
+	{
+		duckdb::Connection setup(node.db);
+		ExpectOk(setup, "SET GLOBAL disabled_optimizers = 'aggregate_function_rewriter'", "the rewrite off");
+	}
+	ComposesExactly(node, "an average with no group, the rewrite off", "SELECT avg(x) AS a FROM av WHERE k < 3",
+	                split_av, false);
+	{
+		duckdb::Connection setup(node.db);
+		ExpectOk(setup, "RESET GLOBAL disabled_optimizers", "the rewrite back on");
 	}
 
 	// An aggregate split around a gather: three tasks each cut on k aggregate their range, one task regroups.

@@ -8,6 +8,7 @@
 #include "column_policies.hpp"
 #include "facts_plan.hpp"
 #include "json.hpp"
+#include "row_policies.hpp"
 
 #include <cstdint>
 #include <map>
@@ -43,8 +44,13 @@ JsonValue DescribePlanFacts(duckdb::ClientContext &context, FactsPlan &facts,
 JsonValue WithoutUnhashed(const JsonValue &facts);
 
 //! A facts call's answer: `sql` planned again (PlanForFacts) and described, as canonical JSON. Call inside the
-//! statement's transaction, only once the statement was decided.
+//! statement's transaction, only once the statement was decided. `column_policies` and `row_policies` are the
+//! caller's (none for a superuser): a grouped average of an exact type over a table one of them covers is refused
+//! policy_average, since the node runs that table behind a policy boundary, through which DuckDB cannot prove a
+//! column holds no NULL, so it may keep an average native that the facts, planned without the policies, rewrite
+//! to SUM / COUNT, and the two give different doubles.
 std::string AnswerPlanFacts(duckdb::ClientContext &context, const std::string &sql,
-                            const std::vector<ColumnPolicy> &column_policies);
+                            const std::vector<ColumnPolicy> &column_policies,
+                            const std::vector<RowPolicy> &row_policies);
 
 } // namespace qod

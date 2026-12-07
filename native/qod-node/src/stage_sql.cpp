@@ -520,6 +520,10 @@ private:
 		if (*mode == StageOpMode::FINAL && op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 			return FinalAggregate(op.Cast<LogicalAggregate>(), id);
 		}
+		if (*mode == StageOpMode::WHOLE && op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+		    HoldsExactAverage(op.Cast<LogicalAggregate>())) {
+			return WholeAggregate(op.Cast<LogicalAggregate>());
+		}
 		if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
 			auto input = InputAt(id, 0);
 			if (!input) {
@@ -920,12 +924,14 @@ private:
 		}
 	}
 
-	//! An aggregate's partial half: per group, each aggregate's partial result (an avg as a sum and a count).
-	std::string PartialAggregate(LogicalAggregate &aggregate) {
-		CheckSplittable(aggregate);
-		if (task_ == 0) {
-			CheckPartialAggregate(aggregate);
-		}
+	//! What renders one aggregate call: its index, the call, its SQL over the child (read as q) and its column's name;
+	//! it appends the call's select items to the last argument.
+	using CallItems = std::function<void(idx_t, BoundAggregateExpression &, ParsedExpression &, const std::string &,
+	                                     std::vector<std::string> &)>;
+
+	//! `aggregate` as SQL of its own over its child, read as q: the child's rows from the stage's input when it has
+	//! one, else the child exported; then each group, then each call's items as `call_items` renders them.
+	std::string AggregateSql(LogicalAggregate &aggregate, const CallItems &call_items) {
 		auto &child = *aggregate.children[0];
 		auto input = InputAt(IdOf(aggregate), 0);
 		auto child_sql = input ? InputSql(*input, child) : Export(child, NamesOf(child));
@@ -954,22 +960,97 @@ private:
 			auto exported = Exported(BoundExpressionSQLExporter::ExportAggregateCallAtPath(
 			    call, names, LogicalPlanVerificationPath()));
 			auto name = Col(ColumnId(ColumnBinding(aggregate.aggregate_index, ProjectionIndex(i))));
-			if (call.Function().GetName().GetIdentifierName() == "avg") {
-				auto sum = exported->Copy();
-				sum->Cast<FunctionExpression>().SetFunctionName("sum");
-				auto count = exported->Copy();
-				count->Cast<FunctionExpression>().SetFunctionName("count");
-				items.push_back(sum->ToString() + " AS " + Ident(name + "_s"));
-				items.push_back(count->ToString() + " AS " + Ident(name + "_n"));
-			} else {
-				items.push_back(exported->ToString() + " AS " + Ident(name));
-			}
+			call_items(i, call, *exported, name, items);
 		}
 		std::string select;
 		for (size_t i = 0; i < items.size(); i++) {
 			select += (i ? ", " : "") + items[i];
 		}
 		return "SELECT " + select + " FROM (" + child_sql + ") AS q" + group_by;
+	}
+
+	//! `exported`, an aggregate call's SQL, under the name of another aggregate function: its arguments, DISTINCT,
+	//! FILTER and ORDER BY kept.
+	static std::string Renamed(ParsedExpression &exported, const std::string &function) {
+		auto copy = exported.Copy();
+		copy->Cast<FunctionExpression>().SetFunctionName(function);
+		return copy->ToString();
+	}
+
+	//! An aggregate's partial half: per group, each aggregate's partial result (an avg as a sum and a count).
+	std::string PartialAggregate(LogicalAggregate &aggregate) {
+		CheckSplittable(aggregate);
+		if (task_ == 0) {
+			CheckPartialAggregate(aggregate);
+		}
+		return AggregateSql(aggregate, [](idx_t, BoundAggregateExpression &call, ParsedExpression &exported,
+		                                  const std::string &name, std::vector<std::string> &items) {
+			if (call.Function().GetName().GetIdentifierName() == "avg") {
+				items.push_back(Renamed(exported, "sum") + " AS " + Ident(name + "_s"));
+				items.push_back(Renamed(exported, "count") + " AS " + Ident(name + "_n"));
+			} else {
+				items.push_back(exported.ToString() + " AS " + Ident(name));
+			}
+		});
+	}
+
+	//! The physical width of an average's argument when it is an integer or a DECIMAL, which avg.cpp sums exactly (16,
+	//! 32, 64 or 128); 0 for any other argument.
+	static int ExactAverageBits(const BoundAggregateExpression &call) {
+		if (call.Function().GetName().GetIdentifierName() != "avg" || call.GetChildren().size() != 1) {
+			return 0;
+		}
+		auto &argument = call.GetChildren()[0]->GetReturnType();
+		if (!argument.IsNumeric()) {
+			return 0;
+		}
+		switch (argument.InternalType()) {
+		case PhysicalType::INT16:
+			return 16;
+		case PhysicalType::INT32:
+			return 32;
+		case PhysicalType::INT64:
+			return 64;
+		case PhysicalType::INT128:
+			return 128;
+		default:
+			return 0;
+		}
+	}
+
+	//! Whether `aggregate` holds a native average of an integer or a DECIMAL: one DuckDB's rewrite, which the facts
+	//! run as the node does, left an avg.
+	static bool HoldsExactAverage(const LogicalAggregate &aggregate) {
+		for (auto &expression : aggregate.expressions) {
+			if (ExactAverageBits(expression->Cast<BoundAggregateExpression>())) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//! A whole aggregate holding a native average of an integer or a DECIMAL, written so that the task's node cannot
+	//! decide that average again. DuckDB keeps an average native unless it proves its argument holds no NULL, and a
+	//! task's SQL, written after the optimizers, can prove what the statement did not (a cut's range on the argument,
+	//! a filter derived from a join's key), where DuckDB would rewrite it to SUM(x) / COUNT(x), another double. Each
+	//! such average is its exact sum and count finished as avg.cpp finishes them (qod_avg_finalize): its native value.
+	LogicalPlanSQLExportRelation WholeAggregate(LogicalAggregate &aggregate) {
+		auto sql = AggregateSql(aggregate, [](idx_t, BoundAggregateExpression &call, ParsedExpression &exported,
+		                                      const std::string &name, std::vector<std::string> &items) {
+			auto bits = ExactAverageBits(call);
+			if (bits) {
+				items.push_back(Builtin(kAvgFinalizeFunction) + "(" + Renamed(exported, "sum") + ", " +
+				                Renamed(exported, "count") + ", " + std::to_string(bits) + ") AS " + Ident(name));
+			} else {
+				items.push_back(exported.ToString() + " AS " + Ident(name));
+			}
+		});
+		// Relation trusts the columns to be the aggregate's own types: a group or a call DuckDB binds otherwise from
+		// this SQL is refused, never passed on mistyped.
+		if (BindSql(context_, sql).types != aggregate.types) {
+			throw StageRefusal("stage_schema", "a whole aggregate");
+		}
+		return Relation(sql, aggregate);
 	}
 
 	//! An aggregate's final half: its partial results regrouped, cast to the aggregate's own types.
@@ -1005,8 +1086,17 @@ private:
 				if (type.id() != LogicalTypeId::DOUBLE) {
 					throw StageRefusal("unrenderable", "a split avg that is not DOUBLE");
 				}
-				item = Builtin("/") + "(CAST(" + Builtin("sum") + "(q." + Ident(name + "_s") + ") AS DOUBLE), CAST(" +
-				       Builtin("sum") + "(q." + Ident(name + "_n") + ") AS DOUBLE))";
+				auto sums = Builtin("sum") + "(q." + Ident(name + "_s") + ")";
+				auto counts = Builtin("sum") + "(q." + Ident(name + "_n") + ")";
+				// Finished as one node finishes it: an integer or a DECIMAL argument's sum is exact, and divided as
+				// avg.cpp divides it, by its physical width (qod_avg_finalize); a DOUBLE one's in double.
+				auto bits = ExactAverageBits(call);
+				if (bits) {
+					item = Builtin(kAvgFinalizeFunction) + "(" + sums + ", " + counts + ", " + std::to_string(bits) +
+					       ")";
+				} else {
+					item = Builtin("/") + "(CAST(" + sums + " AS DOUBLE), CAST(" + counts + " AS DOUBLE))";
+				}
 			} else {
 				item = Builtin(function) + "(" + column + ")";
 			}

@@ -10,6 +10,7 @@
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/optimizer/aggregate_function_rewriter.hpp"
 #include "duckdb/optimizer/build_probe_side_optimizer.hpp"
 #include "duckdb/optimizer/constant_or_null_simplification.hpp"
 #include "duckdb/optimizer/cte_filter_pusher.hpp"
@@ -31,6 +32,7 @@
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_secure_view.hpp"
 #include "duckdb/planner/subquery/flatten_dependent_join.hpp"
@@ -50,6 +52,9 @@ FactsOptimizer FactsOptimizerHandling(OptimizerType type) {
 	// Rewrites that hold for any data and leave a plan SQL can express.
 	case OptimizerType::EXPRESSION_REWRITER:
 	case OptimizerType::CTE_INLINING:
+	// As on the node, so that an average the node rewrites to SUM(x) / COUNT(x) is that in every stage too, and one
+	// it leaves native is finished as native (stage_sql.cpp's FinalAggregate): the two forms give different doubles.
+	case OptimizerType::AGGREGATE_FUNCTION_REWRITER:
 	case OptimizerType::FILTER_PULLUP:
 	case OptimizerType::FILTER_PUSHDOWN:
 	case OptimizerType::CTE_FILTER_PUSHER:
@@ -98,7 +103,6 @@ FactsOptimizer FactsOptimizerHandling(OptimizerType type) {
 	// A long IN list becomes a mark join over a chunk scan, outside the closed operator list.
 	case OptimizerType::IN_CLAUSE:
 	// The planner places and decomposes aggregates itself, and grouping sets are refused.
-	case OptimizerType::AGGREGATE_FUNCTION_REWRITER:
 	case OptimizerType::PARTIAL_AGGREGATE_PUSHDOWN:
 	case OptimizerType::COMMON_AGGREGATE:
 	case OptimizerType::DISTINCT_AGGREGATE_REWRITE:
@@ -132,6 +136,17 @@ unique_ptr<LogicalOperator> OptimizeForFacts(Binder &binder, ClientContext &cont
 		CTEInlining inlining(optimizer);
 		plan = inlining.Optimize(std::move(plan));
 	});
+	// DuckDB runs SELF_JOIN_AGGREGATE between the two; it rewrites a self-join under a parent that ignores duplicates
+	// into a GROUP BY with min and max only, so it leaves every average as it was. Unlike the other passes here, this
+	// one changes results (an average's two forms give different doubles), so it runs exactly when the node runs it:
+	// not when disabled_optimizers names it or enable_optimizer is off, which a trusted init statement can set. Its
+	// rules read COMMON_AGGREGATE and STATISTICS_PROPAGATION in disabled_optimizers the same way.
+	if (!Optimizer::OptimizerDisabled(context, OptimizerType::AGGREGATE_FUNCTION_REWRITER)) {
+		run(OptimizerType::AGGREGATE_FUNCTION_REWRITER, [&] {
+			AggregateFunctionRewriter rewriter(optimizer);
+			rewriter.Optimize(plan);
+		});
+	}
 	run(OptimizerType::FILTER_PULLUP, [&] {
 		FilterPullup pullup;
 		plan = pullup.Rewrite(std::move(plan));
@@ -550,6 +565,31 @@ namespace {
 
 const char *const kCollationSetting = "default_collation";
 
+//! Whether `op` or an operator under it groups and computes an average of an integer or a DECIMAL, which avg.cpp
+//! sums exactly: a numeric argument (the only kind DuckDB's AvgRewriteRule matches) other than FLOAT and DOUBLE.
+bool HoldsGroupedExactAverage(LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		if (!aggregate.groups.empty()) {
+			for (auto &expression : aggregate.expressions) {
+				auto &call = expression->Cast<BoundAggregateExpression>();
+				if (call.Function().GetName().GetIdentifierName() == "avg" && call.GetChildren().size() == 1) {
+					auto &type = call.GetChildren()[0]->GetReturnType();
+					if (type.IsNumeric() && type.id() != LogicalTypeId::FLOAT && type.id() != LogicalTypeId::DOUBLE) {
+						return true;
+					}
+				}
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		if (HoldsGroupedExactAverage(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 //! Whether `context` reads `setting` at its default: the session's value, then GLOBAL, then the default.
 bool ReadsDefault(ClientContext &context, const StageSetting &setting) {
 	Value value;
@@ -706,6 +746,7 @@ FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 	// As Planner::CreatePlan does after its post-bind extensions, which this bind never ran.
 	RecursiveDependentJoinPlanner::Plan(*facts.binder, plan);
 	plan = FlattenDependentJoins::DecorrelateIndependent(*facts.binder, std::move(plan));
+	facts.grouped_exact_average = HoldsGroupedExactAverage(*plan);
 	facts.plan = OptimizeForFacts(*facts.binder, context, std::move(plan));
 	facts.plan->ResolveOperatorTypes();
 	return facts;

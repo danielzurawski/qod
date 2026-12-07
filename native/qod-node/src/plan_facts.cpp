@@ -858,6 +858,35 @@ JsonValue Refused(const std::string &why) {
 	return JsonObject({{"v", JsonInt(kPlanFactsVersion)}, {"refusal", JsonString(why)}});
 }
 
+//! Whether `op` or an operator under it scans a table one of the policies covers.
+bool ScansPolicyTable(LogicalOperator &op, const std::vector<ColumnPolicy> &column_policies,
+                      const std::vector<RowPolicy> &row_policies) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto table = op.Cast<LogicalGet>().GetTable();
+		if (table) {
+			auto catalog = table->ParentCatalog().GetName().GetIdentifierName();
+			auto schema = table->ParentSchema().name.GetIdentifierName();
+			auto name = table->name.GetIdentifierName();
+			for (auto &policy : column_policies) {
+				if (ColumnPolicyMatches(policy, catalog, schema, name)) {
+					return true;
+				}
+			}
+			for (auto &policy : row_policies) {
+				if (RowPolicyMatches(policy, catalog, schema, name)) {
+					return true;
+				}
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		if (ScansPolicyTable(*child, column_policies, row_policies)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 } // namespace
 
 JsonValue WithoutUnhashed(const JsonValue &facts) {
@@ -938,8 +967,13 @@ JsonValue DescribePlanFacts(ClientContext &context, FactsPlan &facts,
 }
 
 std::string AnswerPlanFacts(ClientContext &context, const std::string &sql,
-                            const std::vector<ColumnPolicy> &column_policies) {
+                            const std::vector<ColumnPolicy> &column_policies,
+                            const std::vector<RowPolicy> &row_policies) {
 	auto facts = PlanForFacts(context, sql);
+	if (facts.refusal.empty() && facts.grouped_exact_average &&
+	    ScansPolicyTable(*facts.plan, column_policies, row_policies)) {
+		return CanonicalJson(Refused("policy_average"));
+	}
 	return CanonicalJson(DescribePlanFacts(context, facts, column_policies));
 }
 

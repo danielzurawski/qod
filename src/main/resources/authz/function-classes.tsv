@@ -1025,6 +1025,7 @@ prefix	main	scalar	allowed
 printf	main	scalar	allowed
 product	main	aggregate	allowed
 qod_authz_stats	main	table	superuser
+qod_avg_finalize	main	scalar	allowed
 qod_exchange_close	main	table	superuser
 qod_exchange_open	main	table	superuser
 qod_exchange_send	main	table	allowed

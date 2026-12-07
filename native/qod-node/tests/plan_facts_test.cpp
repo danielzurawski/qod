@@ -663,7 +663,8 @@ int main() {
 	       "estimates are left out of the hash");
 	auto answer = qod::ParseJson([&] {
 		std::string text;
-		con.context->RunFunctionInTransaction([&] { text = qod::AnswerPlanFacts(*con.context, "SELECT 42 AS answer", {}); });
+		con.context->RunFunctionInTransaction(
+		    [&] { text = qod::AnswerPlanFacts(*con.context, "SELECT 42 AS answer", {}, {}); });
 		return text;
 	}());
 	Expect(answer.object.at("v").integer == 2, "the answer text parses back");

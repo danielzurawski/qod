@@ -151,8 +151,17 @@ void CheckStructure(const std::string &name, const qod::JsonValue &facts) {
 	if (name == "q01") {
 		auto aggregates = Ops(facts, "aggregate");
 		if (aggregates.size() != 1 || aggregates[0]->object.at("groups").array.size() != 2 ||
-		    aggregates[0]->object.at("aggregates").array.size() != 8) {
-			Fail("q01: one aggregate, two groups, eight aggregates");
+		    aggregates[0]->object.at("aggregates").array.size() != 11) {
+			// Its three averages each sit beside a sum of their argument, so DuckDB rewrites each to a sum and a
+			// count (facts_plan.cpp, AGGREGATE_FUNCTION_REWRITER): 8 aggregates as written, 11 planned.
+			Fail("q01: one aggregate, two groups, eleven aggregates");
+		}
+		if (!aggregates.empty()) {
+			for (auto &call : aggregates[0]->object.at("aggregates").array) {
+				if (call.object.at("function").string == "avg") {
+					Fail("q01: no average left: DuckDB rewrites each to a sum and a count");
+				}
+			}
 		}
 	}
 	if (!Ops(facts, "delim_join").empty() || !Ops(facts, "delim_get").empty()) {

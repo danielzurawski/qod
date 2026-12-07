@@ -41,7 +41,7 @@ for e in "${extensions[@]}"; do
   printf 'INSTALL %s;\nLOAD %s;\n' "$e" "$e" >> "$work/init.sql"
 done
 statements=$((2 * ${#extensions[@]}))
-engine_functions=(qod_exchange_close qod_exchange_open qod_exchange_send qod_input qod_plan_write)
+engine_functions=(qod_avg_finalize qod_exchange_close qod_exchange_open qod_exchange_send qod_input qod_plan_write)
 
 # Strict: a listing made without one of the extensions would classify a node that has it wrongly.
 list() {

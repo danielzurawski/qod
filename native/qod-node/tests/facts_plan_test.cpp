@@ -9,6 +9,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/setting_info.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
@@ -51,6 +52,37 @@ void ExpectRefusal(duckdb::Connection &con, const std::string &sql, const std::s
 	WithFacts(con, sql, [&](qod::FactsPlan &facts) {
 		Expect(facts.refusal == refusal, sql + ": refusal \"" + facts.refusal + "\", expected \"" + refusal + "\"");
 		Expect(!facts.plan, sql + ": a refused statement has no plan");
+	});
+}
+
+//! The names of every aggregate call in `op`'s aggregates, sorted.
+std::multiset<std::string> AggregateNames(duckdb::LogicalOperator &op) {
+	std::multiset<std::string> out;
+	if (op.type == duckdb::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		for (auto &expression : op.expressions) {
+			out.insert(expression->Cast<duckdb::BoundAggregateExpression>().Function().GetName().GetIdentifierName());
+		}
+	}
+	for (auto &child : op.children) {
+		auto names = AggregateNames(*child);
+		out.insert(names.begin(), names.end());
+	}
+	return out;
+}
+
+//! `sql`'s aggregate calls in its facts plan equal `expected`.
+void ExpectAggregates(duckdb::Connection &con, const std::string &sql, const std::multiset<std::string> &expected,
+                      const std::string &what) {
+	WithFacts(con, sql, [&](qod::FactsPlan &facts) {
+		Expect(facts.refusal.empty() && facts.plan, what + ": planned");
+		if (facts.plan) {
+			auto names = AggregateNames(*facts.plan);
+			std::string seen;
+			for (auto &name : names) {
+				seen += " " + name;
+			}
+			Expect(names == expected, what + ": the aggregates are" + seen);
+		}
 	});
 }
 
@@ -173,11 +205,11 @@ void CheckOptimizerClassification() {
 			included.insert(name);
 		}
 	}
-	std::set<std::string> expected {"EXPRESSION_REWRITER",       "CTE_INLINING",   "FILTER_PULLUP",
-	                                "FILTER_PUSHDOWN",           "CTE_FILTER_PUSHER", "DELIMINATOR",
-	                                "EMPTY_RESULT_PULLUP",       "OUTER_JOIN_SIMPLIFICATION", "JOIN_ORDER",
-	                                "UNUSED_COLUMNS",            "DUPLICATE_GROUPS", "BUILD_SIDE_PROBE_SIDE",
-	                                "LIMIT_PUSHDOWN",            "TOP_N"};
+	std::set<std::string> expected {"EXPRESSION_REWRITER",       "CTE_INLINING",   "AGGREGATE_FUNCTION_REWRITER",
+	                                "FILTER_PULLUP",             "FILTER_PUSHDOWN", "CTE_FILTER_PUSHER",
+	                                "DELIMINATOR",               "EMPTY_RESULT_PULLUP", "OUTER_JOIN_SIMPLIFICATION",
+	                                "JOIN_ORDER",                "UNUSED_COLUMNS", "DUPLICATE_GROUPS",
+	                                "BUILD_SIDE_PROBE_SIDE",     "LIMIT_PUSHDOWN", "TOP_N"};
 	Expect(included == expected, "the plan facts optimizer allowlist");
 }
 
@@ -542,6 +574,33 @@ int main() {
 		Expect(follows_value == "japanese", "a skipped pin leaves Calendar unset: " + follows_value);
 		con.Query("RESET GLOBAL Calendar");
 		con.Query("RESET TimeZone");
+	}
+
+	// ---- DuckDB's aggregate rewrite runs as on the node, so the stages compute an average the way one node does:
+	// AVG(x) becomes SUM(x) / COUNT(x) with no group, beside a SUM(x) or COUNT(x) of its own argument, or beside a
+	// count or average whose argument (and its own) has no NULL; a lone grouped average stays native. k has no NULL.
+	ExpectAggregates(con, "SELECT g, avg(k) AS a FROM t GROUP BY g", {"avg"}, "a lone grouped average");
+	ExpectAggregates(con, "SELECT avg(k) AS a FROM t", {"count", "sum"}, "an average with no group");
+	ExpectAggregates(con, "SELECT g, avg(k) AS a, sum(k) AS s FROM t GROUP BY g", {"count", "sum", "sum"},
+	                 "an average beside a sum of its argument");
+	ExpectAggregates(con, "SELECT g, avg(k) AS a, count(*) AS c FROM t GROUP BY g", {"count", "count_star", "sum"},
+	                 "an average beside count(*) over a column with no NULL");
+	auto create_n = con.Query("CREATE TABLE n AS SELECT * FROM t UNION ALL SELECT NULL, 99, NULL");
+	Expect(!create_n->HasError(), "setup: CREATE TABLE n: " + create_n->GetError());
+	ExpectAggregates(con, "SELECT g, avg(k) AS a, count(*) AS c FROM n GROUP BY g", {"avg", "count_star"},
+	                 "an average beside count(*) over a column that holds a NULL");
+	// A node whose trusted init SQL turned the rewrite off, by name or with every optimizer, keeps every average
+	// native, and so do its facts.
+	for (auto &off : std::vector<std::vector<std::string>> {
+	         {"SET GLOBAL disabled_optimizers = 'aggregate_function_rewriter'", "RESET GLOBAL disabled_optimizers"},
+	         {"SET GLOBAL enable_optimizer = false", "RESET GLOBAL enable_optimizer"}}) {
+		auto set = con.Query(off[0]);
+		Expect(!set->HasError(), "setup: " + off[0] + ": " + set->GetError());
+		ExpectAggregates(con, "SELECT avg(k) AS a FROM t", {"avg"}, "an average with no group, after " + off[0]);
+		ExpectAggregates(con, "SELECT g, avg(k) AS a, sum(k) AS s FROM t GROUP BY g", {"avg", "sum"},
+		                 "an average beside a sum of its argument, after " + off[0]);
+		auto reset = con.Query(off[1]);
+		Expect(!reset->HasError(), "setup: " + off[1] + ": " + reset->GetError());
 	}
 
 	WithFacts(con, "SELECT 42 AS answer", [&](qod::FactsPlan &facts) {

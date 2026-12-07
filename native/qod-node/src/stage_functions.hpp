@@ -42,6 +42,8 @@ namespace qod {
 
 constexpr const char *kExchangeSendFunction = "qod_exchange_send";
 constexpr const char *kInputFunction = "qod_input";
+//! The final half of a split average whose argument is an integer or a DECIMAL (stage_sql.cpp, FinalAggregate).
+constexpr const char *kAvgFinalizeFunction = "qod_avg_finalize";
 // qod_input refuses kExchangeIncomplete (exchange_store.hpp) when the rows held from a sender differ from its count.
 
 //! The most partitions one qod_exchange_send call feeds, over all its exchanges: it answers one row per exchange and
@@ -76,7 +78,13 @@ private:
 	duckdb::ClientContext &context_;
 };
 
-//! Registers qod_exchange_send, qod_input, qod_exchange_open and qod_exchange_close over `exchange`.
+//! Registers qod_exchange_send, qod_input, qod_exchange_open and qod_exchange_close over `exchange`, and the scalar
+//! qod_avg_finalize(sum, count, bits): the double DuckDB 2.0.1's avg finalizes from the exact sum of its argument
+//! and the count of its non-NULL values (avg.cpp), so that a split average is the one one node computes. `bits` is
+//! the physical width of the average's argument: 16 (a SMALLINT or a DECIMAL of at most 4 digits) divides the sum
+//! as an int64 in double, 32, 64 or 128 (an INTEGER, a BIGINT, a HUGEINT or a DECIMAL of 5 to 38 digits) divides
+//! it in long double. `sum` is a HUGEINT, or a DECIMAL(38, s) whose scale divides the result as the DECIMAL(w, s)
+//! average's does; NULL when `count` is 0. A pure value transform: any principal may call it.
 void RegisterStageFunctions(duckdb::ExtensionLoader &loader, std::shared_ptr<NodeAuthz> authz,
                             std::shared_ptr<ExchangeNode> exchange);
 
