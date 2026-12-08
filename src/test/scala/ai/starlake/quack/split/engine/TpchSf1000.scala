@@ -1,5 +1,6 @@
 package ai.starlake.quack.split.engine
 
+import ai.starlake.quack.ondemand.CatalogPgSecret
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 
 import java.nio.file.{Path, Paths}
@@ -67,3 +68,24 @@ object TpchSf1000:
       )
       assert(moved == 1, s"$db has no data path")
     finally conn.close()
+
+  /** The init SQL of a node that plans over the catalog restored into `db`: the catalog attached
+    * read-only as `lake` at its stored data path, its password through a temporary secret, in UTC.
+    */
+  def init(db: String): String =
+    val path =
+      CatalogPgSecret.connstr(
+        TestPostgres.pgHost,
+        TestPostgres.pgPort.toString,
+        db,
+        TestPostgres.pgUser
+      )
+    List(
+      "SET GLOBAL TimeZone = 'UTC'",
+      "LOAD ducklake",
+      "LOAD postgres",
+      CatalogPgSecret.createSql(CatalogPgSecret.Name, TestPostgres.pgPass),
+      s"ATTACH '${path.replace("'", "''")}' AS lake (READ_ONLY, " +
+        s"${CatalogPgSecret.metadataParameters(CatalogPgSecret.Name)})",
+      CatalogPgSecret.dropSql(CatalogPgSecret.Name)
+    ).map(_ + ";\n").mkString
