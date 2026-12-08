@@ -1,5 +1,6 @@
 package ai.starlake.quack.it
 
+import ai.starlake.quack.it.EngineTpchWorld.difference
 import ai.starlake.quack.split.engine.{TpchLake, TpchLakePlans, TpchSf1000}
 import io.circe.Json
 
@@ -21,7 +22,9 @@ object EngineBenchmark:
     /** [[EngineTpchWorld.forced]]: every statement the planner can cut is distributed. */
     case Forced extends Profile("forced")
 
-  /** What the remote mode accepts of each TPC-H query's decision, measured run by measured run. */
+  /** What the remote mode accepts of each query's decision ([[queriesOf]]), measured run by
+    * measured run.
+    */
   enum Expect(val wire: String):
     /** Distributed, every run. */
     case Distribute extends Expect("distribute")
@@ -61,11 +64,15 @@ object EngineBenchmark:
     * address `QOD_BENCH_FLIGHT`, `host:port` [the URL's host, port 31338]; `QOD_BENCH_FLIGHT_TLS`
     * [true]; `QOD_BENCH_FLIGHT_VERIFY`, false to accept a self-signed certificate [true]; the pool
     * `QOD_BENCH_TENANT`, `QOD_BENCH_DATABASE`, `QOD_BENCH_POOL` (required); the database's default
-    * schema the run expects `QOD_BENCH_SCHEMA` [by_key]; the acceptance `QOD_BENCH_EXPECT`,
-    * `distribute`, `pinned` or `report` [pinned]; a label of the pass `QOD_BENCH_PASS`, written in
-    * every line [learn-off]; a label of the data's scale `QOD_BENCH_SF` [1000]; the measured runs
-    * of each statement `QOD_BENCH_RUNS` [3] after `QOD_BENCH_WARMUPS` [1]; the bound of a one-node
-    * run `QOD_BENCH_ONE_NODE_BOUND_SEC` [3600]; `QOD_BENCH_STATEMENTS` [all]; `QOD_BENCH_OUT`
+    * schema the run expects `QOD_BENCH_SCHEMA` [by_key]; the query set `QOD_BENCH_SUITE`, `tpch` or
+    * `tpcds` [tpch]; the acceptance `QOD_BENCH_EXPECT`, `distribute`, `pinned` or `report` [pinned;
+    * `tpcds` has no pinned decisions, so it takes `distribute` or `report`]; a label of the pass
+    * `QOD_BENCH_PASS`, written in every line [learn-off]; a label of the data's scale
+    * `QOD_BENCH_SF` [1000]; the measured runs of each statement `QOD_BENCH_RUNS` [3] after
+    * `QOD_BENCH_WARMUPS` [1]; the bound of a one-node run `QOD_BENCH_ONE_NODE_BOUND_SEC` [3600];
+    * the bound of a distributed run `QOD_BENCH_SPLIT_BOUND_SEC` [none], which holds the warm-ups
+    * too (one past it is killed and ignored) and fails a measured run past it (killed, never
+    * compared); `QOD_BENCH_STATEMENTS`, names of the suite's statements [all]; `QOD_BENCH_OUT`
     * [target/engine-benchmark-remote.csv].
     */
   final case class Remote(
@@ -95,20 +102,33 @@ object EngineBenchmark:
     case Tpch  extends Suite("tpch")
     case Tpcds extends Suite("tpcds")
 
-  /** DuckDB v2.0.1's 99 TPC-DS texts (`tpcds_queries()`), q09's thresholds scaled to scale factor
-    * 1000 as qgen draws them, each opened by a comment naming it.
+  /** DuckDB v2.0.1's 99 TPC-DS texts (`tpcds_queries()`), one file `qNN.sql` each, q09's thresholds
+    * scaled to scale factor 1000 as qgen draws them. The files hold the texts alone:
+    * [[TpcdsStatements]] opens each with a comment naming it.
     */
   val TpcdsQueryDir: Path = Paths.get("src/test/resources/engine/tpcds-sf1000/queries")
 
+  /** The TPC-DS queries' names, `q01` to `q99`. */
+  val TpcdsQueries: List[String] = (1 to 99).toList.map(i => f"q$i%02d")
+
+  /** Each TPC-DS query by name, its text read from [[TpcdsQueryDir]] and opened by `-- tpcds qNN`,
+    * the first line the run finds it by in the history and among the active statements.
+    */
   lazy val TpcdsStatements: List[(String, String)] =
-    (1 to 99).toList.map { i =>
-      val name = f"q$i%02d"
+    TpcdsQueries.map { name =>
       name -> (s"-- tpcds $name\n" + Files.readString(TpcdsQueryDir.resolve(s"$name.sql")))
     }
 
   def statementsOf(suite: Suite): List[(String, String)] = suite match
     case Suite.Tpch  => Statements
     case Suite.Tpcds => TpcdsStatements
+
+  /** The statements of `suite` whose decisions [[decisionMisses]] judges: TPC-H's 22 queries (not
+    * [[TpchLake.Shapes]]), or every TPC-DS query.
+    */
+  def queriesOf(suite: Suite): Set[String] = suite match
+    case Suite.Tpch  => TpchLake.Queries.toSet
+    case Suite.Tpcds => TpcdsQueries.toSet
 
   /** The TPC-DS tables whose files the run line lists, the facts first. */
   val TpcdsTables: List[String] = List(
@@ -440,20 +460,21 @@ object EngineBenchmark:
       .filter((name, _) => TpchLake.Queries.contains(name))
       .toMap
 
-  /** How each TPC-H query's measured runs miss `expect`, by query: a run that was not distributed
-    * when it should have been, or one distributed, or on one node for another reason, when it is
-    * pinned to one node.
+  /** How the measured runs of each of `queries` (the suite's, [[queriesOf]]) miss `expect`, by
+    * query: a run that was not distributed when it should have been, or one distributed, or on one
+    * node for another reason, when it is pinned to one node. Other statements are not judged.
     */
   def decisionMisses(
       expect: Expect,
       pinned: Map[String, Option[String]],
-      rows: List[Row]
+      rows: List[Row],
+      queries: Set[String]
   ): Map[String, List[String]] =
     def distributed(r: Row): Boolean = r.runMode == "engine" && r.reason.isEmpty
     def shown(r: Row): String        =
       s"run ${r.run}: ${(r.runMode :: r.reason.toList).mkString(" ")}"
     rows
-      .filter(r => TpchLake.Queries.contains(r.statement))
+      .filter(r => queries.contains(r.statement))
       .flatMap { r =>
         val miss = expect match
           case Expect.Report     => None
@@ -471,6 +492,40 @@ object EngineBenchmark:
         miss.map(r.statement -> _)
       }
       .groupMap(_._1)(_._2)
+
+  /** How a distributed run's answer compares with one node's, as rows read in order. */
+  enum Comparison:
+    case Same
+
+    /** The same rows (as a multiset) in another order: a note under TPC-DS ([[compared]]). */
+    case OrderOnly
+
+    case Differs(why: String)
+
+  /** How the `split` answer compares with the `one`-node answer ([[EngineTpchWorld.difference]]).
+    * Under TPC-H any difference differs, in the rows or in their order. Under TPC-DS the same rows
+    * (as a multiset) in another order are [[Comparison.OrderOnly]]: some of its ORDER BYs leave
+    * ties, which the two plans may order differently, so that never counts as a wrong answer, but
+    * it is noted by query for a person to check against the query's ORDER BY (under a total one it
+    * is a real miss). Any difference in the rows differs, other rows kept by a LIMIT that cuts ties
+    * included.
+    */
+  def compared(suite: Suite, split: List[String], one: List[String]): Comparison =
+    difference(split, one) match
+      case None => Comparison.Same
+      case Some(_) if suite == Suite.Tpcds && difference(split.sorted, one.sorted).isEmpty =>
+        Comparison.OrderOnly
+      case Some(d) => Comparison.Differs(d)
+
+  /** The line naming each query whose answer came as one node's rows in another order, with the
+    * runs that did ([[Comparison.OrderOnly]]), in the order given.
+    */
+  def orderOnlyLine(runs: List[(String, List[Int])]): String =
+    if runs.isEmpty then "order only: none"
+    else
+      runs
+        .map((n, rs) => s"$n run${if rs.size > 1 then "s" else ""} ${rs.mkString(", ")}")
+        .mkString("order only (one node's rows in another order; check the ORDER BY): ", "; ", "")
 
   enum Verdict:
     case Pass

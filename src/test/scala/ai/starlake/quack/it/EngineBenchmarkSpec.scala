@@ -168,9 +168,12 @@ class EngineBenchmarkSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     withClue(failures.mkString("\n", "\n", "\n"))(failures shouldBe empty)
     val misses = s.profile match
       case Profile.Forced =>
-        decisionMisses(Expect.Distribute, Map.empty, rows.toList).toList.sorted.flatMap((n, ms) =>
-          ms.map(m => s"$n $m")
-        )
+        decisionMisses(
+          Expect.Distribute,
+          Map.empty,
+          rows.toList,
+          queriesOf(Suite.Tpch)
+        ).toList.sorted.flatMap((n, ms) => ms.map(m => s"$n $m"))
       case Profile.Default =>
         rows.toList
           .groupBy(r => (r.rttMs, r.statement))
