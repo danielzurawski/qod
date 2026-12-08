@@ -520,7 +520,6 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
     body.sets shouldBe List(List(0), Nil)
     body.groupingCalls shouldBe List(GroupingCall(2, List(0)))
     body.rolled shouldBe true
-    PlanFacts.groupingSets(facts) shouldBe true
 
   it should "read a plain aggregate as one set of every group" in:
     val plain = rolledDoc(Json.arr(), Json.arr()).hcursor

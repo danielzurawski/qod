@@ -886,8 +886,11 @@ private:
 		       !call.GetOrderBys() && children.size() == 1 && KeyColumn(*children[0]);
 	}
 
-	//! Grouping sets never reach here: the facts call refuses them (grouping_sets).
+	//! The planner runs a grouping-sets aggregate whole (Search.rolledUp): a split one is a bad graph.
 	static void CheckSplittable(const LogicalAggregate &aggregate) {
+		if (aggregate.grouping_sets.size() > 1 || !aggregate.grouping_functions.empty()) {
+			BadGraph("a split grouping-sets aggregate");
+		}
 		auto distinct = false;
 		for (auto &expression : aggregate.expressions) {
 			auto &call = expression->Cast<BoundAggregateExpression>();
@@ -959,7 +962,8 @@ private:
 	                                     std::vector<std::string> &)>;
 
 	//! `aggregate` as SQL of its own over its child, read as q: the child's rows from the stage's input when it has
-	//! one, else the child exported; then each group, then each call's items as `call_items` renders them.
+	//! one, else the child exported; then each group, then each call's items as `call_items` renders them, then each
+	//! GROUPING() call; grouped by position, over its grouping sets when it has several or a GROUPING() call.
 	std::string AggregateSql(LogicalAggregate &aggregate, const CallItems &call_items) {
 		auto &child = *aggregate.children[0];
 		auto input = InputAt(IdOf(aggregate), 0);
@@ -977,12 +981,11 @@ private:
 			return {};
 		};
 		std::vector<std::string> items;
-		std::string group_by;
+		std::vector<std::string> group_sql;
 		for (idx_t i = 0; i < aggregate.groups.size(); i++) {
-			auto group = Exported(BoundExpressionSQLExporter::Export(*aggregate.groups[i], names));
+			group_sql.push_back(Exported(BoundExpressionSQLExporter::Export(*aggregate.groups[i], names))->ToString());
 			auto name = Col(ColumnId(ColumnBinding(aggregate.group_index, ProjectionIndex(i))));
-			items.push_back(group->ToString() + " AS " + Ident(name));
-			group_by += (i ? ", " : " GROUP BY ") + std::to_string(i + 1);
+			items.push_back(group_sql.back() + " AS " + Ident(name));
 		}
 		for (idx_t i = 0; i < aggregate.expressions.size(); i++) {
 			auto &call = aggregate.expressions[i]->Cast<BoundAggregateExpression>();
@@ -990,6 +993,44 @@ private:
 			    call, names, LogicalPlanVerificationPath()));
 			auto name = Col(ColumnId(ColumnBinding(aggregate.aggregate_index, ProjectionIndex(i))));
 			call_items(i, call, *exported, name, items);
+		}
+		auto rolled = aggregate.grouping_sets.size() > 1 || !aggregate.grouping_functions.empty();
+		if (rolled && std::set<std::string>(group_sql.begin(), group_sql.end()).size() != group_sql.size()) {
+			// GROUPING() names a group by its expression: two equal ones would leave it ambiguous.
+			throw StageRefusal("unrenderable", "grouping sets over equal groups");
+		}
+		for (idx_t i = 0; i < aggregate.grouping_functions.size(); i++) {
+			std::string arguments;
+			for (auto &position : aggregate.grouping_functions[i]) {
+				arguments += (arguments.empty() ? "" : ", ") + group_sql[position.GetIndex()];
+			}
+			auto name = Col(ColumnId(ColumnBinding(aggregate.groupings_index, ProjectionIndex(i))));
+			items.push_back("GROUPING(" + arguments + ") AS " + Ident(name));
+		}
+		std::string group_by;
+		if (rolled) {
+			group_by = " GROUP BY GROUPING SETS (";
+			auto sets = aggregate.grouping_sets;
+			if (sets.empty()) {
+				GroupingSet every;
+				for (idx_t i = 0; i < aggregate.groups.size(); i++) {
+					every.insert(ProjectionIndex(i));
+				}
+				sets.push_back(std::move(every));
+			}
+			for (size_t s = 0; s < sets.size(); s++) {
+				group_by += s ? ", (" : "(";
+				size_t n = 0;
+				for (auto &position : sets[s]) {
+					group_by += (n++ ? ", " : "") + std::to_string(position.GetIndex() + 1);
+				}
+				group_by += ")";
+			}
+			group_by += ")";
+		} else {
+			for (idx_t i = 0; i < aggregate.groups.size(); i++) {
+				group_by += (i ? ", " : " GROUP BY ") + std::to_string(i + 1);
+			}
 		}
 		std::string select;
 		for (size_t i = 0; i < items.size(); i++) {

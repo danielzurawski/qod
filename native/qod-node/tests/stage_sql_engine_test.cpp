@@ -525,6 +525,19 @@ int main() {
 		                            {CutText(p.Get("a3"), "x", "DECIMAL(15,2)", {"1.00", "2.00"})});
 	    },
 	    false);
+	// A grouping-sets aggregate runs whole (Search.rolledUp): with a native average, the writer's own SQL renders
+	// its sets and its GROUPING() calls; without one, DuckDB's exporter does.
+	ComposesExactly(node, "a whole rollup holding a native average and GROUPING()",
+	                "SELECT g, k % 2 AS p, avg(n) AS a, count(*) AS c, GROUPING(g, k % 2) AS gr FROM avn "
+	                "GROUP BY ROLLUP (g, k % 2)",
+	                whole_avn, false);
+	ComposesExactly(node, "a whole cube holding a native average of a DECIMAL",
+	                "SELECT g, k % 2 AS p, avg(x) AS a FROM avn GROUP BY CUBE (g, k % 2)", whole_avn, false);
+	Composes(node, "whole grouping sets with no average",
+	         "SELECT g, k % 3 AS p, count(*) AS c, GROUPING(k % 3) AS gr FROM avn GROUP BY GROUPING SETS ((g), (k % 3), ())",
+	         whole_avn, false);
+	Refused(node, "a split grouping-sets aggregate", "SELECT g, count(*) AS c FROM avn GROUP BY ROLLUP (g)", split_avn,
+	        "a split grouping-sets aggregate");
 
 	// A node whose trusted init SQL turned DuckDB's rewrite off keeps every average native, even one with no group.
 	{

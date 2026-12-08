@@ -204,12 +204,6 @@ object PlanFacts:
   def tooLarge(f: PlanFacts): Boolean =
     f.operators.exists(o => conditionsOf(o.body).sizeCompare(MaxJoinConditions) > 0)
 
-  /** Whether any aggregate of `f` holds grouping sets. */
-  def groupingSets(f: PlanFacts): Boolean =
-    f.operators.exists(_.body match
-      case a: OpBody.Aggregate => a.rolled
-      case _                   => false)
-
   /** The answer in `text` (the facts call's one VARCHAR value), or why it cannot be read. Text past
     * [[MaxTextBytes]] is not parsed and reads as the refusal [[TooLarge]]; text that nests past
     * [[MaxNesting]] is not parsed either.

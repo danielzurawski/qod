@@ -343,9 +343,9 @@ final class Search(
 
   private def alternatives(op: FactOp): Either[String, List[Alt]] =
     op.body match
-      case _: OpBody.Get                              => Right(get(op))
-      case OpBody.Filter | OpBody.Projection          => Right(passThrough(op))
-      case OpBody.Aggregate(groups, aggregates, _, _) => Right(aggregate(op, groups, aggregates))
+      case _: OpBody.Get                                   => Right(get(op))
+      case OpBody.Filter | OpBody.Projection               => Right(passThrough(op))
+      case a: OpBody.Aggregate                             => Right(aggregate(op, a))
       case OpBody.Join(joinType, conditions, _, nullAware) =>
         val pairs = if nullAware || !KnownJoins(joinType) then Nil else pairsOf(conditions)
         Right(join(op, joinType, pairs))
@@ -549,12 +549,28 @@ final class Search(
       case _                  => Nil
     direct ++ hashedBoth ++ oneSided ++ broadcastRight ++ broadcastLeft ++ gathered
 
+  private def aggregate(op: FactOp, agg: OpBody.Aggregate): List[Alt] =
+    if agg.rolled then rolledUp(op) else grouped(op, agg.groups, agg.aggregates)
+
+  /** A grouping-sets aggregate. A set that leaves a group out sums the rows of every value of that
+    * group, so no task holding part of the rows can make its rows: it runs whole, over rows one
+    * task holds or every task holds (kept replicated only when [[stable]]), else gathered.
+    */
+  private def rolledUp(op: FactOp): List[Alt] =
+    val c         = facts.op(op.children.head)
+    val fromInput = table(c.id).flatMap { a =>
+      a.dist match
+        case Dist.Single | Dist.Replicated => List(whole(op, a, a.dist))
+        case _: Dist.Spread                => Nil
+    }
+    fromInput ++ single(c).map(whole(op, _, Dist.Single)).toList
+
   /** An aggregate: whole where its input already keeps each group in one task; partial per task,
     * then hashed on the groups or gathered, then final, when every call decomposes; the input
     * hashed on the group keys; a lone `count(DISTINCT x)` with no group hashed on x, its counts
     * summed on the gather; else gathered.
     */
-  private def aggregate(op: FactOp, groups: List[GroupKey], calls: List[AggregateCall]): List[Alt] =
+  private def grouped(op: FactOp, groups: List[GroupKey], calls: List[AggregateCall]): List[Alt] =
     val c          = facts.op(op.children.head)
     val plainInput = groups.collect {
       // One guard with the filters in covers and partitioned (no collated column): keep all three.

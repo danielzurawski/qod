@@ -274,17 +274,27 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     val v = d.get("big", BigCols, BigRows, catalog = "other")
     plan(d.build(d.projection(v, v.cols))).outcome shouldBe Left("unknown_size")
 
-  it should "refuse grouping sets, which the planner does not place yet" in:
-    val b      = new FactsBuilder
-    val big    = b.get("big", BigCols, BigRows)
-    val rolled = b.aggregate(
+  it should "run a rollup whole in one task over a split aggregate, as TPC-DS q05 does" in:
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, BigRows)
+    val inner = b.aggregate(
       big,
-      List(big.cols(1)),
-      List(("count", Some(big.cols(2)), false)),
-      BigRows / 10,
-      sets = Some(List(List(0), Nil))
+      List(big.cols(1), big.cols(3)),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows / 1000
     )
-    plan(b.build(b.projection(rolled, rolled.cols))).outcome shouldBe Left("grouping_sets")
+    val rolled = b.aggregate(
+      inner,
+      List(inner.cols(0), inner.cols(1)),
+      List(("sum", Some(inner.cols(2)), false)),
+      BigRows / 1000,
+      sets = Some(List(List(0, 1), List(0), Nil)),
+      grouping = true
+    )
+    val g = graph(b.build(b.projection(rolled, rolled.cols)))
+    holding(g, rolled.op).tasks shouldBe 1
+    g.stages.flatMap(_.ops.filter(_.op == rolled.op).map(_.mode)) shouldBe List(OpMode.Whole)
+    holding(g, big.op).tasks should be > 1
 
   it should "refuse gets of several catalogs" in:
     val b      = new FactsBuilder
