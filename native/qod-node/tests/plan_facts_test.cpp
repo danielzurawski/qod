@@ -392,7 +392,8 @@ int main() {
 	}
 	// Admitted: the side read above the join, a side of columns only, the cast under an inner join, and a side whose
 	// only expressions are comparisons, BETWEEN, AND, OR, NOT and IS [NOT] NULL over columns and constants, in a filter
-	// (pushed into the scan, as a LEFT join's ON clause filter is) or projected.
+	// (pushed into the scan, as a LEFT join's ON clause filter is) or projected. A BETWEEN whose input is a column
+	// binds as two comparisons; one whose input is a constant stays a BETWEEN.
 	for (auto sql : {"SELECT count(s.x) AS c FROM t LEFT JOIN (SELECT DISTINCT CAST(name AS INTEGER) AS x FROM nn) s "
 	                 "ON t.k = s.x",
 	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn) s ON t.k = s.x",
@@ -402,7 +403,49 @@ int main() {
 	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE k > 3 AND (k < 20 OR "
 	                 "name IS NULL)) s ON t.k = s.x",
 	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x, k BETWEEN 2 AND 9 AS b, NOT (k <> 4) "
-	                 "AS n, name IS NOT DISTINCT FROM 'name 1' AS d FROM nn) s ON t.k = s.x"}) {
+	                 "AS n, name IS NOT DISTINCT FROM 'name 1' AS d FROM nn) s ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x, 3 BETWEEN k AND w AS b FROM u) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM u WHERE 3 BETWEEN k AND w) s "
+	                 "ON t.k = s.x"}) {
+		auto kept = FactsOf(con, sql);
+		Expect(RefusalOf(kept).empty(), std::string(sql) + ": refusal " + RefusalOf(kept));
+	}
+	// On TPC-H's customer and nation, with dbgen's types. JoinElimination drops the join with the side, its own
+	// conditions included, which need not be column equalities when a DISTINCT over the join covers the kept side, and
+	// a side needs no DISTINCT of its own under such a DISTINCT: an expression that may raise in a condition counts as
+	// one on the side. One node answers each, and raises with join_elimination disabled.
+	con.Query("CREATE TABLE nation AS SELECT range::INTEGER AS n_nationkey, 'NATION ' || range AS n_name "
+	          "FROM range(25)");
+	con.Query("CREATE TABLE customer AS SELECT (range + 1)::BIGINT AS c_custkey, 'Customer#' || "
+	          "lpad((range + 1)::VARCHAR, 9, '0') AS c_name, (range % 25)::INTEGER AS c_nationkey FROM range(1500)");
+	for (auto sql : {"SELECT DISTINCT c_nationkey FROM customer LEFT JOIN (SELECT CAST(n_name AS BIGINT) AS x "
+	                 "FROM nation) s ON c_custkey = s.x",
+	                 "SELECT DISTINCT c_custkey AS k1 FROM customer LEFT JOIN nation ON c_nationkey = n_nationkey AND "
+	                 "CAST(c_name AS BIGINT) > 0",
+	                 "SELECT DISTINCT c_nationkey AS k1 FROM customer LEFT JOIN (SELECT DISTINCT n_name AS n "
+	                 "FROM nation) s ON c_custkey = CAST(s.n AS BIGINT)"}) {
+		ExpectRefusal(con, sql, "eliminable_join");
+		Expect(!con.Query(sql)->HasError(), std::string(sql) + ": one node answers");
+		con.Query("SET disabled_optimizers = 'join_elimination'");
+		Expect(con.Query(sql)->HasError(), std::string(sql) + ": one node raises without join_elimination");
+		con.Query("RESET disabled_optimizers");
+	}
+	// A side read only by a column that UNUSED_COLUMNS drops is judged after the facts optimizers: one node, which
+	// runs JoinElimination before UNUSED_COLUMNS, keeps the side and raises, where the stages, rendered without the
+	// column, would let their own JoinElimination drop it and answer.
+	auto unused = "SELECT c_custkey AS k1 FROM (SELECT c_custkey, s.x + 1 AS y FROM customer LEFT JOIN "
+	              "(SELECT DISTINCT CAST(n_name AS BIGINT) AS x FROM nation) s ON c_custkey = s.x)";
+	ExpectRefusal(con, unused, "eliminable_join");
+	Expect(con.Query(unused)->HasError(), "one node keeps the side a column UNUSED_COLUMNS drops reads, and raises");
+	Expect(!con.Query("SELECT c_custkey AS k1 FROM customer LEFT JOIN (SELECT DISTINCT CAST(n_name AS BIGINT) AS x "
+	                  "FROM nation) s ON c_custkey = s.x")
+	            ->HasError(),
+	       "without the column, one node drops the side and answers");
+	// Admitted: conditions of column equalities and of tests over columns and constants.
+	for (auto sql : {"SELECT DISTINCT c_custkey AS k1 FROM customer LEFT JOIN nation ON c_nationkey = n_nationkey",
+	                 "SELECT DISTINCT c_custkey AS k1 FROM customer LEFT JOIN nation ON c_nationkey = n_nationkey AND "
+	                 "c_custkey > 3"}) {
 		auto kept = FactsOf(con, sql);
 		Expect(RefusalOf(kept).empty(), std::string(sql) + ": refusal " + RefusalOf(kept));
 	}

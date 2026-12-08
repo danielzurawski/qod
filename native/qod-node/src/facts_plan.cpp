@@ -910,13 +910,19 @@ void CollectCtes(LogicalOperator &op, unordered_map<TableIndex, LogicalOperator 
 //! holds, in it or in a CTE read there (SubtreeHolds), an expression `test` answers true for. With `unread_only`,
 //! only a side none of whose columns an operator over its join reads: `above` holds the table indexes the expressions
 //! of every operator over `op` read (ReadTables), as JoinElimination's ref_table_ids, which leaves out the join's own
-//! conditions and counts those of a join over it.
+//! conditions and counts those of a join over it. Such a side's join counts with it (OperatorHolds): JoinElimination
+//! replaces the join by its kept side, so the join's own expressions go too, and its conditions need not be column
+//! equalities when a DISTINCT over the join covers the kept side. Without `unread_only` the join's expressions are
+//! not looked at, as every side counts there whether read or not.
 bool EliminableSideHolds(LogicalOperator &op, const unordered_map<TableIndex, LogicalOperator *> &ctes,
                          const unordered_set<TableIndex> &above, bool unread_only, const ExpressionTest &test) {
 	for (auto side : EliminableSides(op)) {
 		auto &child = *op.children[side];
 		if (unread_only && SideRead(child, above)) {
 			continue;
+		}
+		if (unread_only && OperatorHolds(op, test)) {
+			return true;
 		}
 		unordered_set<TableIndex> read;
 		if (SubtreeHolds(child, ctes, read, test)) {
@@ -953,10 +959,12 @@ bool VolatileOnEliminableSide(LogicalOperator &plan) {
 }
 
 //! Whether `plan` holds an expression that may raise (MayRaise) on a side of a join JoinElimination may remove on the
-//! node (EliminableSides) that nothing over the join reads, in it or in a CTE read there: the node may then remove
-//! the side and answer, where the stages, which the facts plan without JoinElimination, run it and fail. The rest of
-//! JoinElimination's condition (the side unique on the join's keys, no filter pushed into its scan or onto the join)
-//! is not looked at: it only narrows when the node removes a side, so leaving it out refuses more, never less.
+//! node (EliminableSides) that nothing over the join reads, in it, in a CTE read there or in the join's own
+//! expressions, its conditions: the node may then remove the side with the join and answer, where the stages, which
+//! the facts plan without JoinElimination, run them and fail. A VOLATILE call in the conditions is refused here, as
+//! MayRaise counts it and VolatileOnEliminableSide looks at the sides only. The rest of JoinElimination's condition
+//! (the side unique on the join's keys, no filter pushed into its scan or onto the join) is not looked at: it only
+//! narrows when the node removes a side, so leaving it out refuses more, never less.
 bool RaisingOnUnreadEliminableSide(LogicalOperator &plan) {
 	return EliminableSideHolds(plan, true, MayRaise);
 }

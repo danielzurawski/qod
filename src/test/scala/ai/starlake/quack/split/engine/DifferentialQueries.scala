@@ -256,7 +256,12 @@ object DifferentialQueries:
     * never runs it and answers, where the stages would run it and fail. The node refuses their
     * facts, each with the refusal paired with it here, and they run on one node. `j1` and `j2`'s
     * side is a scalar subquery answering several rows, whose guard raises (`volatile_function`);
-    * `c2`'s a cast that every nation's name fails (`eliminable_join`).
+    * `c2`'s a cast that every nation's name fails (`eliminable_join`). `c3` and `c4` hold the
+    * failing cast in the join's own condition, which join elimination drops with the side (a
+    * DISTINCT over the join covers the kept side, so the condition need not be a column equality):
+    * a customer's name in `c3`, a nation's in `c4`. `c5` goes the other way: one node eliminates
+    * nothing, as a column reads the side when join elimination runs, and raises, where the stages,
+    * planned once the unused column is gone, would drop the side and answer.
     */
   val OneNode: List[(DiffQuery, String)] = List(
     DiffQuery(
@@ -279,6 +284,27 @@ object DifferentialQueries:
         "FROM nation) s ON c_custkey = s.x",
       false,
       "global"
+    ) -> "eliminable_join",
+    DiffQuery(
+      "c3",
+      "SELECT DISTINCT c_custkey AS k1 FROM customer LEFT JOIN nation ON c_nationkey = n_nationkey " +
+        "AND CAST(c_name AS BIGINT) > 0",
+      false,
+      "distinct"
+    ) -> "eliminable_join",
+    DiffQuery(
+      "c4",
+      "SELECT DISTINCT c_nationkey AS k1 FROM customer LEFT JOIN (SELECT DISTINCT n_name AS n " +
+        "FROM nation) s ON c_custkey = CAST(s.n AS BIGINT)",
+      false,
+      "distinct"
+    ) -> "eliminable_join",
+    DiffQuery(
+      "c5",
+      "SELECT c_custkey AS k1 FROM (SELECT c_custkey, s.x + 1 AS y FROM customer LEFT JOIN " +
+        "(SELECT DISTINCT CAST(n_name AS BIGINT) AS x FROM nation) s ON c_custkey = s.x)",
+      false,
+      "rows"
     ) -> "eliminable_join"
   )
 
