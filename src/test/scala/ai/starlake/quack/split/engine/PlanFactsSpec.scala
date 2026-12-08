@@ -57,7 +57,9 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
         GroupKey(10, FactKey.Col(4, None)),
         GroupKey(11, FactKey.Col(5, None))
       ),
-      List(AggregateCall(12, "count", true, false, false, List(FactKey.Col(1, None))))
+      List(AggregateCall(12, "count", true, false, false, List(FactKey.Col(1, None)))),
+      List(List(0, 1, 2)),
+      Nil
     )
 
   it should "read Q17's key cast to DOUBLE" in:
@@ -99,12 +101,16 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
 
   it should "refuse text nested past the bound before parsing it, and never print a value it refuses" in:
     val deep = 50000
-    caught(PlanFacts.read("""{"v":2,"refusal":""" + "[" * deep + "]" * deep + "}")) shouldBe
+    caught(
+      PlanFacts.read(s"""{"v":${PlanFacts.Version},"refusal":""" + "[" * deep + "]" * deep + "}")
+    ) shouldBe
       Right(Left(s"the facts nest deeper than ${PlanFacts.MaxNesting} levels"))
     // The same value as a document: refused by its path and the type expected there, never by
     // the value, whose printing would recurse once per level.
     val nested = (1 to deep).foldLeft(Json.arr())((inner, _) => Json.arr(inner))
-    caught(PlanFacts.read(Json.obj("v" -> Json.fromInt(2), "refusal" -> nested))) shouldBe
+    caught(
+      PlanFacts.read(Json.obj("v" -> Json.fromInt(PlanFacts.Version), "refusal" -> nested))
+    ) shouldBe
       Right(Left("DecodingFailure at .refusal: expected string"))
 
   it should "count only the brackets a JSON parser would" in:
@@ -117,12 +123,12 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
     PlanFacts.nestsTooDeep("]" * 10 + "[" * (max + 1)) shouldBe true
 
   it should "read a refusal as its code" in:
-    PlanFacts.read("""{"v":2,"refusal":"writes","hash":""}""") shouldBe
+    PlanFacts.read(s"""{"v":${PlanFacts.Version},"refusal":"writes","hash":""}""") shouldBe
       Right(FactsAnswer.Refused("writes"))
 
   it should "refuse another version" in:
     PlanFacts.read("""{"v":1,"refusal":""}""") shouldBe Left(
-      "DecodingFailure at : plan facts version 1, expected 2"
+      s"DecodingFailure at : plan facts version 1, expected ${PlanFacts.Version}"
     )
 
   it should "refuse facts whose root is not the last operator" in:
@@ -165,7 +171,7 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
   /** A described document over `ops` and `columns` whose result is column 0. */
   private def doc(ops: List[Json], columns: List[Json], clock: Option[Json] = None): Json =
     Json.obj(
-      ("v"           -> i(2)) +: ("refusal"           -> s("")) +: ("root" -> i(ops.size - 1)) +:
+      ("v" -> i(PlanFacts.Version)) +: ("refusal" -> s("")) +: ("root" -> i(ops.size - 1)) +:
         ("operators" -> Json.arr(ops*)) +: ("columns" -> Json.arr(columns*)) +:
         ("schema"    -> Json.arr(Json.obj("name" -> s("a"), "type" -> s("INTEGER")))) +:
         ("result"    -> Json.arr(i(0))) +: ("hash"    -> s("")) +:
@@ -471,6 +477,81 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
         List(col(0, "INTEGER"), col(1, "INTEGER"))
       )
     ) shouldBe Left("set operation 2 has an input whose width is not its own")
+
+  // A rollup of column 3 into column 0, counted into 1, GROUPING() into 2.
+  private val RolledCols =
+    List(col(0, "INTEGER"), col(1, "BIGINT"), col(2, "BIGINT"), col(3, "INTEGER"))
+  private def rolledDoc(sets: Json, groupingCalls: Json): Json =
+    doc(
+      List(
+        op(0, "dummy_scan", Nil, List(3)),
+        op(
+          1,
+          "aggregate",
+          List(0),
+          List(0, 1, 2),
+          "groups"     -> Json.arr(Json.obj("column" -> i(0), "key" -> key(3))),
+          "aggregates" -> Json.arr(
+            Json.obj(
+              "column"   -> i(1),
+              "function" -> s("count_star"),
+              "distinct" -> b(false),
+              "filter"   -> b(false),
+              "orderBy"  -> b(false),
+              "args"     -> Json.arr()
+            )
+          ),
+          "sets"          -> sets,
+          "groupingCalls" -> groupingCalls
+        )
+      ),
+      RolledCols
+    )
+  private def ints(v: Int*): Json = Json.arr(v.map(i)*)
+
+  it should "read a rollup's sets and GROUPING() calls" in:
+    val facts = described(
+      rolledDoc(
+        Json.arr(ints(0), ints()),
+        Json.arr(Json.obj("column" -> i(2), "groups" -> ints(0)))
+      )
+    )
+    val body = facts.op(1).body.asInstanceOf[OpBody.Aggregate]
+    body.sets shouldBe List(List(0), Nil)
+    body.groupingCalls shouldBe List(GroupingCall(2, List(0)))
+    body.rolled shouldBe true
+    PlanFacts.groupingSets(facts) shouldBe true
+
+  it should "read a plain aggregate as one set of every group" in:
+    val plain = rolledDoc(Json.arr(), Json.arr()).hcursor
+      .downField("operators")
+      .downN(1)
+      .withFocus(_.mapObject(_.remove("sets").remove("groupingCalls")))
+      .top
+      .get
+    val body = described(plain).op(1).body.asInstanceOf[OpBody.Aggregate]
+    body.sets shouldBe List(List(0))
+    body.groupingCalls shouldBe Nil
+    body.rolled shouldBe false
+
+  it should "refuse a set or a GROUPING() call naming no group, and a GROUPING() column it does not output" in:
+    PlanFacts.read(rolledDoc(Json.arr(ints(1)), Json.arr())).isLeft shouldBe true
+    PlanFacts
+      .read(
+        rolledDoc(
+          Json.arr(ints(0), ints()),
+          Json.arr(Json.obj("column" -> i(2), "groups" -> ints(1)))
+        )
+      )
+      .isLeft shouldBe true
+    PlanFacts
+      .read(
+        rolledDoc(
+          Json.arr(ints(0), ints()),
+          Json.arr(Json.obj("column" -> i(3), "groups" -> ints(0)))
+        )
+      )
+      .isLeft shouldBe true
 
   it should "refuse a CTE id materialized twice" in:
     PlanFacts.read(

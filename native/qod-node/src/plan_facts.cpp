@@ -709,16 +709,17 @@ private:
 	}
 
 	void Aggregate(LogicalAggregate &aggregate, std::map<std::string, JsonValue> &out) {
-		if (aggregate.grouping_sets.size() > 1 || !aggregate.grouping_functions.empty()) {
-			Refuse("grouping_sets");
-			return;
-		}
+		// Grouping sets: a group a set leaves out holds NULL in that set's rows, so its column is no pass-through of
+		// its input; the planner runs such an aggregate whole (Search.rolledUp).
+		auto rolled = aggregate.grouping_sets.size() > 1 || !aggregate.grouping_functions.empty();
 		std::vector<JsonValue> groups;
 		for (idx_t i = 0; i < aggregate.groups.size(); i++) {
 			auto &expr = *aggregate.groups[i];
 			ColumnBinding binding(aggregate.group_index, ProjectionIndex(i));
 			auto column = IdOf(binding, expr.GetReturnType());
-			PassThrough(binding, expr);
+			if (!rolled) {
+				PassThrough(binding, expr);
+			}
 			NoteKey(expr);
 			groups.push_back(JsonObject({{"column", JsonInt(column)}, {"key", Key(expr)}}));
 		}
@@ -744,6 +745,40 @@ private:
 		}
 		out["groups"] = JsonArray(std::move(groups));
 		out["aggregates"] = JsonArray(std::move(calls));
+		if (rolled) {
+			GroupingSets(aggregate, out);
+		}
+	}
+
+	//! A grouping-sets aggregate's sets and GROUPING() calls, each as positions in its groups. No set listed is one
+	//! set of every group, as DuckDB reads it.
+	void GroupingSets(LogicalAggregate &aggregate, std::map<std::string, JsonValue> &out) {
+		auto positions = [](const auto &indexes) {
+			std::vector<JsonValue> list;
+			for (auto &index : indexes) {
+				list.push_back(JsonInt(static_cast<int64_t>(index.GetIndex())));
+			}
+			return JsonArray(std::move(list));
+		};
+		std::vector<JsonValue> sets;
+		for (auto &set : aggregate.grouping_sets) {
+			sets.push_back(positions(set));
+		}
+		if (sets.empty()) {
+			std::vector<JsonValue> every;
+			for (idx_t i = 0; i < aggregate.groups.size(); i++) {
+				every.push_back(JsonInt(static_cast<int64_t>(i)));
+			}
+			sets.push_back(JsonArray(std::move(every)));
+		}
+		std::vector<JsonValue> calls;
+		auto first = aggregate.groups.size() + aggregate.expressions.size();
+		for (idx_t i = 0; i < aggregate.grouping_functions.size(); i++) {
+			auto id = IdOf(ColumnBinding(aggregate.groupings_index, ProjectionIndex(i)), aggregate.types[first + i]);
+			calls.push_back(JsonObject({{"column", JsonInt(id)}, {"groups", positions(aggregate.grouping_functions[i])}}));
+		}
+		out["sets"] = JsonArray(std::move(sets));
+		out["groupingCalls"] = JsonArray(std::move(calls));
 	}
 
 	void Join(LogicalComparisonJoin &join, int64_t delim, std::map<std::string, JsonValue> &out) {

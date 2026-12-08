@@ -331,10 +331,10 @@ final class Search(
       o.body match
         case OpBody.Join(_, conditions, _, _) =>
           conditions.filter(_.equality).flatMap(c => c.left.flatMap(col) ++ c.right.flatMap(col))
-        case OpBody.Aggregate(groups, _) => groups.flatMap(g => col(g.key))
-        case OpBody.Window(windows)      => windows.flatMap(_.partitions.flatMap(col))
-        case OpBody.Distinct(_, on, _)   => on.flatMap(col)
-        case _                           => Nil
+        case OpBody.Aggregate(groups, _, _, _) => groups.flatMap(g => col(g.key))
+        case OpBody.Window(windows)            => windows.flatMap(_.partitions.flatMap(col))
+        case OpBody.Distinct(_, on, _)         => on.flatMap(col)
+        case _                                 => Nil
     }.toSet
     def ancestors(c: Int): List[Int] = c :: facts.column(c).from.toList.flatMap(ancestors)
     direct.flatMap(ancestors)
@@ -343,9 +343,9 @@ final class Search(
 
   private def alternatives(op: FactOp): Either[String, List[Alt]] =
     op.body match
-      case _: OpBody.Get                        => Right(get(op))
-      case OpBody.Filter | OpBody.Projection    => Right(passThrough(op))
-      case OpBody.Aggregate(groups, aggregates) => Right(aggregate(op, groups, aggregates))
+      case _: OpBody.Get                              => Right(get(op))
+      case OpBody.Filter | OpBody.Projection          => Right(passThrough(op))
+      case OpBody.Aggregate(groups, aggregates, _, _) => Right(aggregate(op, groups, aggregates))
       case OpBody.Join(joinType, conditions, _, nullAware) =>
         val pairs = if nullAware || !KnownJoins(joinType) then Nil else pairsOf(conditions)
         Right(join(op, joinType, pairs))
@@ -382,7 +382,7 @@ final class Search(
     op.body match
       case _: OpBody.TopN | _: OpBody.Limit | _: OpBody.Window => false
       case OpBody.Distinct(distinctType, _, _)                 => distinctType == "distinct"
-      case OpBody.Aggregate(_, calls)                          =>
+      case OpBody.Aggregate(_, calls, _, _)                    =>
         calls.forall { call =>
           Stable(call.function) || (Exact(call.function) && call.args.forall {
             case FactKey.Col(col, cast) => !Inexact(cast.getOrElse(typeOf(col)))

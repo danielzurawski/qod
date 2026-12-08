@@ -9,6 +9,7 @@ import ai.starlake.quack.edge.authz.{
   ReadOnlyCatalogs
 }
 import ai.starlake.quack.ondemand.runtime.{LiveQodNode, QodNodeTestBinary, StubDecideServer}
+import ai.starlake.quack.split.engine.PlanFacts
 import cats.effect.unsafe.IORuntime
 import io.circe.Json
 import io.circe.parser.parse
@@ -113,7 +114,7 @@ class PlanFactsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
 
   "a facts call" should "answer plan facts v2 instead of the rows" in {
     val answer = withConnection(conn => facts(conn, Statement))
-    answer.hcursor.get[Int]("v") shouldBe Right(2)
+    answer.hcursor.get[Int]("v") shouldBe Right(PlanFacts.Version)
     answer.hcursor.get[String]("refusal") shouldBe Right("")
     answer.hcursor.get[String]("hash").map(_.matches("[0-9a-f]{64}")) shouldBe Right(true)
     val operators =
@@ -169,7 +170,7 @@ class PlanFactsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
   it should "answer a refusal for a write, which does not run" in
     withConnection { conn =>
       val answer = facts(conn, "INSERT INTO t VALUES (9999, 1, 1.0)")
-      answer.hcursor.get[Int]("v") shouldBe Right(2)
+      answer.hcursor.get[Int]("v") shouldBe Right(PlanFacts.Version)
       answer.hcursor.get[String]("refusal") shouldBe Right("not_a_lone_select")
       answer.asObject.map(_.size) shouldBe Some(2)
       as(conn, "SELECT count(*) AS c FROM t", NodeTask.Statement) shouldBe Right(List(List("3000")))

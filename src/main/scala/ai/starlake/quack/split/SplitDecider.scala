@@ -610,9 +610,9 @@ object SplitDecider:
         case _: OpBody.Limit                   => waits(o.children.head, limited = true)
         case _: OpBody.Join | _: OpBody.DelimJoin | _: OpBody.AnyJoin | OpBody.CrossProduct =>
           waits(o.children.head, limited)
-        case _: OpBody.MaterializedCte            => waits(o.children(1), limited)
-        case _: OpBody.Order | _: OpBody.TopN     => true
-        case OpBody.Aggregate(groups, aggregates) =>
+        case _: OpBody.MaterializedCte                  => waits(o.children(1), limited)
+        case _: OpBody.Order | _: OpBody.TopN           => true
+        case OpBody.Aggregate(groups, aggregates, _, _) =>
           !limited || groups.isEmpty || aggregates.nonEmpty
         case _: OpBody.Distinct   => !limited
         case OpBody.Window(calls) => calls.exists(c => c.partitions.nonEmpty || c.orders.nonEmpty)

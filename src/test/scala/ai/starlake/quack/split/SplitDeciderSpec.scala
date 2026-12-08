@@ -57,7 +57,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     Files.readString(TpchStageGraphsSpec.FactsDir.resolve("q01.facts"))
   private val Facts        = TpchStageGraphsSpec.facts("q01")
   private val Plan         = EnginePlan(ScheduleSpec.golden("q01"), 1.0)
-  private val RefusedFacts = """{"v":2,"refusal":"caller_time_travel"}"""
+  private val RefusedFacts = s"""{"v":${PlanFacts.Version},"refusal":"caller_time_travel"}"""
 
   /** A catalog whose only reads are the gate's sizes and the current snapshot. `cached`: its size
     * cache holds every name, so the gate opens no connection.
@@ -538,7 +538,12 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     reason(IO.pure(PlanningAnswer.TimedOut)) shouldBe Some("timeout")
     out.list.size shouldBe 0
     reason(IO.pure(PlanningAnswer.Answered("not json"))) shouldBe Some("facts_unreadable")
-    reason(IO.pure(PlanningAnswer.Answered(Accepted.replace("\"v\":2", "\"v\":3")))) shouldBe
+    val otherVersion = s"\"v\":${PlanFacts.Version + 1}"
+    reason(
+      IO.pure(
+        PlanningAnswer.Answered(Accepted.replace(s"\"v\":${PlanFacts.Version}", otherVersion))
+      )
+    ) shouldBe
       Some("facts_unreadable")
     out.list.size shouldBe 0
     reason(IO.raiseError(new RuntimeException("down"))) shouldBe Some("plan_failed")
@@ -708,7 +713,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     SplitDecision.label("Permission Error: QoD: no") shouldBe "other"
     SplitDecision.label("") shouldBe "other"
     SplitDecision.label(null) shouldBe "other"
-    val odd = """{"v":2,"refusal":"Not A Reason!"}"""
+    val odd = s"""{"v":${PlanFacts.Version},"refusal":"Not A Reason!"}"""
     new Harness(answer = IO.pure(PlanningAnswer.Answered(odd))).decide().map(_.reason) shouldBe
       Some("other")
   }

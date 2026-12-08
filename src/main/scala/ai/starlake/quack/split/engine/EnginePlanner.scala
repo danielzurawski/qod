@@ -39,8 +39,10 @@ object EnginePlanner:
       cost: CostModel
   ): EnginePlanning =
     answer match
-      case Left(_)                             => EnginePlanning(None, Left("facts_unreadable"))
-      case Right(FactsAnswer.Refused(code))    => EnginePlanning(None, Left(code))
+      case Left(_)                          => EnginePlanning(None, Left("facts_unreadable"))
+      case Right(FactsAnswer.Refused(code)) => EnginePlanning(None, Left(code))
+      case Right(FactsAnswer.Described(facts)) if PlanFacts.groupingSets(facts) =>
+        EnginePlanning(None, Left("grouping_sets"))
       case Right(FactsAnswer.Described(facts)) =>
         PlanFacts.check(facts) match
           case Some(PlanFacts.TooDeep)           => EnginePlanning(None, Left(PlanFacts.TooDeep))

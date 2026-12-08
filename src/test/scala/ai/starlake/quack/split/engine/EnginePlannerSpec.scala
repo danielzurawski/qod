@@ -274,6 +274,18 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     val v = d.get("big", BigCols, BigRows, catalog = "other")
     plan(d.build(d.projection(v, v.cols))).outcome shouldBe Left("unknown_size")
 
+  it should "refuse grouping sets, which the planner does not place yet" in:
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val rolled = b.aggregate(
+      big,
+      List(big.cols(1)),
+      List(("count", Some(big.cols(2)), false)),
+      BigRows / 10,
+      sets = Some(List(List(0), Nil))
+    )
+    plan(b.build(b.projection(rolled, rolled.cols))).outcome shouldBe Left("grouping_sets")
+
   it should "refuse gets of several catalogs" in:
     val b      = new FactsBuilder
     val big    = b.get("big", BigCols, BigRows)

@@ -161,7 +161,7 @@ object RunProfile:
       case OpBody.Get(_, _, table, _, _, _, _) => Some(s"Scan $table")
       case OpBody.Filter                       => Some("Filter")
       case OpBody.Projection                   => None
-      case OpBody.Aggregate(groups, _)         =>
+      case OpBody.Aggregate(groups, _, _, _)   =>
         Some(
           if groups.isEmpty then "Aggregate"
           else s"Aggregate by ${names(groups.map(_.key))}"
