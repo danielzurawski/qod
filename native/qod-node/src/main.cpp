@@ -249,13 +249,15 @@ int Serve(const NodeOptions &options) {
 		                                                                       : duckdb::Value();
 		auto extension_directory = directory_value.IsNull() ? std::string() : directory_value.ToString();
 		try {
-			CheckPrivateDatabase(options.extensions, extension_directory, chain_secrets);
+			auto network_settings = CaptureCredentialNetworkSettings(*db.instance);
+			CheckPrivateDatabase(options.extensions, extension_directory, chain_secrets, network_settings);
 			for (auto &secret : chain_secrets) {
 				std::cerr << "[qod-node] refreshing the credentials of secret '" << secret.name.GetIdentifierName()
 				          << "' before they expire" << std::endl;
 			}
 			refresher = std::make_unique<CredentialRefresher>(
-			    *db.instance, std::move(chain_secrets), PrivateDatabaseResolver(options.extensions, extension_directory),
+			    *db.instance, std::move(chain_secrets),
+			    PrivateDatabaseResolver(options.extensions, extension_directory, std::move(network_settings)),
 			    SystemRefreshClocks());
 			refresher->Start();
 		} catch (std::exception &error) {
