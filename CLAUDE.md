@@ -539,7 +539,7 @@ settings' validation and callbacks, before resolving credentials; an AWS-type se
 httpfs when that transport is selected. Setting values are never included in configuration errors.
 This network snapshot is fixed for the node's lifetime: restart nodes after changing their startup
 network configuration. The credential chain itself is still resolved on each refresh.
-15 min before a secret's credentials expire (every 15 min when they name no expiry;
+15 min before a secret's credentials expire (every 4 min when they name no expiry;
 when they expire sooner, every minute, or after half their remaining life when that is shorter) it
 creates the secret again with the recorded options in such a database, which keeps external access
 and is closed after each refresh, and installs the result as a static secret of the same name, type,
@@ -549,13 +549,25 @@ start is left as it is and no longer renewed (logged). A failure keeps the curre
 `cannot refresh the credentials of secret`, and is retried after a minute. So is a chain that hands
 out no keys for a secret that has some (with `VALIDATION 'none'`, as `qod_data_s3` has, a credential
 source that is down hands out none instead of failing); for a secret without keys (a node without
-credentials) it is asked again after 15 min. Every due secret starts its resolution independently,
+credentials) it is asked again after 15 min. An expiry from 2100 on (`kNoExpiryFromMs`) reads as
+none: the AWS SDK gives credentials that report no expiry `time_point::max`, which the aws extension
+stores as it is, and an EC2 instance profile's are among them (the SDK drops the expiry the instance
+metadata service sends), as are static keys; read as an expiry, that value put the first refresh
+centuries away. The 4 min stay under the 5 min by which an instance publishes new credentials
+before the old ones expire, and an unchanged answer installs nothing. `credential_refresh_imds` runs
+it against a loopback stand-in for the metadata service. Every due secret starts its resolution independently,
 with at most one outstanding attempt per secret, so a slow or failed source never delays another
 secret's renewal or ends the node. Completed answers wake the refresher immediately. A chain that
 has not answered within a minute is logged once and its answer used when it comes; the warning
-does not start a duplicate attempt, and stopping the node does not wait for it. Retries run on the steady
+does not start a duplicate attempt, and stopping the node does not wait for it. So a
+`credential_process` that never exits leaves its secret unrenewed until the node restarts, and
+nothing more is logged when the keys the node holds expire. Retries run on the steady
 clock, refreshes before an expiry on both clocks. A node with such a secret in PERSISTENT storage
-does not start: the refresher installs only temporary secrets.
+does not start: the refresher installs only temporary secrets. Residual: a statement, or a native
+front door transaction, that started before an install keeps reading the secret it started with
+(DuckDB's catalog MVCC), so one still open when those keys expire fails its later reads; nothing
+renews them for it, as the old secret's `refresh_info` replay is refused under the lock-down and the
+installed one has none.
 
 **Node S3 hardening (decision 23).** Every node opens with `enable_external_file_cache` and
 `enable_http_metadata_cache` false (both are node-wide and keyed by path, so a session could read

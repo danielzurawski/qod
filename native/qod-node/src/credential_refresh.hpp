@@ -44,9 +44,18 @@ duckdb::unique_ptr<const duckdb::BaseSecret> StaticCopy(const duckdb::KeyValueSe
 
 //! Credentials are refreshed this long before they expire.
 constexpr int64_t kRefreshBeforeExpiryMs = 15 * 60 * 1000;
-//! A secret whose credentials name no expiry is refreshed this often, and so is a secret without
-//! credentials whose chain still hands out none.
-constexpr int64_t kRefreshWithoutExpiryMs = 15 * 60 * 1000;
+//! An expiry at or after this instant (2100-01-01 UTC, in ms) is read as none. The AWS SDK gives
+//! credentials that report no expiry the expiry `time_point::max`, and the aws extension stores it as
+//! it is: an EC2 instance profile's (the instance metadata service sends an expiry the SDK drops) and
+//! static keys. In ms that is 9223372036854 (year 2262) where the system clock counts nanoseconds, and
+//! later where it counts coarser units. AWS credentials live hours, so no real expiry comes near it.
+constexpr int64_t kNoExpiryFromMs = 4102444800000;
+//! A secret whose credentials name no expiry is refreshed this often: an instance profile's new
+//! credentials are published at least five minutes before the old ones expire, so a refresh within
+//! every five minutes picks them up in time. An unchanged answer installs nothing.
+constexpr int64_t kRefreshWithoutExpiryMs = 4 * 60 * 1000;
+//! A secret without credentials whose chain still hands out none is asked again this often.
+constexpr int64_t kRefreshWithoutCredentialsMs = 15 * 60 * 1000;
 //! After a failed refresh, after a chain handed out no credentials for a secret that has some (with
 //! VALIDATION 'none', a credential source that is down hands out none instead of failing), or when the
 //! source still hands out credentials due for a refresh, the next try comes at most this much later.

@@ -2947,6 +2947,12 @@ eviction are opt-in knobs.
   `REFRESH 'auto'`: a private database of its own, which no statement reaches, loads the
   aws and httpfs extensions, and the AWS credential chain reads the AWS config and
   credentials files and may start a `credential_process`, as it did at the node's start.
+  It renews them 15 min before they expire, or every 4 min when they name no expiry (an
+  EC2 instance profile's, static keys). Two limits: a statement or a native front door
+  transaction that started before a renewal keeps the old keys, so one still open when
+  they expire fails its later reads; and a credential source that does not answer is
+  logged once (`the credential chain has not answered within`) and not asked again, so a
+  `credential_process` that never exits leaves the secret unrenewed until the node restarts.
   Spills keep working, and so do DuckLake, merges, maintenance, users' S3 credentials and Iceberg
   over REST on object storage. It applies at each node's next start: restart the nodes
   after setting it. The health probe then reads it on every node: one that does not show it

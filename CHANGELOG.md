@@ -131,7 +131,10 @@
   `REFRESH 'auto'` secret. They log that only at DEBUG and keep the expired token, so every read of
   `qod_data_s3` and of an Iceberg source with `credential_chain` failed once the node's temporary
   credentials expired, while `SELECT 1` and the health probe still passed. On such a node qod-node now
-  renews these secrets itself, 15 min before their credentials expire: it creates each one again in a
+  renews these secrets itself, 15 min before their credentials expire, and every 4 min when they name
+  no expiry, as an EC2 instance profile's do (the AWS SDK drops the expiry the instance metadata
+  service sends, and the instance publishes new credentials at least 5 min before the old ones
+  expire): it creates each one again in a
   private in-memory database that keeps external access and that no statement reaches, and installs
   the result as a static secret of the same name, type, scope and storage. The private database uses
   a snapshot of the node's startup credential-network settings, including the AWS HTTP transport
@@ -139,7 +142,12 @@
   (`refreshed the credentials of secret`) and each failure (`cannot refresh the credentials of
   secret`); a failure keeps the current keys and is retried after a minute. Due secrets resolve
   independently, with one outstanding attempt each, so a slow credential source does not delay
-  other secrets' renewals. A node that cannot start
+  other secrets' renewals. A source that has not answered within a minute is logged once (`the
+  credential chain has not answered within`) and not asked again until it answers: a
+  `credential_process` that never exits leaves its secret unrenewed until the node restarts, and
+  nothing more is logged when the keys the node holds expire. A statement, or a native front door
+  transaction, that started before a renewal keeps reading the keys it started with, so one still
+  open when they expire fails its later reads. A node that cannot start
   the renewal (its private database cannot load `aws` or `httpfs`, or such a secret is persistent)
   does not start: qod-node exits 1 with `starting the credential refresh failed`. Nodes with external
   access on are unchanged. It applies at each node's next start.

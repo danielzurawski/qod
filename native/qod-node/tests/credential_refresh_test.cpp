@@ -31,6 +31,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -289,7 +290,7 @@ void TestSchedule() {
 	       "credentials expiring in 1 s are refreshed again no sooner than a second later");
 	auto no_expiry = qod::DeadlineAfterRefresh(std::nullopt, now);
 	Expect(!no_expiry.wall_ms && no_expiry.wait_ms == qod::kRefreshWithoutExpiryMs,
-	       "credentials without an expiry are refreshed every 15 min");
+	       "credentials without an expiry are refreshed every 4 min");
 }
 
 void TestStaticCopy() {
@@ -353,11 +354,9 @@ void TestPersistentChainSecret() {
 void TestRefreshSchedule() {
 	duckdb::DuckDB db(nullptr);
 	Register(*db.instance, "qod_fake", "K1", kExpiry);
-	Register(*db.instance, "qod_fake_no_expiry", "N1", 0);
 	FakeClocks clocks;
 	clocks.wall = kExpiry - 20 * kMinuteMs;
 	FakeChain chain;
-	chain.keys["qod_fake_no_expiry"] = {"N2", 0};
 	qod::CredentialRefresher refresher(*db.instance, qod::FindChainSecrets(*db.instance), chain.Resolver(),
 	                                   clocks.Clocks());
 
@@ -379,21 +378,17 @@ void TestRefreshSchedule() {
 	Expect(KeyOf(*db.instance, "qod_fake", "refresh_info") == "<missing>", "the installed secret has no refresh_info");
 	Expect(KeyOf(*db.instance, "qod_fake", "expiration_epoch_ms") == std::to_string(kExpiry + kHourMs),
 	       "the installed secret names the new expiry");
-	Expect(KeyOf(*db.instance, "qod_fake_no_expiry", "key_id") == "N1",
-	       "a secret without an expiry is not due before 15 min");
 
 	clocks.Advance(kExpiry + kHourMs - 10 * kMinuteMs - clocks.wall);
-	Expect(RefreshAndWait(refresher) == 1 && chain.calls == 4,
-	       "the source's unchanged keys replace nothing; the secret without an expiry is refreshed after 15 min");
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 3, "the source's unchanged keys replace nothing");
 	Expect(KeyOf(*db.instance, "qod_fake", "key_id") == "K2", "unchanged keys stay");
-	Expect(KeyOf(*db.instance, "qod_fake_no_expiry", "key_id") == "N2", "the secret without an expiry got new keys");
 
 	clocks.Advance(30 * kSecondMs);
-	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 4,
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 3,
 	       "unchanged keys due for a refresh are not tried again within a minute");
 	clocks.Advance(31 * kSecondMs);
 	chain.keys["qod_fake"] = {"K3", kExpiry + 2 * kHourMs};
-	Expect(RefreshAndWait(refresher) == 1 && chain.calls == 5, "rotated keys replace the secret on the next try");
+	Expect(RefreshAndWait(refresher) == 1 && chain.calls == 4, "rotated keys replace the secret on the next try");
 	Expect(KeyOf(*db.instance, "qod_fake", "key_id") == "K3", "the secret carries the rotated keys");
 }
 
@@ -431,14 +426,61 @@ void TestNoCredentialsForSecretWithoutKeys() {
 
 	clocks.Advance(qod::kRefreshWithoutExpiryMs);
 	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 1,
-	       "a secret without keys is first refreshed after 15 min, and no credentials replace nothing");
-	clocks.Advance(qod::kRefreshRetryMs + kSecondMs);
+	       "a secret without keys is first refreshed after 4 min, and no credentials replace nothing");
+	clocks.Advance(qod::kRefreshWithoutExpiryMs + kSecondMs);
 	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 1,
-	       "a chain that handed out no credentials for a secret without keys is not asked again after a minute");
-	clocks.Advance(qod::kRefreshWithoutExpiryMs);
+	       "a chain that handed out no credentials for a secret without keys is not asked again after 4 min");
+	clocks.Advance(qod::kRefreshWithoutCredentialsMs - qod::kRefreshWithoutExpiryMs);
 	chain.keys["qod_fake"] = {"K1", kExpiry + kHourMs};
 	Expect(RefreshAndWait(refresher) == 1 && chain.calls == 2, "it is asked again after 15 min");
 	Expect(KeyOf(*db.instance, "qod_fake", "key_id") == "K1", "the secret carries the chain's first keys");
+}
+
+//! Credentials that name no expiry, and those that name only the AWS SDK's "never expires" (what the aws
+//! extension stores for an EC2 instance profile's credentials and for static keys), are refreshed every
+//! kRefreshWithoutExpiryMs: read as a real expiry, that value would put the first refresh centuries away.
+void TestWithoutExpiry() {
+	// time_point::max in ms where the system clock counts nanoseconds (Linux), microseconds (macOS) and
+	// 100 ns (Windows).
+	const int64_t never_ns = std::numeric_limits<int64_t>::max() / 1000000;
+	const int64_t never_us = std::numeric_limits<int64_t>::max() / 1000;
+	const int64_t never_100ns = std::numeric_limits<int64_t>::max() / 10000;
+	Expect(never_ns >= qod::kNoExpiryFromMs, "the SDK's never-expires on Linux reads as no expiry");
+	duckdb::DuckDB db(nullptr);
+	Register(*db.instance, "qod_no_expiry", "N1", 0);
+	Register(*db.instance, "qod_never_ns", "A1", never_ns);
+	Register(*db.instance, "qod_never_us", "B1", never_us);
+	Register(*db.instance, "qod_never_100ns", "C1", never_100ns);
+	FakeClocks clocks;
+	FakeChain chain;
+	chain.keys["qod_no_expiry"] = {"N1", 0};
+	chain.keys["qod_never_ns"] = {"A1", never_ns};
+	chain.keys["qod_never_us"] = {"B1", never_us};
+	chain.keys["qod_never_100ns"] = {"C1", never_100ns};
+	qod::CredentialRefresher refresher(*db.instance, qod::FindChainSecrets(*db.instance), chain.Resolver(),
+	                                   clocks.Clocks());
+
+	clocks.Advance(qod::kRefreshWithoutExpiryMs - kSecondMs);
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 0, "credentials without an expiry are not due before 4 min");
+	clocks.Advance(kSecondMs);
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 4,
+	       "credentials without an expiry, or with the SDK's never-expires, are refreshed after 4 min; unchanged "
+	       "keys replace nothing");
+
+	clocks.Advance(qod::kRefreshWithoutExpiryMs);
+	chain.keys["qod_no_expiry"] = {"N2", 0};
+	chain.keys["qod_never_ns"] = {"A2", never_ns};
+	chain.keys["qod_never_us"] = {"B2", never_us};
+	chain.keys["qod_never_100ns"] = {"C2", never_100ns};
+	Expect(RefreshAndWait(refresher) == 4 && chain.calls == 8, "rotated keys are installed 4 min later");
+	Expect(KeyOf(*db.instance, "qod_no_expiry", "key_id") == "N2", "the secret without an expiry got the new keys");
+	Expect(KeyOf(*db.instance, "qod_never_ns", "key_id") == "A2" &&
+	           KeyOf(*db.instance, "qod_never_us", "key_id") == "B2" &&
+	           KeyOf(*db.instance, "qod_never_100ns", "key_id") == "C2",
+	       "the secrets with the SDK's never-expires got the new keys");
+	Expect(KeyOf(*db.instance, "qod_never_ns", "expiration_epoch_ms") == std::to_string(never_ns),
+	       "the installed secret keeps the value the aws extension stored");
+	Expect(refresher.Tracking() == 4, "every secret is still refreshed");
 }
 
 void TestExpiredAnswer() {
@@ -996,6 +1038,7 @@ int RunRefresherChecks() {
 	TestRefreshSchedule();
 	TestNoCredentialsForSecretWithKeys();
 	TestNoCredentialsForSecretWithoutKeys();
+	TestWithoutExpiry();
 	TestExpiredAnswer();
 	TestShortLived();
 	TestClockSteps();

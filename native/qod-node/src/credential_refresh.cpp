@@ -45,12 +45,18 @@ constexpr const char *kChainProvider = "credential_chain";
 constexpr const char *kRefreshInfo = "refresh_info";
 constexpr const char *kExpiration = "expiration_epoch_ms";
 
+//! The expiry of the secret's credentials, none when they name none or only the AWS SDK's "never
+//! expires" (kNoExpiryFromMs).
 std::optional<int64_t> ExpirationMs(const KeyValueSecret &secret) {
 	Value expiration;
 	if (!secret.TryGetValue(kExpiration, expiration) || expiration.IsNull()) {
 		return std::nullopt;
 	}
-	return expiration.GetValue<int64_t>();
+	auto expiration_ms = expiration.GetValue<int64_t>();
+	if (expiration_ms >= kNoExpiryFromMs) {
+		return std::nullopt;
+	}
+	return expiration_ms;
 }
 
 //! The value of `key`, "" when the secret has none: compared, never logged.
@@ -436,7 +442,7 @@ bool CredentialRefresher::Apply(Tracked &entry, Resolution &resolution) {
 		throw std::runtime_error(resolution.error);
 	}
 	if (!resolution.fresh || Text(*resolution.fresh, "key_id").empty()) {
-		auto next_try_ms = Text(*entry.expected, "key_id").empty() ? kRefreshWithoutExpiryMs : kRefreshRetryMs;
+		auto next_try_ms = Text(*entry.expected, "key_id").empty() ? kRefreshWithoutCredentialsMs : kRefreshRetryMs;
 		Schedule(entry, {next_try_ms, std::nullopt});
 		std::cerr << "[qod-node] cannot refresh the credentials of secret '" << name
 		          << "', keeping the current ones: the credential chain handed out no credentials, next try in "

@@ -191,8 +191,8 @@ object IcebergSetupSql:
     * written in the transaction of the statement that triggered it, so a statement that then fails
     * for another reason rolls it back, and the signer tries again only 300 s later. Once the node's
     * init SQL turned external access off, the aws extension refuses that replay, and qod-node
-    * renews the secret itself 15 min before its credentials expire
-    * (native/qod-node/src/credential_refresh.cpp).
+    * renews the secret itself 15 min before its credentials expire, or every 4 min when they name
+    * no expiry, as an EC2 instance profile's do (native/qod-node/src/credential_refresh.cpp).
     */
   private def awsParams(cfg: IcebergRestConfig): List[String] =
     val creds = cfg.awsCredentials match

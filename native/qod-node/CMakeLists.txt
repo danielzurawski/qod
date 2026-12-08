@@ -490,6 +490,10 @@ if(QOD_NODE_TESTS)
   add_test(NAME credential_refresh_proxy_cleared COMMAND credential_refresh_proxy_test cleared)
   set_tests_properties(credential_refresh_proxy credential_refresh_proxy_aws credential_refresh_proxy_cleared
     PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  qod_node_test(credential_refresh_imds_test)
+  target_link_libraries(credential_refresh_imds_test PRIVATE qod_node_test_http)
+  add_test(NAME credential_refresh_imds COMMAND credential_refresh_imds_test)
+  set_tests_properties(credential_refresh_imds PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   qod_node_test(s3_env_test)
   add_test(NAME s3_env COMMAND s3_env_test)
   # Fake credentials in this test's environment only, never in the shell's.
