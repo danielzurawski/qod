@@ -1,6 +1,7 @@
 {
   "exchanges" : [
     {
+      "cut" : null,
       "from" : 0,
       "id" : 0,
       "keys" : [
@@ -20,6 +21,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 1,
       "id" : 1,
       "keys" : [
@@ -39,6 +41,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 2,
       "id" : 2,
       "keys" : [
@@ -54,6 +57,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 3,
       "id" : 3,
       "keys" : [
@@ -65,6 +69,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 4,
       "id" : 4,
       "keys" : [
@@ -286,20 +291,32 @@
       ],
       "ops" : [
         {
+          "mode" : "whole",
+          "op" : 5
+        },
+        {
           "mode" : "final",
           "op" : 11
         },
         {
           "mode" : "whole",
           "op" : 12
+        },
+        {
+          "mode" : "whole",
+          "op" : 13
         }
       ],
       "outputs" : [
         3
       ],
       "reads" : [
+        {
+          "cut" : null,
+          "op" : 5
+        }
       ],
-      "root" : 12,
+      "root" : 13,
       "tasks" : 8
     },
     {
@@ -312,7 +329,7 @@
         },
         {
           "exchange" : 3,
-          "op" : 13,
+          "op" : 14,
           "slot" : 1
         }
       ],
@@ -324,14 +341,6 @@
         {
           "mode" : "whole",
           "op" : 4
-        },
-        {
-          "mode" : "whole",
-          "op" : 5
-        },
-        {
-          "mode" : "whole",
-          "op" : 13
         },
         {
           "mode" : "whole",
@@ -358,10 +367,6 @@
         4
       ],
       "reads" : [
-        {
-          "cut" : null,
-          "op" : 5
-        },
         {
           "cut" : null,
           "op" : 15

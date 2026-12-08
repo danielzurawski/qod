@@ -1,6 +1,7 @@
 {
   "exchanges" : [
     {
+      "cut" : null,
       "from" : 0,
       "id" : 0,
       "keys" : [
@@ -16,6 +17,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 1,
       "id" : 1,
       "keys" : [
@@ -27,6 +29,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 2,
       "id" : 2,
       "keys" : [
@@ -98,6 +101,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 3,
       "id" : 3,
       "keys" : [
@@ -113,6 +117,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 4,
       "id" : 4,
       "keys" : [
@@ -279,14 +284,30 @@
         {
           "mode" : "whole",
           "op" : 21
+        },
+        {
+          "mode" : "whole",
+          "op" : 22
+        },
+        {
+          "mode" : "whole",
+          "op" : 23
+        },
+        {
+          "mode" : "whole",
+          "op" : 24
         }
       ],
       "outputs" : [
         1
       ],
       "reads" : [
+        {
+          "cut" : null,
+          "op" : 22
+        }
       ],
-      "root" : 21,
+      "root" : 24,
       "tasks" : 8
     },
     {
@@ -294,8 +315,8 @@
       "inputs" : [
         {
           "exchange" : 1,
-          "op" : 24,
-          "slot" : 0
+          "op" : 25,
+          "slot" : 1
         }
       ],
       "ops" : [
@@ -358,18 +379,6 @@
         {
           "mode" : "whole",
           "op" : 14
-        },
-        {
-          "mode" : "whole",
-          "op" : 22
-        },
-        {
-          "mode" : "whole",
-          "op" : 23
-        },
-        {
-          "mode" : "whole",
-          "op" : 24
         },
         {
           "mode" : "whole",
@@ -573,10 +582,6 @@
             "type" : "BIGINT"
           },
           "op" : 14
-        },
-        {
-          "cut" : null,
-          "op" : 22
         },
         {
           "cut" : null,

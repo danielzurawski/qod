@@ -1,6 +1,7 @@
 {
   "exchanges" : [
     {
+      "cut" : null,
       "from" : 0,
       "id" : 0,
       "keys" : [
@@ -12,17 +13,67 @@
       ]
     },
     {
+      "cut" : {
+        "ranges" : [
+          {
+            "hi" : "30000001",
+            "lo" : null,
+            "nulls" : true
+          },
+          {
+            "hi" : "60450588",
+            "lo" : "30000001",
+            "nulls" : false
+          },
+          {
+            "hi" : "90450573",
+            "lo" : "60450588",
+            "nulls" : false
+          },
+          {
+            "hi" : "120450653",
+            "lo" : "90450573",
+            "nulls" : false
+          },
+          {
+            "hi" : "150450486",
+            "lo" : "120450653",
+            "nulls" : false
+          },
+          {
+            "hi" : "180450386",
+            "lo" : "150450486",
+            "nulls" : false
+          },
+          {
+            "hi" : "210450548",
+            "lo" : "180450386",
+            "nulls" : false
+          },
+          {
+            "hi" : null,
+            "lo" : "210450548",
+            "nulls" : false
+          }
+        ],
+        "type" : "BIGINT"
+      },
       "from" : 1,
       "id" : 1,
       "keys" : [
+        {
+          "col" : 16,
+          "type" : "BIGINT"
+        }
       ],
-      "kind" : "broadcast",
-      "partitions" : 1,
+      "kind" : "range",
+      "partitions" : 8,
       "readers" : [
         2
       ]
     },
     {
+      "cut" : null,
       "from" : 2,
       "id" : 2,
       "keys" : [

@@ -1,6 +1,7 @@
 {
   "exchanges" : [
     {
+      "cut" : null,
       "from" : 0,
       "id" : 0,
       "keys" : [
@@ -12,6 +13,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 1,
       "id" : 1,
       "keys" : [
@@ -23,6 +25,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 2,
       "id" : 2,
       "keys" : [
@@ -34,6 +37,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 3,
       "id" : 3,
       "keys" : [
@@ -45,6 +49,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 4,
       "id" : 4,
       "keys" : [
@@ -56,6 +61,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 5,
       "id" : 5,
       "keys" : [
@@ -67,6 +73,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 6,
       "id" : 6,
       "keys" : [
@@ -78,6 +85,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 7,
       "id" : 7,
       "keys" : [
@@ -89,6 +97,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 8,
       "id" : 8,
       "keys" : [
@@ -100,6 +109,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 9,
       "id" : 9,
       "keys" : [
@@ -111,6 +121,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 10,
       "id" : 10,
       "keys" : [
@@ -122,6 +133,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 11,
       "id" : 11,
       "keys" : [
@@ -133,6 +145,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 12,
       "id" : 12,
       "keys" : [
@@ -144,6 +157,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 13,
       "id" : 13,
       "keys" : [
@@ -155,6 +169,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 14,
       "id" : 14,
       "keys" : [

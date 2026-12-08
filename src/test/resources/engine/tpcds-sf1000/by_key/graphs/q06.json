@@ -1,6 +1,7 @@
 {
   "exchanges" : [
     {
+      "cut" : null,
       "from" : 0,
       "id" : 0,
       "keys" : [
@@ -12,17 +13,67 @@
       ]
     },
     {
+      "cut" : {
+        "ranges" : [
+          {
+            "hi" : "1500001",
+            "lo" : null,
+            "nulls" : true
+          },
+          {
+            "hi" : "3187501",
+            "lo" : "1500001",
+            "nulls" : false
+          },
+          {
+            "hi" : "4687501",
+            "lo" : "3187501",
+            "nulls" : false
+          },
+          {
+            "hi" : "6187501",
+            "lo" : "4687501",
+            "nulls" : false
+          },
+          {
+            "hi" : "7687501",
+            "lo" : "6187501",
+            "nulls" : false
+          },
+          {
+            "hi" : "9000001",
+            "lo" : "7687501",
+            "nulls" : false
+          },
+          {
+            "hi" : "10500001",
+            "lo" : "9000001",
+            "nulls" : false
+          },
+          {
+            "hi" : null,
+            "lo" : "10500001",
+            "nulls" : false
+          }
+        ],
+        "type" : "BIGINT"
+      },
       "from" : 1,
       "id" : 1,
       "keys" : [
+        {
+          "col" : 4,
+          "type" : "BIGINT"
+        }
       ],
-      "kind" : "broadcast",
-      "partitions" : 1,
+      "kind" : "range",
+      "partitions" : 8,
       "readers" : [
         2
       ]
     },
     {
+      "cut" : null,
       "from" : 2,
       "id" : 2,
       "keys" : [
@@ -38,6 +89,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 3,
       "id" : 3,
       "keys" : [
@@ -53,6 +105,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 4,
       "id" : 4,
       "keys" : [
@@ -129,6 +182,14 @@
         {
           "mode" : "whole",
           "op" : 10
+        },
+        {
+          "mode" : "whole",
+          "op" : 11
+        },
+        {
+          "mode" : "whole",
+          "op" : 12
         }
       ],
       "outputs" : [
@@ -187,9 +248,13 @@
         {
           "cut" : null,
           "op" : 3
+        },
+        {
+          "cut" : null,
+          "op" : 11
         }
       ],
-      "root" : 10,
+      "root" : 12,
       "tasks" : 8
     },
     {
@@ -197,8 +262,8 @@
       "inputs" : [
         {
           "exchange" : 1,
-          "op" : 12,
-          "slot" : 0
+          "op" : 13,
+          "slot" : 1
         }
       ],
       "ops" : [
@@ -209,14 +274,6 @@
         {
           "mode" : "whole",
           "op" : 1
-        },
-        {
-          "mode" : "whole",
-          "op" : 11
-        },
-        {
-          "mode" : "whole",
-          "op" : 12
         },
         {
           "mode" : "whole",
@@ -291,10 +348,6 @@
             "type" : "BIGINT"
           },
           "op" : 1
-        },
-        {
-          "cut" : null,
-          "op" : 11
         }
       ],
       "root" : 16,

@@ -1,6 +1,7 @@
 {
   "exchanges" : [
     {
+      "cut" : null,
       "from" : 0,
       "id" : 0,
       "keys" : [
@@ -32,6 +33,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 1,
       "id" : 1,
       "keys" : [

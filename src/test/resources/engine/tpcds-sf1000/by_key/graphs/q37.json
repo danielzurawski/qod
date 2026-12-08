@@ -1,6 +1,7 @@
 {
   "exchanges" : [
     {
+      "cut" : null,
       "from" : 0,
       "id" : 0,
       "keys" : [
@@ -12,6 +13,7 @@
       ]
     },
     {
+      "cut" : null,
       "from" : 1,
       "id" : 1,
       "keys" : [
@@ -45,6 +47,14 @@
         {
           "mode" : "whole",
           "op" : 4
+        },
+        {
+          "mode" : "whole",
+          "op" : 5
+        },
+        {
+          "mode" : "whole",
+          "op" : 6
         }
       ],
       "outputs" : [
@@ -103,9 +113,13 @@
         {
           "cut" : null,
           "op" : 2
+        },
+        {
+          "cut" : null,
+          "op" : 5
         }
       ],
-      "root" : 4,
+      "root" : 6,
       "tasks" : 8
     },
     {
@@ -113,22 +127,14 @@
       "inputs" : [
         {
           "exchange" : 0,
-          "op" : 6,
-          "slot" : 0
+          "op" : 7,
+          "slot" : 1
         }
       ],
       "ops" : [
         {
           "mode" : "whole",
           "op" : 0
-        },
-        {
-          "mode" : "whole",
-          "op" : 5
-        },
-        {
-          "mode" : "whole",
-          "op" : 6
         },
         {
           "mode" : "whole",
@@ -191,10 +197,6 @@
             "type" : "BIGINT"
           },
           "op" : 0
-        },
-        {
-          "cut" : null,
-          "op" : 5
         }
       ],
       "root" : 8,
