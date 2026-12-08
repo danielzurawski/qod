@@ -305,6 +305,51 @@ int main() {
 	ExpectRefusal(con, "SELECT * FROM (VALUES (1), (2)) AS v(x)", "unknown_operator");
 	ExpectRefusal(con, "SELECT unnest([1, 2, 3]) AS x", "unknown_operator");
 	ExpectRefusal(con, "SELECT random() AS r", "volatile_function");
+	// ---- DuckDB's scalar-subquery guard (CASE WHEN count > 1 THEN error(...) ELSE first END) is admitted
+	auto guarded = FactsOf(con, "SELECT k FROM t WHERE k = (SELECT w FROM u WHERE k = 3)");
+	Expect(RefusalOf(guarded).empty(), "an uncorrelated scalar subquery has facts: " + RefusalOf(guarded));
+	Expect(Ops(guarded, "aggregate").size() == 1, "the guard's aggregate is described");
+	auto guarded_twice =
+	    FactsOf(con, "SELECT (SELECT w FROM u WHERE k = 3) AS a, (SELECT w FROM u WHERE k = 4) AS b FROM t");
+	Expect(RefusalOf(guarded_twice).empty(), "two guarded subqueries have facts: " + RefusalOf(guarded_twice));
+	// A CASE of the user's own over first and count calling error() stays refused: SQL cannot build the guard's
+	// exact shape (DuckDB binds the CASE's WHEN, so count, before first, and casts the user's error() under THEN).
+	// So do a volatile call beside the guard and a bare error().
+	ExpectRefusal(con,
+	              "SELECT CASE WHEN c > 1 THEN error('boom') ELSE f END AS x "
+	              "FROM (SELECT first(w) AS f, count(*) AS c FROM u)",
+	              "volatile_function");
+	ExpectRefusal(con, "SELECT k FROM t WHERE k = (SELECT w + (random() * 0)::INTEGER FROM u WHERE k = 3)",
+	              "volatile_function");
+	ExpectRefusal(con, "SELECT k FROM t WHERE k = 1 OR error('boom') IS NULL", "volatile_function");
+	// A guard on a side of a join that DuckDB's JoinElimination, which the facts do not run, may remove on one node
+	// (the inner side of a LEFT or SINGLE join, of a RIGHT join, either side of a FULL join, which may become
+	// either): one node would then never raise where the stages do. Through a CTE, inlined or materialized, and in
+	// a correlated scalar subquery's body (a SINGLE join) too.
+	for (auto sql : {"SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT (SELECT w FROM u WHERE k < 5) AS x "
+	                 "FROM t) s ON t.k = s.x",
+	                 "SELECT t.k, t.v FROM t LEFT JOIN (SELECT DISTINCT (SELECT w FROM u WHERE k < 5) AS x FROM u) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM (SELECT DISTINCT (SELECT w FROM u WHERE k < 5) AS x FROM t) s "
+	                 "RIGHT JOIN t ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t FULL JOIN (SELECT DISTINCT (SELECT w FROM u WHERE k < 5) AS x "
+	                 "FROM t) s ON t.k = s.x",
+	                 "WITH c AS (SELECT DISTINCT (SELECT w FROM u WHERE k < 5) AS x FROM t) "
+	                 "SELECT count(*) AS n FROM t LEFT JOIN c ON t.k = c.x",
+	                 "WITH c AS MATERIALIZED (SELECT DISTINCT (SELECT w FROM u WHERE k < 5) AS x FROM t) "
+	                 "SELECT count(*) AS n FROM t LEFT JOIN c ON t.k = c.x",
+	                 "SELECT k, (SELECT max(w) FROM u WHERE u.k = t.k AND u.w <> (SELECT w FROM u WHERE k = 3)) AS m "
+	                 "FROM t"}) {
+		ExpectRefusal(con, sql, "volatile_function");
+	}
+	// On a LEFT join's kept side, and under an inner join, the guard is admitted.
+	for (auto sql : {"SELECT count(*) AS c FROM (SELECT DISTINCT (SELECT w FROM u WHERE k = 3) AS x FROM t) s "
+	                 "LEFT JOIN t ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t JOIN (SELECT DISTINCT (SELECT w FROM u WHERE k = 3) AS x FROM t) s "
+	                 "ON t.k = s.x"}) {
+		auto kept = FactsOf(con, sql);
+		Expect(RefusalOf(kept).empty(), std::string(sql) + ": refusal " + RefusalOf(kept));
+	}
 	// A setting's value can be a secret: refused, so the answer holds no value (only v and refusal).
 	ExpectRefusal(con, "SELECT current_setting('threads') AS s", "session_dependent_function");
 	ExpectRefusal(con, "WITH d AS (DELETE FROM u WHERE k < 0 RETURNING k) SELECT * FROM d", "unknown_operator");

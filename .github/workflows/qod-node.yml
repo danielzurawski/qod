@@ -198,9 +198,11 @@ jobs:
           # The row and column policy engine tests run their DuckLake cases only when LOAD ducklake
           # works, and the stage SQL composition test its TPC-H queries only when LOAD tpch works:
           # install both with the release CLI (the tests load from the same ~/.duckdb) and make a
-          # failed LOAD a test failure rather than a skip.
+          # failed LOAD a test failure rather than a skip. The differential test below also composes
+          # the TPC-DS queries, which need tpcds.
           "$DUCKDB_CLI" -c 'INSTALL ducklake;'
           "$DUCKDB_CLI" -c 'INSTALL tpch;'
+          "$DUCKDB_CLI" -c 'INSTALL tpcds;'
           export QOD_NODE_REQUIRE_DUCKLAKE=1
           export QOD_NODE_REQUIRE_TPCH=1
           ctest --test-dir native/qod-node/build --output-on-failure --timeout 300
@@ -322,13 +324,15 @@ jobs:
           ! grep -qF -e '!!! CANCELED !!!' -e '*** ABORTED ***' "$RUNNER_TEMP/row-policy-integration.log"
 
       # The distributed engine's differential test, a gate before it ships: queries generated from a
-      # seed, planned by the manager's planner and composed by this build's stage_sql_diff_test, each
-      # compared with the query's own answer. A tpch extension that does not load fails it.
+      # seed and the 99 TPC-DS queries, planned by the manager's planner and composed by this build's
+      # stage_sql_diff_test, each compared with the query's own answer. A tpch or tpcds extension that
+      # does not load fails it.
       - name: Differential test of the distributed engine
         if: matrix.platform == 'linux-x86_64'
         env:
           SBT_OPTS: '-Xss8M -Xmx4G'
           QOD_NODE_REQUIRE_TPCH: '1'
+          QOD_NODE_REQUIRE_TPCDS: '1'
         run: |
           set -euo pipefail
           export QOD_NODE_BIN="$PWD/native/qod-node/build/qod-node"

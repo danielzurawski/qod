@@ -1,0 +1,396 @@
+q01 sf1000 by_key n8 default split stages=5 tasks=33 one_node_sec=44.5 split_sec=7.8 gain=5.71
+q01 sf1000 by_key n8 forced split stages=8 tasks=115 one_node_sec=17798888.7 split_sec=2539490.1 gain=7.01
+q02 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=380.1 split_sec=48.9 gain=7.77
+q02 sf1000 by_key n8 forced split stages=9 tasks=116 one_node_sec=152041087.6 split_sec=22288895.4 gain=6.82
+q03 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=338.0 split_sec=43.5 gain=7.77
+q03 sf1000 by_key n8 forced split stages=7 tasks=107 one_node_sec=135219727.3 split_sec=23908347.3 gain=5.66
+q04 sf1000 by_key n8 default split stages=6 tasks=65 one_node_sec=722.8 split_sec=222.1 gain=3.25
+q04 sf1000 by_key n8 forced split stages=18 tasks=308 one_node_sec=289130784.8 split_sec=81186926.4 gain=3.56
+q05 sf1000 by_key n8 default one_node grouping_sets
+q05 sf1000 by_key n8 forced one_node grouping_sets
+q06 sf1000 by_key n8 default split stages=6 tasks=27 one_node_sec=340.0 split_sec=45.5 gain=7.47
+q06 sf1000 by_key n8 forced split stages=12 tasks=188 one_node_sec=135996943.6 split_sec=17407482.3 gain=7.81
+q07 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=338.1 split_sec=43.7 gain=7.74
+q07 sf1000 by_key n8 forced split stages=10 tasks=148 one_node_sec=135227182.3 split_sec=17334637.1 gain=7.80
+q08 sf1000 by_key n8 default split stages=5 tasks=26 one_node_sec=340.1 split_sec=45.4 gain=7.49
+q08 sf1000 by_key n8 forced split stages=12 tasks=183 one_node_sec=136058752.8 split_sec=17373059.1 gain=7.83
+q09 sf1000 by_key n8 default split stages=16 tasks=121 one_node_sec=5069.7 split_sec=647.2 gain=7.83
+q09 sf1000 by_key n8 forced split stages=16 tasks=121 one_node_sec=2027873543.1 split_sec=257292087.9 gain=7.88
+q10 sf1000 by_key n8 default split stages=8 tasks=57 one_node_sec=720.0 split_sec=94.8 gain=7.60
+q10 sf1000 by_key n8 forced split stages=16 tasks=244 one_node_sec=287989097.6 split_sec=36781841.3 gain=7.83
+q11 sf1000 by_key n8 default split stages=5 tasks=57 one_node_sec=465.4 split_sec=125.8 gain=3.70
+q11 sf1000 by_key n8 forced split stages=13 tasks=227 one_node_sec=186159791.5 split_sec=47248289.1 gain=3.94
+q12 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=124.3 split_sec=16.7 gain=7.46
+q12 sf1000 by_key n8 forced split stages=6 tasks=75 one_node_sec=49727579.0 split_sec=8733119.8 gain=5.69
+q13 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=338.3 split_sec=43.7 gain=7.74
+q13 sf1000 by_key n8 forced split stages=11 tasks=132 one_node_sec=135317105.7 split_sec=17200909.5 gain=7.87
+q14 sf1000 by_key n8 default one_node grouping_sets
+q14 sf1000 by_key n8 forced one_node grouping_sets
+q15 sf1000 by_key n8 default split stages=4 tasks=25 one_node_sec=257.7 split_sec=34.6 gain=7.44
+q15 sf1000 by_key n8 forced split stages=8 tasks=122 one_node_sec=103087342.5 split_sec=13281798.0 gain=7.76
+q16 sf1000 by_key n8 default split stages=6 tasks=41 one_node_sec=539.4 split_sec=73.7 gain=7.32
+q16 sf1000 by_key n8 forced split stages=11 tasks=163 one_node_sec=215775220.6 split_sec=32746710.1 gain=6.59
+q17 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=636.8 split_sec=322.2 gain=1.98
+q17 sf1000 by_key n8 forced split stages=12 tasks=157 one_node_sec=254724190.7 split_sec=96562099.1 gain=2.64
+q18 sf1000 by_key n8 default one_node grouping_sets
+q18 sf1000 by_key n8 forced one_node grouping_sets
+q19 sf1000 by_key n8 default split stages=4 tasks=25 one_node_sec=339.9 split_sec=44.7 gain=7.61
+q19 sf1000 by_key n8 forced split stages=12 tasks=188 one_node_sec=135968870.3 split_sec=17411531.2 gain=7.81
+q20 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=255.9 split_sec=33.8 gain=7.58
+q20 sf1000 by_key n8 forced split stages=6 tasks=75 one_node_sec=102364750.7 split_sec=17714256.2 gain=5.78
+q21 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=9.8 split_sec=2.9 gain=3.39
+q21 sf1000 by_key n8 forced one_node one_node_cheaper one_node_sec=3915090.6 split_sec=3915090.8 gain=1.00
+q22 sf1000 by_key n8 default one_node grouping_sets
+q22 sf1000 by_key n8 forced one_node grouping_sets
+q23 sf1000 by_key n8 default split stages=16 tasks=114 one_node_sec=1400.4 split_sec=192.1 gain=7.29
+q23 sf1000 by_key n8 forced split stages=28 tasks=463 one_node_sec=560174790.7 split_sec=97352919.6 gain=5.75
+q24 sf1000 by_key n8 default one_node not_worth_it one_node_sec=382.8 split_sec=289.1 gain=1.32
+q24 sf1000 by_key n8 forced split stages=14 tasks=228 one_node_sec=153131582.7 split_sec=78629228.8 gain=1.95
+q25 sf1000 by_key n8 default split stages=4 tasks=25 one_node_sec=636.8 split_sec=83.4 gain=7.64
+q25 sf1000 by_key n8 forced split stages=13 tasks=158 one_node_sec=254724190.7 split_sec=47413996.5 gain=5.37
+q26 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=255.9 split_sec=33.3 gain=7.68
+q26 sf1000 by_key n8 forced split stages=10 tasks=148 one_node_sec=102372205.7 split_sec=13154495.7 gain=7.78
+q27 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=338.1 split_sec=44.2 gain=7.65
+q27 sf1000 by_key n8 forced split stages=13 tasks=213 one_node_sec=135227193.9 split_sec=17371990.4 gain=7.78
+q28 sf1000 by_key n8 default split stages=7 tasks=49 one_node_sec=2027.9 split_sec=309.3 gain=6.56
+q28 sf1000 by_key n8 forced split stages=7 tasks=49 one_node_sec=811149416.5 split_sec=110641594.4 gain=7.33
+q29 sf1000 by_key n8 default split stages=4 tasks=25 one_node_sec=636.8 split_sec=82.7 gain=7.70
+q29 sf1000 by_key n8 forced split stages=12 tasks=150 one_node_sec=254724190.7 split_sec=38265538.1 gain=6.66
+q30 sf1000 by_key n8 default split stages=5 tasks=33 one_node_sec=16.0 split_sec=4.2 gain=3.84
+q30 sf1000 by_key n8 forced split stages=11 tasks=194 one_node_sec=6401886.4 split_sec=1275556.6 gain=5.02
+q31 sf1000 by_key n8 default split stages=6 tasks=41 one_node_sec=462.8 split_sec=62.2 gain=7.45
+q31 sf1000 by_key n8 forced split stages=14 tasks=259 one_node_sec=185127071.4 split_sec=32203290.9 gain=5.75
+q32 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=511.8 split_sec=66.2 gain=7.73
+q32 sf1000 by_key n8 forced split stages=9 tasks=116 one_node_sec=204703034.7 split_sec=30423178.9 gain=6.73
+q33 sf1000 by_key n8 default split stages=4 tasks=25 one_node_sec=719.4 split_sec=93.3 gain=7.71
+q33 sf1000 by_key n8 forced split stages=17 tasks=214 one_node_sec=287740504.5 split_sec=53051656.3 gain=5.42
+q34 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=339.6 split_sec=44.6 gain=7.61
+q34 sf1000 by_key n8 forced split stages=10 tasks=148 one_node_sec=135826083.6 split_sec=31153642.7 gain=4.36
+q35 sf1000 by_key n8 default split stages=6 tasks=41 one_node_sec=720.0 split_sec=93.4 gain=7.71
+q35 sf1000 by_key n8 forced split stages=15 tasks=212 one_node_sec=287989097.6 split_sec=36680338.5 gain=7.85
+q36 sf1000 by_key n8 default split stages=4 tasks=25 one_node_sec=338.0 split_sec=47.4 gain=7.14
+q36 sf1000 by_key n8 forced split stages=8 tasks=108 one_node_sec=135219811.8 split_sec=17743549.6 gain=7.62
+q37 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=265.6 split_sec=38.4 gain=6.92
+q37 sf1000 by_key n8 forced split stages=9 tasks=147 one_node_sec=106251679.4 split_sec=15409746.8 gain=6.90
+q38 sf1000 by_key n8 default split stages=7 tasks=99 one_node_sec=722.8 split_sec=155.1 gain=4.66
+q38 sf1000 by_key n8 forced split stages=17 tasks=276 one_node_sec=289130784.8 split_sec=55695353.0 gain=5.19
+q39 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=9.8 split_sec=2.5 gain=3.98
+q39 sf1000 by_key n8 forced split stages=7 tasks=76 one_node_sec=3915090.6 split_sec=643260.9 gain=6.09
+q40 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=283.4 split_sec=37.9 gain=7.49
+q40 sf1000 by_key n8 forced split stages=9 tasks=116 one_node_sec=113348737.1 split_sec=22939827.8 gain=4.94
+q41 sf1000 by_key n8 default one_node not_worth_it
+q41 sf1000 by_key n8 forced one_node one_node_cheaper one_node_sec=52933.3 split_sec=54103.8 gain=0.98
+q42 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=338.0 split_sec=43.5 gain=7.77
+q42 sf1000 by_key n8 forced split stages=7 tasks=107 one_node_sec=135219727.3 split_sec=23947747.4 gain=5.65
+q43 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=338.0 split_sec=43.4 gain=7.79
+q43 sf1000 by_key n8 forced split stages=6 tasks=51 one_node_sec=135193345.2 split_sec=17256315.8 gain=7.83
+q44 sf1000 by_key n8 default split stages=5 tasks=33 one_node_sec=1352.0 split_sec=173.3 gain=7.80
+q44 sf1000 by_key n8 forced split stages=9 tasks=99 one_node_sec=540819211.0 split_sec=68676673.9 gain=7.87
+q45 sf1000 by_key n8 default split stages=4 tasks=25 one_node_sec=126.3 split_sec=17.8 gain=7.10
+q45 sf1000 by_key n8 forced split stages=4 tasks=18 one_node_sec=50503104.2 split_sec=6771778.4 gain=7.46
+q46 sf1000 by_key n8 default split stages=4 tasks=25 one_node_sec=340.1 split_sec=45.5 gain=7.47
+q46 sf1000 by_key n8 forced split stages=14 tasks=228 one_node_sec=136058782.0 split_sec=37603919.9 gain=3.62
+q47 sf1000 by_key n8 default split stages=4 tasks=41 one_node_sec=338.0 split_sec=82.7 gain=4.09
+q47 sf1000 by_key n8 forced split stages=10 tasks=141 one_node_sec=135219811.8 split_sec=34889475.3 gain=3.88
+q48 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=338.3 split_sec=43.7 gain=7.74
+q48 sf1000 by_key n8 forced split stages=9 tasks=99 one_node_sec=135317076.5 split_sec=17194053.7 gain=7.87
+q49 sf1000 by_key n8 default split stages=4 tasks=25 one_node_sec=802.3 split_sec=104.1 gain=7.71
+q49 sf1000 by_key n8 forced split stages=10 tasks=124 one_node_sec=320915830.7 split_sec=41069038.1 gain=7.81
+q50 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=380.9 split_sec=49.8 gain=7.65
+q50 sf1000 by_key n8 forced split stages=8 tasks=108 one_node_sec=152359440.0 split_sec=20312866.9 gain=7.50
+q51 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=462.2 split_sec=59.4 gain=7.78
+q51 sf1000 by_key n8 forced split stages=7 tasks=83 one_node_sec=184894373.0 split_sec=31917766.5 gain=5.79
+q52 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=338.0 split_sec=43.5 gain=7.77
+q52 sf1000 by_key n8 forced split stages=7 tasks=107 one_node_sec=135219727.3 split_sec=23947747.4 gain=5.65
+q53 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=338.0 split_sec=43.5 gain=7.78
+q53 sf1000 by_key n8 forced split stages=10 tasks=148 one_node_sec=135219811.8 split_sec=28479134.2 gain=4.75
+q54 sf1000 by_key n8 default split stages=6 tasks=27 one_node_sec=720.0 split_sec=96.9 gain=7.43
+q54 sf1000 by_key n8 forced split stages=17 tasks=293 one_node_sec=288009957.9 split_sec=52033501.1 gain=5.54
+q55 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=338.0 split_sec=43.5 gain=7.77
+q55 sf1000 by_key n8 forced split stages=6 tasks=75 one_node_sec=135219727.3 split_sec=17228705.0 gain=7.85
+q56 sf1000 by_key n8 default split stages=4 tasks=25 one_node_sec=719.4 split_sec=93.3 gain=7.71
+q56 sf1000 by_key n8 forced split stages=13 tasks=148 one_node_sec=287740504.5 split_sec=53051845.3 gain=5.42
+q57 sf1000 by_key n8 default split stages=4 tasks=23 one_node_sec=255.9 split_sec=51.3 gain=4.99
+q57 sf1000 by_key n8 forced split stages=9 tasks=109 one_node_sec=102364762.8 split_sec=21058783.6 gain=4.86
+q58 sf1000 by_key n8 default split stages=8 tasks=36 one_node_sec=718.3 split_sec=93.5 gain=7.68
+q58 sf1000 by_key n8 forced split stages=17 tasks=255 one_node_sec=287322204.1 split_sec=52135591.9 gain=5.51
+q59 sf1000 by_key n8 default split stages=6 tasks=53 one_node_sec=338.0 split_sec=59.0 gain=5.73
+q59 sf1000 by_key n8 forced split stages=14 tasks=238 one_node_sec=135196812.1 split_sec=29788356.7 gain=4.54
+q60 sf1000 by_key n8 default split stages=4 tasks=25 one_node_sec=719.4 split_sec=93.3 gain=7.71
+q60 sf1000 by_key n8 forced split stages=13 tasks=148 one_node_sec=287740504.5 split_sec=53051845.3 gain=5.42
+q61 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=679.8 split_sec=90.4 gain=7.52
+q61 sf1000 by_key n8 forced split stages=17 tasks=190 one_node_sec=271937813.4 split_sec=61436176.5 gain=4.43
+q62 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=124.3 split_sec=16.2 gain=7.68
+q62 sf1000 by_key n8 forced split stages=7 tasks=76 one_node_sec=49701130.8 split_sec=9578739.9 gain=5.19
+q63 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=338.0 split_sec=43.5 gain=7.78
+q63 sf1000 by_key n8 forced split stages=10 tasks=134 one_node_sec=135219811.8 split_sec=28478836.6 gain=4.75
+q64 sf1000 by_key n8 default split stages=6 tasks=41 one_node_sec=666.5 split_sec=93.9 gain=7.10
+q64 sf1000 by_key n8 forced split stages=11 tasks=132 one_node_sec=266588477.9 split_sec=65657874.2 gain=4.06
+q65 sf1000 by_key n8 default split stages=6 tasks=89 one_node_sec=676.0 split_sec=115.4 gain=5.86
+q65 sf1000 by_key n8 forced split stages=13 tasks=189 one_node_sec=270413072.4 split_sec=60623875.1 gain=4.46
+q66 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=380.1 split_sec=49.2 gain=7.72
+q66 sf1000 by_key n8 forced split stages=15 tasks=215 one_node_sec=152041513.2 split_sec=31403956.6 gain=4.84
+q67 sf1000 by_key n8 default one_node grouping_sets
+q67 sf1000 by_key n8 forced one_node grouping_sets
+q68 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=340.1 split_sec=45.6 gain=7.47
+q68 sf1000 by_key n8 forced split stages=14 tasks=228 one_node_sec=136058782.0 split_sec=45709802.6 gain=2.98
+q69 sf1000 by_key n8 default split stages=5 tasks=33 one_node_sec=720.0 split_sec=93.1 gain=7.74
+q69 sf1000 by_key n8 forced split stages=12 tasks=140 one_node_sec=287989097.6 split_sec=36583206.5 gain=7.87
+q70 sf1000 by_key n8 default one_node grouping_sets
+q70 sf1000 by_key n8 forced one_node grouping_sets
+q71 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=718.2 split_sec=91.6 gain=7.84
+q71 sf1000 by_key n8 forced split stages=9 tasks=78 one_node_sec=287260176.3 split_sec=36509652.0 gain=7.87
+q72 sf1000 by_key n8 default split stages=6 tasks=34 one_node_sec=293.1 split_sec=46.7 gain=6.28
+q72 sf1000 by_key n8 forced split stages=19 tasks=295 one_node_sec=117246532.5 split_sec=34111890.4 gain=3.44
+q73 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=339.6 split_sec=44.7 gain=7.60
+q73 sf1000 by_key n8 forced split stages=11 tasks=180 one_node_sec=135826083.6 split_sec=32351262.2 gain=4.20
+q74 sf1000 by_key n8 default split stages=5 tasks=33 one_node_sec=465.4 split_sec=73.4 gain=6.34
+q74 sf1000 by_key n8 forced split stages=13 tasks=227 one_node_sec=186159791.5 split_sec=34435877.7 gain=5.41
+q75 sf1000 by_key n8 default split stages=5 tasks=62 one_node_sec=802.5 split_sec=134.8 gain=5.95
+q75 sf1000 by_key n8 forced split stages=20 tasks=279 one_node_sec=320995230.6 split_sec=74305122.3 gain=4.32
+q76 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=718.3 split_sec=92.1 gain=7.80
+q76 sf1000 by_key n8 forced split stages=15 tasks=191 one_node_sec=287312057.0 split_sec=44054385.3 gain=6.52
+q77 sf1000 by_key n8 default one_node grouping_sets
+q77 sf1000 by_key n8 forced one_node grouping_sets
+q78 sf1000 by_key n8 default split stages=5 tasks=33 one_node_sec=802.3 split_sec=104.0 gain=7.72
+q78 sf1000 by_key n8 forced split stages=17 tasks=276 one_node_sec=320915830.7 split_sec=70368623.8 gain=4.56
+q79 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=339.6 split_sec=45.0 gain=7.55
+q79 sf1000 by_key n8 forced split stages=11 tasks=180 one_node_sec=135826083.6 split_sec=40248415.4 gain=3.37
+q80 sf1000 by_key n8 default one_node grouping_sets
+q80 sf1000 by_key n8 forced one_node grouping_sets
+q81 sf1000 by_key n8 default split stages=5 tasks=33 one_node_sec=29.6 split_sec=6.3 gain=4.73
+q81 sf1000 by_key n8 forced split stages=11 tasks=194 one_node_sec=11851081.3 split_sec=1919778.5 gain=6.17
+q82 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=347.8 split_sec=48.7 gain=7.15
+q82 sf1000 by_key n8 forced split stages=9 tasks=147 one_node_sec=139106656.0 split_sec=20855490.4 gain=6.67
+q83 sf1000 by_key n8 default split stages=5 tasks=33 one_node_sec=84.4 split_sec=13.5 gain=6.27
+q83 sf1000 by_key n8 forced split stages=17 tasks=255 one_node_sec=33777794.3 split_sec=6772217.6 gain=4.99
+q84 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=44.8 split_sec=8.4 gain=5.36
+q84 sf1000 by_key n8 forced split stages=9 tasks=130 one_node_sec=17920874.2 split_sec=2937630.0 gain=6.10
+q85 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=138.4 split_sec=18.1 gain=7.65
+q85 sf1000 by_key n8 forced split stages=7 tasks=90 one_node_sec=55367066.3 split_sec=6943878.8 gain=7.97
+q86 sf1000 by_key n8 default one_node grouping_sets
+q86 sf1000 by_key n8 forced one_node grouping_sets
+q87 sf1000 by_key n8 default split stages=7 tasks=99 one_node_sec=722.8 split_sec=155.1 gain=4.66
+q87 sf1000 by_key n8 forced split stages=17 tasks=276 one_node_sec=289130784.8 split_sec=55695353.0 gain=5.19
+q88 sf1000 by_key n8 default split stages=9 tasks=65 one_node_sec=2703.9 split_sec=345.3 gain=7.83
+q88 sf1000 by_key n8 forced one_node too_many_stages one_node_sec=1081541886.6
+q89 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=338.0 split_sec=43.9 gain=7.70
+q89 sf1000 by_key n8 forced split stages=10 tasks=172 one_node_sec=135219811.8 split_sec=26670417.9 gain=5.07
+q90 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=248.5 split_sec=31.8 gain=7.81
+q90 sf1000 by_key n8 forced split stages=15 tasks=215 one_node_sec=99401108.6 split_sec=17121657.9 gain=5.81
+q91 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=29.4 split_sec=6.3 gain=4.69
+q91 sf1000 by_key n8 forced split stages=11 tasks=146 one_node_sec=11742155.6 split_sec=2166791.8 gain=5.42
+q92 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=248.6 split_sec=32.0 gain=7.77
+q92 sf1000 by_key n8 forced split stages=10 tasks=143 one_node_sec=99428691.4 split_sec=14603952.1 gain=6.81
+q93 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=380.9 split_sec=51.3 gain=7.42
+q93 sf1000 by_key n8 forced split stages=3 tasks=41 one_node_sec=152355974.9 split_sec=19808539.8 gain=7.69
+q94 sf1000 by_key n8 default split stages=6 tasks=41 one_node_sec=262.6 split_sec=36.3 gain=7.24
+q94 sf1000 by_key n8 forced split stages=11 tasks=163 one_node_sec=105051682.9 split_sec=15734095.5 gain=6.68
+q95 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=635.4 split_sec=80.3 gain=7.92
+q95 sf1000 by_key n8 forced split stages=13 tasks=155 one_node_sec=254149946.5 split_sec=38175957.3 gain=6.66
+q96 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=338.0 split_sec=43.4 gain=7.79
+q96 sf1000 by_key n8 forced split stages=7 tasks=76 one_node_sec=135192735.8 split_sec=25647644.2 gain=5.27
+q97 sf1000 by_key n8 default split stages=3 tasks=17 one_node_sec=593.8 split_sec=76.4 gain=7.77
+q97 sf1000 by_key n8 forced split stages=8 tasks=115 one_node_sec=237531544.6 split_sec=42286218.7 gain=5.62
+q98 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=338.0 split_sec=44.0 gain=7.68
+q98 sf1000 by_key n8 forced split stages=6 tasks=75 one_node_sec=135219727.3 split_sec=26110405.6 gain=5.18
+q99 sf1000 by_key n8 default split stages=2 tasks=9 one_node_sec=255.8 split_sec=33.2 gain=7.70
+q99 sf1000 by_key n8 forced split stages=7 tasks=76 one_node_sec=102338301.9 split_sec=19764412.5 gain=5.18
+q01 sf1000 by_key n4 default split stages=5 tasks=17 one_node_sec=44.5 split_sec=13.4 gain=3.32
+q01 sf1000 by_key n4 forced split stages=8 tasks=59 one_node_sec=17798888.7 split_sec=4822540.0 gain=3.69
+q02 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=380.1 split_sec=96.5 gain=3.94
+q02 sf1000 by_key n4 forced split stages=9 tasks=72 one_node_sec=152041087.6 split_sec=44312839.8 gain=3.43
+q03 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=338.0 split_sec=85.8 gain=3.94
+q03 sf1000 by_key n4 forced split stages=7 tasks=55 one_node_sec=135219727.3 split_sec=47534097.5 gain=2.84
+q04 sf1000 by_key n4 default split stages=6 tasks=33 one_node_sec=722.8 split_sec=436.3 gain=1.66
+q04 sf1000 by_key n4 forced split stages=18 tasks=156 one_node_sec=289130784.8 split_sec=161623891.6 gain=1.79
+q05 sf1000 by_key n4 default one_node grouping_sets
+q05 sf1000 by_key n4 forced one_node grouping_sets
+q06 sf1000 by_key n4 default split stages=5 tasks=14 one_node_sec=340.0 split_sec=88.1 gain=3.86
+q06 sf1000 by_key n4 forced split stages=12 tasks=96 one_node_sec=135996943.6 split_sec=34494439.8 gain=3.94
+q07 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=338.1 split_sec=85.9 gain=3.94
+q07 sf1000 by_key n4 forced split stages=10 tasks=76 one_node_sec=135227182.3 split_sec=34386600.1 gain=3.93
+q08 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=340.1 split_sec=87.8 gain=3.87
+q08 sf1000 by_key n4 forced split stages=12 tasks=93 one_node_sec=136058752.8 split_sec=34463366.0 gain=3.95
+q09 sf1000 by_key n4 default split stages=16 tasks=61 one_node_sec=5069.7 split_sec=1280.9 gain=3.96
+q09 sf1000 by_key n4 forced split stages=16 tasks=61 one_node_sec=2027873543.1 split_sec=510771359.4 gain=3.97
+q10 sf1000 by_key n4 default split stages=8 tasks=29 one_node_sec=720.0 split_sec=185.9 gain=3.87
+q10 sf1000 by_key n4 forced split stages=16 tasks=124 one_node_sec=287989097.6 split_sec=73038753.2 gain=3.94
+q11 sf1000 by_key n4 default split stages=5 tasks=29 one_node_sec=465.4 split_sec=246.4 gain=1.89
+q11 sf1000 by_key n4 forced split stages=13 tasks=115 one_node_sec=186159791.5 split_sec=94075581.8 gain=1.98
+q12 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=124.3 split_sec=31.9 gain=3.90
+q12 sf1000 by_key n4 forced split stages=6 tasks=39 one_node_sec=49727579.0 split_sec=16919320.6 gain=2.94
+q13 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=338.3 split_sec=85.9 gain=3.94
+q13 sf1000 by_key n4 forced split stages=11 tasks=68 one_node_sec=135317105.7 split_sec=34145817.2 gain=3.96
+q14 sf1000 by_key n4 default one_node grouping_sets
+q14 sf1000 by_key n4 forced one_node grouping_sets
+q15 sf1000 by_key n4 default split stages=4 tasks=13 one_node_sec=257.7 split_sec=67.0 gain=3.85
+q15 sf1000 by_key n4 forced split stages=8 tasks=62 one_node_sec=103087342.5 split_sec=26297031.5 gain=3.92
+q16 sf1000 by_key n4 default split stages=6 tasks=21 one_node_sec=539.4 split_sec=142.1 gain=3.80
+q16 sf1000 by_key n4 forced split stages=11 tasks=83 one_node_sec=215775220.6 split_sec=64805123.6 gain=3.33
+q17 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=636.8 split_sec=401.8 gain=1.59
+q17 sf1000 by_key n4 forced split stages=12 tasks=81 one_node_sec=254724190.7 split_sec=155437949.1 gain=1.64
+q18 sf1000 by_key n4 default one_node grouping_sets
+q18 sf1000 by_key n4 forced one_node grouping_sets
+q19 sf1000 by_key n4 default split stages=4 tasks=13 one_node_sec=339.9 split_sec=87.3 gain=3.89
+q19 sf1000 by_key n4 forced split stages=12 tasks=96 one_node_sec=135968870.3 split_sec=34530394.4 gain=3.94
+q20 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=255.9 split_sec=65.5 gain=3.91
+q20 sf1000 by_key n4 forced split stages=6 tasks=39 one_node_sec=102364750.7 split_sec=34626976.1 gain=2.96
+q21 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=9.8 split_sec=4.1 gain=2.39
+q21 sf1000 by_key n4 forced one_node one_node_cheaper one_node_sec=3915090.6 split_sec=3915090.8 gain=1.00
+q22 sf1000 by_key n4 default one_node grouping_sets
+q22 sf1000 by_key n4 forced one_node grouping_sets
+q23 sf1000 by_key n4 default split stages=12 tasks=42 one_node_sec=1400.4 split_sec=368.5 gain=3.80
+q23 sf1000 by_key n4 forced split stages=28 tasks=235 one_node_sec=560174790.7 split_sec=193615244.2 gain=2.89
+q24 sf1000 by_key n4 default one_node not_worth_it one_node_sec=382.8 split_sec=361.3 gain=1.06
+q24 sf1000 by_key n4 forced split stages=12 tasks=96 one_node_sec=153131582.7 split_sec=123959918.2 gain=1.24
+q25 sf1000 by_key n4 default split stages=4 tasks=13 one_node_sec=636.8 split_sec=163.0 gain=3.91
+q25 sf1000 by_key n4 forced split stages=8 tasks=32 one_node_sec=254724190.7 split_sec=94041506.3 gain=2.71
+q26 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=255.9 split_sec=65.3 gain=3.92
+q26 sf1000 by_key n4 forced split stages=10 tasks=76 one_node_sec=102372205.7 split_sec=26025689.9 gain=3.93
+q27 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=338.1 split_sec=86.4 gain=3.91
+q27 sf1000 by_key n4 forced split stages=13 tasks=109 one_node_sec=135227193.9 split_sec=34424888.0 gain=3.93
+q28 sf1000 by_key n4 default split stages=7 tasks=25 one_node_sec=2027.9 split_sec=562.7 gain=3.60
+q28 sf1000 by_key n4 forced split stages=7 tasks=25 one_node_sec=811149416.5 split_sec=212033303.4 gain=3.83
+q29 sf1000 by_key n4 default split stages=4 tasks=13 one_node_sec=636.8 split_sec=162.3 gain=3.92
+q29 sf1000 by_key n4 forced split stages=12 tasks=78 one_node_sec=254724190.7 split_sec=75743898.8 gain=3.36
+q30 sf1000 by_key n4 default split stages=4 tasks=13 one_node_sec=16.0 split_sec=6.1 gain=2.61
+q30 sf1000 by_key n4 forced split stages=9 tasks=63 one_node_sec=6401886.4 split_sec=2252576.9 gain=2.84
+q31 sf1000 by_key n4 default split stages=6 tasks=21 one_node_sec=462.8 split_sec=121.5 gain=3.81
+q31 sf1000 by_key n4 forced split stages=14 tasks=131 one_node_sec=185127071.4 split_sec=64107083.0 gain=2.89
+q32 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=511.8 split_sec=130.1 gain=3.93
+q32 sf1000 by_key n4 forced split stages=9 tasks=60 one_node_sec=204703034.7 split_sec=60306874.7 gain=3.39
+q33 sf1000 by_key n4 default split stages=4 tasks=13 one_node_sec=719.4 split_sec=183.1 gain=3.93
+q33 sf1000 by_key n4 forced split stages=13 tasks=76 one_node_sec=287740504.5 split_sec=105428521.0 gain=2.73
+q34 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=339.6 split_sec=87.1 gain=3.90
+q34 sf1000 by_key n4 forced split stages=10 tasks=76 one_node_sec=135826083.6 split_sec=61936538.0 gain=2.19
+q35 sf1000 by_key n4 default split stages=6 tasks=21 one_node_sec=720.0 split_sec=183.4 gain=3.93
+q35 sf1000 by_key n4 forced split stages=9 tasks=36 one_node_sec=287989097.6 split_sec=72757191.8 gain=3.96
+q36 sf1000 by_key n4 default split stages=4 tasks=13 one_node_sec=338.0 split_sec=89.8 gain=3.76
+q36 sf1000 by_key n4 forced split stages=8 tasks=56 one_node_sec=135219811.8 split_sec=34692599.6 gain=3.90
+q37 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=265.6 split_sec=71.5 gain=3.72
+q37 sf1000 by_key n4 forced split stages=9 tasks=75 one_node_sec=106251679.4 split_sec=30396497.7 gain=3.50
+q38 sf1000 by_key n4 default split stages=6 tasks=43 one_node_sec=722.8 split_sec=278.3 gain=2.60
+q38 sf1000 by_key n4 forced split stages=17 tasks=140 one_node_sec=289130784.8 split_sec=110846810.8 gain=2.61
+q39 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=9.8 split_sec=3.7 gain=2.63
+q39 sf1000 by_key n4 forced split stages=7 tasks=40 one_node_sec=3915090.6 split_sec=1137703.5 gain=3.44
+q40 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=283.4 split_sec=73.3 gain=3.87
+q40 sf1000 by_key n4 forced split stages=9 tasks=60 one_node_sec=113348737.1 split_sec=45086149.2 gain=2.51
+q41 sf1000 by_key n4 default one_node not_worth_it
+q41 sf1000 by_key n4 forced one_node one_node_cheaper one_node_sec=52933.3 split_sec=55288.4 gain=0.96
+q42 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=338.0 split_sec=85.7 gain=3.94
+q42 sf1000 by_key n4 forced split stages=7 tasks=55 one_node_sec=135219727.3 split_sec=47612897.8 gain=2.84
+q43 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=338.0 split_sec=85.6 gain=3.95
+q43 sf1000 by_key n4 forced split stages=6 tasks=27 one_node_sec=135193345.2 split_sec=34256655.8 gain=3.95
+q44 sf1000 by_key n4 default split stages=5 tasks=17 one_node_sec=1352.0 split_sec=342.1 gain=3.95
+q44 sf1000 by_key n4 forced split stages=9 tasks=51 one_node_sec=540819211.0 split_sec=136272039.9 gain=3.97
+q45 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=126.3 split_sec=33.6 gain=3.76
+q45 sf1000 by_key n4 forced split stages=4 tasks=10 one_node_sec=50503104.2 split_sec=13063406.3 gain=3.87
+q46 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=340.1 split_sec=87.8 gain=3.87
+q46 sf1000 by_key n4 forced split stages=14 tasks=116 one_node_sec=136058782.0 split_sec=74941358.6 gain=1.82
+q47 sf1000 by_key n4 default split stages=4 tasks=22 one_node_sec=338.0 split_sec=161.8 gain=2.09
+q47 sf1000 by_key n4 forced split stages=10 tasks=73 one_node_sec=135219811.8 split_sec=68923525.0 gain=1.96
+q48 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=338.3 split_sec=85.9 gain=3.94
+q48 sf1000 by_key n4 forced split stages=9 tasks=51 one_node_sec=135317076.5 split_sec=34132136.2 gain=3.96
+q49 sf1000 by_key n4 default split stages=4 tasks=13 one_node_sec=802.3 split_sec=204.4 gain=3.93
+q49 sf1000 by_key n4 forced split stages=10 tasks=64 one_node_sec=320915830.7 split_sec=81193118.7 gain=3.95
+q50 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=380.9 split_sec=97.4 gain=3.91
+q50 sf1000 by_key n4 forced split stages=3 tasks=6 one_node_sec=152359440.0 split_sec=39656991.2 gain=3.84
+q51 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=462.2 split_sec=117.1 gain=3.95
+q51 sf1000 by_key n4 forced split stages=7 tasks=43 one_node_sec=184894373.0 split_sec=63327424.1 gain=2.92
+q52 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=338.0 split_sec=85.7 gain=3.94
+q52 sf1000 by_key n4 forced split stages=7 tasks=55 one_node_sec=135219727.3 split_sec=47612897.8 gain=2.84
+q53 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=338.0 split_sec=85.7 gain=3.94
+q53 sf1000 by_key n4 forced split stages=10 tasks=76 one_node_sec=135219811.8 split_sec=56675349.9 gain=2.39
+q54 sf1000 by_key n4 default split stages=6 tasks=15 one_node_sec=720.0 split_sec=186.7 gain=3.86
+q54 sf1000 by_key n4 forced split stages=14 tasks=113 one_node_sec=288009957.9 split_sec=103319062.1 gain=2.79
+q55 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=338.0 split_sec=85.7 gain=3.94
+q55 sf1000 by_key n4 forced split stages=6 tasks=39 one_node_sec=135219727.3 split_sec=34174846.2 gain=3.96
+q56 sf1000 by_key n4 default split stages=4 tasks=13 one_node_sec=719.4 split_sec=183.1 gain=3.93
+q56 sf1000 by_key n4 forced split stages=13 tasks=76 one_node_sec=287740504.5 split_sec=105428521.0 gain=2.73
+q57 sf1000 by_key n4 default split stages=4 tasks=19 one_node_sec=255.9 split_sec=100.1 gain=2.56
+q57 sf1000 by_key n4 forced split stages=9 tasks=57 one_node_sec=102364762.8 split_sec=41368977.9 gain=2.47
+q58 sf1000 by_key n4 default split stages=8 tasks=20 one_node_sec=718.3 split_sec=183.3 gain=3.92
+q58 sf1000 by_key n4 forced split stages=17 tasks=131 one_node_sec=287322204.1 split_sec=103533247.2 gain=2.78
+q59 sf1000 by_key n4 default split stages=6 tasks=32 one_node_sec=338.0 split_sec=106.1 gain=3.18
+q59 sf1000 by_key n4 forced split stages=5 tasks=38 one_node_sec=135196812.1 split_sec=54559607.4 gain=2.48
+q60 sf1000 by_key n4 default split stages=4 tasks=13 one_node_sec=719.4 split_sec=183.1 gain=3.93
+q60 sf1000 by_key n4 forced split stages=13 tasks=76 one_node_sec=287740504.5 split_sec=105428521.0 gain=2.73
+q61 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=679.8 split_sec=174.9 gain=3.89
+q61 sf1000 by_key n4 forced split stages=15 tasks=93 one_node_sec=271937813.4 split_sec=122287630.3 gain=2.22
+q62 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=124.3 split_sec=31.6 gain=3.93
+q62 sf1000 by_key n4 forced split stages=7 tasks=40 one_node_sec=49701130.8 split_sec=19143839.2 gain=2.60
+q63 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=338.0 split_sec=85.7 gain=3.94
+q63 sf1000 by_key n4 forced split stages=10 tasks=69 one_node_sec=135219811.8 split_sec=56675053.2 gain=2.39
+q64 sf1000 by_key n4 default split stages=6 tasks=21 one_node_sec=666.5 split_sec=179.3 gain=3.72
+q64 sf1000 by_key n4 forced split stages=10 tasks=64 one_node_sec=266588477.9 split_sec=128375591.9 gain=2.08
+q65 sf1000 by_key n4 default split stages=6 tasks=45 one_node_sec=676.0 split_sec=227.8 gain=2.97
+q65 sf1000 by_key n4 forced split stages=13 tasks=97 one_node_sec=270413072.4 split_sec=120708878.8 gain=2.24
+q66 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=380.1 split_sec=96.7 gain=3.93
+q66 sf1000 by_key n4 forced split stages=11 tasks=77 one_node_sec=152041513.2 split_sec=62509187.7 gain=2.43
+q67 sf1000 by_key n4 default one_node grouping_sets
+q67 sf1000 by_key n4 forced one_node grouping_sets
+q68 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=340.1 split_sec=87.8 gain=3.87
+q68 sf1000 by_key n4 forced split stages=14 tasks=116 one_node_sec=136058782.0 split_sec=91153052.5 gain=1.49
+q69 sf1000 by_key n4 default split stages=5 tasks=17 one_node_sec=720.0 split_sec=183.0 gain=3.93
+q69 sf1000 by_key n4 forced split stages=12 tasks=72 one_node_sec=287989097.6 split_sec=72633870.9 gain=3.96
+q70 sf1000 by_key n4 default one_node grouping_sets
+q70 sf1000 by_key n4 forced one_node grouping_sets
+q71 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=718.2 split_sec=181.4 gain=3.96
+q71 sf1000 by_key n4 forced split stages=9 tasks=42 one_node_sec=287260176.3 split_sec=72474508.1 gain=3.96
+q72 sf1000 by_key n4 default split stages=5 tasks=29 one_node_sec=293.1 split_sec=91.6 gain=3.20
+q72 sf1000 by_key n4 forced split stages=16 tasks=130 one_node_sec=117246532.5 split_sec=65300369.7 gain=1.80
+q73 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=339.6 split_sec=87.1 gain=3.90
+q73 sf1000 by_key n4 forced split stages=11 tasks=92 one_node_sec=135826083.6 split_sec=64324930.4 gain=2.11
+q74 sf1000 by_key n4 default split stages=5 tasks=20 one_node_sec=465.4 split_sec=142.8 gain=3.26
+q74 sf1000 by_key n4 forced split stages=13 tasks=115 one_node_sec=186159791.5 split_sec=68522392.2 gain=2.72
+q75 sf1000 by_key n4 default split stages=5 tasks=41 one_node_sec=802.5 split_sec=260.3 gain=3.08
+q75 sf1000 by_key n4 forced split stages=20 tasks=143 one_node_sec=320995230.6 split_sec=147576872.7 gain=2.18
+q76 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=718.3 split_sec=181.8 gain=3.95
+q76 sf1000 by_key n4 forced split stages=15 tasks=99 one_node_sec=287312057.0 split_sec=87472870.5 gain=3.28
+q77 sf1000 by_key n4 default one_node grouping_sets
+q77 sf1000 by_key n4 forced one_node grouping_sets
+q78 sf1000 by_key n4 default split stages=5 tasks=17 one_node_sec=802.3 split_sec=204.3 gain=3.93
+q78 sf1000 by_key n4 forced split stages=17 tasks=140 one_node_sec=320915830.7 split_sec=139794080.2 gain=2.30
+q79 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=339.6 split_sec=87.2 gain=3.89
+q79 sf1000 by_key n4 forced split stages=11 tasks=92 one_node_sec=135826083.6 split_sec=80200660.0 gain=1.69
+q80 sf1000 by_key n4 default one_node grouping_sets
+q80 sf1000 by_key n4 forced one_node grouping_sets
+q81 sf1000 by_key n4 default split stages=5 tasks=17 one_node_sec=29.6 split_sec=10.0 gain=2.96
+q81 sf1000 by_key n4 forced split stages=11 tasks=98 one_node_sec=11851081.3 split_sec=3655971.4 gain=3.24
+q82 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=347.8 split_sec=92.0 gain=3.78
+q82 sf1000 by_key n4 forced split stages=9 tasks=75 one_node_sec=139106656.0 split_sec=41288612.1 gain=3.37
+q83 sf1000 by_key n4 default split stages=5 tasks=17 one_node_sec=84.4 split_sec=24.0 gain=3.52
+q83 sf1000 by_key n4 forced split stages=17 tasks=131 one_node_sec=33777794.3 split_sec=12816929.5 gain=2.64
+q84 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=44.8 split_sec=13.7 gain=3.26
+q84 sf1000 by_key n4 forced split stages=9 tasks=66 one_node_sec=17920874.2 split_sec=5623443.7 gain=3.19
+q85 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=138.4 split_sec=35.4 gain=3.92
+q85 sf1000 by_key n4 forced split stages=7 tasks=46 one_node_sec=55367066.3 split_sec=13878125.9 gain=3.99
+q86 sf1000 by_key n4 default one_node grouping_sets
+q86 sf1000 by_key n4 forced one_node grouping_sets
+q87 sf1000 by_key n4 default split stages=6 tasks=43 one_node_sec=722.8 split_sec=278.3 gain=2.60
+q87 sf1000 by_key n4 forced split stages=17 tasks=140 one_node_sec=289130784.8 split_sec=110846810.8 gain=2.61
+q88 sf1000 by_key n4 default split stages=9 tasks=33 one_node_sec=2703.9 split_sec=683.3 gain=3.96
+q88 sf1000 by_key n4 forced one_node too_many_stages one_node_sec=1081541886.6
+q89 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=338.0 split_sec=86.0 gain=3.93
+q89 sf1000 by_key n4 forced split stages=10 tasks=88 one_node_sec=135219811.8 split_sec=53057688.4 gain=2.55
+q90 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=248.5 split_sec=62.9 gain=3.95
+q90 sf1000 by_key n4 forced split stages=15 tasks=111 one_node_sec=99401108.6 split_sec=34240650.9 gain=2.90
+q91 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=29.4 split_sec=9.7 gain=3.03
+q91 sf1000 by_key n4 forced split stages=11 tasks=82 one_node_sec=11742155.6 split_sec=4151534.2 gain=2.83
+q92 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=248.6 split_sec=63.0 gain=3.94
+q92 sf1000 by_key n4 forced split stages=9 tasks=60 one_node_sec=99428691.4 split_sec=29177446.6 gain=3.41
+q93 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=380.9 split_sec=99.0 gain=3.85
+q93 sf1000 by_key n4 forced split stages=3 tasks=21 one_node_sec=152355974.9 split_sec=38852554.7 gain=3.92
+q94 sf1000 by_key n4 default split stages=6 tasks=21 one_node_sec=262.6 split_sec=69.7 gain=3.77
+q94 sf1000 by_key n4 forced split stages=11 tasks=83 one_node_sec=105051682.9 split_sec=31376717.7 gain=3.35
+q95 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=635.4 split_sec=159.7 gain=3.98
+q95 sf1000 by_key n4 forced split stages=13 tasks=79 one_node_sec=254149946.5 split_sec=76336246.2 gain=3.33
+q96 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=338.0 split_sec=85.6 gain=3.95
+q96 sf1000 by_key n4 forced split stages=7 tasks=40 one_node_sec=135192735.8 split_sec=51039926.7 gain=2.65
+q97 sf1000 by_key n4 default split stages=3 tasks=9 one_node_sec=593.8 split_sec=150.6 gain=3.94
+q97 sf1000 by_key n4 forced split stages=8 tasks=59 one_node_sec=237531544.6 split_sec=84048128.2 gain=2.83
+q98 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=338.0 split_sec=86.0 gain=3.93
+q98 sf1000 by_key n4 forced split stages=6 tasks=39 one_node_sec=135219727.3 split_sec=51419902.2 gain=2.63
+q99 sf1000 by_key n4 default split stages=2 tasks=5 one_node_sec=255.8 split_sec=65.2 gain=3.93
+q99 sf1000 by_key n4 forced split stages=7 tasks=40 one_node_sec=102338301.9 split_sec=39263022.1 gain=2.61

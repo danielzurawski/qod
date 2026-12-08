@@ -197,14 +197,111 @@ object DifferentialQueries:
     OrdersLeftLineitem
   )
 
-  /** `count` queries from `seed`: the families in turn, every draw from one generator. */
+  /** `count` queries from `seed`, the families in turn, every draw from one generator, then
+    * [[Always]].
+    */
   def generate(seed: Long, count: Int): List[DiffQuery] =
     val rnd = new Random(seed)
     (1 to count).toList.map { i =>
       val family         = Families((i - 1) % Families.size)
       val (sql, ordered) = query(family, rnd)
       DiffQuery(f"d$i%04d", sql, ordered, family)
-    }
+    } ++ Always
+
+  /** Scalar subqueries that answer several rows, so that DuckDB's guard (`CASE WHEN count > 1 THEN
+    * error(...) ELSE first END` over the subquery's rows) raises its error alone and composed
+    * alike. `guard1`'s two rows are orders' least and greatest keys, which a cut of orders by key
+    * puts in different tasks: only a count over every row of the subquery sees two. `guard2`'s ten
+    * rows are one customer's orders. `guard3` and `guard4` put the guard beside a join no row
+    * passes: in the guard's own task, over orders gathered there (`o_orderkey % 7 = 100`, which no
+    * statistics prove false), and in the tasks of another stage, over orders and lineitem cut alike
+    * by key (a square below zero, which bounds narrowed to a cut ending at 7501 could prove false
+    * where the whole table's do not). The guard's aggregate does not decompose, so it and its CASE
+    * run once, in one task, over every row, and raise whatever the join's tasks find.
+    */
+  val Raising: List[DiffQuery] = List(
+    DiffQuery(
+      "guard1",
+      "SELECT o_custkey AS k1, sum(o_totalprice) AS a1 FROM orders GROUP BY o_custkey HAVING " +
+        "sum(o_totalprice) > (SELECT o_totalprice FROM orders WHERE o_orderkey IN (1, 60000)) * 3",
+      false,
+      "scalar"
+    ),
+    DiffQuery(
+      "guard2",
+      "SELECT l_orderkey AS k1, l_linenumber AS k2, l_extendedprice AS a1 FROM lineitem " +
+        "WHERE l_extendedprice > (SELECT o_totalprice FROM orders WHERE o_custkey = 2)",
+      false,
+      "scalar"
+    ),
+    DiffQuery(
+      "guard3",
+      "SELECT count(*) AS a1 FROM orders WHERE o_orderkey % 7 = 100 AND " +
+        "o_totalprice > (SELECT o_totalprice FROM orders WHERE o_custkey = 2)",
+      false,
+      "scalar"
+    ),
+    DiffQuery(
+      "guard4",
+      "SELECT count(*) AS a1 FROM orders JOIN lineitem ON l_orderkey = o_orderkey WHERE " +
+        "(o_orderkey - 7501) * (o_orderkey - 7501) < 0 AND " +
+        "o_totalprice > (SELECT o_totalprice FROM orders WHERE o_custkey = 2)",
+      false,
+      "scalar"
+    )
+  )
+
+  /** A scalar subquery answering several rows on the inner side of a LEFT JOIN that DuckDB's join
+    * elimination removes on one node (its rows are DISTINCT and nothing above reads its column), so
+    * that one node never raises the guard's error: the node refuses their facts
+    * (`volatile_function`) and they run on one node.
+    */
+  val OneNode: List[DiffQuery] = List(
+    DiffQuery(
+      "j1",
+      "SELECT count(*) AS a1 FROM customer LEFT JOIN (SELECT DISTINCT (SELECT o_totalprice " +
+        "FROM orders WHERE o_custkey = 2) AS x FROM customer) s ON c_acctbal = s.x",
+      false,
+      "scalar"
+    ),
+    DiffQuery(
+      "j2",
+      "SELECT c_custkey AS k1, c_acctbal AS a1 FROM customer LEFT JOIN (SELECT DISTINCT (SELECT " +
+        "o_totalprice FROM orders WHERE o_custkey = 2) AS x FROM nation) s ON c_acctbal = s.x",
+      false,
+      "scalar"
+    )
+  )
+
+  /** A scalar subquery answering several rows under an INNER join whose condition one node's
+    * statistics prove false (no key matches one shifted past every key), so that one node drops the
+    * join, the guard with it, and answers; the facts leave statistics propagation out, so the
+    * stages run the guard and raise its error. Accepted for these queries and no other: a run whose
+    * stages fail ends `SplitRunResult.Rerun` and the router runs the statement again on one node,
+    * so the client gets one node's answer, at the cost of the wasted run and the shape cooled down
+    * (a failed task cools it).
+    */
+  val Reruns: List[DiffQuery] = List(
+    DiffQuery(
+      "rerun1",
+      "SELECT count(*) AS a1 FROM customer JOIN orders ON o_custkey = c_custkey + 1000000 WHERE " +
+        "o_totalprice > (SELECT o_totalprice FROM orders WHERE o_custkey = 2)",
+      false,
+      "scalar"
+    ),
+    DiffQuery(
+      "rerun2",
+      "SELECT count(*) AS a1 FROM orders JOIN lineitem ON l_orderkey = o_orderkey + 10000000 " +
+        "WHERE o_totalprice > (SELECT o_totalprice FROM orders WHERE o_custkey = 2)",
+      false,
+      "scalar"
+    )
+  )
+
+  /** Queries every run holds, whatever its seed and count: [[Raising]], [[OneNode]], then
+    * [[Reruns]].
+    */
+  val Always: List[DiffQuery] = Raising ++ OneNode ++ Reruns
 
   /** The queries file `stage_sql_diff_test` reads: `<name>\t<ordered>\t<sql>` per line. */
   def tsv(queries: List[DiffQuery]): String =
@@ -312,12 +409,16 @@ object DifferentialQueries:
           )
         else (s"$cte SELECT a.g, a.s, b.n FROM t a JOIN t b ON a.g = b.g WHERE a.n > 1", false)
       case _ =>
-        val key   = pick(rnd, s.keys)
-        val value = pick(rnd, s.decs)
-        val other = pick(rnd, Sources.filter(_.decs.nonEmpty))
-        val scale = 2 + rnd.nextInt(50)
+        val key      = pick(rnd, s.keys)
+        val value    = pick(rnd, s.decs)
+        val other    = pick(rnd, Sources.filter(_.decs.nonEmpty))
+        val scale    = 2 + rnd.nextInt(50)
+        val subquery =
+          if rnd.nextBoolean() then
+            s"(SELECT avg(${pick(rnd, other.decs)}) * $scale FROM ${other.from})"
+          else
+            s"(SELECT o_totalprice FROM orders WHERE o_orderkey = ${1 + rnd.nextInt(7)}) * $scale"
         (
-          s"SELECT $key AS k1, sum($value) AS a1 FROM ${s.from} GROUP BY $key " +
-            s"HAVING sum($value) > (SELECT avg(${pick(rnd, other.decs)}) * $scale FROM ${other.from})",
+          s"SELECT $key AS k1, sum($value) AS a1 FROM ${s.from} GROUP BY $key HAVING sum($value) > $subquery",
           false
         )

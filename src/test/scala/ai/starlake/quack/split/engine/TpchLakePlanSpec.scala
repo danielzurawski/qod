@@ -1,11 +1,12 @@
 package ai.starlake.quack.split.engine
 
+import ai.starlake.acl.model.Config
 import ai.starlake.quack.{EngineConfig, SplitConfig}
 import ai.starlake.quack.edge.adapter.PlanningAnswer
 import ai.starlake.quack.edge.authz.NodePrincipal
 import ai.starlake.quack.model.{PoolKey, Role, RunningNode, SplitSettings, StatementKind}
 import ai.starlake.quack.observability.metrics.SplitInstruments
-import ai.starlake.quack.route.PoolSnapshot
+import ai.starlake.quack.route.{PoolSnapshot, RoutingRefs}
 import ai.starlake.quack.split.{
   ShapeStats,
   SplitCallers,
@@ -157,22 +158,30 @@ object TpchLakePlans:
   /** Every recorded statement: the 22 queries, then the shapes. */
   def names: List[String] = TpchLake.Queries ++ TpchLake.Shapes.map(_._1)
 
-  /** One line per pool size in `nodeCounts`, statement and profile of the recording in `dir`, its
-    * session path `use`: `<name> <label> n<nodes> <profile> split stages=S tasks=T`, or `...
-    * one_node <reason>`, then what the planner predicted (`one_node_sec`, `split_sec`, `gain`) when
-    * it measured the tables.
+  /** One line per pool size in `nodeCounts`, statement of `statements` (TPC-H's by default) and
+    * profile of the recording in `dir`, its session path `use`: `<name> <label> n<nodes> <profile>
+    * split stages=S tasks=T`, or `... one_node <reason>`, then what the planner predicted
+    * (`one_node_sec`, `split_sec`, `gain`) when it measured the tables. A statement whose text
+    * `texts` holds reads the tables the router finds in it; any other, the tables of its facts.
     */
-  def outcomes(dir: Path, label: String, use: String, nodeCounts: List[Int]): List[String] =
+  def outcomes(
+      dir: Path,
+      label: String,
+      use: String,
+      nodeCounts: List[Int],
+      statements: List[String] = names,
+      texts: Map[String, String] = Map.empty
+  ): List[String] =
     val catalog = new RecordedCatalog(
       RecordedCatalog.read(Files.readString(dir.resolve("catalog.json")))
     )
     for
       nodes                    <- nodeCounts
-      name                     <- names
+      name                     <- statements
       (profile, split, engine) <- Profiles
     yield
       val facts          = Files.readString(dir.resolve(s"$name.facts"))
-      val (d, predicted) = decide(catalog, facts, name, use, split, engine, nodes)
+      val (d, predicted) = decide(catalog, facts, name, use, split, engine, nodes, texts.get(name))
       s"$name $label n$nodes $profile ${describe(d)}${predicted.fold("")(" " + _.shown)}"
 
   def describe(d: SplitDecision): String =
@@ -234,9 +243,20 @@ object TpchLakePlans:
       }
       .toSet
 
+  /** The tables `text` reads, as the router names them for the decider: what it finds in the text
+    * under the session path of `use` (`USE <catalog>.<schema>`), so also the tables of a statement
+    * whose facts the node refused, which name none.
+    */
+  def routedReads(text: String, use: String): Set[String] =
+    use.stripPrefix("USE ").split('.').toList match
+      case List(catalog, schema) =>
+        RoutingRefs.extract(text, Config.forDuckDB(catalog, schema)).reads
+      case _ => sys.error(s"not a session path: $use")
+
   /** The decider's answer for `facts` on `nodes` idle nodes that serve the exchange, its catalog
     * `catalog`, its session path `use`, the facts call answering `facts` and the planner the
-    * engine's own, with what that planner predicted.
+    * engine's own, with what that planner predicted. The tables it reads are those the router finds
+    * in `text` when given ([[routedReads]]), else those of `facts`.
     */
   def decide(
       catalog: SplitCatalogAccess,
@@ -245,7 +265,8 @@ object TpchLakePlans:
       use: String,
       split: SplitConfig,
       engine: EngineConfig,
-      nodes: Int
+      nodes: Int,
+      text: Option[String] = None
   ): (SplitDecision, Option[Predicted]) =
     val predicted                     = new AtomicReference[Option[Predicted]](None)
     val planner: SplitDecider.Planner = (answer, cat, alias, snapshot, n, settings, cost) =>
@@ -280,7 +301,7 @@ object TpchLakePlans:
       principal = Alice,
       user = "alice",
       sql = name,
-      reads = reads(facts),
+      reads = text.fold(reads(facts))(routedReads(_, use)),
       shape = Some(name),
       kind = StatementKind.Select,
       txOpen = false,

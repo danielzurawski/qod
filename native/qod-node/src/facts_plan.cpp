@@ -28,12 +28,21 @@
 #include "duckdb/optimizer/topn_optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_cte.hpp"
+#include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_join.hpp"
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_secure_view.hpp"
 #include "duckdb/planner/subquery/flatten_dependent_join.hpp"
 #include "duckdb/planner/subquery/recursive_dependent_join_planner.hpp"
@@ -211,6 +220,85 @@ bool IsStatementText(const std::string &name) {
 	return name == "current_query" || name == "duckdb_prepared_statements";
 }
 
+//! The start of the message DuckDB's scalar-subquery guard raises (plan_subquery.cpp, DuckDB 2.0.1).
+constexpr const char *kScalarGuardMessage = "More than one row returned by a subquery used as an expression";
+
+bool IsColumn(const Expression &expr, TableIndex table, idx_t column) {
+	return expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	       expr.Cast<BoundColumnRefExpression>().Binding() == ColumnBinding(table, ProjectionIndex(column));
+}
+
+bool IsBigintOne(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	auto &value = expr.Cast<BoundConstantExpression>().GetValue();
+	return !value.IsNull() && value.type().id() == LogicalTypeId::BIGINT && value.GetValue<int64_t>() == 1;
+}
+
+bool IsAggregateNamed(const Expression &expr, const std::string &name) {
+	return expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
+	       expr.Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName() == name;
+}
+
+//! `count > 1` with `count` the aggregate's column 1, either way round.
+bool IsCountAboveOne(const Expression &expr, TableIndex aggregates) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &cmp = expr.Cast<BoundFunctionExpression>();
+	auto type = expr.GetExpressionType();
+	if (type == ExpressionType::COMPARE_GREATERTHAN) {
+		return IsColumn(BoundComparisonExpression::Left(cmp), aggregates, 1) &&
+		       IsBigintOne(BoundComparisonExpression::Right(cmp));
+	}
+	if (type == ExpressionType::COMPARE_LESSTHAN) {
+		return IsBigintOne(BoundComparisonExpression::Left(cmp)) &&
+		       IsColumn(BoundComparisonExpression::Right(cmp), aggregates, 1);
+	}
+	return false;
+}
+
+//! The error() call of DuckDB's guard on an uncorrelated scalar subquery when `projection` is that guard: one
+//! CASE WHEN count > 1 THEN error(<DuckDB's message>) ELSE first END over an aggregate of no group answering
+//! first(x) and count_star(), in that order; else null.
+const Expression *ScalarGuardCall(LogicalProjection &projection) {
+	if (projection.expressions.size() != 1 || projection.children.size() != 1 ||
+	    projection.children[0]->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return nullptr;
+	}
+	auto &aggregate = projection.children[0]->Cast<LogicalAggregate>();
+	if (!aggregate.groups.empty() || aggregate.grouping_sets.size() > 1 || !aggregate.grouping_functions.empty() ||
+	    aggregate.expressions.size() != 2 || !IsAggregateNamed(*aggregate.expressions[0], "first") ||
+	    !IsAggregateNamed(*aggregate.expressions[1], "count_star")) {
+		return nullptr;
+	}
+	auto &expr = *projection.expressions[0];
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return nullptr;
+	}
+	auto &guard = expr.Cast<BoundCaseExpression>();
+	if (guard.CaseChecks().size() != 1 || !IsColumn(guard.Else(), aggregate.aggregate_index, 0)) {
+		return nullptr;
+	}
+	auto &check = guard.CaseChecks()[0];
+	if (!IsCountAboveOne(*check.when_expr, aggregate.aggregate_index) ||
+	    check.then_expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return nullptr;
+	}
+	auto &call = check.then_expr->Cast<BoundFunctionExpression>();
+	if (call.Function().GetName().GetIdentifierName() != "error" || call.GetChildren().size() != 1 ||
+	    call.GetChildren()[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return nullptr;
+	}
+	auto &message = call.GetChildren()[0]->Cast<BoundConstantExpression>().GetValue();
+	if (message.IsNull() || message.type().id() != LogicalTypeId::VARCHAR ||
+	    StringValue::Get(message).rfind(kScalarGuardMessage, 0) != 0) {
+		return nullptr;
+	}
+	return check.then_expr.get();
+}
+
 //! What the bound plan calls: statement-text, VOLATILE and session-dependent functions, and the value of every
 //! CONSISTENT_WITHIN_QUERY call over constants, evaluated once, here.
 class FunctionFacts {
@@ -223,6 +311,11 @@ public:
 			auto &get = op.Cast<LogicalGet>();
 			if (IsStatementText(get.function.GetQualifiedName().Name().GetIdentifierName())) {
 				statement_text = true;
+			}
+		}
+		if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			if (auto *call = ScalarGuardCall(op.Cast<LogicalProjection>())) {
+				guard_calls_.insert(call);
 			}
 		}
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { Visit(**expr); });
@@ -258,6 +351,11 @@ private:
 	void Visit(Expression &expr) {
 		switch (expr.GetExpressionClass()) {
 		case ExpressionClass::BOUND_FUNCTION: {
+			// DuckDB's scalar-subquery guard (ScalarGuardCall): its error() raises only on a count taken over every
+			// row of the subquery, so it is not the per-row volatile call this walk refuses.
+			if (guard_calls_.count(&expr)) {
+				break;
+			}
 			auto &call = expr.Cast<BoundFunctionExpression>();
 			auto name = call.Function().GetName().GetIdentifierName();
 			if (IsStatementText(name)) {
@@ -345,6 +443,7 @@ private:
 
 	ClientContext &context_;
 	std::vector<BoundFunctionExpression *> candidates_;
+	std::set<const Expression *> guard_calls_;
 	int lambda_depth_ = 0;
 	bool statement_text = false;
 	bool volatile_call = false;
@@ -590,6 +689,134 @@ bool HoldsGroupedExactAverage(LogicalOperator &op) {
 	return false;
 }
 
+//! Whether `expr` or an expression under it calls a VOLATILE function.
+bool CallsVolatile(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    expr.Cast<BoundFunctionExpression>().Function().GetStability() == FunctionStability::VOLATILE) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr,
+	                                      [&](const Expression &child) { found = found || CallsVolatile(child); });
+	return found;
+}
+
+//! Whether `op`, an operator under it or a CTE they read (by its index, in `ctes`: a materialized CTE's definition, a
+//! recursive CTE's both parts) calls a VOLATILE function. A CTE read whose CTE is not in `ctes` counts as one that
+//! does.
+bool HoldsVolatileCall(LogicalOperator &op, const unordered_map<TableIndex, LogicalOperator *> &ctes,
+                       unordered_set<TableIndex> &read) {
+	bool found = false;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		found = found || CallsVolatile(**expr);
+	});
+	if (found) {
+		return true;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		auto index = op.Cast<LogicalCTERef>().cte_index;
+		auto definition = ctes.find(index);
+		if (definition == ctes.end()) {
+			return true;
+		}
+		if (read.insert(index).second) {
+			auto &cte = *definition->second;
+			auto parts = cte.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ? 1 : cte.children.size();
+			for (idx_t i = 0; i < parts; i++) {
+				if (HoldsVolatileCall(*cte.children[i], ctes, read)) {
+					return true;
+				}
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		if (HoldsVolatileCall(*child, ctes, read)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! The children of `op` that DuckDB 2.0.1's JoinElimination may drop with it on the node, keeping the other side, so
+//! that nothing there runs: a LEFT or SINGLE join's right child and a RIGHT join's left child (join_elimination.cpp),
+//! both children of a FULL join, which outer join simplification may make either, and of a join of a type not named
+//! here. JoinElimination removes comparison joins only, but a dependent, delim or any join may become one, so every
+//! join counts. An operator of several children that is no join, set operation or CTE counts all of them.
+std::vector<idx_t> EliminableSides(LogicalOperator &op) {
+	std::vector<idx_t> all;
+	for (idx_t i = 0; i < op.children.size(); i++) {
+		all.push_back(i);
+	}
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_JOIN:
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_ASOF_JOIN:
+	case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		switch (op.Cast<LogicalJoin>().join_type) {
+		case JoinType::INNER:
+		case JoinType::SEMI:
+		case JoinType::ANTI:
+		case JoinType::MARK:
+		case JoinType::RIGHT_SEMI:
+		case JoinType::RIGHT_ANTI:
+			return {};
+		case JoinType::LEFT:
+		case JoinType::SINGLE:
+			return {1};
+		case JoinType::RIGHT:
+			return {0};
+		default:
+			return all;
+		}
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+	case LogicalOperatorType::LOGICAL_UNION:
+	case LogicalOperatorType::LOGICAL_EXCEPT:
+	case LogicalOperatorType::LOGICAL_INTERSECT:
+	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+	case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+		return {};
+	default:
+		return op.children.size() > 1 ? all : std::vector<idx_t>();
+	}
+}
+
+void CollectCtes(LogicalOperator &op, unordered_map<TableIndex, LogicalOperator *> &ctes) {
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ||
+	    op.type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
+		ctes[op.Cast<LogicalCTE>().table_index] = &op;
+	}
+	for (auto &child : op.children) {
+		CollectCtes(*child, ctes);
+	}
+}
+
+bool VolatileOnEliminableSide(LogicalOperator &op, const unordered_map<TableIndex, LogicalOperator *> &ctes) {
+	for (auto side : EliminableSides(op)) {
+		unordered_set<TableIndex> read;
+		if (HoldsVolatileCall(*op.children[side], ctes, read)) {
+			return true;
+		}
+	}
+	for (auto &child : op.children) {
+		if (VolatileOnEliminableSide(*child, ctes)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Whether `plan` holds a VOLATILE call (in a plan FunctionFacts admits, only DuckDB's scalar-subquery guard) on a
+//! side of a join JoinElimination may remove on the node (EliminableSides), in it or in a CTE read there. The facts
+//! do not run JoinElimination, so the stages would run that side, and raise the guard's error, where the node alone
+//! would not.
+bool VolatileOnEliminableSide(LogicalOperator &plan) {
+	unordered_map<TableIndex, LogicalOperator *> ctes;
+	CollectCtes(plan, ctes);
+	return VolatileOnEliminableSide(plan, ctes);
+}
+
 //! Whether `context` reads `setting` at its default: the session's value, then GLOBAL, then the default.
 bool ReadsDefault(ClientContext &context, const StageSetting &setting) {
 	Value value;
@@ -741,13 +968,24 @@ FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 	if (!facts.refusal.empty()) {
 		return facts;
 	}
-	facts.time_values = std::move(functions.values);
 	auto plan = std::move(bound.plan);
 	// As Planner::CreatePlan does after its post-bind extensions, which this bind never ran.
 	RecursiveDependentJoinPlanner::Plan(*facts.binder, plan);
 	plan = FlattenDependentJoins::DecorrelateIndependent(*facts.binder, std::move(plan));
+	// The node runs JoinElimination between optimizers OptimizeForFacts runs (OUTER_JOIN_SIMPLIFICATION and JOIN_ORDER
+	// before it, BUILD_SIDE_PROBE_SIDE after), so a join it may remove is looked for both before and after them.
+	if (VolatileOnEliminableSide(*plan)) {
+		facts.refusal = "volatile_function";
+		return facts;
+	}
 	facts.grouped_exact_average = HoldsGroupedExactAverage(*plan);
-	facts.plan = OptimizeForFacts(*facts.binder, context, std::move(plan));
+	plan = OptimizeForFacts(*facts.binder, context, std::move(plan));
+	if (VolatileOnEliminableSide(*plan)) {
+		facts.refusal = "volatile_function";
+		return facts;
+	}
+	facts.time_values = std::move(functions.values);
+	facts.plan = std::move(plan);
 	facts.plan->ResolveOperatorTypes();
 	return facts;
 }
