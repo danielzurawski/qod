@@ -133,9 +133,13 @@
   credentials expired, while `SELECT 1` and the health probe still passed. On such a node qod-node now
   renews these secrets itself, 15 min before their credentials expire: it creates each one again in a
   private in-memory database that keeps external access and that no statement reaches, and installs
-  the result as a static secret of the same name, type, scope and storage. It logs each renewal
+  the result as a static secret of the same name, type, scope and storage. The private database uses
+  a snapshot of the node's startup credential-network settings, including the AWS HTTP transport
+  and authenticated proxy, so renewal follows the configured network route. It logs each renewal
   (`refreshed the credentials of secret`) and each failure (`cannot refresh the credentials of
-  secret`); a failure keeps the current keys and is retried after a minute. A node that cannot start
+  secret`); a failure keeps the current keys and is retried after a minute. Due secrets resolve
+  independently, with one outstanding attempt each, so a slow credential source does not delay
+  other secrets' renewals. A node that cannot start
   the renewal (its private database cannot load `aws` or `httpfs`, or such a secret is persistent)
   does not start: qod-node exits 1 with `starting the credential refresh failed`. Nodes with external
   access on are unchanged. It applies at each node's next start.
