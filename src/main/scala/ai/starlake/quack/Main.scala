@@ -19,8 +19,7 @@ import ai.starlake.quack.boot.{
   BootPreflight,
   CatalogReaders,
   EdgeRewriters,
-  LeaderDuties,
-  LeaderDutiesRunner,
+  HaRuntimeWiring,
   ManagementAuthWiring,
   NettyMemory
 }
@@ -1136,39 +1135,39 @@ object Main extends IOApp with LazyLogging:
       audit = auditRecorder
     )
 
-    // Wakes the HA refresh loop when the coordinator wins the leader lock, so a promoted
-    // replica runs its new term's leader duties at once, not at the loop's next tick.
-    val leaderWake = new ai.starlake.quack.boot.LeaderWake
     // Leader elector + LISTEN dispatcher, present only under HA. Topology/RBAC
     // NOTIFYs re-restore the supervisor cache and reseed the revocation denylist.
-    val coordinator = Option.when(haOn) {
-      def refreshFromStore(): Unit =
-        sup.restore()
-        sessionTokens.seedRevoked(store.listRevokedJti())
-      new HaCoordinator(
-        cpJdbcUrl,
-        meta("pgUser"),
-        meta("pgPassword"),
-        haLockSession,
-        handlers = Map(
-          "qod_topology"   -> (_ => refreshFromStore()),
-          "qod_rbac"       -> (_ => refreshFromStore()),
-          "qod_revocation" -> { payload =>
-            payload.split('|') match
-              case Array(jti, epoch) =>
-                sessionTokens.addRevoked(jti, java.time.Instant.ofEpochSecond(epoch.toLong))
-              case _ => refreshFromStore()
-          },
-          ai.starlake.quack.ondemand.api.KillBroadcast.Channel -> (payload =>
-            activeStmtHandlers.onKillBroadcast(payload)
+    val haWiring = HaRuntimeWiring { onAcquired =>
+      Option.when(haOn) {
+        def refreshFromStore(): Unit =
+          sup.restore()
+          sessionTokens.seedRevoked(store.listRevokedJti())
+        new HaCoordinator(
+          cpJdbcUrl,
+          meta("pgUser"),
+          meta("pgPassword"),
+          haLockSession,
+          handlers = Map(
+            "qod_topology"   -> (_ => refreshFromStore()),
+            "qod_rbac"       -> (_ => refreshFromStore()),
+            "qod_revocation" -> { payload =>
+              payload.split('|') match
+                case Array(jti, epoch) =>
+                  sessionTokens.addRevoked(jti, java.time.Instant.ofEpochSecond(epoch.toLong))
+                case _ => refreshFromStore()
+            },
+            ai.starlake.quack.ondemand.api.KillBroadcast.Channel -> (payload =>
+              activeStmtHandlers.onKillBroadcast(payload)
+            ),
+            ai.starlake.quack.ondemand.api.PatKillBroadcast.Channel -> (payload =>
+              activeStmtHandlers.onPatKillBroadcast(payload)
+            )
           ),
-          ai.starlake.quack.ondemand.api.PatKillBroadcast.Channel -> (payload =>
-            activeStmtHandlers.onPatKillBroadcast(payload)
-          )
-        ),
-        onAcquired = () => leaderWake.signal()
-      )
+          onAcquired = onAcquired
+        )
+      }
     }
+    val coordinator = haWiring.coordinator
     // Starlake SSO integration: SL_ENABLED alone does nothing without SL_URL to hand the
     // browser off to. Warn rather than refuse to boot -- unlike the lockout/SMTP gate, a
     // misconfigured SSO integration only disables a menu link and two endpoints, not a whole
@@ -1451,12 +1450,9 @@ object Main extends IOApp with LazyLogging:
       dryRunResults.bindMetrics(metricsReg.composite)
       sup.bindEffectiveSetCacheMetrics(metricsReg.composite)
       opaDecisions.bindMetrics(metricsReg.composite)
-      // The leader duties, once per leadership term (see leaderDuties below), and their gauges:
+      // The leader duties, once per leadership term (see haRuntime below), and their gauges:
       // qod_ha_reconcile_waiting and qod_ha_leader_term, this replica's own.
-      val leaderDutiesRunner = coordinator.fold(LeaderDutiesRunner.singleManager)(c =>
-        LeaderDutiesRunner.highlyAvailable(() => c.leaderTerm, leaderWake)
-      )
-      leaderDutiesRunner.bindMetrics(metricsReg.composite)
+      haWiring.bindMetrics(metricsReg.composite)
       val opaAuthorizer = new ai.starlake.quack.edge.opa.OpaAuthorizer(
         opaCfg,
         new ai.starlake.quack.edge.opa.OpaClient(
@@ -2582,11 +2578,9 @@ object Main extends IOApp with LazyLogging:
       // BEFORE restore() so the supervisor cache reflects imported state and reconcile() can spawn
       // those pools (inverting leaves the REST/UI on an empty cache after boot); serve
       // provisioning creates through the supervisor AFTER it, before DuckLake init and reconcile.
-      // Extracted so they run either at boot (a single manager) or on the HA refresh loop
-      // (haRefreshFiber); leaderDutiesRunner runs them once per leadership term. One value, not a
-      // def: the bootstrap step's restore mark lives in the instance, so both call sites must hand
-      // the runner the same one.
-      val leaderDuties: LeaderDuties =
+      // The shared wiring builds one set of duties, selects the boot path, and starts the
+      // coordinator, refresh and gated reconcile loops once the listeners are up.
+      val haRuntime =
         val bootstrap = DemoBootstrapHook.run(
           env = k => sys.env.get(k).orElse(sys.props.get(k)),
           readFile = path =>
@@ -2612,7 +2606,7 @@ object Main extends IOApp with LazyLogging:
           fedStore = manifestFedStore,
           requireEncryption = mgrCfg.requireEncryption
         )
-        LeaderDuties.inOrder(
+        haWiring.prepare(
           bootstrap = bootstrap,
           restoreMark = IO.delay(sup.restoreMark()),
           restore = mark => IO.blocking(sup.tryRestoreSince(mark)),
@@ -2634,20 +2628,28 @@ object Main extends IOApp with LazyLogging:
               IO.delay(logger.info(s"discovered ${found.size} pre-existing node(s)"))
             ),
           reconcile = sup.reconcile(),
-          seedRevoked = IO.delay(sessionTokens.seedRevoked(store.listRevokedJti()))
+          seedRevoked = IO.blocking(sessionTokens.seedRevoked(store.listRevokedJti())),
+          restoreReplica = IO.blocking(sup.restore()),
+          purgeExpiredRevoked = IO.blocking {
+            store.purgeExpiredRevokedJti(java.time.Instant.now())
+            ()
+          },
+          reconcileLoop = gate =>
+            if mgrCfg.reconcileIntervalSec > 0 then
+              logger.info(s"periodic reconcile every ${mgrCfg.reconcileIntervalSec}s")
+              sup.reconcileLoop(
+                scala.concurrent.duration.DurationInt(mgrCfg.reconcileIntervalSec).seconds,
+                gate
+              )
+            else
+              logger.info("periodic reconcile disabled (reconcileIntervalSec=0)")
+              IO.unit
+          ,
+          refreshPeriod =
+            scala.concurrent.duration.DurationInt(mgrCfg.ha.topologyRefreshSec).seconds
         )
 
-      IO.delay(coordinator.foreach(_.tickNow())) *>
-        leaderDutiesRunner.beforeServe(
-          duties = leaderDuties,
-          replicaSync = IO.delay(
-            if coordinator.exists(_.isLeader) then
-              logger.info("ha: leading at boot; leader duties run once REST is up")
-            else logger.info("ha: booting as follower; leader owns bootstrap/init/reconcile")
-          ) *>
-            IO.delay(sup.restore()) *>
-            IO.delay(sessionTokens.seedRevoked(store.listRevokedJti()))
-        ) *>
+      haRuntime.beforeServe *>
         // One-shot purge at boot: single-manager mode never runs the HA leader's
         // periodic purge of expired denylist rows.
         IO.delay(store.purgeExpiredRevokedJti(java.time.Instant.now())) *>
@@ -2777,23 +2779,6 @@ object Main extends IOApp with LazyLogging:
                 shutdownCoordinator.installJvmHook()
                 val gracefulShutdown: IO[Unit] = shutdownCoordinator.gracefulShutdown
 
-                // Respawn nodes that die while the manager is up; under HA only the
-                // leader reconciles, and only once the duties reconcile needs first ran for
-                // its current term (the gate is open after boot when HA is off).
-                val reconcileGate: () => Boolean = () => leaderDutiesRunner.reconcileMayRun
-                val reconcileFiber               =
-                  if mgrCfg.reconcileIntervalSec > 0 then
-                    logger.info(s"periodic reconcile every ${mgrCfg.reconcileIntervalSec}s")
-                    sup
-                      .reconcileLoop(
-                        scala.concurrent.duration.DurationInt(mgrCfg.reconcileIntervalSec).seconds,
-                        reconcileGate
-                      )
-                      .start
-                  else
-                    logger.info("periodic reconcile disabled (reconcileIntervalSec=0)")
-                    IO.unit.start
-
                 val maintenanceWiring = new ai.starlake.quack.boot.MaintenanceWiring(
                   store = store,
                   sup = sup,
@@ -2918,39 +2903,6 @@ object Main extends IOApp with LazyLogging:
                   () => coordinator.forall(_.isLeader)
                 )
 
-                // Leader elector + LISTEN dispatch loop. No-op fiber when HA off.
-                val coordinatorFiber = coordinator match
-                  case Some(c) => c.loop.start
-                  case None    => IO.unit.start
-
-                // Periodic re-restore + denylist reseed, a safety net beyond the
-                // NOTIFY handlers; the leader also purges expired jtis.
-                val haRefreshFiber = coordinator match
-                  case Some(c) =>
-                    val period =
-                      scala.concurrent.duration.DurationInt(mgrCfg.ha.topologyRefreshSec).seconds
-                    // The leader duties, once per leadership term. A duty failure neither
-                    // marks the term done (retried next tick) nor aborts the rest of this
-                    // tick's refresh.
-                    leaderDutiesRunner
-                      .refreshLoop(
-                        duties = leaderDuties,
-                        refresh = IO
-                          .blocking {
-                            sup.restore()
-                            sessionTokens.seedRevoked(store.listRevokedJti())
-                            if c.isLeader then store.purgeExpiredRevokedJti(java.time.Instant.now())
-                          }
-                          .handleErrorWith(t =>
-                            IO.delay(
-                              logger.warn(s"ha refresh: pass failed, continuing: ${t.getMessage}")
-                            )
-                          ),
-                        period = period
-                      )
-                      .start
-                  case None => IO.unit.start
-
                 val journalFiber =
                   if telemetryStore.enabled then eventJournal.start else IO.unit.start
                 val auditPurgeFiber = ai.starlake.quack.boot.TelemetryFibers.auditPurge(
@@ -2972,35 +2924,33 @@ object Main extends IOApp with LazyLogging:
                   singletonTasks.loops(() => coordinator.forall(_.isLeader)).traverse(_.start)
 
                 healthProbe.start(() => sup.list().flatMap(_.nodes), listedNow).flatMap { fiber =>
-                  reconcileFiber.flatMap { rcFiber =>
-                    coordinatorFiber.flatMap { coFiber =>
-                      haRefreshFiber.flatMap { hrFiber =>
-                        journalFiber.flatMap { jFiber =>
-                          auditPurgeFiber.flatMap { pFiber =>
-                            rollupFiber.flatMap { rlFiber =>
-                              maintenanceSchedulerFiber.flatMap { msFiber =>
-                                maintenanceDrainFiber.flatMap { mdFiber =>
-                                  autoscaleFiber.flatMap { asFiber =>
-                                    hibernationFiber.flatMap { hbFiber =>
-                                      managedPurgeFiber.flatMap { mpFiber =>
-                                        branchExpiryFiber.flatMap { beFiber =>
-                                          moduleDispatcherFibers.flatMap { modDispFibers =>
-                                            moduleSingletonFibers.flatMap { modSingFibers =>
-                                              IO.never[Unit]
-                                                .guarantee(
-                                                  fiber.cancel *> rcFiber.cancel *> coFiber.cancel *>
-                                                    hrFiber.cancel *> jFiber.cancel *>
-                                                    pFiber.cancel *>
-                                                    rlFiber.cancel *> msFiber.cancel *>
-                                                    mdFiber.cancel *> asFiber.cancel *>
-                                                    hbFiber.cancel *> mpFiber.cancel *>
-                                                    beFiber.cancel *>
-                                                    modDispFibers.traverse_(_.cancel) *>
-                                                    modSingFibers.traverse_(_.cancel) *>
-                                                    gracefulShutdown
-                                                )
-                                            }
-                                          }
+                  // Allocated, not used: the HA loops start before the other fibers and stop
+                  // right after the health probe, ahead of them, so no reconcile pass starts
+                  // while a slower cancel waits on work in flight.
+                  haRuntime.background.allocated.flatMap { (_, stopHaLoops) =>
+                    journalFiber.flatMap { jFiber =>
+                      auditPurgeFiber.flatMap { pFiber =>
+                        rollupFiber.flatMap { rlFiber =>
+                          maintenanceSchedulerFiber.flatMap { msFiber =>
+                            maintenanceDrainFiber.flatMap { mdFiber =>
+                              autoscaleFiber.flatMap { asFiber =>
+                                hibernationFiber.flatMap { hbFiber =>
+                                  managedPurgeFiber.flatMap { mpFiber =>
+                                    branchExpiryFiber.flatMap { beFiber =>
+                                      moduleDispatcherFibers.flatMap { modDispFibers =>
+                                        moduleSingletonFibers.flatMap { modSingFibers =>
+                                          IO.never[Unit]
+                                            .guarantee(
+                                              fiber.cancel *> stopHaLoops *> jFiber.cancel *>
+                                                pFiber.cancel *>
+                                                rlFiber.cancel *> msFiber.cancel *>
+                                                mdFiber.cancel *> asFiber.cancel *>
+                                                hbFiber.cancel *> mpFiber.cancel *>
+                                                beFiber.cancel *>
+                                                modDispFibers.traverse_(_.cancel) *>
+                                                modSingFibers.traverse_(_.cancel) *>
+                                                gracefulShutdown
+                                            )
                                         }
                                       }
                                     }
