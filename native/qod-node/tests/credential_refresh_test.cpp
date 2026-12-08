@@ -23,6 +23,7 @@
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/main/secret/secret_storage.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -33,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -178,6 +180,16 @@ public:
 	}
 
 	duckdb::unique_ptr<duckdb::SecretEntry>
+	StoreSecret(duckdb::unique_ptr<const duckdb::BaseSecret> secret, duckdb::OnCreateConflict on_conflict,
+	            duckdb::optional_ptr<duckdb::CatalogTransaction> transaction = nullptr) override {
+		auto result = CatalogSetSecretStorage::StoreSecret(std::move(secret), on_conflict, transaction);
+		if (result && on_store) {
+			on_store(result->secret->Cast<duckdb::KeyValueSecret>());
+		}
+		return result;
+	}
+
+	duckdb::unique_ptr<duckdb::SecretEntry>
 	GetSecretByName(const std::string &name,
 	                duckdb::optional_ptr<duckdb::CatalogTransaction> transaction = nullptr) override {
 		if (fail_next_read.exchange(false)) {
@@ -187,6 +199,7 @@ public:
 	}
 
 	std::atomic<bool> fail_next_read {false};
+	std::function<void(const duckdb::KeyValueSecret &)> on_store;
 };
 
 //! Adds a TestSecretStorage to `db`'s secret manager, which owns it from then on.
@@ -220,7 +233,7 @@ struct FakeKeys {
 
 //! A credential chain for the refresher checks: hands out `keys[name]`, throws while `failing`.
 struct FakeChain {
-	int calls = 0;
+	std::atomic<int> calls {0};
 	bool failing = false;
 	std::map<std::string, FakeKeys> keys;
 	std::function<void(const qod::ChainSecret &)> while_answering;
@@ -234,11 +247,30 @@ struct FakeChain {
 			if (while_answering) {
 				while_answering(secret);
 			}
-			auto &answer = keys[secret.name.GetIdentifierName()];
+			const auto &answers = keys;
+			auto found = answers.find(secret.name.GetIdentifierName());
+			auto answer = found == answers.end() ? FakeKeys {} : found->second;
 			return ChainSecretWith(secret.name.GetIdentifierName(), answer.key_id, answer.expiration_ms);
 		};
 	}
 };
+
+//! Drives the nonblocking refresher until all attempts started in this pass have been collected.
+//! The fake clock stays fixed until then, and the fixture can safely change its next answers after it.
+size_t RefreshAndWait(qod::CredentialRefresher &refresher,
+                      std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+	auto until = std::chrono::steady_clock::now() + timeout;
+	auto replaced = refresher.RefreshDue();
+	while (refresher.Pending() != 0) {
+		auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now());
+		if (left.count() <= 0 || !refresher.WaitForReady(left)) {
+			Expect(false, "the credential chain answers before the test's deadline");
+			break;
+		}
+		replaced += refresher.RefreshDue();
+	}
+	return replaced;
+}
 
 void TestSchedule() {
 	const int64_t now = kExpiry;
@@ -329,20 +361,20 @@ void TestRefreshSchedule() {
 	qod::CredentialRefresher refresher(*db.instance, qod::FindChainSecrets(*db.instance), chain.Resolver(),
 	                                   clocks.Clocks());
 
-	Expect(refresher.RefreshDue() == 0 && chain.calls == 0, "nothing is refreshed 20 min before the expiry");
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 0, "nothing is refreshed 20 min before the expiry");
 
 	clocks.Advance(10 * kMinuteMs);
 	chain.failing = true;
-	Expect(refresher.RefreshDue() == 0 && chain.calls == 1, "a failed refresh replaces nothing");
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 1, "a failed refresh replaces nothing");
 	Expect(KeyOf(*db.instance, "qod_fake", "key_id") == "K1", "a failed refresh keeps the current keys");
 
 	clocks.Advance(30 * kSecondMs);
-	Expect(refresher.RefreshDue() == 0 && chain.calls == 1, "a failed refresh is not tried again within a minute");
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 1, "a failed refresh is not tried again within a minute");
 
 	clocks.Advance(31 * kSecondMs);
 	chain.failing = false;
 	chain.keys["qod_fake"] = {"K2", kExpiry + kHourMs};
-	Expect(refresher.RefreshDue() == 1 && chain.calls == 2, "a failed refresh is tried again after a minute");
+	Expect(RefreshAndWait(refresher) == 1 && chain.calls == 2, "a failed refresh is tried again after a minute");
 	Expect(KeyOf(*db.instance, "qod_fake", "key_id") == "K2", "the retried refresh installs the new keys");
 	Expect(KeyOf(*db.instance, "qod_fake", "refresh_info") == "<missing>", "the installed secret has no refresh_info");
 	Expect(KeyOf(*db.instance, "qod_fake", "expiration_epoch_ms") == std::to_string(kExpiry + kHourMs),
@@ -351,17 +383,17 @@ void TestRefreshSchedule() {
 	       "a secret without an expiry is not due before 15 min");
 
 	clocks.Advance(kExpiry + kHourMs - 10 * kMinuteMs - clocks.wall);
-	Expect(refresher.RefreshDue() == 1 && chain.calls == 4,
+	Expect(RefreshAndWait(refresher) == 1 && chain.calls == 4,
 	       "the source's unchanged keys replace nothing; the secret without an expiry is refreshed after 15 min");
 	Expect(KeyOf(*db.instance, "qod_fake", "key_id") == "K2", "unchanged keys stay");
 	Expect(KeyOf(*db.instance, "qod_fake_no_expiry", "key_id") == "N2", "the secret without an expiry got new keys");
 
 	clocks.Advance(30 * kSecondMs);
-	Expect(refresher.RefreshDue() == 0 && chain.calls == 4,
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 4,
 	       "unchanged keys due for a refresh are not tried again within a minute");
 	clocks.Advance(31 * kSecondMs);
 	chain.keys["qod_fake"] = {"K3", kExpiry + 2 * kHourMs};
-	Expect(refresher.RefreshDue() == 1 && chain.calls == 5, "rotated keys replace the secret on the next try");
+	Expect(RefreshAndWait(refresher) == 1 && chain.calls == 5, "rotated keys replace the secret on the next try");
 	Expect(KeyOf(*db.instance, "qod_fake", "key_id") == "K3", "the secret carries the rotated keys");
 }
 
@@ -374,17 +406,17 @@ void TestNoCredentialsForSecretWithKeys() {
 	qod::CredentialRefresher refresher(*db.instance, qod::FindChainSecrets(*db.instance), chain.Resolver(),
 	                                   clocks.Clocks());
 
-	Expect(refresher.RefreshDue() == 0 && chain.calls == 1, "a chain that hands out no credentials replaces nothing");
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 1, "a chain that hands out no credentials replaces nothing");
 	Expect(KeyOf(*db.instance, "qod_fake", "key_id") == "K1", "a chain without credentials keeps the current keys");
 	clocks.Advance(30 * kSecondMs);
-	Expect(refresher.RefreshDue() == 0 && chain.calls == 1,
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 1,
 	       "a chain that handed out no credentials is not asked again within a minute");
 	clocks.Advance(31 * kSecondMs);
-	Expect(refresher.RefreshDue() == 0 && chain.calls == 2,
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 2,
 	       "a chain that handed out no credentials for a secret with keys is asked again after a minute");
 	chain.keys["qod_fake"] = {"K2", kExpiry + kHourMs};
 	clocks.Advance(qod::kRefreshRetryMs + kSecondMs);
-	Expect(refresher.RefreshDue() == 1 && chain.calls == 3, "the chain's keys replace the secret once it has some");
+	Expect(RefreshAndWait(refresher) == 1 && chain.calls == 3, "the chain's keys replace the secret once it has some");
 	Expect(KeyOf(*db.instance, "qod_fake", "key_id") == "K2", "the secret carries the chain's keys before K1 expires");
 }
 
@@ -398,14 +430,14 @@ void TestNoCredentialsForSecretWithoutKeys() {
 	                                   clocks.Clocks());
 
 	clocks.Advance(qod::kRefreshWithoutExpiryMs);
-	Expect(refresher.RefreshDue() == 0 && chain.calls == 1,
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 1,
 	       "a secret without keys is first refreshed after 15 min, and no credentials replace nothing");
 	clocks.Advance(qod::kRefreshRetryMs + kSecondMs);
-	Expect(refresher.RefreshDue() == 0 && chain.calls == 1,
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 1,
 	       "a chain that handed out no credentials for a secret without keys is not asked again after a minute");
 	clocks.Advance(qod::kRefreshWithoutExpiryMs);
 	chain.keys["qod_fake"] = {"K1", kExpiry + kHourMs};
-	Expect(refresher.RefreshDue() == 1 && chain.calls == 2, "it is asked again after 15 min");
+	Expect(RefreshAndWait(refresher) == 1 && chain.calls == 2, "it is asked again after 15 min");
 	Expect(KeyOf(*db.instance, "qod_fake", "key_id") == "K1", "the secret carries the chain's first keys");
 }
 
@@ -418,11 +450,11 @@ void TestExpiredAnswer() {
 	qod::CredentialRefresher refresher(*db.instance, qod::FindChainSecrets(*db.instance), chain.Resolver(),
 	                                   clocks.Clocks());
 
-	Expect(refresher.RefreshDue() == 0 && chain.calls == 1, "credentials that already expired replace nothing");
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 1, "credentials that already expired replace nothing");
 	Expect(KeyOf(*db.instance, "qod_fake", "key_id") == "K1", "expired credentials keep the current keys");
 	clocks.Advance(qod::kRefreshRetryMs + kSecondMs);
 	chain.keys["qod_fake"] = {"K2", kExpiry + kHourMs};
-	Expect(refresher.RefreshDue() == 1 && chain.calls == 2, "the chain is asked again after a minute");
+	Expect(RefreshAndWait(refresher) == 1 && chain.calls == 2, "the chain is asked again after a minute");
 }
 
 void TestShortLived() {
@@ -434,13 +466,13 @@ void TestShortLived() {
 	qod::CredentialRefresher refresher(*db.instance, qod::FindChainSecrets(*db.instance), chain.Resolver(),
 	                                   clocks.Clocks());
 
-	Expect(refresher.RefreshDue() == 1, "credentials that live 45 s are installed");
+	Expect(RefreshAndWait(refresher) == 1, "credentials that live 45 s are installed");
 	Expect(refresher.MsUntilNextDue() == 22500, "the refresher wakes up again after half their life");
 	clocks.Advance(22 * kSecondMs);
-	Expect(refresher.RefreshDue() == 0 && chain.calls == 1, "they are not refreshed before half their life");
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 1, "they are not refreshed before half their life");
 	clocks.Advance(kSecondMs);
 	chain.keys["qod_fake"] = {"K3", clocks.wall + kHourMs};
-	Expect(refresher.RefreshDue() == 1 && chain.calls == 2, "they are refreshed after half their life");
+	Expect(RefreshAndWait(refresher) == 1 && chain.calls == 2, "they are refreshed after half their life");
 }
 
 void TestClockSteps() {
@@ -452,16 +484,16 @@ void TestClockSteps() {
 	qod::CredentialRefresher refresher(*db.instance, qod::FindChainSecrets(*db.instance), chain.Resolver(),
 	                                   clocks.Clocks());
 
-	Expect(refresher.RefreshDue() == 0 && chain.calls == 1, "the first try fails");
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 1, "the first try fails");
 	clocks.wall -= kHourMs;
 	clocks.Advance(qod::kRefreshRetryMs + kSecondMs);
 	chain.failing = false;
 	chain.keys["qod_fake"] = {"K2", kExpiry + 6 * kHourMs};
-	Expect(refresher.RefreshDue() == 1 && chain.calls == 2, "a wall clock step back does not delay the retry");
+	Expect(RefreshAndWait(refresher) == 1 && chain.calls == 2, "a wall clock step back does not delay the retry");
 
 	clocks.wall = kExpiry + 6 * kHourMs - qod::kRefreshBeforeExpiryMs;
 	chain.keys["qod_fake"] = {"K3", kExpiry + 12 * kHourMs};
-	Expect(refresher.RefreshDue() == 1 && chain.calls == 3,
+	Expect(RefreshAndWait(refresher) == 1 && chain.calls == 3,
 	       "a wall clock step forward past the refresh time refreshes before the steady clock gets there");
 }
 
@@ -492,7 +524,7 @@ void TestOwnership() {
 	Drop(*db.instance, "qod_gone");
 	Register(*db.instance, "qod_replaced", "R9", kExpiry);
 	clocks.Advance(10 * kMinuteMs);
-	Expect(refresher.RefreshDue() == 0, "neither a dropped nor a replaced secret is refreshed");
+	Expect(RefreshAndWait(refresher) == 0, "neither a dropped nor a replaced secret is refreshed");
 	Expect(Read(*db.instance, "qod_gone") == nullptr, "a dropped secret is not created again");
 	Expect(KeyOf(*db.instance, "qod_replaced", "key_id") == "R9", "a replaced secret is not overwritten");
 	Expect(KeyOf(*db.instance, "qod_replaced_meanwhile", "key_id") == "M9",
@@ -503,7 +535,7 @@ void TestOwnership() {
 	Expect(refresher.Tracking() == 0, "the refresher no longer tracks any of them");
 
 	clocks.Advance(kHourMs);
-	Expect(refresher.RefreshDue() == 0 && chain.calls == 2, "a released secret is not tried again");
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 2, "a released secret is not tried again");
 }
 
 //! A step of one secret's refresh that throws (here the read of the secret before the chain is asked) keeps its
@@ -526,7 +558,7 @@ void TestFailedStep() {
 	size_t replaced = 0;
 	std::string escaped;
 	try {
-		replaced = refresher.RefreshDue();
+		replaced = RefreshAndWait(refresher);
 	} catch (std::exception &error) {
 		escaped = error.what();
 	}
@@ -537,9 +569,9 @@ void TestFailedStep() {
 	Expect(KeyOf(*db.instance, "qod_fake", "key_id") == "K2", "the other secret carries the new keys");
 
 	clocks.Advance(30 * kSecondMs);
-	Expect(refresher.RefreshDue() == 0 && chain.calls == 1, "a failed step is not tried again within a minute");
+	Expect(RefreshAndWait(refresher) == 0 && chain.calls == 1, "a failed step is not tried again within a minute");
 	clocks.Advance(31 * kSecondMs);
-	Expect(refresher.RefreshDue() == 1 && chain.calls == 2, "a failed step is tried again after a minute");
+	Expect(RefreshAndWait(refresher) == 1 && chain.calls == 2, "a failed step is tried again after a minute");
 	Expect(KeyOf(*db.instance, "qod_fake_flaky", "key_id", "qod_flaky") == "F2", "the retry installs the new keys");
 }
 
@@ -550,6 +582,7 @@ struct Gate {
 	int calls = 0;
 	bool open = false;
 	bool answered = false;
+	bool finished = false;
 
 	template <class Predicate>
 	bool WaitFor(Predicate predicate) {
@@ -565,8 +598,24 @@ struct Gate {
 	}
 };
 
+//! The last resolver copy is destroyed after the detached thread has published its answer. This lets
+//! the shutdown test observe a late completion without sleeping or keeping a reference to the refresher.
+struct ResolverLifetime {
+	explicit ResolverLifetime(std::shared_ptr<Gate> gate) : gate(std::move(gate)) {
+	}
+	~ResolverLifetime() {
+		{
+			std::lock_guard<std::mutex> guard(gate->lock);
+			gate->finished = true;
+		}
+		gate->changed.notify_all();
+	}
+	std::shared_ptr<Gate> gate;
+};
+
 qod::ChainResolver GatedResolver(std::shared_ptr<Gate> gate, int64_t expiration_ms) {
-	return [gate, expiration_ms](const qod::ChainSecret &secret) {
+	auto lifetime = std::make_shared<ResolverLifetime>(gate);
+	return [gate, lifetime, expiration_ms](const qod::ChainSecret &secret) {
 		std::unique_lock<std::mutex> guard(gate->lock);
 		gate->calls++;
 		gate->changed.notify_all();
@@ -588,21 +637,121 @@ void TestHungChain() {
 	                                   std::chrono::milliseconds(100));
 
 	Expect(refresher.RefreshDue() == 0, "a chain that does not answer replaces nothing");
+	Expect(gate->WaitFor([&] { return gate->calls == 1; }), "the pending resolver starts");
 	Expect(KeyOf(*db.instance, "qod_slow", "key_id") == "K1", "a chain that does not answer keeps the current keys");
-	clocks.Advance(qod::kRefreshRetryMs + kSecondMs);
+	Expect(refresher.MsUntilNextDue() == 100, "pending work waits for its warning, not its past refresh deadline");
+	std::ostringstream warnings;
+	auto previous = std::cerr.rdbuf(warnings.rdbuf());
+	clocks.Advance(100);
 	Expect(refresher.RefreshDue() == 0, "a chain that has still not answered replaces nothing");
+	auto first_warning = warnings.str();
+	clocks.Advance(qod::kRefreshRetryMs + kSecondMs);
+	Expect(refresher.RefreshDue() == 0, "a reported slow chain stays pending");
+	std::cerr.rdbuf(previous);
+	Expect(first_warning.find("has not answered within 100 ms") != std::string::npos,
+	       "a pending attempt is reported at its steady-clock warning deadline");
+	Expect(warnings.str() == first_warning, "a slow attempt is reported only once");
 	Expect(gate->WaitFor([&] { return gate->calls == 1; }), "a chain that has not answered is not asked again");
+	Expect(refresher.Pending() == 1, "a slow secret has only one pending resolution");
+	Expect(refresher.MsUntilNextDue() == qod::kRefreshRetryMs,
+	       "a reported pending resolution does not cause a busy loop");
 
 	gate->Open();
 	Expect(gate->WaitFor([&] { return gate->answered; }), "the chain answers once the gate opens");
-	size_t replaced = 0;
-	for (int attempt = 0; attempt < 100 && replaced == 0; attempt++) {
-		replaced = refresher.RefreshDue();
-		if (replaced == 0) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(20));
-		}
-	}
+	Expect(refresher.WaitForReady(std::chrono::seconds(5)), "the answer is published before the wait times out");
+	Expect(refresher.WaitForReady(std::chrono::milliseconds(0)),
+	       "an answer published before the wait starts is immediately ready");
+	auto replaced = RefreshAndWait(refresher);
 	Expect(replaced == 1 && KeyOf(*db.instance, "qod_slow", "key_id") == "K2", "the late answer is installed");
+}
+
+void TestLateExpiredAnswer() {
+	duckdb::DuckDB db(nullptr);
+	Register(*db.instance, "qod_late", "K1", kExpiry);
+	FakeClocks clocks;
+	auto gate = std::make_shared<Gate>();
+	qod::CredentialRefresher refresher(*db.instance, qod::FindChainSecrets(*db.instance),
+	                                   GatedResolver(gate, clocks.wall + 5 * kSecondMs), clocks.Clocks());
+	Expect(refresher.RefreshDue() == 0, "a delayed resolution is started without blocking");
+	Expect(gate->WaitFor([&] { return gate->calls == 1; }), "the delayed resolver starts");
+	clocks.Advance(6 * kSecondMs);
+	gate->Open();
+	Expect(RefreshAndWait(refresher) == 0, "a late answer that has already expired is not installed");
+	Expect(KeyOf(*db.instance, "qod_late", "key_id") == "K1", "an expired late answer keeps the current keys");
+	Expect(refresher.Pending() == 0 && refresher.MsUntilNextDue() == qod::kRefreshRetryMs,
+	       "a completed expired answer schedules one retry after a minute");
+}
+
+//! Observe installs from the real controller through the test storage, without reading the controller's
+//! thread-owned state. An event is emitted during StoreSecret; joining the controller below also waits for
+//! that install's transaction to commit before the final reads.
+struct StoreEvents {
+	std::mutex lock;
+	std::condition_variable changed;
+	std::map<std::string, std::pair<std::string, int64_t>> installed;
+
+	void Record(const duckdb::KeyValueSecret &secret) {
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			installed[secret.GetName().GetIdentifierName()] = {Key(secret, "key_id"),
+			                                                    qod::SystemRefreshClocks().wall_ms()};
+		}
+		changed.notify_all();
+	}
+
+	bool WaitFor(const std::string &name, const std::string &key) {
+		std::unique_lock<std::mutex> guard(lock);
+		return changed.wait_for(guard, std::chrono::seconds(5), [&] {
+			auto found = installed.find(name);
+			return found != installed.end() && found->second.first == key;
+		});
+	}
+};
+
+void TestIndependentRefreshes() {
+	duckdb::DuckDB db(nullptr);
+	auto &storage = LoadTestStorage(*db.instance, "qod_observed", 15, false);
+	auto clocks = qod::SystemRefreshClocks();
+	auto now = clocks.wall_ms();
+	auto healthy_expiry = now + 45 * kSecondMs;
+	RegisterIn(*db.instance, "qod_observed", duckdb::SecretPersistType::TEMPORARY, "a_slow", "S1",
+	           now + 10 * kMinuteMs);
+	RegisterIn(*db.instance, "qod_observed", duckdb::SecretPersistType::TEMPORARY, "b_healthy", "H1",
+	           healthy_expiry);
+	auto events = std::make_shared<StoreEvents>();
+	storage.on_store = [events](const duckdb::KeyValueSecret &secret) { events->Record(secret); };
+	auto gate = std::make_shared<Gate>();
+	auto gated = GatedResolver(gate, now + kHourMs);
+	qod::ChainResolver resolver = [gated, now](const qod::ChainSecret &secret) {
+		if (secret.name.GetIdentifierName() == "a_slow") {
+			return gated(secret);
+		}
+		return ChainSecretWith(secret.name.GetIdentifierName(), "H2", now + kHourMs);
+	};
+	auto secrets = qod::FindChainSecrets(*db.instance);
+	std::sort(secrets.begin(), secrets.end(), [](const qod::ChainSecret &a, const qod::ChainSecret &b) {
+		return a.name.GetIdentifierName() < b.name.GetIdentifierName();
+	});
+	auto refresher = std::make_unique<qod::CredentialRefresher>(*db.instance, std::move(secrets), resolver, clocks);
+	refresher->Start();
+	Expect(gate->WaitFor([&] { return gate->calls == 1; }), "the first source remains blocked behind its gate");
+	Expect(events->WaitFor("b_healthy", "H2"), "the healthy source is installed while the first source is blocked");
+	{
+		std::lock_guard<std::mutex> guard(gate->lock);
+		Expect(!gate->open && gate->calls == 1, "the slow attempt is still the only attempt for its source");
+	}
+	{
+		std::lock_guard<std::mutex> guard(events->lock);
+		auto healthy = events->installed.find("b_healthy");
+		Expect(healthy != events->installed.end() && healthy->second.second < healthy_expiry,
+		       "the healthy secret is refreshed before its credentials expire");
+	}
+	gate->Open();
+	Expect(events->WaitFor("a_slow", "K2"), "a late completion wakes the controller without waiting for its deadline");
+	refresher.reset();
+	Expect(KeyOf(*db.instance, "b_healthy", "key_id", "qod_observed") == "H2",
+	       "the healthy installation committed");
+	Expect(KeyOf(*db.instance, "a_slow", "key_id", "qod_observed") == "K2", "the late installation committed");
 }
 
 void TestStopDuringResolve() {
@@ -622,7 +771,7 @@ void TestStopDuringResolve() {
 
 	gate->Open();
 	Expect(gate->WaitFor([&] { return gate->answered; }), "the chain answers after the stop");
-	std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	Expect(gate->WaitFor([&] { return gate->finished; }), "the late resolver exits after publishing its answer");
 	Expect(KeyOf(*db.instance, "qod_stop", "key_id") == "K1", "an answer after the stop is not installed");
 }
 
@@ -803,7 +952,8 @@ int TestChainUnderLockDown() {
 	int64_t clock = now + kHourMs - 10 * kMinuteMs;
 	qod::CredentialRefresher refresher(*db.instance, secrets, qod::PrivateDatabaseResolver(policy, extension_directory),
 	                                   {[&] { return clock; }, [&] { return clock; }});
-	Expect(refresher.RefreshDue() == 1, "the refresher replaces the secret 10 min before it expires");
+	Expect(RefreshAndWait(refresher, std::chrono::seconds(30)) == 1,
+	       "the refresher replaces the secret 10 min before it expires");
 	auto refreshed = Read(*db.instance, "qod_ice_t");
 	Expect(refreshed != nullptr, "the refreshed secret exists");
 	if (refreshed) {
@@ -825,11 +975,11 @@ int TestChainUnderLockDown() {
 	       "a credential_chain secret without REFRESH 'auto' is left alone");
 	Expect(KeyOf(*db.instance, "qod_static", "key_id") == "AKIAQODSTATIC", "a static secret is left alone");
 
-	Expect(refresher.RefreshDue() == 0, "the rotated keys are not due again at once");
+	Expect(RefreshAndWait(refresher) == 0, "the rotated keys are not due again at once");
 
 	Write(dir + "/rotation", "3");
 	clock = now + 2 * kHourMs - 10 * kMinuteMs;
-	Expect(refresher.RefreshDue() == 0, "a failing credential_process replaces nothing");
+	Expect(RefreshAndWait(refresher, std::chrono::seconds(30)) == 0, "a failing credential_process replaces nothing");
 	Expect(KeyOf(*db.instance, "qod_ice_t", "key_id") == "AKIAQODREFRESH00002",
 	       "a failing credential_process keeps the current keys");
 
@@ -852,6 +1002,8 @@ int RunRefresherChecks() {
 	TestOwnership();
 	TestFailedStep();
 	TestHungChain();
+	TestLateExpiredAnswer();
+	TestIndependentRefreshes();
 	TestStopDuringResolve();
 	if (failures == 0) {
 		std::cout << "credential_refresh_test refresher: all passed" << std::endl;
