@@ -1027,10 +1027,13 @@ object NodeExtensionsConfig:
 
 /** Whether a node may open local files. `allowLocal = false` turns DuckDB's external access off as
   * the last statements of every node's init SQL, so that nothing on the node opens a local path
-  * outside DuckDB's own temp directory, whatever a catalog lists and whoever asks. A row whose data
-  * path is local then cannot run: [[NodeFilesConfig.localDataPath]] says which, and the supervisor
-  * blocks such a row and refuses a create that would make one. Every backend hands the variable to
-  * the spawn script ([[env]]). A change applies at each node's next start.
+  * outside DuckDB's own temp directory, whatever a catalog lists and whoever asks. The one
+  * exception is qod-node's own credential refresh (native/qod-node/src/credential_refresh.cpp): a
+  * private database that no statement reaches loads the aws and httpfs extensions and runs the AWS
+  * credential chain. A row whose data path is local then cannot run:
+  * [[NodeFilesConfig.localDataPath]] says which, and the supervisor blocks such a row and refuses a
+  * create that would make one. Every backend hands the variable to the spawn script ([[env]]). A
+  * change applies at each node's next start.
   */
 final case class NodeFilesConfig(
     @field @ConfigField(
