@@ -116,6 +116,16 @@
 
 ### Fixed
 
+- **An Iceberg source's `credential_chain` secret renews its credentials.** It was created without
+  `REFRESH 'auto'`, so a node resolved the AWS credential chain once, at its start, and kept those
+  credentials: with temporary credentials (an ECS task role, an instance profile, SSO, a
+  `credential_process`) every catalog call and every read of the source failed with "The security
+  token included in the request is expired" once they expired, while statements that read no table,
+  and the health probe, still passed. The secret now has `REFRESH 'auto'`, as `qod_data_s3` already
+  had, so the iceberg and httpfs extensions run the chain again before the credentials expire. Static
+  keys (`config`) are unchanged. It applies at each node's next start. A node with
+  `QOD_NODE_ALLOW_LOCAL_FILES=false` still cannot renew them: the aws extension refuses the credential
+  chain once external access is off.
 - **HA: a lost leader no longer keeps the leader lock for hours, and a stuck one stops leading
   (#407).** The coordinator's connection and the pool locks' had no socket timeout and no
   keepalive. After a leader's host or network was lost, Postgres kept its session, with the leader

@@ -178,6 +178,18 @@ object IcebergSetupSql:
     * optional: see `IcebergRestConfig.awsErrors` for why an unscoped one would hijack the node's
     * other S3 reads. Verified against DuckDB 1.5.6: GlueAttach reads REGION off this secret, and
     * `which_secret` resolves a path under the scope to it while other paths keep their secret.
+    *
+    * A `credential_chain` secret also gets `REFRESH 'auto'`, as the spawn scripts' `qod_data_s3`
+    * does. Without it the aws extension resolves the chain once, at `CREATE SECRET`, and the node
+    * keeps those credentials until it restarts: with temporary credentials (an ECS task role, an
+    * instance profile, SSO, a `credential_process`) every catalog call and read fails with "The
+    * security token included in the request is expired" once they expire. With it the aws extension
+    * stores the secret's options in `refresh_info`, which the iceberg extension's SigV4 signer
+    * (catalog calls, at most every 300 s) and httpfs (data reads, on an auth error) replay to run
+    * the chain again. Static keys (`config`) get no `REFRESH`: they have nothing to renew, and
+    * `refresh_info` would hold the key values. Residual (DuckDB 2.0.1): the renewed secret is
+    * written in the transaction of the statement that triggered it, so a statement that then fails
+    * for another reason rolls it back, and the signer tries again only 300 s later.
     */
   private def awsParams(cfg: IcebergRestConfig): List[String] =
     val creds = cfg.awsCredentials match
@@ -187,8 +199,9 @@ object IcebergSetupSql:
           credentialOpt(CredentialOption.AwsSecret, cfg.awsSecretAccessKey),
           credentialOpt(CredentialOption.AwsSessionToken, cfg.awsSessionToken)
         )
-      case Some(AwsCredentials.CredentialChain) => List(Some("PROVIDER credential_chain"))
-      case None                                 => Nil
+      case Some(AwsCredentials.CredentialChain) =>
+        List(Some("PROVIDER credential_chain"), Some("REFRESH 'auto'"))
+      case None => Nil
     (Some("TYPE s3") :: creds ++ List(
       cfg.effectiveAwsRegion.map(r => s"REGION ${lit(r)}"),
       Some("SCOPE [" + cfg.awsScope.map(e => lit(e.trim)).mkString(", ") + "]")
