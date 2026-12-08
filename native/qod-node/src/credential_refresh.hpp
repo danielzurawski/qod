@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace qod {
@@ -52,8 +53,8 @@ constexpr int64_t kRefreshWithoutExpiryMs = 15 * 60 * 1000;
 constexpr int64_t kRefreshRetryMs = 60 * 1000;
 //! The shortest wait between two tries for one secret.
 constexpr int64_t kRefreshMinimumWaitMs = 1000;
-//! How long a refresh waits for the credential chain. After that the node keeps the current keys and
-//! takes the chain's answer at a later try, once it has come.
+//! How long a credential chain may run before it is reported slow. Its one outstanding resolution
+//! keeps running, without delaying other secrets, and its answer is used when it arrives.
 constexpr int64_t kResolveWaitMs = 60 * 1000;
 
 //! When a secret is due again: `wait_ms` from now on the steady clock, or at `wall_ms` on the wall
@@ -83,18 +84,31 @@ RefreshClocks SystemRefreshClocks();
 //! Creates `secret` again and returns it: what the provider hands out now.
 using ChainResolver = std::function<duckdb::unique_ptr<duckdb::KeyValueSecret>(const ChainSecret &secret)>;
 
+//! An owned snapshot of the database-wide settings used by the AWS credential HTTP transport.
+//! Values may contain proxy credentials and must never be logged.
+using CredentialNetworkSettings = std::vector<std::pair<std::string, duckdb::Value>>;
+
+//! Captures the node's credential-network settings after init SQL. The AWS HTTP bridge reads its
+//! settings from DatabaseInstance, not from a query's session. The snapshot is fixed for the node's
+//! lifetime: changes to startup network configuration require a restart. Credential values themselves
+//! are still resolved on each refresh.
+CredentialNetworkSettings CaptureCredentialNetworkSettings(duckdb::DatabaseInstance &db);
+
 //! Creates a secret again in a private in-memory database that keeps external access, so the
 //! credential_chain provider (the AWS SDK's chain: environment, profile, credential_process, SSO,
 //! container and instance credentials, STS) runs as it did for the init SQL. The database loads its
 //! extensions from `extension_directory` under the node's extension policy, never installs one,
-//! serves nothing and is closed again after each refresh.
-ChainResolver PrivateDatabaseResolver(const ExtensionPolicy &policy, std::string extension_directory);
+//! serves nothing and is closed again after each refresh. The owned network snapshot is applied
+//! globally before the credential chain runs, including the HTTP transport and proxy settings.
+ChainResolver PrivateDatabaseResolver(const ExtensionPolicy &policy, std::string extension_directory,
+                                      CredentialNetworkSettings network_settings = {});
 
 //! Opens the private database of PrivateDatabaseResolver once for each of `secrets` and loads the
-//! extensions it needs. Throws when one does not load: every refresh of that secret would fail the same
-//! way.
+//! extensions it needs and applies its network settings. Throws when either fails: every refresh
+//! of that secret would fail the same way.
 void CheckPrivateDatabase(const ExtensionPolicy &policy, const std::string &extension_directory,
-                          const std::vector<ChainSecret> &secrets);
+                          const std::vector<ChainSecret> &secrets,
+                          const CredentialNetworkSettings &network_settings = {});
 
 //! Keeps the credentials of `secrets` in `db` fresh: refreshes each one kRefreshBeforeExpiryMs before
 //! it expires and installs the result as a static secret of the same name, type, scope and storage.
@@ -109,11 +123,20 @@ public:
 	CredentialRefresher(const CredentialRefresher &) = delete;
 	CredentialRefresher &operator=(const CredentialRefresher &) = delete;
 
-	//! Refreshes every secret that is due now. Returns how many it replaced.
+	//! Collects completed resolutions and starts every secret that is due, without waiting for a provider.
+	//! Returns how many secrets it replaced. The manual driver methods must not run concurrently with Start.
 	size_t RefreshDue();
 
-	//! How long until the next secret is due, between kRefreshMinimumWaitMs and kRefreshRetryMs.
+	//! How long until the next refresh or slow-resolution report, from 0 to kRefreshRetryMs.
 	int64_t MsUntilNextDue();
+
+	//! Waits for a completed resolution or shutdown, at most `timeout`. True when an answer is ready.
+	//! For the controller thread, or a manual driver that has not called Start.
+	bool WaitForReady(std::chrono::milliseconds timeout);
+
+	//! How many resolutions are outstanding, including completed answers awaiting a refresh pass.
+	//! Like Tracking, this is for a manual driver, not a concurrent observer of Start.
+	size_t Pending() const;
 
 	//! How many secrets it still refreshes.
 	size_t Tracking() const;
@@ -142,8 +165,9 @@ private:
 	void Schedule(Tracked &entry, RefreshDeadline deadline);
 	void Release(Tracked &entry, const char *what_happened);
 	std::shared_ptr<Resolution> StartResolution(const ChainSecret &secret);
-	bool Await(Resolution &resolution);
 	bool Answered(Resolution &resolution);
+	//! Caller holds signal->lock; never calls Answered, which acquires the same mutex.
+	bool HasReadyResolutionLocked() const;
 	bool Apply(Tracked &entry, Resolution &resolution);
 
 	duckdb::DatabaseInstance &db;
