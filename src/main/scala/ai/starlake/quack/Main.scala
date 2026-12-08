@@ -186,13 +186,19 @@ object Main extends IOApp with LazyLogging:
       case "manifest" :: "export" :: Nil =>
         IO.blocking {
           val mgrCfg = ConfigSource.default.at("quack-on-demand").loadOrThrow[ManagerConfig]
-          val store  = PostgresControlPlaneStore.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap)
+          val store  = PostgresControlPlaneStore.fromDefaultMetastore(
+            mgrCfg.defaultMetastore.asMap,
+            tls = PgTls.fromConfig(mgrCfg.defaultMetastore)
+          )
           ai.starlake.quack.cli.ManifestCli.exportTo(store, System.out)
         }.map(rc => if rc == 0 then ExitCode.Success else ExitCode.Error)
       case "manifest" :: "import" :: Nil =>
         IO.blocking {
           val mgrCfg = ConfigSource.default.at("quack-on-demand").loadOrThrow[ManagerConfig]
-          val store  = PostgresControlPlaneStore.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap)
+          val store  = PostgresControlPlaneStore.fromDefaultMetastore(
+            mgrCfg.defaultMetastore.asMap,
+            tls = PgTls.fromConfig(mgrCfg.defaultMetastore)
+          )
           ai.starlake.quack.cli.ManifestCli.importFrom(
             store,
             System.in,
@@ -340,6 +346,14 @@ object Main extends IOApp with LazyLogging:
     BootPreflight.checkRetiredSettings(env, rawConfig) match
       case Left(refusal)   => sys.error(refusal)
       case Right(warnings) => warnings.foreach(w => System.err.println(w))
+    val pgTls = PgTls.fromConfig(mgrCfg0.defaultMetastore)
+    BootPreflight.checkPgTls(pgTls).left.foreach(sys.error)
+    val resolvedAuthCfg = authCfg.copy(database =
+      authCfg.database.copy(
+        jdbcUrl =
+          PgJdbcUrl.resolveAuthUrl(authCfg.database.jdbcUrl, mgrCfg0.defaultMetastore, pgTls)
+      )
+    )
     // A JDK below 21 cannot shut an HTTP client down, which the manager relies on to close what a
     // refused answer leaves open: said on stderr, since the launcher does not refuse such a JDK.
     BootPreflight.checkHttpClientShutdown(shutdownNowAvailable).foreach(w => System.err.println(w))
@@ -465,7 +479,7 @@ object Main extends IOApp with LazyLogging:
 
     // Refuse to start when the control-plane Postgres is unreachable, with a clear
     // message instead of a raw JDBC stack trace from the Liquibase apply below.
-    Banner.postgresPreflight(mgrCfg0.defaultMetastore.asMap) match
+    Banner.postgresPreflight(mgrCfg0.defaultMetastore.asMap, tls = pgTls) match
       case Left(message) =>
         println(message)
         sys.exit(1)
@@ -474,13 +488,13 @@ object Main extends IOApp with LazyLogging:
     // The release gate (#221, #222): refuse a jump past this release's min_from_version, and a
     // schema a newer release changed one way, before Liquibase touches anything; record this
     // release once the schema is applied.
-    val releaseGate = ReleaseGate.fromDefaultMetastore(mgrCfg0.defaultMetastore.asMap)
+    val releaseGate = ReleaseGate.fromDefaultMetastore(mgrCfg0.defaultMetastore.asMap, tls = pgTls)
     releaseGate.check() match
       case Left(message) =>
         println(message)
         sys.exit(1)
       case Right(notes) => notes.foreach(System.err.println)
-    LiquibaseRunner.fromDefaultMetastore(mgrCfg0.defaultMetastore.asMap).run()
+    LiquibaseRunner.fromDefaultMetastore(mgrCfg0.defaultMetastore.asMap, tls = pgTls).run()
     releaseGate.record()
 
     // The session JWT secret: QOD_SESSION_JWT_SECRET when set, else the control plane's, created by
@@ -492,7 +506,7 @@ object Main extends IOApp with LazyLogging:
       mgrCfg0, {
         val dm = mgrCfg0.defaultMetastore
         val ds = new org.postgresql.ds.PGSimpleDataSource()
-        ds.setURL(s"jdbc:postgresql://${dm.pgHost}:${dm.pgPort}/${dm.dbName}")
+        ds.setURL(PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName, tls = pgTls))
         ds.setUser(dm.pgUser)
         ds.setPassword(dm.pgPassword)
         ds
@@ -501,7 +515,7 @@ object Main extends IOApp with LazyLogging:
     bootResolved(
       mgrCfg,
       edgeCfg,
-      authCfg,
+      resolvedAuthCfg,
       metricsCfg,
       opaCfg,
       modules,
@@ -532,7 +546,13 @@ object Main extends IOApp with LazyLogging:
       demoControlPlane: Boolean
   ): IO[ExitCode] =
 
-    ai.starlake.quack.ondemand.module.ModuleMigrations.run(modules, mgrCfg.defaultMetastore.asMap)
+    val pgTls = PgTls.fromConfig(mgrCfg.defaultMetastore)
+    ai.starlake.quack.ondemand.module.ModuleMigrations.run(
+      modules,
+      mgrCfg.defaultMetastore.asMap,
+      runnerFor =
+        (meta, path) => () => LiquibaseRunner.fromDefaultMetastore(meta, path, tls = pgTls).run()
+    )
 
     // Probe the database-auth query shape now instead of at first login. Must run AFTER the
     // Liquibase apply above.
@@ -545,7 +565,7 @@ object Main extends IOApp with LazyLogging:
     // control-plane db (where the columns actually live) for failed_attempts/locked_at/email.
     if mgrCfg.auth.lockout.enabled then
       val dm              = mgrCfg.defaultMetastore
-      val controlPlaneUrl = s"jdbc:postgresql://${dm.pgHost}:${dm.pgPort}/${dm.dbName}"
+      val controlPlaneUrl = PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName, tls = pgTls)
       if authCfg.database.enabled then
         BootPreflight
           .checkLockoutDbCoherence(
@@ -559,12 +579,16 @@ object Main extends IOApp with LazyLogging:
 
     // One shared Hikari pool against qodstate_user; closed in the shutdown hook.
     val userStore =
-      UserStore.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap, mgrCfg.auth.lockout)
+      UserStore.fromDefaultMetastore(
+        mgrCfg.defaultMetastore.asMap,
+        mgrCfg.auth.lockout,
+        tls = pgTls
+      )
     BootPreflight.seedAdminUsers(userStore, mgrCfg.admin)
 
     // Personal access tokens live next to the user rows they reference (qodstate_pat
     // FKs qodstate_user); its own small Hikari pool, closed in the shutdown hook.
-    val patStore = PatStore.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap)
+    val patStore = PatStore.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap, tls = pgTls)
     // Resolves a PAT bearer to its owner's principal for /api admission. Grants are
     // row-only BY CONTRACT (PatAuthenticator's scaladoc): a PAT is bound to one
     // qodstate_user row, and an identity-keyed lookup would fold in the grants of a
@@ -605,7 +629,10 @@ object Main extends IOApp with LazyLogging:
     val nodeAuthzStats = new NodeAuthzStatsTracker
     logger.info("state storage: postgres (normalized qodstate_* tables via Liquibase)")
     val store: PostgresControlPlaneStore =
-      PostgresControlPlaneStore.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap)
+      PostgresControlPlaneStore.fromDefaultMetastore(
+        mgrCfg.defaultMetastore.asMap,
+        tls = PgTls.fromConfig(mgrCfg.defaultMetastore)
+      )
     // After every module changelog (above) and before pool restore, which renders federated
     // sources: modules whose providers need stored state load it here (ManagerModule.prepare).
     ai.starlake.quack.ondemand.module.ModuleMigrations
@@ -689,7 +716,7 @@ object Main extends IOApp with LazyLogging:
       BootFactories.ephemeralBackend(mgrCfg, backend, qodNodeBin, nodeKeys)
     // HA leader election and cross-replica NOTIFY run against this database.
     val meta      = mgrCfg.defaultMetastore.asMap
-    val cpJdbcUrl = s"jdbc:postgresql://${meta("pgHost")}:${meta("pgPort")}/${meta("dbName")}"
+    val cpJdbcUrl = PgJdbcUrl.build(meta("pgHost"), meta("pgPort"), meta("dbName"), tls = pgTls)
     // Built early so handlers constructed before runWithMetrics can record audit
     // events; its metrics drop-counter is wired later, drops until then are silent.
     val baseTelemetryStore: TelemetryStore = mgrCfg.telemetry.store match
@@ -726,12 +753,12 @@ object Main extends IOApp with LazyLogging:
     // the HA tick: built only under HA, where HaPreconditions checked the tick.
     lazy val haLockSession = LockSession(mgrCfg.ha.leaderRetrySec)
     // Opens against the `postgres` system DB to CREATE/DROP per-tenant-db databases.
-    val dbAdmin = PostgresDbAdmin.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap)
+    val dbAdmin = PostgresDbAdmin.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap, tls = pgTls)
 
     // Shared by federationBlobOf, TenantDbHandlers, FederatedSourceHandlers, ManifestHandlers.
     val manifestFedStore: Option[FederatedSourceStore] =
       val dm      = mgrCfg.defaultMetastore
-      val jdbcUrl = s"jdbc:postgresql://${dm.pgHost}:${dm.pgPort}/${dm.dbName}"
+      val jdbcUrl = PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName, tls = pgTls)
       Some(new FederatedSourceStore(jdbcUrl, dm.pgUser, dm.pgPassword))
 
     // Best-effort: reports (never fails boot on) a federated alias the naming rule now rejects,
@@ -798,7 +825,8 @@ object Main extends IOApp with LazyLogging:
     val catalogReaders: CatalogReaders = new CatalogReaders(
       metastoreOf = (t, td) => supRef.get().effectiveMetastoreFor(t, td),
       idleEvictMin = catalogReaderCfg.getInt("idleEvictMin").toLong,
-      sweepIntervalMin = catalogReaderCfg.getInt("sweepIntervalMin").toLong
+      sweepIntervalMin = catalogReaderCfg.getInt("sweepIntervalMin").toLong,
+      tls = pgTls
     )
 
     // With HA off the publisher stays a no-op (no NOTIFY, no extra connection), but pool mutations
@@ -918,7 +946,9 @@ object Main extends IOApp with LazyLogging:
       managedStore = Option.when(mgrCfg.managedObjectStore.enabled)(mgrCfg.managedObjectStore),
       sharedPolicyVersions = Some(policyVersions),
       sharedUserS3 = Some(userS3),
-      drainTimeout = scala.concurrent.duration.DurationInt(mgrCfg.poolDrainTimeoutSec).seconds
+      drainTimeout = scala.concurrent.duration.DurationInt(mgrCfg.poolDrainTimeoutSec).seconds,
+      duckLakeInitializer = (meta, encrypted, createMissing) =>
+        DuckLakeInitializer.initBlockingWithTls(meta, encrypted, createMissing, pgTls)
     )
     supRef.set(sup)
     supervisorRef.set(Some(sup))
@@ -2025,7 +2055,7 @@ object Main extends IOApp with LazyLogging:
 
       val federatedSourceHandlers: Option[ai.starlake.quack.ondemand.api.FederatedSourceHandlers] =
         val dm               = mgrCfg.defaultMetastore
-        val jdbcUrlForFed    = s"jdbc:postgresql://${dm.pgHost}:${dm.pgPort}/${dm.dbName}"
+        val jdbcUrlForFed    = PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName, tls = pgTls)
         val fedHandlersStore = new FederatedSourceStore(jdbcUrlForFed, dm.pgUser, dm.pgPassword)
         val resolver: (String, String) => Option[String] = (tenantName, tenantDbName) =>
           sup.listTenantDbsByTenant(tenantName).find(_.name == tenantDbName).map(_.id)
@@ -2320,6 +2350,7 @@ object Main extends IOApp with LazyLogging:
       )
       undropHandlers.foreach(h => undropStatement.set(h.undropStatement))
 
+      val postgresMergeFence = new ai.starlake.quack.ondemand.branch.PostgresMergeFence(pgTls)
       val restoreHandlers: Option[ai.starlake.quack.ondemand.api.CatalogRestoreHandlers] = Some(
         new ai.starlake.quack.ondemand.api.CatalogRestoreHandlers(
           sup,
@@ -2329,7 +2360,7 @@ object Main extends IOApp with LazyLogging:
           catalogReader,
           mgrCfg.catalog,
           restCaller,
-          fence = ai.starlake.quack.ondemand.branch.PostgresMergeFence,
+          fence = postgresMergeFence,
           catalogAlias = (t, td) => TenantDb.catalogAlias(sup.effectiveMetastoreFor(t, td), td),
           audit = auditRecorder
         )
@@ -2345,10 +2376,12 @@ object Main extends IOApp with LazyLogging:
           store = store,
           resolveReader = catalogReader,
           cloneCatalog = (meta, parentDb, branchDb, path) =>
-            ai.starlake.quack.ondemand.branch.BranchCloner(meta).clone(parentDb, branchDb, path),
+            ai.starlake.quack.ondemand.branch
+              .BranchCloner(meta, tls = pgTls)
+              .clone(parentDb, branchDb, path),
           mergeExecutor = ai.starlake.quack.boot.BranchWiring
             .mergeExecutor(mgrCfg.branching, ephemeralBackend, adapter),
-          mergeFence = ai.starlake.quack.ondemand.branch.PostgresMergeFence,
+          mergeFence = postgresMergeFence,
           counter = ai.starlake.quack.boot.BranchWiring.changeCounter(
             previewExecutor,
             b => branchService.poolKeyOf(b),
@@ -2757,7 +2790,8 @@ object Main extends IOApp with LazyLogging:
                     aclMode = opaCfg.defaultMode,
                     opaTenants = sup.listTenants().count(_.acl.isOpa(opaCfg.defaultMode)),
                     cliConfigFile = sys.env.get("QOD_CONFIG_FILE").filter(_.nonEmpty),
-                    problems = sup.startupProblems()
+                    problems = sup.startupProblems(),
+                    pgTls = pgTls
                   )
                 )
                 val shutdownCoordinator = new ai.starlake.quack.boot.ShutdownCoordinator(

@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.state
 
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import java.util.Locale
 import ai.starlake.quack.model.{
   Branch,
@@ -4037,7 +4038,10 @@ object PostgresControlPlaneStore:
   /** How long a snapshot-pin lock waiter waits before its request fails. */
   val SnapshotPinLockTimeout: String = "300s"
 
-  def fromDefaultMetastore(meta: Map[String, String]): PostgresControlPlaneStore =
+  def fromDefaultMetastore(
+      meta: Map[String, String],
+      tls: PgTls = PgTls.fromEnv()
+  ): PostgresControlPlaneStore =
     def required(k: String): String =
       meta
         .get(k)
@@ -4050,7 +4054,7 @@ object PostgresControlPlaneStore:
     val user = required("pgUser")
     val pass = required("pgPassword")
     val db   = required("dbName")
-    new PostgresControlPlaneStore(s"jdbc:postgresql://$host:$port/$db", user, pass)
+    new PostgresControlPlaneStore(PgJdbcUrl.build(host, port, db, tls), user, pass)
 
   // ---------------- PoolCohort JSON ----------------
   // Stored as a JSON array in `qodstate_pool.cohorts`. We keep the on-disk

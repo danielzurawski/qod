@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.state
 
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import com.typesafe.scalalogging.LazyLogging
 
 import java.sql.{DriverManager, SQLException}
@@ -33,7 +34,8 @@ object ControlPlaneBootstrap extends LazyLogging:
   def ensureDatabase(
       meta: Map[String, String],
       adminDb: String = sys.env.getOrElse("PG_ADMIN_DB", "postgres"),
-      timeoutSec: Int = 5
+      timeoutSec: Int = 5,
+      tls: PgTls = PgTls.fromEnv()
   ): Either[String, Boolean] =
     val host = meta.getOrElse("pgHost", "localhost")
     val port = meta.getOrElse("pgPort", "5432")
@@ -47,7 +49,7 @@ object ControlPlaneBootstrap extends LazyLogging:
       // Per-connection timeouts: DriverManager.setLoginTimeout is JVM-global and racy.
       props.setProperty("connectTimeout", timeoutSec.toString)
       props.setProperty("loginTimeout", timeoutSec.toString)
-      DriverManager.getConnection(s"jdbc:postgresql://$host:$port/$db", props).close()
+      DriverManager.getConnection(PgJdbcUrl.build(host, port, db, tls), props).close()
 
     def firstLine(t: Throwable): String =
       Option(t.getMessage).getOrElse(t.getClass.getSimpleName).linesIterator.next()
@@ -59,7 +61,7 @@ object ControlPlaneBootstrap extends LazyLogging:
       case t: SQLException if t.getSQLState == MissingDatabase =>
         logger.info(s"control-plane database '$db' does not exist; creating it via '$adminDb'")
         val admin =
-          new PostgresDbAdmin(host, port, user, meta.getOrElse("pgPassword", ""), adminDb)
+          new PostgresDbAdmin(host, port, user, meta.getOrElse("pgPassword", ""), adminDb, tls)
         admin.createDatabase(db) match
           case Left(err) =>
             Left(s"control-plane database '$db' is missing and CREATE DATABASE failed: $err")

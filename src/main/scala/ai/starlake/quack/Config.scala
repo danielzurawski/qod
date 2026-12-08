@@ -263,7 +263,19 @@ final case class DefaultMetastoreConfig(
       envVar = "QOD_DUCKLAKE_DATA_PATH",
       description = "Root path for DuckLake parquet data files."
     )
-    dataPath: String
+    dataPath: String,
+    @field @ConfigField(
+      envVar = "QOD_PG_SSLMODE",
+      description =
+        "Postgres TLS mode for manager connections and local/Kubernetes nodes. PGSSLMODE is a fallback. Empty preserves the driver's default."
+    )
+    pgSslMode: String = "",
+    @field @ConfigField(
+      envVar = "QOD_PG_SSLROOTCERT",
+      description =
+        "CA bundle on the manager for verified Postgres TLS. PGSSLROOTCERT is a fallback. Kubernetes nodes receive a mounted copy."
+    )
+    pgSslRootCert: String = ""
 ):
   def asMap: Map[String, String] = Map(
     "pgHost"     -> pgHost,

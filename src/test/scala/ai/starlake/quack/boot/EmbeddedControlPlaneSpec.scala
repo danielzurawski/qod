@@ -65,18 +65,26 @@ class EmbeddedControlPlaneSpec extends AnyFlatSpec with Matchers:
       noException should be thrownBy cp.ensureDatabase("qod")
     finally cp.stop()
 
-  it should "project only the Postgres coordinate fields onto ManagerConfig" in:
+  it should "project the local Postgres coordinates without external TLS settings" in:
     val dir = Files.createTempDirectory("qod-embedded-coords")
     val cp  = EmbeddedControlPlane.start(
       EmbeddedPostgresConfig(enabled = true, port = freePort(), dataDir = dir.toString)
     )
     try
-      val base    = ConfigSource.default.at("quack-on-demand").loadOrThrow[ManagerConfig]
+      val loaded = ConfigSource.default.at("quack-on-demand").loadOrThrow[ManagerConfig]
+      val base   = loaded.copy(defaultMetastore =
+        loaded.defaultMetastore.copy(
+          pgSslMode = "verify-full",
+          pgSslRootCert = "/external/root.pem"
+        )
+      )
       val applied = EmbeddedControlPlane.applyCoordinates(base, cp)
       applied.defaultMetastore.pgHost shouldBe cp.host
       applied.defaultMetastore.pgPort shouldBe cp.port.toString
       applied.defaultMetastore.pgUser shouldBe cp.user
       applied.defaultMetastore.pgPassword shouldBe cp.password
+      applied.defaultMetastore.pgSslMode shouldBe "disable"
+      applied.defaultMetastore.pgSslRootCert shouldBe ""
       applied.defaultMetastore.dbName shouldBe base.defaultMetastore.dbName
       // Everything else is untouched: this is the demo-posture guardrail in assertion form.
       applied.defaultMetastore.dataPath shouldBe base.defaultMetastore.dataPath

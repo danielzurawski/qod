@@ -90,6 +90,7 @@ class DuckLakeInitializerSqlSpec extends AnyFlatSpec with Matchers:
     val sql = DuckLakeInitializer.attachSql(c, "d", "/var/lake", encrypted = false, migrate = false)
     sql should startWith(
       "ATTACH 'ducklake:postgres:host=''h'' port=''5432'' dbname=''d'' user=''u'' " +
+        "sslmode=''prefer'' sslrootcert='''' " +
         "options=''-c lock_timeout=5000'' connect_timeout=''10'' keepalives=''1'' " +
         "keepalives_idle=''30'' keepalives_interval=''10'' keepalives_count=''3''' AS \"d\""
     )

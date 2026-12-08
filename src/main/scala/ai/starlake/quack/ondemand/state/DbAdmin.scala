@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.state
 
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import com.typesafe.scalalogging.LazyLogging
 
 import java.sql.{Connection, DriverManager}
@@ -48,13 +49,14 @@ final class PostgresDbAdmin(
     port: String,
     user: String,
     password: String,
-    adminDbName: String = "postgres"
+    adminDbName: String = "postgres",
+    tls: PgTls = PgTls.fromEnv()
 ) extends DbAdmin
     with LazyLogging:
 
   Class.forName("org.postgresql.Driver")
 
-  private def jdbcUrl: String = s"jdbc:postgresql://$host:$port/$adminDbName"
+  private def jdbcUrl: String = PgJdbcUrl.build(host, port, adminDbName, tls)
 
   def createDatabase(name: String): Either[String, Unit] =
     withAdminConnection { conn =>
@@ -89,8 +91,7 @@ final class PostgresDbAdmin(
         finally conn.close()
       if !here then Right(false)
       else
-        val url =
-          s"jdbc:postgresql://$host:$port/${java.net.URLEncoder.encode(name, "UTF-8")}"
+        val url    = PgJdbcUrl.build(host, port, name, tls)
         val target = DriverManager.getConnection(url, user, password)
         try
           val st = target.createStatement()
@@ -152,7 +153,8 @@ object PostgresDbAdmin:
     */
   def fromDefaultMetastore(
       meta: Map[String, String],
-      adminDbName: String = "postgres"
+      adminDbName: String = "postgres",
+      tls: PgTls = PgTls.fromEnv()
   ): PostgresDbAdmin =
     def required(k: String): String =
       meta
@@ -166,5 +168,6 @@ object PostgresDbAdmin:
       port = required("pgPort"),
       user = required("pgUser"),
       password = required("pgPassword"),
-      adminDbName = adminDbName
+      adminDbName = adminDbName,
+      tls = tls
     )

@@ -31,7 +31,7 @@ class CatalogPgSecretSpec extends AnyFlatSpec with Matchers:
 
   "connstr" should "carry host, port, dbname and user but never a password" in {
     val c = CatalogPgSecret.connstr("h", "5432", "d", "u")
-    c shouldBe "ducklake:postgres:host='h' port='5432' dbname='d' user='u'"
+    c shouldBe "ducklake:postgres:host='h' port='5432' dbname='d' user='u' sslmode='prefer' sslrootcert=''"
     c.toLowerCase should not include "password"
   }
 

@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.demo
 
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres
 
 import java.nio.file.Path
@@ -7,7 +8,7 @@ import java.sql.DriverManager
 
 /** Coordinates for reaching the embedded demo Postgres. */
 final case class PgCoords(host: String, port: Int, user: String, password: String):
-  def jdbcUrl(db: String): String = s"jdbc:postgresql://$host:$port/$db"
+  def jdbcUrl(db: String): String = PgJdbcUrl.build(host, port.toString, db, PgTls.empty)
 
 /** Ephemeral embedded Postgres for `qod demo`. Wraps a zonky `EmbeddedPostgres` whose data
   * directory lives under the demo home, so teardown removes it with the rest of the demo state.

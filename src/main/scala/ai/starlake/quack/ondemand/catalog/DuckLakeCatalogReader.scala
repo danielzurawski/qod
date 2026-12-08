@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.catalog
 
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import ai.starlake.quack.ondemand.api.{
   CatalogColumnEntry,
   CatalogDataFileEntry,
@@ -1502,10 +1503,13 @@ object DuckLakeCatalogReader:
   /** Build a reader from a resolved metastore map (the same shape
     * `PoolSupervisor.metastoreFor(tenant)` produces).
     */
-  def apply(meta: Map[String, String]): DuckLakeCatalogReader =
+  def apply(
+      meta: Map[String, String],
+      tls: PgTls = PgTls.fromEnv()
+  ): DuckLakeCatalogReader =
     val cfg = new HikariConfig()
     cfg.setJdbcUrl(
-      s"jdbc:postgresql://${meta("pgHost")}:${meta("pgPort")}/${meta("dbName")}"
+      PgJdbcUrl.build(meta("pgHost"), meta("pgPort"), meta("dbName"), tls)
     )
     // No login is a row of another server that holds none of its own: it fails to connect, and
     // browsing degrades as for a catalog that is down.

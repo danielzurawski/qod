@@ -51,6 +51,9 @@ object DemoConfig:
       pgPort = pg.port.toString,
       pgUser = pg.user,
       pgPassword = pg.password,
+      // libpq in the manager still sees its environment; an omitted mode would inherit PGSSLMODE.
+      pgSslMode = "disable",
+      pgSslRootCert = "",
       dbName = "qod",
       dataPath = s3.fold(home.dataPath.toString)(_.defaultDataPath)
     )

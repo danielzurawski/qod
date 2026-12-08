@@ -76,6 +76,21 @@ class DemoConfigSpec extends AnyFlatSpec with Matchers:
     (out.productElementNames.toList should not).contain("acl")
   }
 
+  it should "disable external Postgres TLS settings for the embedded demo server" in {
+    val external = baseManager.copy(defaultMetastore =
+      baseManager.defaultMetastore.copy(
+        pgSslMode = "verify-full",
+        pgSslRootCert = "/external/root.pem"
+      )
+    )
+    val out = DemoConfig.overlay(external, baseFlight, baseQuack, pg, home, None)
+    out.manager.defaultMetastore.pgSslMode shouldBe "disable"
+    out.manager.defaultMetastore.pgSslRootCert shouldBe ""
+    pg.jdbcUrl("qod") shouldBe "jdbc:postgresql://localhost:54321/qod"
+    external.defaultMetastore.pgSslMode shouldBe "verify-full"
+    external.defaultMetastore.pgSslRootCert shouldBe "/external/root.pem"
+  }
+
   it should "not pick a manager-to-node client: the native client is the only one" in {
     val out = DemoConfig.overlay(baseManager, baseFlight, baseQuack, pg, home, None)
     (out.manager.productElementNames.toList should contain).noneOf("nativeClient", "nodeDisableSsl")

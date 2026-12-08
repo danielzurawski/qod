@@ -24,6 +24,9 @@ import javax.sql.DataSource
   */
 object BootPreflight extends LazyLogging:
 
+  /** Check before opening a pool or starting a node: all Postgres clients share this policy. */
+  def checkPgTls(tls: ai.starlake.quack.ondemand.PgTls): Either[String, Unit] = tls.validate
+
   /** Printed (stderr) when a static API key is still set: the manager ignores it. */
   val IgnoredApiKeyWarning: String =
     "WARNING: QOD_API_KEY (quack-on-demand.apiKey) was removed and is ignored: the manager no " +

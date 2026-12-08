@@ -48,9 +48,23 @@ object CatalogPgSecret:
   /** The DuckLake attach path: libpq keyword=value pairs, each value quoted and escaped, and no
     * password key.
     */
-  def connstr(host: String, port: String, dbName: String, user: String): String =
-    s"ducklake:postgres:host=${libpqValue(host)} port=${libpqValue(port)} " +
+  def connstr(
+      host: String,
+      port: String,
+      dbName: String,
+      user: String,
+      tls: PgTls = PgTls.empty
+  ): String =
+    tls.validateMode.left.foreach(message => throw new IllegalArgumentException(message))
+    // Explicit defaults suppress PGSSL* inherited by the manager's in-process libpq. Otherwise
+    // clearing a QOD setting would affect JDBC and spawned nodes, but not this connection.
+    val settings = List(
+      s"sslmode=${libpqValue(tls.sslMode.getOrElse("prefer"))}",
+      s"sslrootcert=${libpqValue(tls.rootCertPath.getOrElse(""))}"
+    )
+    val base = s"ducklake:postgres:host=${libpqValue(host)} port=${libpqValue(port)} " +
       s"dbname=${libpqValue(dbName)} user=${libpqValue(user)}"
+    s"$base ${settings.mkString(" ")}"
 
   /** libpq keyword-value value: always wrap in `'...'`, escape `\` as `\\` then `'` as `\'` (the
     * backslash escape first, or the backslash added for `\'` would be doubled).

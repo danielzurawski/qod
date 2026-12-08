@@ -36,6 +36,16 @@ class DemoSeedSpec extends AnyFlatSpec with Matchers:
     lines.indexOf("DROP SECRET IF EXISTS qod_catalog_pg;") should be > attach
   }
 
+  it should "override ambient Postgres TLS requirements for the embedded server" in {
+    val pg     = PgCoords("localhost", 54321, "postgres", "postgres")
+    val attach = DemoSeed
+      .buildInitSql(pg, "acme_tpch", "tpch1", "/demo/ducklake", 0.1)
+      .linesIterator
+      .find(_.startsWith("ATTACH 'ducklake:postgres:"))
+      .get
+    attach should include(" sslmode=disable'")
+  }
+
   it should "CTAS each of the 8 TPC-H tables from the in-memory dbgen output into the DuckLake schema" in {
     val pg  = PgCoords("localhost", 54321, "postgres", "")
     val sql = DemoSeed.buildInitSql(pg, "acme_tpch", "tpch1", "/demo/ducklake", 0.1)

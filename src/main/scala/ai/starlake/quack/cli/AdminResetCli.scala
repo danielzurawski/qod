@@ -3,6 +3,7 @@ package ai.starlake.quack.cli
 import ai.starlake.quack.{EmbeddedPostgresConfig, ManagerConfig}
 import ai.starlake.quack.Main.given
 import ai.starlake.quack.boot.EmbeddedControlPlane
+import ai.starlake.quack.ondemand.PgTls
 import ai.starlake.quack.ondemand.state.UserStore
 import pureconfig.ConfigSource
 
@@ -126,7 +127,10 @@ object AdminResetCli:
           1
         case Right(meta) =>
           try
-            val store = UserStore.fromDefaultMetastore(meta, mgrCfg.auth.lockout)
+            val tls =
+              if mgrCfg.embeddedPostgres.enabled then PgTls.empty
+              else PgTls.fromConfig(mgrCfg.defaultMetastore)
+            val store = UserStore.fromDefaultMetastore(meta, mgrCfg.auth.lockout, tls)
             try
               val updated = usernames.distinct.filter(u =>
                 reset(store, u, password, mustChange, reenable, out) == 0

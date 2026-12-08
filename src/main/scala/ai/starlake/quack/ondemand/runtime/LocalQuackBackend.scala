@@ -2,6 +2,7 @@ package ai.starlake.quack.ondemand.runtime
 
 import java.util.Locale
 import ai.starlake.quack.model.{NodeSpec, PoolKey, RunningNode}
+import ai.starlake.quack.ondemand.PgTls
 import ai.starlake.quack.ondemand.fleet.NodeResourceSql
 import cats.effect.IO
 import com.typesafe.scalalogging.LazyLogging
@@ -48,7 +49,8 @@ final class LocalQuackBackend(
     nodeFiles: ai.starlake.quack.NodeFilesConfig,
     // Required (Main passes the manager's): a default would silently run qod-node's own limits.
     nodeAuthzLimits: ai.starlake.quack.NodeAuthzLimitsConfig,
-    exchange: Boolean = false
+    exchange: Boolean = false,
+    pgTls: PgTls = PgTls.fromEnv()
 ) extends QuackBackend
     with LazyLogging:
 
@@ -127,6 +129,11 @@ final class LocalQuackBackend(
     // the puts.
     droppedKeys.report(spec.poolKey, spec.metastore)
     NodeMetastore.env(spec.metastore).foreach { case (k, v) => env.put(k, v) }
+    // Native libpq reads PGSSL*, not QOD's aliases. Always replace inherited values with the same
+    // resolved settings JDBC uses. nodeEnv makes the certificate path absolute because the spawn
+    // script changes working directory; the manager's file remains available on this host.
+    Seq("PGSSLMODE", "PGSSLROOTCERT").foreach(env.remove)
+    pgTls.nodeEnv.foreach { case (k, v) => env.put(k, v) }
     env.put("kind", spec.kindWire)
     // The node's id, which qod-node checks every session handle against (the script passes it as
     // --node-id). No metastore key of this name reaches the environment.

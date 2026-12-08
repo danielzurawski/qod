@@ -1,5 +1,6 @@
 package ai.starlake.quack.boot
 
+import ai.starlake.quack.ondemand.PgTls
 import ai.starlake.quack.ondemand.catalog.{DuckLakeCatalogReader, ReaderCacheSweeper}
 import ai.starlake.quack.split.SplitCatalog
 
@@ -25,7 +26,8 @@ import ai.starlake.quack.split.SplitCatalog
 final class CatalogReaders(
     metastoreOf: (String, String) => Map[String, String],
     idleEvictMin: Long,
-    sweepIntervalMin: Long
+    sweepIntervalMin: Long,
+    tls: PgTls = PgTls.fromEnv()
 ):
   private val cache =
     new java.util.concurrent.ConcurrentHashMap[
@@ -56,7 +58,9 @@ final class CatalogReaders(
   private def held(tenant: String, tenantDb: String): CatalogReaders.Held =
     val entry = cache.computeIfAbsent(
       (tenant, tenantDb),
-      { case (t, td) => new ReaderCacheSweeper.Entry(CatalogReaders.Held.of(metastoreOf(t, td))) }
+      { case (t, td) =>
+        new ReaderCacheSweeper.Entry(CatalogReaders.Held.of(metastoreOf(t, td), tls))
+      }
     )
     entry.lastAccess = java.time.Instant.now()
     entry.reader
@@ -92,8 +96,8 @@ object CatalogReaders:
   final case class Held(reader: DuckLakeCatalogReader, split: SplitCatalog)
 
   object Held:
-    def of(meta: Map[String, String]): Held =
-      val reader = DuckLakeCatalogReader(meta)
+    def of(meta: Map[String, String], tls: PgTls = PgTls.fromEnv()): Held =
+      val reader = DuckLakeCatalogReader(meta, tls)
       Held(reader, new SplitCatalog(reader.dataSource, catalogKey(meta)))
 
   /** The catalog database a SplitCatalog's caches are keyed by: its server and its name. */

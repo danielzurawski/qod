@@ -1,5 +1,7 @@
 package ai.starlake.quack.boot
 
+import ai.starlake.quack.ondemand.PgTls
+import com.zaxxer.hikari.HikariDataSource
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -25,4 +27,17 @@ class CatalogReadersSpec extends AnyFlatSpec with Matchers:
 
   "CatalogReaders.catalogKey" should "name the catalog's server and database" in {
     CatalogReaders.catalogKey(meta("acme", "sales")) shouldBe "127.0.0.1:1/acme_sales"
+  }
+
+  "CatalogReaders" should "use the resolved TLS policy for every tenant catalog" in {
+    val tls     = PgTls(Some("verify-full"), Some("/certs/private root.pem"))
+    val readers = new CatalogReaders(meta, idleEvictMin = 60, sweepIntervalMin = 60, tls = tls)
+    try
+      for database <- List("sales", "other") do
+        val source = readers.get("acme", database).dataSource.asInstanceOf[HikariDataSource]
+        val props  = org.postgresql.Driver.parseURL(source.getJdbcUrl, new java.util.Properties())
+        props.getProperty("sslmode") shouldBe "verify-full"
+        props.getProperty("sslrootcert") shouldBe tls.rootCertPath.get
+        props.getProperty("PGDBNAME") shouldBe s"acme_$database"
+    finally readers.closeAllAndShutdown()
   }

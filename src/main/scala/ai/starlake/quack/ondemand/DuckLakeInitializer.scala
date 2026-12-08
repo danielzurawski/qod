@@ -76,6 +76,14 @@ object DuckLakeInitializer extends LazyLogging:
       encrypted: Boolean,
       createMissingDatabase: Boolean
   ): Unit =
+    initBlockingWithTls(metastore, encrypted, createMissingDatabase, PgTls.fromEnv())
+
+  def initBlockingWithTls(
+      metastore: Map[String, String],
+      encrypted: Boolean,
+      createMissingDatabase: Boolean,
+      tls: PgTls
+  ): Unit =
     val dbName   = metastore.getOrElse("dbName", "")
     val dataPath = metastore.getOrElse("dataPath", "")
     if !metastore.contains("pgHost") || dbName.isEmpty || dataPath.isEmpty then
@@ -98,7 +106,8 @@ object DuckLakeInitializer extends LazyLogging:
         schemaName,
         dataPath,
         encrypted,
-        createMissingDatabase
+        createMissingDatabase,
+        tls
       )
 
   /** IO wrapper around [[initBlocking]]. Retained for callers that already compose `IO` (none today
@@ -120,7 +129,8 @@ object DuckLakeInitializer extends LazyLogging:
       schemaName: String,
       dataPath: String,
       encrypted: Boolean,
-      createMissingDatabase: Boolean
+      createMissingDatabase: Boolean,
+      tls: PgTls
   ): Unit =
     logger.info(
       s"DuckLake pre-init: ATTACHing ducklake:postgres://$pgHost:$pgPort/$dbName " +
@@ -129,8 +139,8 @@ object DuckLakeInitializer extends LazyLogging:
     Class.forName("org.duckdb.DuckDBDriver")
     Class.forName("org.postgresql.Driver")
     if createMissingDatabase then
-      createDatabaseIfMissing(pgHost, pgPort, pgUser, pgPassword, dbName)
-    else requireCatalogDatabase(pgHost, pgPort, pgUser, pgPassword, dbName)
+      createDatabaseIfMissing(pgHost, pgPort, pgUser, pgPassword, dbName, tls)
+    else requireCatalogDatabase(pgHost, pgPort, pgUser, pgPassword, dbName, tls)
 
     val ext  = DuckDbExtensionSource.fromEnv
     val conn = DriverManager.getConnection("jdbc:duckdb:", ext.connectionProperties)
@@ -156,7 +166,7 @@ object DuckLakeInitializer extends LazyLogging:
         // prints it in errors): it goes into a temporary secret the ATTACH names, dropped right
         // after the ATTACH ([[CatalogPgSecret]]). The path's values are libpq-quoted
         // ([[CatalogPgSecret.libpqValue]]) inside a DuckDB literal ([[duckdbLiteral]]).
-        val connstr = initializerConnstr(pgHost, pgPort, dbName, pgUser)
+        val connstr = initializerConnstr(pgHost, pgPort, dbName, pgUser, tls)
 
         // Side-channel Postgres connection that holds the per-dbname
         // advisory lock only for the duration of the DuckLake ATTACH.
@@ -166,7 +176,7 @@ object DuckLakeInitializer extends LazyLogging:
         // __ducklake_metadata that DuckLake's ATTACH performs on a fresh
         // catalog. See issue #3.
         val pgUrl =
-          s"jdbc:postgresql://$pgHost:$pgPort/${java.net.URLEncoder.encode(dbName, "UTF-8")}"
+          PgJdbcUrl.build(pgHost, pgPort, dbName, tls = tls)
         val pgConn = openCatalogJdbc(pgUrl, pgUser, pgPassword)
         try
           // Every lock this connection waits for (the init lock below, the catalog tables the
@@ -288,11 +298,12 @@ object DuckLakeInitializer extends LazyLogging:
       pgPort: String,
       pgUser: String,
       pgPassword: String,
-      dbName: String
+      dbName: String,
+      tls: PgTls
   ): Unit =
     val adminDb  = sys.env.getOrElse("PG_ADMIN_DB", "postgres")
     val adminUrl =
-      s"jdbc:postgresql://$pgHost:$pgPort/${java.net.URLEncoder.encode(adminDb, "UTF-8")}"
+      PgJdbcUrl.build(pgHost, pgPort, adminDb, tls = tls)
     val adminConn = openCatalogJdbc(adminUrl, pgUser, pgPassword)
     try
       // pg_database lookup uses a PreparedStatement bind so we never
@@ -333,9 +344,10 @@ object DuckLakeInitializer extends LazyLogging:
       pgPort: String,
       pgUser: String,
       pgPassword: String,
-      dbName: String
+      dbName: String,
+      tls: PgTls
   ): Unit =
-    val url = s"jdbc:postgresql://$pgHost:$pgPort/${java.net.URLEncoder.encode(dbName, "UTF-8")}"
+    val url = PgJdbcUrl.build(pgHost, pgPort, dbName, tls = tls)
     try openCatalogJdbc(url, pgUser, pgPassword).close()
     catch
       case t: java.sql.SQLException if t.getSQLState == "3D000" =>
@@ -555,9 +567,10 @@ object DuckLakeInitializer extends LazyLogging:
       host: String,
       port: String,
       dbName: String,
-      user: String
+      user: String,
+      tls: PgTls = PgTls.empty
   ): String =
-    CatalogPgSecret.connstr(host, port, dbName, user) +
+    CatalogPgSecret.connstr(host, port, dbName, user, tls) +
       s" options=${libpqValue(s"-c lock_timeout=$CatalogLockTimeoutMs")}" +
       s" connect_timeout=${libpqValue(CatalogConnectTimeoutSec.toString)}" +
       s" keepalives=${libpqValue("1")}" +

@@ -72,7 +72,8 @@ object BootFactories extends LazyLogging:
           nodeAuthzLimits = mgrCfg.nodeAuthzLimits,
           // Maintenance and merge nodes (ephemeralBackend) never exchange: only pool nodes lease
           // the exchange port.
-          exchange = nodeBin.exists(QodNodeBinary.servesExchange(_))
+          exchange = nodeBin.exists(QodNodeBinary.servesExchange(_)),
+          pgTls = ai.starlake.quack.ondemand.PgTls.fromConfig(mgrCfg.defaultMetastore)
         )
       case rt if RuntimeType.isKubernetes(rt) =>
         val k8s = new io.fabric8.kubernetes.client.KubernetesClientBuilder().build()
@@ -92,7 +93,8 @@ object BootFactories extends LazyLogging:
           nodeKeys = nodeKeys,
           nodeExtensions = mgrCfg.nodeExtensions,
           nodeFiles = mgrCfg.nodeFiles,
-          nodeAuthzLimits = mgrCfg.nodeAuthzLimits
+          nodeAuthzLimits = mgrCfg.nodeAuthzLimits,
+          pgTls = Some(ai.starlake.quack.ondemand.PgTls.fromConfig(mgrCfg.defaultMetastore))
         )
       case rt if RuntimeType.isFleet(rt) =>
         val proxies =
@@ -142,7 +144,8 @@ object BootFactories extends LazyLogging:
         nodeKeys = nodeKeys,
         nodeExtensions = mgrCfg.nodeExtensions,
         nodeFiles = mgrCfg.nodeFiles,
-        nodeAuthzLimits = mgrCfg.nodeAuthzLimits
+        nodeAuthzLimits = mgrCfg.nodeAuthzLimits,
+        pgTls = ai.starlake.quack.ondemand.PgTls.fromConfig(mgrCfg.defaultMetastore)
       )
     else main
 

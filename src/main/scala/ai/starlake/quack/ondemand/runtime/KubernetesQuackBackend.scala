@@ -1,12 +1,14 @@
 package ai.starlake.quack.ondemand.runtime
 
 import ai.starlake.quack.model.{NodeSpec, PoolKey, Role, RunningNode}
+import ai.starlake.quack.ondemand.PgTls
 import cats.effect.IO
 import com.typesafe.scalalogging.LazyLogging
 import io.fabric8.kubernetes.api.model._
 import io.fabric8.kubernetes.client.KubernetesClient
 import io.fabric8.kubernetes.client.utils.Serialization
 
+import java.nio.file.{Files, Paths}
 import java.time.Instant
 import scala.jdk.CollectionConverters._
 
@@ -37,7 +39,8 @@ import scala.jdk.CollectionConverters._
   *     back from the Secret to repopulate the in-memory cache, so adopted pods stop 401-ing after a
   *     restart. It also holds the node's key ([[KubernetesQuackBackend.AuthzKeySecretKey]]), which
   *     the manager derives from its node-key secret and the node id, so every start writes the same
-  *     one.
+  *     one, and the configured Postgres CA bundle. The bundle stays projected throughout the pod's
+  *     lifetime, so later libpq connections can read it too.
   *   - per-pod `qod-store-${nodeId}` holds the scoped per-database object-store `CREATE SECRET` SQL
   *     (authored by `ObjectStoreSecret.sql`, [[ai.starlake.quack.model.NodeSpec.objectStoreSql]])
   *     when non-empty; only that one node's pod references it.
@@ -86,7 +89,10 @@ final class KubernetesQuackBackend(
     nodeFiles: ai.starlake.quack.NodeFilesConfig,
     // The decide limits every pod's qod-node reads at start. Required (Main passes the manager's): a
     // default would silently run qod-node's own limits.
-    nodeAuthzLimits: ai.starlake.quack.NodeAuthzLimitsConfig
+    nodeAuthzLimits: ai.starlake.quack.NodeAuthzLimitsConfig,
+    // None retains the injectable environment used by embedders and tests; production passes the
+    // same resolved settings that its JDBC connections and local nodes use.
+    pgTls: Option[PgTls] = None
 ) extends QuackBackend,
       LazyLogging:
 
@@ -96,6 +102,8 @@ final class KubernetesQuackBackend(
       case _           => sys.error(s"invalid podLabel: $podLabel")
 
   private val tokens = scala.collection.concurrent.TrieMap.empty[String, String]
+
+  private val postgresEnv = pgTls.getOrElse(PgTls.fromEnv(readEnv)).nodeEnv
 
   // Metastore keys that reach no pod, named once per pool and key.
   private val droppedKeys = new NodeMetastore.DroppedKeys(logger)
@@ -186,6 +194,16 @@ final class KubernetesQuackBackend(
         e.setValue(v)
         envs.add(e)
       }
+    }
+    // The manager's path is meaningless in a pod. The bundle travels in the node's Secret and
+    // remains mounted for every libpq connection throughout the pod's lifetime.
+    postgresEnv.toList.sorted.foreach { case (name, value) =>
+      val e = new EnvVar()
+      e.setName(name)
+      e.setValue(
+        if name == "PGSSLROOTCERT" then KubernetesQuackBackend.PgRootCertMountPath else value
+      )
+      envs.add(e)
     }
     // Pass the tenant-db kind so spawn-quack-node.sh selects the right
     // catalog attach path (ducklake / duckdb-file / in-memory).
@@ -374,6 +392,8 @@ final class KubernetesQuackBackend(
             TokenSecretKeyPath,
             KubernetesQuackBackend.AuthzKeySecretKey  -> NodeSecretFiles.AuthzKey,
             KubernetesQuackBackend.InitNonceSecretKey -> NodeSecretFiles.InitNonceKey
+          ) ++ Option.when(postgresEnv.contains("PGSSLROOTCERT"))(
+            KubernetesQuackBackend.PgRootCertSecretKey -> KubernetesQuackBackend.PgRootCertSecretKey
           )
         )
       ) ++
@@ -500,12 +520,17 @@ final class KubernetesQuackBackend(
     // Which resources THIS call created, so partial-start cleanup never tears down a
     // Terminating incumbent's resources after a 409'd create.
     val created = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
-    // The incumbent's token value, captured before ensureTokenSecret's createOr overwrites
-    // it, so a failed start can restore it (see cleanupPartialStart).
+    // The incumbent's token and CA, captured before ensureTokenSecret's createOr overwrites
+    // them, so a failed start can restore them (see cleanupPartialStart).
     val priorTokenSecretValue =
       new java.util.concurrent.atomic.AtomicReference[Option[String]](None)
+    val priorRootCertValue =
+      new java.util.concurrent.atomic.AtomicReference[Option[String]](None)
     val run = IO.blocking {
-      val token = LocalQuackBackend.randomToken()
+      // Read before changing any Kubernetes resource: a deleted or unreadable bundle must never
+      // leave a new pod whose PGSSLROOTCERT refers to a file that cannot be projected.
+      val rootCert = postgresEnv.get("PGSSLROOTCERT").map(p => Files.readString(Paths.get(p)))
+      val token    = LocalQuackBackend.randomToken()
       tokens.put(spec.nodeId, token)
 
       // All referenced Secrets must exist before pod create -- kubelet
@@ -522,8 +547,11 @@ final class KubernetesQuackBackend(
       val tokenSecretExisted = existingTokenSecret.isDefined
       // Same value discoverExisting would recover on a manager restart -- captured now so a
       // failed start can put it back rather than leaving the rotated value in place.
-      existingTokenSecret.foreach(s => priorTokenSecretValue.set(readTokenFromSecret(s)))
-      ensureTokenSecret(spec.nodeId, token)
+      existingTokenSecret.foreach { s =>
+        priorTokenSecretValue.set(readTokenFromSecret(s))
+        priorRootCertValue.set(readSecretValue(s, KubernetesQuackBackend.PgRootCertSecretKey))
+      }
+      ensureTokenSecret(spec.nodeId, token, rootCert)
       // An overwritten pre-existing Secret must survive cleanup (it may be an incumbent's
       // live credentials, e.g. a racing start against a still-running node).
       if !tokenSecretExisted then created.add("tokenSecret")
@@ -595,10 +623,24 @@ final class KubernetesQuackBackend(
     // conflict on pod create -- the pool never recovers.
     run
       .onError { case e =>
-        cleanupPartialStart(spec, e.toString, created, priorTokenSecretValue.get())
+        cleanupPartialStart(
+          spec,
+          e.toString,
+          created,
+          priorTokenSecretValue.get(),
+          priorRootCertValue.get()
+        )
       }
       .onCancel(
-        cleanupPartialStart(spec, "start cancelled", created, priorTokenSecretValue.get())
+        IO.defer {
+          cleanupPartialStart(
+            spec,
+            "start cancelled",
+            created,
+            priorTokenSecretValue.get(),
+            priorRootCertValue.get()
+          )
+        }
       )
 
   /** Create the pod, absorbing one 409 conflict against a Terminating twin: poll (bounded by
@@ -652,7 +694,8 @@ final class KubernetesQuackBackend(
     * failed, so the incumbent pod's still-live env now points at a Secret holding this failed
     * attempt's token instead of its own. `priorTokenSecretValue` carries the value `start` captured
     * before that overwrite; restoring it here is what keeps `discoverExisting` matching the
-    * incumbent's token after a manager restart.
+    * incumbent's token after a manager restart. Its original CA is restored too: a failed
+    * replacement must not change the trust used by an incumbent's later libpq connections.
     *
     * The per-POOL Secrets (federation `qod-fedsql-...` and node-env `qod-nodeenv-...`) are
     * intentionally left out of the `created` gate and never deleted here: they are shared by every
@@ -663,7 +706,8 @@ final class KubernetesQuackBackend(
       spec: NodeSpec,
       reason: String,
       created: java.util.Set[String],
-      priorTokenSecretValue: Option[String]
+      priorTokenSecretValue: Option[String],
+      priorRootCertValue: Option[String]
   ): IO[Unit] = IO.blocking {
     val mine = created.asScala.toSet
     logger.warn(
@@ -687,7 +731,7 @@ final class KubernetesQuackBackend(
       // pre-rotation token, so discoverExisting must keep matching it. Restore, don't delete.
       priorTokenSecretValue.foreach { prior =>
         deleteQuietly("token secret restore", tokenSecretNameFor(spec.nodeId)) {
-          ensureTokenSecret(spec.nodeId, prior)
+          ensureTokenSecret(spec.nodeId, prior, priorRootCertValue)
         }
       }
     if mine("objectStoreSecret") then
@@ -882,7 +926,7 @@ final class KubernetesQuackBackend(
     * run before pod create so kubelet sees the Secret when validating the pod's
     * `env.valueFrom.secretKeyRef`. Idempotent across spawn retries.
     */
-  private def ensureTokenSecret(nodeId: String, token: String): Unit =
+  private def ensureTokenSecret(nodeId: String, token: String, rootCert: Option[String]): Unit =
     val meta = new ObjectMeta()
     meta.setName(tokenSecretNameFor(nodeId))
     val labels = new java.util.HashMap[String, String]()
@@ -897,6 +941,7 @@ final class KubernetesQuackBackend(
     // A fresh init marker nonce on every write (a restore of an incumbent's token included): each
     // start of the pod's container reads the one the Secret holds then.
     data.put(KubernetesQuackBackend.InitNonceSecretKey, NodeSecretFiles.newInitNonce())
+    rootCert.foreach(pem => data.put(KubernetesQuackBackend.PgRootCertSecretKey, pem))
     secret.setStringData(data)
     client.secrets.inNamespace(namespace).resource(secret).createOr(r => r.update())
     ()
@@ -1098,13 +1143,16 @@ final class KubernetesQuackBackend(
     * because fabric8's mock server keeps `stringData` populated.
     */
   private def readTokenFromSecret(s: Secret): Option[String] =
+    readSecretValue(s, KubernetesQuackBackend.TokenSecretKey).filter(_.nonEmpty)
+
+  private def readSecretValue(s: Secret, key: String): Option[String] =
     Option(s.getStringData)
       .map(_.asScala.toMap)
-      .flatMap(_.get(KubernetesQuackBackend.TokenSecretKey))
+      .flatMap(_.get(key))
       .orElse {
         Option(s.getData)
           .map(_.asScala.toMap)
-          .flatMap(_.get(KubernetesQuackBackend.TokenSecretKey))
+          .flatMap(_.get(key))
           .map { b64 =>
             new String(
               java.util.Base64.getDecoder.decode(b64),
@@ -1112,7 +1160,6 @@ final class KubernetesQuackBackend(
             )
           }
       }
-      .filter(_.nonEmpty)
 
   /** True when the pod's `quack` container has an `objectStoreSql` env entry (always Secret-backed
     * -- [[buildPod]] never inlines it), i.e. this node was spawned with per-db object-store
@@ -1252,6 +1299,12 @@ object KubernetesQuackBackend:
     */
   val cloudCredEnvVars: Seq[String] =
     NodeSecretFiles.CloudSettingKeys ++ NodeSecretFiles.CloudCredKeys
+
+  /** Public CA bundle carried beside the node's token. It is not a startup secret: libpq must be
+    * able to reopen it for the lifetime of the pod, so it remains on the read-only volume.
+    */
+  val PgRootCertSecretKey: String = "postgres-root-ca.pem"
+  val PgRootCertMountPath: String = s"$SecretsMountPath/$PgRootCertSecretKey"
 
   /** (volume name, mount path) pairs for the emptyDir scratch volumes every node pod carries.
     * `readOnlyRootFilesystem` on the quack container's default security posture means DuckDB's own
