@@ -282,35 +282,52 @@ object DifferentialQueries:
     ) -> "eliminable_join"
   )
 
-  /** A scalar subquery answering several rows under an INNER join whose condition one node's
-    * statistics prove false (no key matches one shifted past every key), so that one node drops the
-    * join, the guard with it, and answers; the facts leave statistics propagation out, so the
-    * stages run the guard and raise its error. Accepted for these queries and no other: a run whose
+  /** How the error DuckDB's scalar-subquery guard raises reads. */
+  val GuardError: String =
+    "Invalid Input Error: More than one row returned by a subquery used as an expression - " +
+      "scalar subqueries can only return a single row."
+
+  /** Queries one node answers where the stages raise, each with the error its stages raise, as one
+    * node's statistics remove what raises and the facts leave statistics propagation out. `rerun1`
+    * and `rerun2`: a scalar subquery answering several rows under an INNER join whose condition the
+    * statistics prove false (no key matches one shifted past every key), so one node drops the
+    * join, the guard with it. `rerun3`: a cast every nation's name fails on a LEFT join's side that
+    * only a filter reads; the statistics fold the filter to true (every key is positive), so
+    * nothing reads the side and JoinElimination drops it, where the facts keep the filter and admit
+    * the side as read. Accepted for these queries, with these errors, and no other: a run whose
     * stages fail ends `SplitRunResult.Rerun` and the router runs the statement again on one node,
     * so the client gets one node's answer, at the cost of the wasted run and the shape cooled down
     * (a failed task cools it).
     */
-  val Reruns: List[DiffQuery] = List(
+  val Reruns: List[(DiffQuery, String)] = List(
     DiffQuery(
       "rerun1",
       "SELECT count(*) AS a1 FROM customer JOIN orders ON o_custkey = c_custkey + 1000000 WHERE " +
         "o_totalprice > (SELECT o_totalprice FROM orders WHERE o_custkey = 2)",
       false,
       "scalar"
-    ),
+    ) -> GuardError,
     DiffQuery(
       "rerun2",
       "SELECT count(*) AS a1 FROM orders JOIN lineitem ON l_orderkey = o_orderkey + 10000000 " +
         "WHERE o_totalprice > (SELECT o_totalprice FROM orders WHERE o_custkey = 2)",
       false,
       "scalar"
-    )
+    ) -> GuardError,
+    DiffQuery(
+      "rerun3",
+      "SELECT count(*) AS a1 FROM customer LEFT JOIN (SELECT DISTINCT CAST(n_name AS BIGINT) AS x " +
+        "FROM nation) s ON c_custkey = s.x WHERE s.x IS NULL OR c_custkey > 0",
+      false,
+      "global"
+    ) -> ("Conversion Error: Could not convert string 'ALGERIA' to INT64 when casting from " +
+      "source column c0")
   )
 
   /** Queries every run holds, whatever its seed and count: [[Raising]], [[OneNode]], then
     * [[Reruns]].
     */
-  val Always: List[DiffQuery] = Raising ++ OneNode.map(_._1) ++ Reruns
+  val Always: List[DiffQuery] = Raising ++ OneNode.map(_._1) ++ Reruns.map(_._1)
 
   /** The queries file `stage_sql_diff_test` reads: `<name>\t<ordered>\t<sql>` per line. */
   def tsv(queries: List[DiffQuery]): String =

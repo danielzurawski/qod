@@ -17,11 +17,11 @@ import scala.sys.process.{Process, ProcessLogger}
   * answer: in order when the query orders every column, else as multisets; a DOUBLE or FLOAT cell
   * within a relative 1e-9 (summed in another order), every other cell exactly; a statement that
   * fails, by its error, which both sides must give (but for [[DifferentialQueries.Reruns]], whose
-  * stages must raise the guard's error where the query answers). Planned as [[TpchStageGraphsSpec]]
-  * plans the 22 (the estimates times 10000, the gets read as DuckLake gets of a catalog with TPC-H
-  * SF100's sizes and SF0.01's key ranges, eight nodes) under two profiles: the defaults, and
-  * `eager`, which splits whatever the planner can cut, into small partitions and with no broadcast
-  * past 4 KiB.
+  * stages must raise each its own error where the query answers). Planned as
+  * [[TpchStageGraphsSpec]] plans the 22 (the estimates times 10000, the gets read as DuckLake gets
+  * of a catalog with TPC-H SF100's sizes and SF0.01's key ranges, eight nodes) under two profiles:
+  * the defaults, and `eager`, which splits whatever the planner can cut, into small partitions and
+  * with no broadcast past 4 KiB.
   *
   * The 99 TPC-DS queries ([[TpcdsSf1000]]'s texts) run the same way over dsdgen's scale factor
   * [[TpcdsSf]], where each answers rows (27 answer none at 0.01): planned from their facts there,
@@ -97,12 +97,15 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         }
         val split         = planned.collect { case (q, Right((_, g))) => q -> g }
         val (code, lines) = diffTest(binary.get, "--compose", tsv, out, TpchData)
-        // A query of DifferentialQueries.Reruns differs as it must, and only such a query.
-        val reruns           = DifferentialQueries.Reruns.map(_.name)
+        // A query of DifferentialQueries.Reruns differs as it must, with its own error, and only
+        // such a query.
+        val reruns           = DifferentialQueries.Reruns.map(_._1.name)
         val (reran, differs) = lines
           .filter(_.startsWith("DIFFERS "))
           .toList
-          .partition(l => reruns.exists(reranOnOneNode(l, _)))
+          .partition(l =>
+            DifferentialQueries.Reruns.exists((q, error) => reranOnOneNode(l, q.name, error))
+          )
         info(s"$profile: ${split.size} of ${queries.size} split; " + coverage(split.map(_._2)))
         withClue(
           lines
@@ -293,16 +296,11 @@ object EngineDifferentialSpec:
         .toOption
         .filter(_.nonEmpty)
 
-  /** How the error DuckDB's scalar-subquery guard raises starts. */
-  val GuardError: String =
-    "Invalid Input Error: More than one row returned by a subquery used as an expression"
-
-  /** Whether `line` is `--compose`'s DIFFERS line of `name` for stages that raised the guard's
-    * error where the query answered rows: what the router turns into a rerun on one node.
+  /** Whether `line` is `--compose`'s DIFFERS line of `name` for stages that raised exactly `error`
+    * where the query answered rows: what the router turns into a rerun on one node.
     */
-  def reranOnOneNode(line: String, name: String): Boolean =
-    line.startsWith(s"DIFFERS $name: the stages fail: $GuardError") &&
-      line.contains(", the query answers ")
+  def reranOnOneNode(line: String, name: String, error: String): Boolean =
+    line.startsWith(s"DIFFERS $name: the stages fail: $error, the query answers ")
 
   /** `stage_sql_diff_test`: `QOD_NODE_DIFF_TEST`, else beside the qod-node build. */
   lazy val binary: Option[Path] =
