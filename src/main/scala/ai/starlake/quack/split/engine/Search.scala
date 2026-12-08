@@ -556,9 +556,11 @@ final class Search(
     * group, so no task holding part of the rows can make its rows: it runs whole, over rows one
     * task holds or every task holds (kept replicated only when [[stable]]), else gathered; or, when
     * its calls decompose, split at its finest grouping, every task's partial results gathered into
-    * one final task that makes the sets (never hashed: a coarser set needs every task's rows). Its
-    * partial rows are estimated from its own rows, which count every set's: high by at most the
-    * number of sets.
+    * one final task that makes the sets (never hashed: a coarser set needs every task's rows). The
+    * split is priced as any GROUP BY at its finest grouping: DuckDB estimates a rolled aggregate at
+    * about its input rows, so usually [[CostModel.AssumedGroups]] per task. The final's work over
+    * every set is not priced, so a rollup over a nearly unique key tuple (TPC-DS q67) gathers about
+    * every row into one task and may be slower than one node.
     */
   private def rolledUp(op: FactOp, agg: OpBody.Aggregate): List[Alt] =
     val c          = facts.op(op.children.head)

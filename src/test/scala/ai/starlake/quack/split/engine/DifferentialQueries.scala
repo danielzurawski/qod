@@ -270,10 +270,11 @@ object DifferentialQueries:
     )
   )
 
-  /** Grouping sets, run whole above distributed inputs: a rollup, a cube with GROUPING() and native
-    * averages of an integer and of a DECIMAL (the stage writer's own SQL), sets over a left join
-    * whose NULL keys GROUPING() tells from rolled-up rows, a rollup over a join of four tables, and
-    * a rollup over a union of small aggregates (TPC-DS q05's shape).
+  /** Grouping sets above distributed inputs, each run whole or split at its finest grouping into
+    * one gathered final task: a rollup, a cube with GROUPING() and native averages of an integer
+    * and of a DECIMAL (the stage writer's own SQL), sets over a left join whose NULL keys
+    * GROUPING() tells from rolled-up rows, a rollup over a join of four tables, and a rollup over a
+    * union of small aggregates (TPC-DS q05's shape).
     */
   val Rollups: List[DiffQuery] = List(
     DiffQuery(

@@ -573,6 +573,31 @@ int main() {
 		    return SplitHashed(p, p.Of("aggregate")[0], Cut(p.Get("avn"), "k", {3, 6}), "VARCHAR");
 	    },
 	    "a split grouping-sets aggregate that does not gather");
+	// Whole in a stage of several tasks, a grouping-sets aggregate needs every row under it in every task: over a
+	// table each task reads whole (the planner's replicated input) it composes, each task's sets joined to its own
+	// range of the cut side; over rows the tasks split it is refused, whichever renders it (the writer's own SQL for a
+	// native average, DuckDB's exporter otherwise) and whether a cut or a hash exchange splits them.
+	Composes(node, "a whole rollup read whole in every task of a cut join",
+	         "SELECT r.p, r.gr, sum(r.c) AS s, count(*) AS n FROM t JOIN (SELECT k % 5 AS p, count(*) AS c, "
+	         "GROUPING(k % 5) AS gr FROM avn GROUP BY ROLLUP (k % 5)) r ON t.k % 6 = COALESCE(r.p, 5) GROUP BY r.p, r.gr",
+	         [](const Planned &p) {
+		         return WholeUnderGather(p, p.Of("comparison_join")[0], 3,
+		                                 {Cut(p.Get("t"), "k", {300, 700}), Whole(p.Get("avn"))});
+	         },
+	         false);
+	auto whole_rollup_cut = [](const Planned &p) {
+		return WholeUnderGather(p, p.Of("aggregate")[0], 3, {Cut(p.Get("avn"), "k", {3, 6})});
+	};
+	Refused(node, "a whole rollup over a cut read", "SELECT g, count(*) AS c FROM avn GROUP BY ROLLUP (g)",
+	        whole_rollup_cut, "a whole grouping-sets aggregate over rows its tasks split");
+	Refused(node, "a whole rollup holding a native average over a cut read",
+	        "SELECT g, avg(n) AS a, GROUPING(g) AS gr FROM avn GROUP BY ROLLUP (g)", whole_rollup_cut,
+	        "a whole grouping-sets aggregate over rows its tasks split");
+	Refused(
+	    node, "a whole rollup over a hash exchange's partitions",
+	    "SELECT g, count(*) AS c FROM avn GROUP BY ROLLUP (g) ORDER BY g",
+	    [](const Planned &p) { return HashedUnder(p, p.Of("aggregate")[0], "g", "VARCHAR", "avn", "k"); },
+	    "a whole grouping-sets aggregate over rows its tasks split");
 
 	// A node whose trusted init SQL turned DuckDB's rewrite off keeps every average native, even one with no group.
 	{

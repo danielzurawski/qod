@@ -552,6 +552,11 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
       )
       .isLeft shouldBe true
 
+  it should "refuse an aggregate listing no grouping set" in:
+    PlanFacts.read(rolledDoc(Json.arr(), Json.arr())) shouldBe Left(
+      "aggregate 1 has no grouping set"
+    )
+
   it should "refuse a CTE id materialized twice" in:
     PlanFacts.read(
       doc(

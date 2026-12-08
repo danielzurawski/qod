@@ -710,7 +710,8 @@ private:
 
 	void Aggregate(LogicalAggregate &aggregate, std::map<std::string, JsonValue> &out) {
 		// Grouping sets: a group a set leaves out holds NULL in that set's rows, so its column is no pass-through of
-		// its input; the planner runs such an aggregate whole (Search.rolledUp).
+		// its input; the planner runs such an aggregate whole, or splits it at its finest grouping into one gathered
+		// final task (Search.rolledUp).
 		auto rolled = aggregate.grouping_sets.size() > 1 || !aggregate.grouping_functions.empty();
 		std::vector<JsonValue> groups;
 		for (idx_t i = 0; i < aggregate.groups.size(); i++) {
@@ -772,9 +773,9 @@ private:
 			sets.push_back(JsonArray(std::move(every)));
 		}
 		std::vector<JsonValue> calls;
-		auto first = aggregate.groups.size() + aggregate.expressions.size();
 		for (idx_t i = 0; i < aggregate.grouping_functions.size(); i++) {
-			auto id = IdOf(ColumnBinding(aggregate.groupings_index, ProjectionIndex(i)), aggregate.types[first + i]);
+			// A GROUPING() column is a BIGINT.
+			auto id = IdOf(ColumnBinding(aggregate.groupings_index, ProjectionIndex(i)), LogicalType::BIGINT);
 			calls.push_back(JsonObject({{"column", JsonInt(id)}, {"groups", positions(aggregate.grouping_functions[i])}}));
 		}
 		out["sets"] = JsonArray(std::move(sets));

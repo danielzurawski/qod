@@ -113,7 +113,8 @@ FactsOptimizer FactsOptimizerHandling(OptimizerType type) {
 	case OptimizerType::REGEX_RANGE:
 	// A long IN list becomes a mark join over a chunk scan, outside the closed operator list.
 	case OptimizerType::IN_CLAUSE:
-	// The planner places and decomposes aggregates itself, and runs a grouping-sets aggregate whole.
+	// The planner places and decomposes aggregates itself, and runs a grouping-sets aggregate whole or splits it at
+	// its finest grouping into one gathered final task.
 	case OptimizerType::PARTIAL_AGGREGATE_PUSHDOWN:
 	case OptimizerType::COMMON_AGGREGATE:
 	case OptimizerType::DISTINCT_AGGREGATE_REWRITE:

@@ -596,13 +596,15 @@ object PlanFacts:
     )
     checks.iterator.map(_()).collectFirst { case Some(p) => p }
 
-  /** What breaks an aggregate's grouping sets or `GROUPING()` calls: a position outside its groups,
-    * or a call's column outside its output.
+  /** What breaks an aggregate's grouping sets or `GROUPING()` calls: no set (qod-node writes one
+    * set of every group when DuckDB lists none), a position outside its groups, or a call's column
+    * outside its output.
     */
   private def groupingProblem(a: OpBody.Aggregate, output: List[Int]): Option[String] =
     def inGroups(positions: List[Int]): Boolean =
       positions.forall(p => p >= 0 && p < a.groups.size)
-    if !a.sets.forall(inGroups) then Some("has a grouping set naming no group")
+    if a.sets.isEmpty then Some("has no grouping set")
+    else if !a.sets.forall(inGroups) then Some("has a grouping set naming no group")
     else if !a.groupingCalls.forall(c => inGroups(c.groups)) then
       Some("has a GROUPING() call naming no group")
     else

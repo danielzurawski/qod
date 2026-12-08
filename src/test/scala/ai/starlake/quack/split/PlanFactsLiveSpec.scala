@@ -22,8 +22,8 @@ import java.nio.file.{Files, Path}
 
 /** The facts call of the distributed engine (plan 1) end to end on a real qod-node, through the
   * manager's own handle mint and native client: a tenant user's statement under a `facts` handle
-  * answers its plan facts v2 instead of its rows, and the next statement under an ordinary handle
-  * runs. Cancelled without a qod-node build.
+  * answers its plan facts, in the format the manager reads (`PlanFacts.Version`), instead of its
+  * rows, and the next statement under an ordinary handle runs. Cancelled without a qod-node build.
   */
 class PlanFactsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
 
@@ -112,7 +112,7 @@ class PlanFactsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       case Right(List(List(text))) => parse(text).fold(e => fail(s"not JSON: $text ($e)"), identity)
       case other                   => fail(s"a facts call answered $other")
 
-  "a facts call" should "answer plan facts v2 instead of the rows" in {
+  "a facts call" should "answer plan facts in the manager's format instead of the rows" in {
     val answer = withConnection(conn => facts(conn, Statement))
     answer.hcursor.get[Int]("v") shouldBe Right(PlanFacts.Version)
     answer.hcursor.get[String]("refusal") shouldBe Right("")

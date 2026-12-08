@@ -550,6 +550,10 @@ private:
 		if (!mode) {
 			throw StageRefusal("unrenderable", "an operator outside its stage");
 		}
+		if (*mode == StageOpMode::WHOLE && op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+		    Rolled(op.Cast<LogicalAggregate>()) && stage_->tasks > 1 && task_ == 0) {
+			CheckWholeRolled(op);
+		}
 		if (*mode == StageOpMode::FINAL && op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 			return FinalAggregate(op.Cast<LogicalAggregate>(), id);
 		}
@@ -889,6 +893,40 @@ private:
 	//! More than one grouping set, or a GROUPING() call (Search.rolledUp).
 	static bool Rolled(const LogicalAggregate &aggregate) {
 		return aggregate.grouping_sets.size() > 1 || !aggregate.grouping_functions.empty();
+	}
+
+	//! A whole grouping-sets aggregate makes each set from the rows its task holds (Search.rolledUp). In a stage of
+	//! more than one task, every task must then hold every row under it: read whole, or from a broadcast or a gather
+	//! (the planner's Dist.Replicated). Over rows its tasks split (a cut read, a hash or range exchange's partitions),
+	//! each task would answer the coarser sets and the grand total of its own rows only. Both of a whole aggregate's
+	//! renderings pass through Edge, which calls this before either.
+	void CheckWholeRolled(LogicalOperator &aggregate) const {
+		std::function<void(LogicalOperator &)> walk = [&](LogicalOperator &op) {
+			if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+				// In no stage: its definition feeds exchanges from a stage of its own, its body runs here.
+				walk(*op.children[1]);
+				return;
+			}
+			auto id = IdOf(op);
+			if (op.type == LogicalOperatorType::LOGICAL_GET) {
+				auto read = ReadOf(id);
+				if (read && read->cut) {
+					BadGraph("a whole grouping-sets aggregate over rows its tasks split");
+				}
+			}
+			// A cte_ref's rows are its input at slot 0.
+			auto slots = op.type == LogicalOperatorType::LOGICAL_CTE_REF ? idx_t(1) : op.children.size();
+			for (idx_t slot = 0; slot < slots; slot++) {
+				if (auto input = InputAt(id, static_cast<int64_t>(slot))) {
+					if (Partitioned(ExchangeOf(*input).kind)) {
+						BadGraph("a whole grouping-sets aggregate over rows its tasks split");
+					}
+				} else if (slot < op.children.size()) {
+					walk(*op.children[slot]);
+				}
+			}
+		};
+		walk(aggregate);
 	}
 
 	//! A split grouping-sets aggregate groups its partial half by every group and makes its sets in one final task
