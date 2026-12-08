@@ -305,6 +305,21 @@ int main() {
 	ExpectRefusal(con, "SELECT * FROM (VALUES (1), (2)) AS v(x)", "unknown_operator");
 	ExpectRefusal(con, "SELECT unnest([1, 2, 3]) AS x", "unknown_operator");
 	ExpectRefusal(con, "SELECT random() AS r", "volatile_function");
+	// ---- DuckDB's scalar-subquery guard (CASE WHEN count > 1 THEN error(...) ELSE first END) is admitted
+	auto guarded = FactsOf(con, "SELECT k FROM t WHERE k = (SELECT w FROM u WHERE k = 3)");
+	Expect(RefusalOf(guarded).empty(), "an uncorrelated scalar subquery has facts: " + RefusalOf(guarded));
+	Expect(Ops(guarded, "aggregate").size() == 1, "the guard's aggregate is described");
+	auto guarded_twice =
+	    FactsOf(con, "SELECT (SELECT w FROM u WHERE k = 3) AS a, (SELECT w FROM u WHERE k = 4) AS b FROM t");
+	Expect(RefusalOf(guarded_twice).empty(), "two guarded subqueries have facts: " + RefusalOf(guarded_twice));
+	// The same shape with another message, a volatile call beside the guard, and a bare error() stay refused.
+	ExpectRefusal(con,
+	              "SELECT CASE WHEN c > 1 THEN error('boom') ELSE f END AS x "
+	              "FROM (SELECT first(w) AS f, count(*) AS c FROM u)",
+	              "volatile_function");
+	ExpectRefusal(con, "SELECT k FROM t WHERE k = (SELECT w + (random() * 0)::INTEGER FROM u WHERE k = 3)",
+	              "volatile_function");
+	ExpectRefusal(con, "SELECT k FROM t WHERE k = 1 OR error('boom') IS NULL", "volatile_function");
 	// A setting's value can be a secret: refused, so the answer holds no value (only v and refusal).
 	ExpectRefusal(con, "SELECT current_setting('threads') AS s", "session_dependent_function");
 	ExpectRefusal(con, "WITH d AS (DELETE FROM u WHERE k < 0 RETURNING k) SELECT * FROM d", "unknown_operator");

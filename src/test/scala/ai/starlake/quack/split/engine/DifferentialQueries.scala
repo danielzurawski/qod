@@ -197,14 +197,39 @@ object DifferentialQueries:
     OrdersLeftLineitem
   )
 
-  /** `count` queries from `seed`: the families in turn, every draw from one generator. */
+  /** `count` queries from `seed`, the families in turn, every draw from one generator, then
+    * [[Always]].
+    */
   def generate(seed: Long, count: Int): List[DiffQuery] =
     val rnd = new Random(seed)
     (1 to count).toList.map { i =>
       val family         = Families((i - 1) % Families.size)
       val (sql, ordered) = query(family, rnd)
       DiffQuery(f"d$i%04d", sql, ordered, family)
-    }
+    } ++ Always
+
+  /** Queries every run holds, whatever its seed and count: a scalar subquery that answers several
+    * rows, so that DuckDB's guard (`CASE WHEN count > 1 THEN error(...) ELSE first END` over the
+    * subquery's rows) raises its error alone and composed alike. `guard1`'s two rows are orders'
+    * least and greatest keys, which a cut of orders by key puts in different tasks: only a count
+    * over every row of the subquery sees two. `guard2`'s ten rows are one customer's orders.
+    */
+  val Always: List[DiffQuery] = List(
+    DiffQuery(
+      "guard1",
+      "SELECT o_custkey AS k1, sum(o_totalprice) AS a1 FROM orders GROUP BY o_custkey HAVING " +
+        "sum(o_totalprice) > (SELECT o_totalprice FROM orders WHERE o_orderkey IN (1, 60000)) * 3",
+      false,
+      "scalar"
+    ),
+    DiffQuery(
+      "guard2",
+      "SELECT l_orderkey AS k1, l_linenumber AS k2, l_extendedprice AS a1 FROM lineitem " +
+        "WHERE l_extendedprice > (SELECT o_totalprice FROM orders WHERE o_custkey = 2)",
+      false,
+      "scalar"
+    )
+  )
 
   /** The queries file `stage_sql_diff_test` reads: `<name>\t<ordered>\t<sql>` per line. */
   def tsv(queries: List[DiffQuery]): String =
@@ -312,12 +337,16 @@ object DifferentialQueries:
           )
         else (s"$cte SELECT a.g, a.s, b.n FROM t a JOIN t b ON a.g = b.g WHERE a.n > 1", false)
       case _ =>
-        val key   = pick(rnd, s.keys)
-        val value = pick(rnd, s.decs)
-        val other = pick(rnd, Sources.filter(_.decs.nonEmpty))
-        val scale = 2 + rnd.nextInt(50)
+        val key      = pick(rnd, s.keys)
+        val value    = pick(rnd, s.decs)
+        val other    = pick(rnd, Sources.filter(_.decs.nonEmpty))
+        val scale    = 2 + rnd.nextInt(50)
+        val subquery =
+          if rnd.nextBoolean() then
+            s"(SELECT avg(${pick(rnd, other.decs)}) * $scale FROM ${other.from})"
+          else
+            s"(SELECT o_totalprice FROM orders WHERE o_orderkey = ${1 + rnd.nextInt(7)}) * $scale"
         (
-          s"SELECT $key AS k1, sum($value) AS a1 FROM ${s.from} GROUP BY $key " +
-            s"HAVING sum($value) > (SELECT avg(${pick(rnd, other.decs)}) * $scale FROM ${other.from})",
+          s"SELECT $key AS k1, sum($value) AS a1 FROM ${s.from} GROUP BY $key HAVING sum($value) > $subquery",
           false
         )

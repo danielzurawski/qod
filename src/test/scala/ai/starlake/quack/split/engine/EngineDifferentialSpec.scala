@@ -28,10 +28,11 @@ import scala.sys.process.{Process, ProcessLogger}
   * one node) is listed with its reason, not failed. An ordered query is compared in order, but for
   * the ones in [[TpcdsTies]], compared on what they determine.
   *
-  * `QOD_DIFF_SEED` (default 1) and `QOD_DIFF_COUNT` (default 160) pick the generated queries,
-  * `QOD_DIFF_TPCDS` (comma-separated names, default all 99) the TPC-DS ones. Needs
-  * `stage_sql_diff_test` (a qod-node build with `-DQOD_NODE_TESTS=ON`: beside `QOD_NODE_BIN`, or
-  * `QOD_NODE_DIFF_TEST`) and DuckDB's `tpch` and `tpcds` extensions; cancels without them.
+  * `QOD_DIFF_SEED` (default 1) and `QOD_DIFF_COUNT` (default 160) pick the generated queries (every
+  * run also holds [[DifferentialQueries.Always]]), `QOD_DIFF_TPCDS` (comma-separated names, default
+  * all 99) the TPC-DS ones. Needs `stage_sql_diff_test` (a qod-node build with
+  * `-DQOD_NODE_TESTS=ON`: beside `QOD_NODE_BIN`, or `QOD_NODE_DIFF_TEST`) and DuckDB's `tpch` and
+  * `tpcds` extensions; cancels without them.
   */
 class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
   import EngineDifferentialSpec.*
@@ -49,21 +50,15 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
 
   "the generated queries" should "be the same for a seed, uniquely named, of every family" in {
     DifferentialQueries.generate(seed, count) shouldBe queries
-    queries.map(_.name).distinct.size shouldBe count
+    queries.map(_.name).distinct.size shouldBe count + DifferentialQueries.Always.size
     queries.map(_.family).toSet shouldBe DifferentialQueries.Families.toSet
     all(queries.map(_.sql)) should not include "\n"
     all(queries.map(_.sql)) should not include "\t"
   }
 
   they should "all bind, each answering its facts" in withFacts { (_, dir) =>
-    val refused = queries.filter(q => Files.exists(dir.resolve(s"${q.name}.nofacts")))
-    withClue(
-      refused
-        .map(q =>
-          s"${q.name}: ${Files.readString(dir.resolve(s"${q.name}.nofacts")).trim}\n  ${q.sql}"
-        )
-        .mkString("\n", "\n", "\n")
-    ) {
+    val refused = queries.flatMap(q => refusal(dir, q.name).map(r => s"${q.name}: $r\n  ${q.sql}"))
+    withClue(refused.mkString("\n", "\n", "\n")) {
       refused shouldBe empty
     }
   }
@@ -102,6 +97,9 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         }
         lines.last shouldBe s"stage_sql_diff: composed ${split.size}, differ 0"
         code shouldBe 0
+        // Each scalar subquery answering several rows raises DuckDB's guard composed as alone.
+        val guards = DifferentialQueries.Always.map(_.name)
+        guards.filterNot(g => lines.exists(_.startsWith(s"$g: same error, "))) shouldBe empty
         // The gate is only as good as what it splits: most queries, every exchange kind the profile
         // allows (`eager` broadcasts nothing past 4 KiB) and both halves of an aggregate.
         split.size should be >= queries.size * 8 / 10
@@ -259,6 +257,20 @@ object EngineDifferentialSpec:
     */
   val TpchScale: Long  = 10000L
   val TpcdsScale: Long = 1000L
+
+  /** Why the node gave `name` no plan: the facts call's error (`<name>.nofacts` in `dir`) or the
+    * refusal its facts answer; None when it has facts.
+    */
+  def refusal(dir: Path, name: String): Option[String] =
+    val error = dir.resolve(s"$name.nofacts")
+    if Files.exists(error) then Some(Files.readString(error).trim)
+    else
+      parse(Files.readString(dir.resolve(s"$name.facts")))
+        .fold(e => throw e, identity)
+        .hcursor
+        .get[String]("refusal")
+        .toOption
+        .filter(_.nonEmpty)
 
   /** `stage_sql_diff_test`: `QOD_NODE_DIFF_TEST`, else beside the qod-node build. */
   lazy val binary: Option[Path] =

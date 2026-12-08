@@ -28,12 +28,17 @@
 #include "duckdb/optimizer/topn_optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_secure_view.hpp"
 #include "duckdb/planner/subquery/flatten_dependent_join.hpp"
 #include "duckdb/planner/subquery/recursive_dependent_join_planner.hpp"
@@ -211,6 +216,85 @@ bool IsStatementText(const std::string &name) {
 	return name == "current_query" || name == "duckdb_prepared_statements";
 }
 
+//! The start of the message DuckDB's scalar-subquery guard raises (plan_subquery.cpp, DuckDB 2.0.1).
+constexpr const char *kScalarGuardMessage = "More than one row returned by a subquery used as an expression";
+
+bool IsColumn(const Expression &expr, TableIndex table, idx_t column) {
+	return expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	       expr.Cast<BoundColumnRefExpression>().Binding() == ColumnBinding(table, ProjectionIndex(column));
+}
+
+bool IsBigintOne(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	auto &value = expr.Cast<BoundConstantExpression>().GetValue();
+	return !value.IsNull() && value.type().id() == LogicalTypeId::BIGINT && value.GetValue<int64_t>() == 1;
+}
+
+bool IsAggregateNamed(const Expression &expr, const std::string &name) {
+	return expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
+	       expr.Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName() == name;
+}
+
+//! `count > 1` with `count` the aggregate's column 1, either way round.
+bool IsCountAboveOne(const Expression &expr, TableIndex aggregates) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &cmp = expr.Cast<BoundFunctionExpression>();
+	auto type = expr.GetExpressionType();
+	if (type == ExpressionType::COMPARE_GREATERTHAN) {
+		return IsColumn(BoundComparisonExpression::Left(cmp), aggregates, 1) &&
+		       IsBigintOne(BoundComparisonExpression::Right(cmp));
+	}
+	if (type == ExpressionType::COMPARE_LESSTHAN) {
+		return IsBigintOne(BoundComparisonExpression::Left(cmp)) &&
+		       IsColumn(BoundComparisonExpression::Right(cmp), aggregates, 1);
+	}
+	return false;
+}
+
+//! The error() call of DuckDB's guard on an uncorrelated scalar subquery when `projection` is that guard: one
+//! CASE WHEN count > 1 THEN error(<DuckDB's message>) ELSE first END over an aggregate of no group answering
+//! first(x) and count_star(), in that order; else null.
+const Expression *ScalarGuardCall(LogicalProjection &projection) {
+	if (projection.expressions.size() != 1 || projection.children.size() != 1 ||
+	    projection.children[0]->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return nullptr;
+	}
+	auto &aggregate = projection.children[0]->Cast<LogicalAggregate>();
+	if (!aggregate.groups.empty() || aggregate.grouping_sets.size() > 1 || !aggregate.grouping_functions.empty() ||
+	    aggregate.expressions.size() != 2 || !IsAggregateNamed(*aggregate.expressions[0], "first") ||
+	    !IsAggregateNamed(*aggregate.expressions[1], "count_star")) {
+		return nullptr;
+	}
+	auto &expr = *projection.expressions[0];
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+		return nullptr;
+	}
+	auto &guard = expr.Cast<BoundCaseExpression>();
+	if (guard.CaseChecks().size() != 1 || !IsColumn(guard.Else(), aggregate.aggregate_index, 0)) {
+		return nullptr;
+	}
+	auto &check = guard.CaseChecks()[0];
+	if (!IsCountAboveOne(*check.when_expr, aggregate.aggregate_index) ||
+	    check.then_expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return nullptr;
+	}
+	auto &call = check.then_expr->Cast<BoundFunctionExpression>();
+	if (call.Function().GetName().GetIdentifierName() != "error" || call.GetChildren().size() != 1 ||
+	    call.GetChildren()[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return nullptr;
+	}
+	auto &message = call.GetChildren()[0]->Cast<BoundConstantExpression>().GetValue();
+	if (message.IsNull() || message.type().id() != LogicalTypeId::VARCHAR ||
+	    StringValue::Get(message).rfind(kScalarGuardMessage, 0) != 0) {
+		return nullptr;
+	}
+	return check.then_expr.get();
+}
+
 //! What the bound plan calls: statement-text, VOLATILE and session-dependent functions, and the value of every
 //! CONSISTENT_WITHIN_QUERY call over constants, evaluated once, here.
 class FunctionFacts {
@@ -223,6 +307,11 @@ public:
 			auto &get = op.Cast<LogicalGet>();
 			if (IsStatementText(get.function.GetQualifiedName().Name().GetIdentifierName())) {
 				statement_text = true;
+			}
+		}
+		if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			if (auto *call = ScalarGuardCall(op.Cast<LogicalProjection>())) {
+				guard_calls_.insert(call);
 			}
 		}
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { Visit(**expr); });
@@ -258,6 +347,11 @@ private:
 	void Visit(Expression &expr) {
 		switch (expr.GetExpressionClass()) {
 		case ExpressionClass::BOUND_FUNCTION: {
+			// DuckDB's scalar-subquery guard (ScalarGuardCall): its error() raises only on a count taken over every
+			// row of the subquery, so it is not the per-row volatile call this walk refuses.
+			if (guard_calls_.count(&expr)) {
+				break;
+			}
 			auto &call = expr.Cast<BoundFunctionExpression>();
 			auto name = call.Function().GetName().GetIdentifierName();
 			if (IsStatementText(name)) {
@@ -345,6 +439,7 @@ private:
 
 	ClientContext &context_;
 	std::vector<BoundFunctionExpression *> candidates_;
+	std::set<const Expression *> guard_calls_;
 	int lambda_depth_ = 0;
 	bool statement_text = false;
 	bool volatile_call = false;
