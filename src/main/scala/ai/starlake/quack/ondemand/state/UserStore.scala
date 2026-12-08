@@ -79,6 +79,13 @@ final class UserStore(
   // probes the connection.
   Class.forName("org.postgresql.Driver")
 
+  /** The database name this store is connected to. PostgreSQL URLs are decoded with pgjdbc so query
+    * parameters and encoded database names cannot become part of it; other JDBC backends keep their
+    * existing final-path behavior. Validate before opening a pool so a rejected URL cannot leave
+    * pooled connections behind.
+    */
+  val dbName: String = UserStore.databaseName(jdbcUrl)
+
   private val dataSource: HikariDataSource =
     val hc = new HikariConfig()
     hc.setJdbcUrl(jdbcUrl)
@@ -94,12 +101,6 @@ final class UserStore(
     val c = dataSource.getConnection
     try f(c)
     finally c.close()
-
-  /** The database name this store is connected to, decoded with pgjdbc so query parameters and
-    * encoded database names cannot become part of it. Lets a caller (tests, PAT wiring) open a
-    * second connection to the same database without re-deriving the URL.
-    */
-  val dbName: String = UserStore.databaseName(jdbcUrl)
 
   /** Release the pool's idle connections. Idempotent. Called from Main's shutdown hook. */
   def close(): Unit = if !dataSource.isClosed then dataSource.close()
@@ -643,6 +644,10 @@ object UserStore:
     new UserStore(url, user, pass, lockout = lockout)
 
   private[state] def databaseName(jdbcUrl: String): String =
-    Option(org.postgresql.Driver.parseURL(jdbcUrl, new java.util.Properties()))
-      .flatMap(p => Option(p.getProperty("PGDBNAME")))
-      .getOrElse(throw new IllegalArgumentException("Invalid PostgreSQL JDBC URL for UserStore"))
+    if jdbcUrl.startsWith("jdbc:postgresql:") then
+      Option(org.postgresql.Driver.parseURL(jdbcUrl, new java.util.Properties()))
+        .flatMap(p => Option(p.getProperty("PGDBNAME")))
+        .getOrElse(throw new IllegalArgumentException("Invalid PostgreSQL JDBC URL for UserStore"))
+    else
+      // The DuckDB-backed in-process callers use the same store and keep their original behavior.
+      jdbcUrl.substring(jdbcUrl.lastIndexOf('/') + 1)
