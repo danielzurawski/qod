@@ -713,9 +713,43 @@ bool IsVolatileCall(const Expression &expr) {
 	       expr.Cast<BoundFunctionExpression>().Function().GetStability() == FunctionStability::VOLATILE;
 }
 
-//! Whether `expr` may raise when it runs, its children aside: anything but a column reference, a constant and a
-//! TRY_CAST, which answers NULL where its cast fails. Fail closed: every other expression counts, whatever it calls,
-//! a cast that cannot fail and a comparison included.
+//! Whether `expr`, its children aside, is a test that raises nothing over operands that raise nothing: a comparison
+//! (IS [NOT] DISTINCT FROM included), BETWEEN, AND, OR, NOT, IS NULL or IS NOT NULL. DuckDB 2.0.1 binds a comparison
+//! and BETWEEN as functions, of their own expression types.
+bool IsRaiseFreeTest(const Expression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_CONJUNCTION:
+		return expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
+		       expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR;
+	case ExpressionClass::BOUND_OPERATOR:
+		return expr.GetExpressionType() == ExpressionType::OPERATOR_NOT ||
+		       expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
+		       expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL;
+	case ExpressionClass::BOUND_FUNCTION:
+		return BoundComparisonExpression::IsComparison(expr) ||
+		       expr.GetExpressionType() == ExpressionType::COMPARE_BETWEEN;
+	default:
+		return false;
+	}
+}
+
+//! Whether `expr` is a column reference, a constant or a test IsRaiseFreeTest names: an operand such a test reads
+//! without raising.
+bool IsRaiseFreeOperand(const Expression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_COLUMN_REF:
+	case ExpressionClass::BOUND_REF:
+	case ExpressionClass::BOUND_CONSTANT:
+		return true;
+	default:
+		return IsRaiseFreeTest(expr);
+	}
+}
+
+//! Whether `expr` may raise when it runs, its children aside (Holds looks at them): anything but a column reference, a
+//! constant, a TRY_CAST, which answers NULL where its cast fails, and a test IsRaiseFreeTest names whose operands are
+//! all IsRaiseFreeOperand. Fail closed: every other expression counts, whatever it calls, a cast that cannot fail
+//! included, and so does such a test over anything else, a TRY_CAST or an implicit cast included.
 bool MayRaise(const Expression &expr) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_COLUMN_REF:
@@ -723,9 +757,16 @@ bool MayRaise(const Expression &expr) {
 	case ExpressionClass::BOUND_CONSTANT:
 		return false;
 	default:
-		return !(BoundCastExpression::IsCast(expr) &&
-		         BoundCastExpression::IsTryCast(expr.Cast<BoundFunctionExpression>()));
+		break;
 	}
+	if (IsRaiseFreeTest(expr)) {
+		bool operands_raise_free = true;
+		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+			operands_raise_free = operands_raise_free && IsRaiseFreeOperand(child);
+		});
+		return !operands_raise_free;
+	}
+	return !(BoundCastExpression::IsCast(expr) && BoundCastExpression::IsTryCast(expr.Cast<BoundFunctionExpression>()));
 }
 
 //! Whether an expression of `op` itself, a scan's pushed filters included, holds one `test` answers true for. A

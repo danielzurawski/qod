@@ -378,12 +378,31 @@ int main() {
 	              "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM (SELECT k, CAST(name AS INTEGER) "
 	              "AS y FROM nn)) s ON t.k = s.x",
 	              "eliminable_join");
-	// Admitted: the side read above the join, a side of columns only, and the cast under an inner join.
+	// A test that cannot raise itself still counts with a cast under it, an implicit one (a VARCHAR column compared
+	// with a number) and a TRY_CAST included, and a function call counts wherever it is.
+	for (auto sql : {"SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE CAST(name AS INTEGER) "
+	                 "> 0) s ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE TRY_CAST(name AS "
+	                 "INTEGER) > 0) s ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE name = 3) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE upper(name) = 'NAME 3') s "
+	                 "ON t.k = s.x"}) {
+		ExpectRefusal(con, sql, "eliminable_join");
+	}
+	// Admitted: the side read above the join, a side of columns only, the cast under an inner join, and a side whose
+	// only expressions are comparisons, BETWEEN, AND, OR, NOT and IS [NOT] NULL over columns and constants, in a filter
+	// (pushed into the scan, as a LEFT join's ON clause filter is) or projected.
 	for (auto sql : {"SELECT count(s.x) AS c FROM t LEFT JOIN (SELECT DISTINCT CAST(name AS INTEGER) AS x FROM nn) s "
 	                 "ON t.k = s.x",
 	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn) s ON t.k = s.x",
 	                 "SELECT count(*) AS c FROM t JOIN (SELECT DISTINCT CAST(name AS INTEGER) AS x FROM nn) s "
-	                 "ON t.k = s.x"}) {
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN u ON t.k = u.k AND u.w > 3",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE k > 3 AND (k < 20 OR "
+	                 "name IS NULL)) s ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x, k BETWEEN 2 AND 9 AS b, NOT (k <> 4) "
+	                 "AS n, name IS NOT DISTINCT FROM 'name 1' AS d FROM nn) s ON t.k = s.x"}) {
 		auto kept = FactsOf(con, sql);
 		Expect(RefusalOf(kept).empty(), std::string(sql) + ": refusal " + RefusalOf(kept));
 	}
