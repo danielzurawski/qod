@@ -851,6 +851,82 @@ bool SideRead(LogicalOperator &side, const unordered_set<TableIndex> &read) {
 	return false;
 }
 
+//! Whether `op` answers a column bound to `binding`.
+bool Binds(LogicalOperator &op, const ColumnBinding &binding) {
+	for (auto &answered : op.GetColumnBindings()) {
+		if (answered == binding) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Whether the column `op` answers as `binding` is a table column: a scan's column, reached through a projection's
+//! bare column reference, a join or a filter, which hand on their children's columns unchanged. Any other column (a
+//! computed projection expression, an aggregate's group or call, a window, a CTE read, a set operation, an operator
+//! not named here) is not one.
+bool IsTableColumn(LogicalOperator &op, const ColumnBinding &binding) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_GET:
+		return op.Cast<LogicalGet>().table_index == binding.table_index;
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto &projection = op.Cast<LogicalProjection>();
+		if (projection.table_index != binding.table_index || binding.column_index >= projection.expressions.size() ||
+		    op.children.size() != 1) {
+			return false;
+		}
+		auto &expr = *projection.expressions[binding.column_index];
+		return expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+		       IsTableColumn(*op.children[0], expr.Cast<BoundColumnRefExpression>().Binding());
+	}
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_JOIN:
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_ASOF_JOIN:
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+		for (auto &child : op.children) {
+			if (Binds(*child, binding)) {
+				return IsTableColumn(*child, binding);
+			}
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
+//! Whether an expression of `op` itself reads a column that is not a table column (IsTableColumn) of a child other
+//! than `side`, or one no child answers. A column of `side` itself is left to the side's own walk (SubtreeHolds).
+bool ReadsKeptColumnNotFromTable(LogicalOperator &op, idx_t side) {
+	auto &dropped = *op.children[side];
+	bool found = false;
+	std::function<void(const Expression &)> walk = [&](const Expression &expr) {
+		if (found) {
+			return;
+		}
+		if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			ExpressionIterator::EnumerateChildren(expr, walk);
+			return;
+		}
+		auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		if (Binds(dropped, binding)) {
+			return;
+		}
+		bool table_column = false;
+		for (idx_t i = 0; i < op.children.size(); i++) {
+			if (i != side && Binds(*op.children[i], binding)) {
+				table_column = IsTableColumn(*op.children[i], binding);
+				break;
+			}
+		}
+		found = !table_column;
+	};
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { walk(**expr); });
+	return found;
+}
+
 //! The children of `op` that DuckDB 2.0.1's JoinElimination may drop with it on the node, keeping the other side, so
 //! that nothing there runs: a LEFT or SINGLE join's right child and a RIGHT join's left child (join_elimination.cpp),
 //! both children of a FULL join, which outer join simplification may make either, and of a join of a type not named
@@ -912,8 +988,11 @@ void CollectCtes(LogicalOperator &op, unordered_map<TableIndex, LogicalOperator 
 //! of every operator over `op` read (ReadTables), as JoinElimination's ref_table_ids, which leaves out the join's own
 //! conditions and counts those of a join over it. Such a side's join counts with it (OperatorHolds): JoinElimination
 //! replaces the join by its kept side, so the join's own expressions go too, and its conditions need not be column
-//! equalities when a DISTINCT over the join covers the kept side. Without `unread_only` the join's expressions are
-//! not looked at, as every side counts there whether read or not.
+//! equalities when a DISTINCT over the join covers the kept side. So does a column of the kept side those expressions
+//! read that is not a table column (ReadsKeptColumnNotFromTable), whatever `test` says of what computes it: once the
+//! join is gone, UNUSED_COLUMNS prunes it, so one node, or stages whose own JoinElimination drops the join, never
+//! compute it. Without `unread_only` the join's expressions are not looked at, as every side counts there whether
+//! read or not.
 bool EliminableSideHolds(LogicalOperator &op, const unordered_map<TableIndex, LogicalOperator *> &ctes,
                          const unordered_set<TableIndex> &above, bool unread_only, const ExpressionTest &test) {
 	for (auto side : EliminableSides(op)) {
@@ -921,7 +1000,7 @@ bool EliminableSideHolds(LogicalOperator &op, const unordered_map<TableIndex, Lo
 		if (unread_only && SideRead(child, above)) {
 			continue;
 		}
-		if (unread_only && OperatorHolds(op, test)) {
+		if (unread_only && (OperatorHolds(op, test) || ReadsKeptColumnNotFromTable(op, side))) {
 			return true;
 		}
 		unordered_set<TableIndex> read;
@@ -961,10 +1040,11 @@ bool VolatileOnEliminableSide(LogicalOperator &plan) {
 //! Whether `plan` holds an expression that may raise (MayRaise) on a side of a join JoinElimination may remove on the
 //! node (EliminableSides) that nothing over the join reads, in it, in a CTE read there or in the join's own
 //! expressions, its conditions: the node may then remove the side with the join and answer, where the stages, which
-//! the facts plan without JoinElimination, run them and fail. A VOLATILE call in the conditions is refused here, as
-//! MayRaise counts it and VolatileOnEliminableSide looks at the sides only. The rest of JoinElimination's condition
-//! (the side unique on the join's keys, no filter pushed into its scan or onto the join) is not looked at: it only
-//! narrows when the node removes a side, so leaving it out refuses more, never less.
+//! the facts plan without JoinElimination, run them and fail. A column of the kept side the conditions read that is
+//! not a table column refuses too, whatever computes it. A VOLATILE call in the conditions is refused here, as MayRaise
+//! counts it and VolatileOnEliminableSide looks at the sides only. The rest of JoinElimination's condition (the side
+//! unique on the join's keys, no filter pushed into its scan or onto the join) is not looked at: it only narrows when
+//! the node removes a side, so leaving it out refuses more, never less.
 bool RaisingOnUnreadEliminableSide(LogicalOperator &plan) {
 	return EliminableSideHolds(plan, true, MayRaise);
 }

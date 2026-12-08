@@ -342,8 +342,14 @@ int main() {
 	                 "FROM t"}) {
 		ExpectRefusal(con, sql, "volatile_function");
 	}
-	// On a LEFT join's kept side, and under an inner join, the guard is admitted.
-	for (auto sql : {"SELECT count(*) AS c FROM (SELECT DISTINCT (SELECT w FROM u WHERE k = 3) AS x FROM t) s "
+	// On a LEFT join's kept side, and under an inner join, the guard is admitted. With the side read above the join:
+	// over a side nothing reads, a condition reading the kept side's computed column refuses the statement as
+	// eliminable_join, whether or not the node could remove the side (t is not unique on k here).
+	ExpectRefusal(con,
+	              "SELECT count(*) AS c FROM (SELECT DISTINCT (SELECT w FROM u WHERE k = 3) AS x FROM t) s "
+	              "LEFT JOIN t ON t.k = s.x",
+	              "eliminable_join");
+	for (auto sql : {"SELECT count(t.v) AS c FROM (SELECT DISTINCT (SELECT w FROM u WHERE k = 3) AS x FROM t) s "
 	                 "LEFT JOIN t ON t.k = s.x",
 	                 "SELECT count(*) AS c FROM t JOIN (SELECT DISTINCT (SELECT w FROM u WHERE k = 3) AS x FROM t) s "
 	                 "ON t.k = s.x"}) {
@@ -442,10 +448,41 @@ int main() {
 	                  "FROM nation) s ON c_custkey = s.x")
 	            ->HasError(),
 	       "without the column, one node drops the side and answers");
-	// Admitted: conditions of column equalities and of tests over columns and constants.
+	// A condition of a join whose side is unread that reads a column of the kept side other than a table column:
+	// once JoinElimination drops the join, UNUSED_COLUMNS prunes what computes that column, whatever it is, so it
+	// runs on neither one node nor stages that drop the join. Refused, fail closed: a column is a table column only
+	// through bare column references of projections, joins and filters down to a scan. In the first two, a column
+	// over the join reads the side where one node runs JoinElimination, so one node keeps the join and raises in the
+	// computed column, and UNUSED_COLUMNS then drops that column; without it, as the stages run the statement, one
+	// node drops the join and answers. The third pins the check after the facts optimizers on a side of its own that
+	// raises: one node raises, and without the column answers.
+	for (auto [with_column, without_column] : std::vector<std::pair<const char *, const char *>> {
+	         {"SELECT c_custkey AS k1 FROM (SELECT c.c_custkey, s.x + 1 AS y FROM (SELECT *, CAST(c_name AS INTEGER) "
+	          "AS zz FROM customer) c LEFT JOIN (SELECT n_nationkey AS x FROM nation GROUP BY n_nationkey) s "
+	          "ON c.zz = s.x)",
+	          "SELECT c.c_custkey AS k1 FROM (SELECT *, CAST(c_name AS INTEGER) AS zz FROM customer) c LEFT JOIN "
+	          "(SELECT n_nationkey AS x FROM nation GROUP BY n_nationkey) s ON c.zz = s.x"},
+	         {"SELECT DISTINCT c_custkey AS k1 FROM (SELECT c.c_custkey, n_name AS y FROM (SELECT *, CAST(c_name AS "
+	          "BIGINT) AS z FROM customer) c LEFT JOIN nation ON c_nationkey = n_nationkey AND z > 0)",
+	          "SELECT DISTINCT c_custkey AS k1 FROM (SELECT *, CAST(c_name AS BIGINT) AS z FROM customer) c "
+	          "LEFT JOIN nation ON c_nationkey = n_nationkey AND z > 0"},
+	         {"SELECT c_custkey AS k1 FROM (SELECT c_custkey, s.x + 1 AS y FROM customer LEFT JOIN (SELECT "
+	          "CAST(n_name AS INTEGER) AS x FROM nation GROUP BY 1) s ON c_nationkey = s.x)",
+	          "SELECT c_custkey AS k1 FROM customer LEFT JOIN (SELECT CAST(n_name AS INTEGER) AS x FROM nation "
+	          "GROUP BY 1) s ON c_nationkey = s.x"}}) {
+		ExpectRefusal(con, with_column, "eliminable_join");
+		ExpectRefusal(con, without_column, "eliminable_join");
+		Expect(con.Query(with_column)->HasError(), std::string(with_column) + ": one node keeps the join and raises");
+		Expect(!con.Query(without_column)->HasError(),
+		       std::string(without_column) + ": one node drops the join and answers");
+	}
+	// Admitted: conditions of column equalities and of tests over columns and constants, a kept-side column renamed
+	// by a projection of a bare column included.
 	for (auto sql : {"SELECT DISTINCT c_custkey AS k1 FROM customer LEFT JOIN nation ON c_nationkey = n_nationkey",
 	                 "SELECT DISTINCT c_custkey AS k1 FROM customer LEFT JOIN nation ON c_nationkey = n_nationkey AND "
-	                 "c_custkey > 3"}) {
+	                 "c_custkey > 3",
+	                 "SELECT DISTINCT k AS k1 FROM (SELECT c_custkey AS k, c_nationkey AS nk FROM customer) c "
+	                 "LEFT JOIN nation ON c.nk = n_nationkey"}) {
 		auto kept = FactsOf(con, sql);
 		Expect(RefusalOf(kept).empty(), std::string(sql) + ": refusal " + RefusalOf(kept));
 	}

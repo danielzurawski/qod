@@ -168,7 +168,7 @@ struct FactsPlan {
 	//! Empty, or why the statement has no facts: not_a_lone_select, parameters, session_setting,
 	//! statement_text_function, volatile_function, session_dependent_function, eliminable_join (an expression that
 	//! may raise on a join side that nothing reads, or in that join's conditions, which the node's JoinElimination
-	//! may remove with the side).
+	//! may remove with the side, or a column of the kept side those conditions read that is not a table column).
 	std::string refusal;
 	//! The clock the statement was bound under, set on every answer.
 	FactsClock clock;

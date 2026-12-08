@@ -261,7 +261,10 @@ object DifferentialQueries:
     * DISTINCT over the join covers the kept side, so the condition need not be a column equality):
     * a customer's name in `c3`, a nation's in `c4`. `c5` goes the other way: one node eliminates
     * nothing, as a column reads the side when join elimination runs, and raises, where the stages,
-    * planned once the unused column is gone, would drop the side and answer.
+    * planned once the unused column is gone, would drop the side and answer. So do `kc11`, `kc5`
+    * and `c5g`: in `kc11` (where the stages answered rows) and `kc5`, a column the join's condition
+    * reads on the kept side is computed by a cast every customer's name fails, which nothing
+    * computes once the join is gone; in `c5g` the side itself holds the cast.
     */
   val OneNode: List[(DiffQuery, String)] = List(
     DiffQuery(
@@ -303,6 +306,29 @@ object DifferentialQueries:
       "c5",
       "SELECT c_custkey AS k1 FROM (SELECT c_custkey, s.x + 1 AS y FROM customer LEFT JOIN " +
         "(SELECT DISTINCT CAST(n_name AS BIGINT) AS x FROM nation) s ON c_custkey = s.x)",
+      false,
+      "rows"
+    ) -> "eliminable_join",
+    DiffQuery(
+      "kc11",
+      "SELECT c_custkey AS k1 FROM (SELECT c.c_custkey, s.x + 1 AS y FROM (SELECT *, " +
+        "CAST(c_name AS INTEGER) AS zz FROM customer) c LEFT JOIN (SELECT n_nationkey AS x FROM " +
+        "nation GROUP BY n_nationkey) s ON c.zz = s.x)",
+      false,
+      "rows"
+    ) -> "eliminable_join",
+    DiffQuery(
+      "kc5",
+      "SELECT DISTINCT c_custkey AS k1 FROM (SELECT c.c_custkey, n_name AS y FROM (SELECT *, " +
+        "CAST(c_name AS BIGINT) AS z FROM customer) c LEFT JOIN nation ON c_nationkey = n_nationkey " +
+        "AND z > 0)",
+      false,
+      "distinct"
+    ) -> "eliminable_join",
+    DiffQuery(
+      "c5g",
+      "SELECT c_custkey AS k1 FROM (SELECT c_custkey, s.x + 1 AS y FROM customer LEFT JOIN (SELECT " +
+        "CAST(n_name AS INTEGER) AS x FROM nation GROUP BY 1) s ON c_nationkey = s.x)",
       false,
       "rows"
     ) -> "eliminable_join"
