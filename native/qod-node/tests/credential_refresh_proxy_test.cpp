@@ -1,5 +1,6 @@
 // Real credential_chain HTTP requests through a local proxy, including authentication and TYPE aws.
 // The credential endpoint has no listener: initial resolution and renewal must both use the proxy.
+// Run each scenario in a separate process: Windows extension DLLs can retain their CRT's environment.
 // Exits 77 only when the release extensions cannot be installed on this host.
 
 #include "credential_refresh.hpp"
@@ -134,6 +135,11 @@ void TestProxy(const std::string &type) {
 	duckdb::DuckDB db(nullptr);
 	duckdb::Connection con(db);
 	Run(con, "LOAD httpfs; LOAD aws");
+	// The usual native-SDK/default proxy snapshot must also be accepted by preflight.
+	qod::ChainSecret recipe;
+	recipe.type = duckdb::Identifier("aws");
+	qod::CheckPrivateDatabase({}, Setting(con, "extension_directory"), {recipe},
+	                          qod::CaptureCredentialNetworkSettings(*db.instance));
 	Run(con, "SET aws_network_calls_via_duckdb = true");
 	Run(con, "SET GLOBAL http_proxy = " + qod::QuoteLiteral(proxy.Url().substr(7)));
 	Run(con, "SET GLOBAL http_proxy_username = 'proxy-user'");
@@ -201,10 +207,18 @@ void TestClearedProxy() {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+	if (argc != 2 || (std::string(argv[1]) != "s3" && std::string(argv[1]) != "aws" &&
+	                  std::string(argv[1]) != "cleared")) {
+		std::cerr << "Usage: credential_refresh_proxy_test <s3|aws|cleared>" << std::endl;
+		return 1;
+	}
+	const std::string scenario = argv[1];
 	try {
 		// Install before isolating the test environment: an operator's proxy may be needed to
-		// download the extensions. Every actual credential request below stays on loopback.
+		// download the extensions. LOAD only after the scenario's environment has been set,
+		// so a Windows extension DLL sees that environment when its own CRT initializes.
+		// Every actual credential request below stays on loopback.
 		duckdb::DuckDB db(nullptr);
 		duckdb::Connection con(db);
 		for (auto extension : {"httpfs", "aws"}) {
@@ -212,16 +226,12 @@ int main() {
 				std::cout << "SKIP: " << extension << " cannot be installed on this host" << std::endl;
 				return 77;
 			}
-			Run(con, std::string("LOAD ") + extension);
 		}
-		// The usual native-SDK/default proxy snapshot must also be accepted by preflight.
-		qod::ChainSecret recipe;
-		recipe.type = duckdb::Identifier("aws");
-		qod::CheckPrivateDatabase({}, Setting(con, "extension_directory"), {recipe},
-		                          qod::CaptureCredentialNetworkSettings(*db.instance));
-		TestProxy("s3");
-		TestProxy("aws");
-		TestClearedProxy();
+		if (scenario == "cleared") {
+			TestClearedProxy();
+		} else {
+			TestProxy(scenario);
+		}
 	} catch (std::exception &error) {
 		std::cerr << "FAIL: " << error.what() << std::endl;
 		return 1;
