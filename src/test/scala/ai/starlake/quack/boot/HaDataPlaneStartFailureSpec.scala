@@ -131,7 +131,7 @@ class HaDataPlaneStartFailureSpec extends AnyFlatSpec with Matchers with BeforeA
       TestPostgres.dbUrl(dbName),
       TestPostgres.pgUser,
       TestPostgres.pgPass,
-      1.second,
+      ai.starlake.quack.ondemand.ha.LockSession(1),
       Map.empty,
       () => ()
     )

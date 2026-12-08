@@ -11,14 +11,13 @@ import ai.starlake.quack.model.{
   TenantDb,
   TenantDbKind
 }
+import ai.starlake.quack.ondemand.state.testkit.StallProxy
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-import java.io.IOException
-import java.net.{InetAddress, ServerSocket, Socket}
 import java.sql.{Connection, DriverManager}
 import java.time.Instant
-import java.util.concurrent.{ConcurrentHashMap, FutureTask, TimeUnit, TimeoutException}
+import java.util.concurrent.{FutureTask, TimeUnit, TimeoutException}
 import scala.sys.process._
 import scala.util.Try
 
@@ -752,58 +751,6 @@ class PostgresControlPlaneStoreSpec extends AnyFlatSpec with Matchers:
   it should "report ping=true on a live database" in withStore { store =>
     store.ping() shouldBe true
   }
-
-  /** A TCP proxy in front of the local Postgres that can stop forwarding while it keeps its sockets
-    * open: a frozen database, or a network that drops packets, as the client sees it.
-    */
-  private final class StallProxy(targetHost: String, targetPort: Int) extends AutoCloseable:
-    private val server            = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-    private val open              = ConcurrentHashMap.newKeySet[Socket]()
-    @volatile private var stalled = false
-    val port: Int                 = server.getLocalPort
-
-    def stall(): Unit = stalled = true
-
-    private def daemon(name: String)(body: => Unit): Unit =
-      val t = new Thread(() => body, name)
-      t.setDaemon(true)
-      t.start()
-
-    private def closeQuietly(s: Socket): Unit =
-      try s.close()
-      catch case _: IOException => ()
-
-    // Copies `from` to `to`; once stalled it holds what it has read, and reads no more.
-    private def pump(from: Socket, to: Socket): Unit =
-      daemon("stall-proxy-pump") {
-        val buf = new Array[Byte](8192)
-        try
-          var n = from.getInputStream.read(buf)
-          while n >= 0 do
-            while stalled && !server.isClosed do Thread.sleep(5)
-            to.getOutputStream.write(buf, 0, n)
-            n = from.getInputStream.read(buf)
-        catch case _: IOException => ()
-        finally
-          closeQuietly(from)
-          closeQuietly(to)
-      }
-
-    daemon("stall-proxy-accept") {
-      try
-        while true do
-          val client   = server.accept()
-          val upstream = new Socket(targetHost, targetPort)
-          open.add(client)
-          open.add(upstream)
-          pump(client, upstream)
-          pump(upstream, client)
-      catch case _: IOException => ()
-    }
-
-    override def close(): Unit =
-      server.close()
-      open.forEach(s => closeQuietly(s))
 
   it should "answer ping=false within seconds when the database stops answering" in {
     if !pgReachable then

@@ -50,6 +50,7 @@ import ai.starlake.quack.ondemand.telemetry.{
 import ai.starlake.quack.ondemand.ha.{
   HaCoordinator,
   HaPreconditions,
+  LockSession,
   PgPoolLocker,
   PgStateChangePublisher,
   PoolLocker,
@@ -377,7 +378,12 @@ object Main extends IOApp with LazyLogging:
     val restCfgResolved: RestEdgeConfig =
       restCfg.getOrElse(ConfigSource.default.at("quack-data-edge").loadOrThrow[RestEdgeConfig])
     HaPreconditions
-      .validate(mgrCfg0.ha.enabled, mgrCfg0.runtimeType, mgrCfg0.embeddedPostgres.enabled)
+      .validate(
+        mgrCfg0.ha.enabled,
+        mgrCfg0.runtimeType,
+        mgrCfg0.ha.leaderRetrySec,
+        mgrCfg0.embeddedPostgres.enabled
+      )
       .left
       .foreach(msg => sys.error(msg))
 
@@ -717,6 +723,9 @@ object Main extends IOApp with LazyLogging:
       logger.info(s"telemetry: postgres (qodstate_audit), auditSink=${mgrCfg.telemetry.auditSink}")
     else logger.info("telemetry: none (audit log disabled; nothing is recorded)")
     val haOn = mgrCfg.ha.enabled
+    // The bounds of the HA lock sessions (the coordinator's and the pool locks'), all multiples of
+    // the HA tick: built only under HA, where HaPreconditions checked the tick.
+    lazy val haLockSession = LockSession(mgrCfg.ha.leaderRetrySec)
     // Opens against the `postgres` system DB to CREATE/DROP per-tenant-db databases.
     val dbAdmin = PostgresDbAdmin.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap)
 
@@ -800,7 +809,7 @@ object Main extends IOApp with LazyLogging:
     // pre-scale target (a scale to 0 undone, a leaked pod or process plus a stray node row). Same
     // contract as the HA advisory lock, without a database.
     val poolLocks =
-      if haOn then new PgPoolLocker(cpJdbcUrl, meta("pgUser"), meta("pgPassword"))
+      if haOn then new PgPoolLocker(cpJdbcUrl, meta("pgUser"), meta("pgPassword"), haLockSession)
       else PoolLocker.inProcess()
     val publisher =
       if haOn then new PgStateChangePublisher(store) else StateChangePublisher.noop
@@ -1140,7 +1149,7 @@ object Main extends IOApp with LazyLogging:
         cpJdbcUrl,
         meta("pgUser"),
         meta("pgPassword"),
-        scala.concurrent.duration.DurationInt(mgrCfg.ha.leaderRetrySec).seconds,
+        haLockSession,
         handlers = Map(
           "qod_topology"   -> (_ => refreshFromStore()),
           "qod_rbac"       -> (_ => refreshFromStore()),

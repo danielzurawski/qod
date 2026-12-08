@@ -47,7 +47,7 @@ class CrossReplicaPropagationSpec extends AnyFlatSpec with Matchers:
         dbUrl,
         pgUser,
         pgPass,
-        1.second,
+        LockSession(1),
         handlers = Map(
           "qod_topology" -> (_ => supB.restore()),
           "qod_rbac"     -> (_ => supB.restore())

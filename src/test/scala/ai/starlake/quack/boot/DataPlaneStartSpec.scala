@@ -1,6 +1,6 @@
 package ai.starlake.quack.boot
 
-import ai.starlake.quack.ondemand.ha.HaCoordinator
+import ai.starlake.quack.ondemand.ha.{HaCoordinator, LockSession}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
@@ -30,8 +30,8 @@ class DataPlaneStartSpec extends AnyFlatSpec with Matchers:
     import TestPostgres.{pgHost, pgPass, pgPort, pgUser}
     val url = s"jdbc:postgresql://$pgHost:$pgPort/postgres"
     (
-      new HaCoordinator(url, pgUser, pgPass, 1.second, Map.empty, () => ()),
-      new HaCoordinator(url, pgUser, pgPass, 1.second, Map.empty, () => ())
+      new HaCoordinator(url, pgUser, pgPass, LockSession(1), Map.empty, () => ()),
+      new HaCoordinator(url, pgUser, pgPass, LockSession(1), Map.empty, () => ())
     )
 
   "a data plane that fails to start" should "release the leader lock, so another replica leads" in {

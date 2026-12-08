@@ -283,7 +283,13 @@ final case class HaConfig(
     enabled: Boolean = false,
     @field @ConfigField(
       envVar = "QOD_LEADER_RETRY_SEC",
-      description = "Seconds between leader-lock acquisition attempts and LISTEN polls."
+      description =
+        "The HA tick: seconds between leader-lock acquisition attempts and LISTEN polls, 1 to " +
+          "60 (HA refuses to boot otherwise). The HA lock sessions' bounds are multiples of it: " +
+          "a statement on them waits 3 ticks for an answer, a leader stops leading 6 ticks after " +
+          "it sent its last round trip that found the lock held, and Postgres ends the " +
+          "coordinator's session 8 ticks after its last statement, and a lost replica's session " +
+          "8 ticks after it last heard from it, freeing its leader and pool locks."
     )
     leaderRetrySec: Int = 3,
     @field @ConfigField(

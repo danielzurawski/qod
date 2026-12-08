@@ -1,6 +1,6 @@
 package ai.starlake.quack.boot
 
-import ai.starlake.quack.ondemand.ha.HaCoordinator
+import ai.starlake.quack.ondemand.ha.{HaCoordinator, LockSession}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
@@ -61,8 +61,8 @@ class ShutdownDrainSpec extends AnyFlatSpec with Matchers:
       )
     import TestPostgres.{pgHost, pgPass, pgPort, pgUser}
     val url    = s"jdbc:postgresql://$pgHost:$pgPort/postgres"
-    val leader = new HaCoordinator(url, pgUser, pgPass, 1.second, Map.empty, () => ())
-    val other  = new HaCoordinator(url, pgUser, pgPass, 1.second, Map.empty, () => ())
+    val leader = new HaCoordinator(url, pgUser, pgPass, LockSession(1), Map.empty, () => ())
+    val other  = new HaCoordinator(url, pgUser, pgPass, LockSession(1), Map.empty, () => ())
     try
       leader.tickNow()
       other.tickNow()

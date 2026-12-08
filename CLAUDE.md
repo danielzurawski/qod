@@ -1274,7 +1274,33 @@ and its load average beside the CSV.
 All replicas serve REST + FlightSQL; one holds a Postgres session advisory lock
 (`HaCoordinator`) and runs the singleton duties (reconcile respawns, bootstrap,
 `qod serve` provisioning, DuckLake init, revoked-jti purge). Each acquisition of the lock starts a
-new leadership term (`HaCoordinator.leaderTerm`, this replica's own count of its wins). Every HA
+new leadership term (`HaCoordinator.leaderTerm`, this replica's own count of its wins). The lock
+sessions (the coordinator's and each `PgPoolLocker` acquisition's) take every bound from
+`LockSession` (`ondemand/ha/`, #407), all multiples of the HA tick `QOD_LEADER_RETRY_SEC` (1 to 60;
+HA refuses to boot otherwise, as 0 left them unbounded), applied by `SET`, never the `options`
+startup parameter, which some poolers refuse: pgjdbc's `socketTimeout`, `connectTimeout` and
+`loginTimeout` of 3 ticks (a tick whose answer is lost demotes and reconnects); the session's own
+`tcp_keepalives_idle` / `_interval` / `_count` and `tcp_user_timeout`, so Postgres ends a lost
+replica's session, freeing its locks, 8 ticks after it last heard from it (Linux's defaults took
+over two hours, or 15 minutes once a NOTIFY was in flight; a server that cannot set
+`tcp_user_timeout`, off Linux, reads it as 0 and relies on the keepalives; behind a pooler they
+apply to the pooler's own connection); and, on the coordinator's session only, a heartbeat deadline
+the server enforces, `idle_session_timeout` of 8 ticks (PostgreSQL 14 or later: on an older server
+the coordinator never connects and logs one ERROR, `LockSession.UnsupportedServer`). The
+coordinator sends a statement every tick, so the server ends its session, and frees the leader lock
+for a standby, 8 ticks after the last one reached it, whatever stopped them: a lost host, a proxy
+that stalls while it keeps the connection open and answers the keepalives, a tick its NOTIFY
+handlers hold (they run on the tick). The leader's lease ends two ticks before that deadline:
+`leaderTerm` is None 6 ticks after the send of the last round trip that found the lock held,
+whatever the tick is blocked on, and a round trip on the same session within those two ticks
+resumes the same term. So a tick its handlers hold past about 5 ticks stops claiming the lead, and
+past about 7 hands it over. A lock the server frees itself (a restart, a failover, a terminated
+backend) goes to another replica at its next tick while the old leader learns of it at its own. A
+pool lock's session sends nothing while its mutation runs, so its deadline is 0 (set explicitly,
+whatever the server's default); its wait is a series of one-tick `lock_timeout` waits, so the socket
+timeout never cuts a wait for another replica's long mutation. A holder that is up and reachable
+keeps its pool lock, one cut off from Postgres loses it after 8 ticks while its mutation may still
+run, and one behind a proxy that stalls keeps it until the stall ends. Every HA
 replica serves before it runs the leader duties: it binds REST first (a fleet claim waits for a
 heartbeat that only REST receives), and one whose boot tick already won the lock logs `ha: leading
 at boot; leader duties run once REST is up`. `LeaderDutiesRunner` (`boot/`) runs the leader duties
