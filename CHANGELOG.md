@@ -133,6 +133,18 @@
   pool lock is a series of one-tick waits, so another replica's long mutation never times it out. A replica that is up but
   cut off from Postgres now loses its pool locks after 8 ticks too, while a mutation it started may
   still run.
+- **A node whose row cannot be written is stopped, so a Kubernetes slot no longer stays empty
+  (#409).** When the control plane failed to write a node's row (a brief Postgres outage) after a
+  pool create, a scale-up, a resume or a reconcile pass had started its nodes, those nodes kept
+  running with no row, and a respawn's or a restart's replacement kept running behind a row that
+  still named the node it replaced. Local and fleet nodes healed at their next start, but on
+  Kubernetes every later start of the same id conflicted with the leftover pod, so that pool's
+  reconcile failed on every pass, holding its lock for the stop timeout (60 s by default) each time,
+  until someone deleted the pods by hand. A node is now stopped when its row, or a scale's new
+  target, cannot be written, or when its caller is cancelled (a request timeout, a shutdown) while
+  nodes start; a row already written stays, and the next reconcile pass starts the missing slots. A
+  started node enters the pool cache only once its row is written, and a cancellation that arrives
+  once the nodes have started waits for their rows and the cache.
 - **A fleet release no longer clears a claim made after it was read.** A node start, the orphan
   release of a leader's discovery and a drain identified a claim by its node id (with the epoch,
   which restarts when a server is removed and joins again), so a release could clear a newer claim

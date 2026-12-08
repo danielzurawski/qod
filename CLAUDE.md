@@ -1718,8 +1718,13 @@ through `claimReplacing` (release the dead holder and claim the replacement in O
 transaction, rolled back when no server qualifies).
 With no free server the dead server keeps its assignment and its node row, so if it returns
 first its join process still runs the node at the same epoch and reconcile adopts it with no restart; a
-drained or removed holder's node goes pending instead. A partial or cancelled spawn rolls back
-the nodes it started (`spawnAll`, `guaranteeCase`). The server holding an assignment is the
+drained or removed holder's node goes pending instead. On every runtime a started node is recorded
+or stopped (#409): a spawn that fails, is cancelled, or cannot write a node's row (or a scale's new
+target) stops every node it started that no row records (`spawnAll` for a batch, `startRecorded`
+for a respawn or a restart), so no node runs that no row tracks, which on Kubernetes made every
+later start of its id conflict with its pod. A cancellation reaches only the starts: once they
+have returned, the target, the rows and the caller's cache update are one uncancelable step, so a
+new pool is never left with rows this replica's cache does not hold. The server holding an assignment is the
 truth for a live node's address and token: reconcile adopts through `QuackBackend.located` and
 rewrites a node row that still names the previous server (a manager that died between the claim
 and the node row write).
@@ -1746,11 +1751,9 @@ that the claim still holds in the same transaction: the orphan release (FOR UPDA
 are ordered, so the release either reads the row or comes first and leaves no claim to write (the
 start's node then has no row, and reconcile starts the slot again). `publishNode` is abstract on the
 store trait, so no store or wrapper inherits an unfenced write. A started node enters the
-supervisor's pool cache before its row is published, so for that moment a read of the cache can show
-a node whose publication may still be refused; a refused node then leaves the cache (that very node:
-same id and token) and the tracker, is left out of a create's, scale-up's or resume's answer, and
-reconcile claims the slot afresh (a refused respawn or row rewrite drops the stale row, and with it
-any quarantine). A node restart whose replacement loses its claim before its row is written answers
+supervisor's pool cache only once its row is written, so a refused node never enters it: it is left
+out of a create's, scale-up's or resume's answer, and reconcile claims the slot afresh (a refused
+respawn or row rewrite drops the stale row, and with it any quarantine). A node restart whose replacement loses its claim before its row is written answers
 `503 claim_lost` (retryable, `SupervisorError.ClaimLost`, audited as an error): the row, the cache
 and any quarantine stay as they were, the stopped node reads unhealthy, and reconcile respawns it as
 for a crash, quarantine included, unless that respawn finds no free server or loses its claim too,
