@@ -255,7 +255,8 @@ object EngineDifferentialSpec:
   )
 
   /** The scale factor of the TPC-DS data set, the largest of 1, 0.3 and 0.1 at which its cases (the
-    * facts and both profiles) run within five minutes; TPC-H stays at 0.01.
+    * facts and both profiles) run within five minutes; TPC-H stays at 0.01. [[TpcdsScale]] and
+    * [[TpcdsKeys]] follow from it.
     */
   val TpcdsSf: String = "1"
 
@@ -266,10 +267,10 @@ object EngineDifferentialSpec:
   val TpcdsData: Seq[String] = Seq("--data", "tpcds", "--scale", TpcdsSf)
 
   /** What the estimates are multiplied by: SF0.01 to TPC-H's SF100, and [[TpcdsSf]] to TPC-DS's
-    * SF1000.
+    * SF1000 (the recording's, [[TpcdsSf1000.Sf]]).
     */
   val TpchScale: Long  = 10000L
-  val TpcdsScale: Long = 1000L
+  val TpcdsScale: Long = math.round(TpcdsSf1000.Sf / TpcdsSf.toDouble)
 
   /** Why the node gave `name` no plan: the facts call's error (`<name>.nofacts` in `dir`) or the
     * refusal its facts answer; None when it has facts.
@@ -447,37 +448,49 @@ object EngineDifferentialSpec:
       .find(i => line.startsWith("--", i) && quotes(i) % 2 == 0)
       .fold(line)(line.substring(0, _))
 
-  /** dsdgen's TPC-DS at scale factor 1, [[TpcdsSf]] (DuckDB v2.0.1's tpcds extension): the least
-    * and the greatest key of each of the ten tables the SF1000 recording sorts by a key.
+  /** dsdgen's TPC-DS by scale factor (DuckDB v2.0.1's tpcds extension): the least and the greatest
+    * key of each of the ten tables the SF1000 recording sorts by a key.
     */
-  val TpcdsSf1Keys: Map[String, (Long, Long)] = Map(
-    "store_sales"           -> (1L, 240000L),
-    "store_returns"         -> (1L, 240000L),
-    "catalog_sales"         -> (1L, 160000L),
-    "catalog_returns"       -> (2L, 160000L),
-    "web_sales"             -> (1L, 60000L),
-    "web_returns"           -> (1L, 59997L),
-    "inventory"             -> (2450815L, 2452635L),
-    "customer"              -> (1L, 100000L),
-    "customer_address"      -> (1L, 50000L),
-    "customer_demographics" -> (1L, 1920800L)
+  val TpcdsKeysBySf: Map[String, Map[String, (Long, Long)]] = Map(
+    "1" -> Map(
+      "store_sales"           -> (1L, 240000L),
+      "store_returns"         -> (1L, 240000L),
+      "catalog_sales"         -> (1L, 160000L),
+      "catalog_returns"       -> (2L, 160000L),
+      "web_sales"             -> (1L, 60000L),
+      "web_returns"           -> (1L, 59997L),
+      "inventory"             -> (2450815L, 2452635L),
+      "customer"              -> (1L, 100000L),
+      "customer_address"      -> (1L, 50000L),
+      "customer_demographics" -> (1L, 1920800L)
+    )
   )
+
+  /** The key ranges at [[TpcdsSf]]: a scale factor [[TpcdsKeysBySf]] does not hold fails here, as
+    * the cuts would otherwise land on another data set's keys.
+    */
+  lazy val TpcdsKeys: Map[String, (Long, Long)] =
+    require(
+      TpcdsKeysBySf.contains(TpcdsSf),
+      s"no TPC-DS key ranges at scale factor $TpcdsSf: add dsdgen's to TpcdsKeysBySf"
+    )
+    TpcdsKeysBySf(TpcdsSf)
 
   /** The catalog the TPC-DS queries plan over: the SF1000 recording's tables, files and statistics
     * ([[TpcdsSf1000]], schema `by_key`, read as `main`), but each sorted table's key, whose files'
-    * ranges are moved linearly from its SF1000 range onto its SF1 one ([[TpcdsSf1Keys]]), so that
-    * the cuts land on the local data's keys and split real work, as [[TpchStageGraphsSpec]]'s
+    * ranges are moved linearly from its SF1000 range onto its [[TpcdsSf]] one ([[TpcdsKeys]]), so
+    * that the cuts land on the local data's keys and split real work, as [[TpchStageGraphsSpec]]'s
     * catalog does for TPC-H.
     */
   lazy val tpcdsCatalog: RecordedCatalog =
     val record = RecordedCatalog.read(
       Files.readString(TpcdsSf1000.Dir.resolve("by_key").resolve("catalog.json"))
     )
-    new RecordedCatalog(record.copy(tables = record.tables.map(atSf1)))
+    new RecordedCatalog(record.copy(tables = record.tables.map(atSf)))
 
-  private def atSf1(t: RecordedCatalog.RecordedTable): RecordedCatalog.RecordedTable =
+  private def atSf(t: RecordedCatalog.RecordedTable): RecordedCatalog.RecordedTable =
     val keys = (for
-      range  <- TpcdsSf1Keys.get(t.name).toList
+      range  <- TpcdsKeys.get(t.name).toList
       sorted <- t.sortExpressions
       column <- t.columns.find(_.name == sorted.stripPrefix("\"").stripSuffix("\""))
     yield column.id -> range).toMap

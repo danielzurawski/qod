@@ -12,6 +12,9 @@ import java.nio.file.{Files, Path, Paths}
   */
 object TpcdsSf1000:
 
+  /** The scale factor the benchmark wrote. */
+  val Sf: Int = 1000
+
   /** One folder per schema: `catalog.json`, one `<name>.facts` per query, `outcomes.txt` and one
     * `graphs/<name>.json` per query. The texts are in `queries`.
     */
