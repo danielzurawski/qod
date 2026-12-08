@@ -459,51 +459,6 @@ the admin UI) and automation uses personal access tokens (`qod auth pat create`)
 
 Full reference: [Configuration](https://docs.starlake.ai/qod/reference/configuration).
 
-### PostgreSQL TLS
-
-Set these on the manager when the control plane or DuckLake catalogs use PostgreSQL over TLS:
-
-| Setting | Preferred env var | Fallback env var |
-|---|---|---|
-| TLS mode | `QOD_PG_SSLMODE` | `PGSSLMODE` |
-| PEM CA bundle path | `QOD_PG_SSLROOTCERT` | `PGSSLROOTCERT` |
-
-The `QOD_*` variable takes precedence when set. With neither spelling set, QoD leaves that
-setting to the client's default. Accepted modes are `disable`, `allow`, `prefer`, `require`,
-`verify-ca`, and `verify-full`. Use `verify-full` to verify both the certificate chain and the
-server hostname; `QOD_PG_HOST` must match the certificate:
-
-```bash
-export QOD_PG_HOST=postgres.example.com
-export QOD_PG_SSLMODE=verify-full
-export QOD_PG_SSLROOTCERT=/etc/qod/postgres/root-ca.pem
-qod start
-```
-
-The CA file must be readable by the manager. QoD refuses to start for an unsupported mode or an
-unreadable configured CA path. These settings form one manager-wide policy for control-plane,
-auth and catalog JDBC connections and the manager's DuckLake initialization. Local and Kubernetes
-nodes receive the same policy through libpq's `PGSSL*` variables, so it also applies to their
-PostgreSQL federation connections. Use a bundle that trusts every PostgreSQL server those
-connections need. Explicit `sslmode` (or `ssl`) and `sslrootcert` parameters in a custom
-`QOD_AUTH_DB_JDBC_URL` take precedence over the corresponding manager defaults.
-
-The CA reaches nodes according to the runtime:
-
-- **Local:** relative CA paths are resolved against the manager's working directory and passed
-  as absolute paths. Keep the file readable for the nodes' lifetime.
-- **Kubernetes:** mount the CA on the manager. It copies the bundle into each node's Secret and
-  mounts it read-only at `/var/run/qod-secrets/postgres-root-ca.pem` for the pod's lifetime.
-  See the [Helm example](deploy/charts/quack-on-demand/README.md#postgresql-tls).
-- **Fleet:** install the CA on every fleet host and set `PGSSLMODE` and an absolute
-  `PGSSLROOTCERT` in each `qod fleet join` service's environment. The manager does not distribute
-  its `QOD_PG_SSL*` settings or CA file to fleet servers.
-
-Restart the manager and existing nodes after changing the policy or CA bundle. Existing
-Kubernetes pods keep their original copied bundle until they are recreated.
-
-### Data-plane hardening
-
 Hosted / self-serve deployments should also harden the data plane:
 
 - **Node enforcement is always on**: every node refuses `ATTACH`, extension `INSTALL`/`LOAD`, node-wide and protected settings, and files outside the user's authorized locations to non-superusers, on every pool. There is no switch: a set `QOD_ACL_ENABLED` or `QOD_NODE_LOCKDOWN` makes the manager refuse to start. Extension trust is fixed when a node starts (`QOD_NODE_ALLOW_COMMUNITY_EXTENSIONS`, `QOD_NODE_ALLOW_UNSIGNED_EXTENSIONS`, `QOD_NODE_AUTOINSTALL_KNOWN_EXTENSIONS`, all false by default)

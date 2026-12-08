@@ -115,54 +115,6 @@ See [`values.yaml`](values.yaml) for the full list. The most-used:
 | `metrics.sink` | `prometheus` | One of `prometheus` \| `aws` \| `azure` \| `gcp` \| `none`. |
 | `loadTpc.enabled` | `false` | Inject `QOD_BOOTSTRAP_YAML=classpath:bootstrap-demo.yaml` to seed the bundled acme + globex demo manifest on boot. |
 
-## PostgreSQL TLS
-
-Use the chart's `env`, `extraVolumes`, and `extraVolumeMounts` to configure PostgreSQL TLS and
-make its PEM CA bundle readable inside the manager pod. Create the CA Secret in the release
-namespace first:
-
-```bash
-kubectl -n qod create secret generic qod-postgres-ca --from-file=root-ca.pem=./root-ca.pem
-```
-
-Merge this into your values file, alongside the existing Postgres and admin credentials:
-
-```yaml
-postgres:
-  host: postgres.example.com       # must match the server certificate
-env:
-  QOD_PG_SSLMODE: verify-full
-  QOD_PG_SSLROOTCERT: /etc/qod/postgres/root-ca.pem
-extraVolumes:
-  - name: postgres-ca
-    secret:
-      secretName: qod-postgres-ca
-      defaultMode: 0440            # readable through the manager pod's fsGroup
-      items:
-        - key: root-ca.pem
-          path: root-ca.pem
-extraVolumeMounts:
-  - name: postgres-ca
-    mountPath: /etc/qod/postgres
-    readOnly: true
-```
-
-`QOD_PG_SSLMODE` and `QOD_PG_SSLROOTCERT` take precedence over `PGSSLMODE` and `PGSSLROOTCERT`.
-Modes are `disable`, `allow`, `prefer`, `require`, `verify-ca`, and `verify-full`; `verify-full`
-checks the certificate chain and hostname. With neither spelling set, the client retains its
-default. The manager checks the mode and CA file's readability before connecting.
-
-The manager reads this mounted file and copies the bundle into every node's Secret. Node pods
-receive `PGSSLROOTCERT=/var/run/qod-secrets/postgres-root-ca.pem`; that read-only file remains
-mounted for the pod's lifetime. The manager creates the node CA projection automatically.
-The same policy covers the manager's JDBC and DuckLake catalog connections and each
-node's libpq PostgreSQL connections, including federation. A custom `QOD_AUTH_DB_JDBC_URL`
-keeps its explicit TLS parameters over the corresponding manager defaults.
-
-After changing the TLS settings or CA bundle, restart every manager replica and recreate the
-existing nodes. Updating the source Secret alone does not replace the CA already copied into
-node Secrets. For local and fleet deployments, see the [runtime-specific setup](../../../README.md#postgresql-tls).
-
 ## Choosing an auth provider
 
 The chart configures three independent auth axes. All are optional; the
