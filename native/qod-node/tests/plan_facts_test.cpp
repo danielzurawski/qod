@@ -344,7 +344,8 @@ int main() {
 	}
 	// On a LEFT join's kept side, and under an inner join, the guard is admitted. With the side read above the join:
 	// over a side nothing reads, a condition reading the kept side's computed column refuses the statement as
-	// eliminable_join, whether or not the node could remove the side (t is not unique on k here).
+	// eliminable_join, whether or not the node could remove the side (t is not unique on k here). Over a side nothing
+	// reads, a guard in a kept-side column the condition does not read is admitted: the kept side stays.
 	ExpectRefusal(con,
 	              "SELECT count(*) AS c FROM (SELECT DISTINCT (SELECT w FROM u WHERE k = 3) AS x FROM t) s "
 	              "LEFT JOIN t ON t.k = s.x",
@@ -352,7 +353,9 @@ int main() {
 	for (auto sql : {"SELECT count(t.v) AS c FROM (SELECT DISTINCT (SELECT w FROM u WHERE k = 3) AS x FROM t) s "
 	                 "LEFT JOIN t ON t.k = s.x",
 	                 "SELECT count(*) AS c FROM t JOIN (SELECT DISTINCT (SELECT w FROM u WHERE k = 3) AS x FROM t) s "
-	                 "ON t.k = s.x"}) {
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM (SELECT k AS x, (SELECT w FROM u WHERE k = 3) AS g FROM t) s "
+	                 "LEFT JOIN t t2 ON t2.k = s.x"}) {
 		auto kept = FactsOf(con, sql);
 		Expect(RefusalOf(kept).empty(), std::string(sql) + ": refusal " + RefusalOf(kept));
 	}
