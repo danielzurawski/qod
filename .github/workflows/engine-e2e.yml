@@ -1,7 +1,8 @@
 # The distributed SELECT engine end to end on Linux: a real manager with four qod-node processes that
 # serve the exchange, over TPC-H at scale factor 1 on DuckLake (EngineTpchE2ESpec: the 22 queries split
 # against one node, row and column policies, a node killed mid-stage, a stream cut, a directive that
-# expires), and the planner's TPC-H recording checked against a fresh one (TpchLakeRecordingSpec).
+# expires), the planner's TPC-H recording checked against a fresh one (TpchLakeRecordingSpec), and the
+# TPC-H and TPC-DS recordings planned as pinned (TpchLakePlanSpec, TpcdsLakePlanSpec).
 # qod-node.yml, called first, builds this commit's qod-node on its six platforms (the two Windows ones
 # without the engine, QOD_NODE_ENGINE=OFF) and runs the engine's differential test; this job runs its Linux
 # binary from the {bin,lib} layout a manager installs.
@@ -27,6 +28,8 @@ on:
       - 'src/test/scala/ai/starlake/quack/split/engine/DifferentialQueries.scala'
       - 'src/test/scala/ai/starlake/quack/split/engine/EngineDifferentialSpec.scala'
       - 'src/test/scala/ai/starlake/quack/split/engine/TpcdsSf1000.scala'
+      - 'src/test/scala/ai/starlake/quack/split/engine/TpcdsLakePlanSpec.scala'
+      - 'src/test/scala/ai/starlake/quack/split/engine/TpcdsSf1000RecordingSpec.scala'
       - 'src/test/resources/engine/tpch-lake/**'
       - 'src/test/resources/engine/tpcds-sf1000/**'
       - '.github/workflows/engine-e2e.yml'
@@ -140,7 +143,7 @@ jobs:
           cp libquackwire/binaries/linux-x86_64/libquackwire.so src/main/resources/native/linux-x86_64/
           cp libquackwire/binaries/VERSION src/main/resources/native/
           sbt -no-colors 'set Compile / resourceGenerators := Seq.empty' \
-            'testOnly ai.starlake.quack.it.EngineTpchE2ESpec ai.starlake.quack.split.engine.TpchLakeRecordingSpec ai.starlake.quack.split.engine.TpchLakePlanSpec' \
+            'testOnly ai.starlake.quack.it.EngineTpchE2ESpec ai.starlake.quack.split.engine.TpchLakeRecordingSpec ai.starlake.quack.split.engine.TpchLakePlanSpec ai.starlake.quack.split.engine.TpcdsLakePlanSpec' \
             2>&1 | tee "$RUNNER_TEMP/engine-e2e.log"
 
       # sbt's exit code says nothing of a cancelled test: a missing fixture would pass silently.
