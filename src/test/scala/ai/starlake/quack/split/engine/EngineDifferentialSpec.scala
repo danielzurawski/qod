@@ -1,6 +1,7 @@
 package ai.starlake.quack.split.engine
 
 import ai.starlake.quack.ondemand.runtime.QodNodeTestBinary
+import ai.starlake.quack.split.{FileStat, SplitCatalogReads}
 import io.circe.Json
 import io.circe.parser.parse
 import org.scalatest.flatspec.AnyFlatSpec
@@ -14,15 +15,22 @@ import scala.sys.process.{Process, ProcessLogger}
   * from the facts qod-node answers for it, its graph composed by qod-node's `stage_sql_diff_test`
   * (every task on one DuckDB, through the in-process exchange) and compared with the query's own
   * answer: in order when the query orders every column, else as multisets; a DOUBLE or FLOAT cell
-  * within a relative 1e-9 (summed in another order), every other cell exactly. Planned as
-  * [[TpchStageGraphsSpec]] plans the 22 (the estimates times 10000, the gets read as DuckLake gets
-  * of a catalog with TPC-H SF100's sizes and SF0.01's key ranges, eight nodes) under two profiles:
-  * the defaults, and `eager`, which splits whatever the planner can cut, into small partitions and
-  * with no broadcast past 4 KiB.
+  * within a relative 1e-9 (summed in another order), every other cell exactly; a statement that
+  * fails, by its error, which both sides must give. Planned as [[TpchStageGraphsSpec]] plans the 22
+  * (the estimates times 10000, the gets read as DuckLake gets of a catalog with TPC-H SF100's sizes
+  * and SF0.01's key ranges, eight nodes) under two profiles: the defaults, and `eager`, which
+  * splits whatever the planner can cut, into small partitions and with no broadcast past 4 KiB.
   *
-  * `QOD_DIFF_SEED` (default 1) and `QOD_DIFF_COUNT` (default 160) pick the queries. Needs
+  * The 99 TPC-DS queries ([[TpcdsSf1000]]'s texts) run the same way over dsdgen's scale factor
+  * 0.01: planned from their facts there, the estimates times 100000, over [[tpcdsCatalog]] (the
+  * SF1000 recording's sizes, SF0.01's key ranges). A query whose facts the node refuses (or that
+  * the planner keeps on one node) is listed with its reason, not failed. An ordered query is
+  * compared in order, but for the ones in [[TpcdsTies]], compared on what they determine.
+  *
+  * `QOD_DIFF_SEED` (default 1) and `QOD_DIFF_COUNT` (default 160) pick the generated queries,
+  * `QOD_DIFF_TPCDS` (comma-separated names, default all 99) the TPC-DS ones. Needs
   * `stage_sql_diff_test` (a qod-node build with `-DQOD_NODE_TESTS=ON`: beside `QOD_NODE_BIN`, or
-  * `QOD_NODE_DIFF_TEST`) and DuckDB's `tpch` extension; cancels without them.
+  * `QOD_NODE_DIFF_TEST`) and DuckDB's `tpch` and `tpcds` extensions; cancels without them.
   */
 class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
   import EngineDifferentialSpec.*
@@ -31,6 +39,12 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
   private lazy val count = sys.env.get("QOD_DIFF_COUNT").map(_.toInt).getOrElse(160)
 
   private lazy val queries = DifferentialQueries.generate(seed, count)
+
+  private lazy val tpcdsNames: List[String] = sys.env
+    .get("QOD_DIFF_TPCDS")
+    .map(_.split(',').map(_.trim).filter(_.nonEmpty).toList)
+    .filter(_.nonEmpty)
+    .getOrElse(TpcdsSf1000.Queries)
 
   "the generated queries" should "be the same for a seed, uniquely named, of every family" in {
     DifferentialQueries.generate(seed, count) shouldBe queries
@@ -58,7 +72,13 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
       withFacts { (tsv, dir) =>
         val out     = Files.createDirectories(dir.resolve(profile))
         val planned = queries.map(q =>
-          q -> plan(Files.readString(dir.resolve(s"${q.name}.facts")), settings, cost)
+          q -> plan(
+            Files.readString(dir.resolve(s"${q.name}.facts")),
+            settings,
+            cost,
+            TpchStageGraphsSpec.catalog,
+            TpchScale
+          )
         )
         planned.foreach {
           case (q, Right((hash, graph))) =>
@@ -69,7 +89,7 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
           case _ => ()
         }
         val split         = planned.collect { case (q, Right((_, g))) => q -> g }
-        val (code, lines) = compose(tsv, out)
+        val (code, lines) = diffTest(binary.get, "--compose", tsv, out, TpchData)
         val differs       = lines.filter(_.startsWith("DIFFERS ")).toList
         info(s"$profile: ${split.size} of ${queries.size} split; " + coverage(split.map(_._2)))
         withClue(
@@ -90,6 +110,64 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
       }
   }
 
+  behavior of "the TPC-DS queries at scale factor 0.01"
+
+  Profiles.foreach { (profile, settings, cost, kinds) =>
+    they should s"answer, composed from the planner's stages, what each answers alone ($profile)" in
+      withTpcdsFacts { (tsv, dir) =>
+        val out     = Files.createDirectories(dir.resolve(profile))
+        val planned = tpcdsNames.map { q =>
+          val facts = dir.resolve(s"$q.facts")
+          q -> (
+            if Files.exists(facts) then
+              plan(Files.readString(facts), settings, cost, tpcdsCatalog, TpcdsScale)
+            else Left("no_facts " + Files.readString(dir.resolve(s"$q.nofacts")).trim)
+          )
+        }
+        planned.foreach {
+          case (q, Right((hash, graph))) =>
+            Files.writeString(
+              out.resolve(s"$q.graph"),
+              s"hash $hash\ngraph ${StageGraph.json(graph)}\n"
+            )
+          case _ => ()
+        }
+        val split         = planned.collect { case (q, Right((_, g))) => q -> g }
+        val (code, lines) = diffTest(binary.get, "--compose", tsv, out, TpcdsData)
+        val differs       = lines.filter(_.startsWith("DIFFERS ")).toList
+        info(s"$profile: ${split.size} of ${tpcdsNames.size} split; " + coverage(split.map(_._2)))
+        planned
+          .collect { case (q, Left(reason)) => reason -> q }
+          .groupMap(_._1)(_._2)
+          .toList
+          .sorted
+          .foreach((reason, qs) => info(s"$profile: not split, $reason: ${qs.mkString(" ")}"))
+        val determined = lines.collect {
+          case l if l.contains(": same on its determined part") => l.takeWhile(_ != ':')
+        }
+        info(
+          s"$profile: compared on their determined part: " +
+            (if determined.isEmpty then "none" else determined.mkString(" "))
+        )
+        withClue(
+          lines
+            .filter(l => l.startsWith("DIFFERS") || l.startsWith("  "))
+            .mkString("\n", "\n", "\n")
+        ) {
+          differs shouldBe empty
+        }
+        lines.last shouldBe s"stage_sql_diff: composed ${split.size}, differ 0"
+        code shouldBe 0
+        // As for the generated queries, on a run of all 99: most split, every exchange kind the
+        // profile allows and both halves of an aggregate.
+        if tpcdsNames == TpcdsSf1000.Queries then
+          split.size should be >= tpcdsNames.size * 8 / 10
+          val graphs = split.map(_._2)
+          graphs.flatMap(_.exchanges.map(_.kind)).toSet shouldBe kinds
+          graphs.flatMap(_.stages.flatMap(_.ops.map(_.mode))).toSet shouldBe OpMode.values.toSet
+      }
+  }
+
   /** The queries file and their facts, written once per run by `--facts`. */
   private lazy val facts: Either[String, (Path, Path)] =
     binary.toRight("stage_sql_diff_test (a qod-node build with -DQOD_NODE_TESTS=ON)").flatMap {
@@ -97,10 +175,29 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         val dir = Files.createTempDirectory("qod-engine-diff").toRealPath()
         val tsv = dir.resolve("queries.tsv")
         Files.writeString(tsv, DifferentialQueries.tsv(queries))
-        val (code, lines) = diffTest(bin, "--facts", tsv, dir)
+        val (code, lines) = diffTest(bin, "--facts", tsv, dir, TpchData)
         code match
           case 0  => Right((tsv, dir))
           case 77 => Left("DuckDB's tpch extension")
+          case _  =>
+            throw new IllegalStateException(s"--facts exited $code:\n${lines.mkString("\n")}")
+    }
+
+  /** The TPC-DS queries file and their facts, written once per run by `--facts`; the file is then
+    * written again with how `--compose` compares each query's answers ([[tpcdsOrder]]).
+    */
+  private lazy val tpcdsFacts: Either[String, (Path, Path)] =
+    binary.toRight("stage_sql_diff_test (a qod-node build with -DQOD_NODE_TESTS=ON)").flatMap {
+      bin =>
+        val dir = Files.createTempDirectory("qod-engine-diff-tpcds").toRealPath()
+        val tsv = dir.resolve("queries.tsv")
+        Files.writeString(tsv, tpcdsTsv(tpcdsNames, _ => "0"))
+        val (code, lines) = diffTest(bin, "--facts", tsv, dir, TpcdsData)
+        code match
+          case 0 =>
+            Files.writeString(tsv, tpcdsTsv(tpcdsNames, q => tpcdsOrder(q, dir)))
+            Right((tsv, dir))
+          case 77 => Left("DuckDB's tpcds extension")
           case _  =>
             throw new IllegalStateException(s"--facts exited $code:\n${lines.mkString("\n")}")
     }
@@ -110,8 +207,10 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
       case Left(missing)     => cancel(s"the differential test needs $missing")
       case Right((tsv, dir)) => test(tsv, dir)
 
-  private def compose(tsv: Path, dir: Path): (Int, Vector[String]) =
-    diffTest(binary.get, "--compose", tsv, dir)
+  private def withTpcdsFacts(test: (Path, Path) => Any): Any =
+    tpcdsFacts match
+      case Left(missing)     => cancel(s"the differential test needs $missing")
+      case Right((tsv, dir)) => test(tsv, dir)
 
 object EngineDifferentialSpec:
 
@@ -130,6 +229,14 @@ object EngineDifferentialSpec:
     )
   )
 
+  /** `stage_sql_diff_test`'s data set options: TPC-H (dbgen) and TPC-DS (dsdgen). */
+  val TpchData: Seq[String]  = Nil
+  val TpcdsData: Seq[String] = Seq("--data", "tpcds")
+
+  /** What the estimates are multiplied by: SF0.01 to TPC-H's SF100, and to TPC-DS's SF1000. */
+  val TpchScale: Long  = 10000L
+  val TpcdsScale: Long = 100000L
+
   /** `stage_sql_diff_test`: `QOD_NODE_DIFF_TEST`, else beside the qod-node build. */
   lazy val binary: Option[Path] =
     sys.env
@@ -139,40 +246,53 @@ object EngineDifferentialSpec:
       .orElse(QodNodeTestBinary.path.map(_.resolveSibling("stage_sql_diff_test")))
       .filter(Files.isExecutable(_))
 
-  /** Runs `bin` with `mode` over `tsv` and `dir`: its exit code and its output lines. */
-  def diffTest(bin: Path, mode: String, tsv: Path, dir: Path): (Int, Vector[String]) =
+  /** Runs `bin` with `mode` over `tsv` and `dir` and the `data` options: its exit code and its
+    * output lines.
+    */
+  def diffTest(
+      bin: Path,
+      mode: String,
+      tsv: Path,
+      dir: Path,
+      data: Seq[String]
+  ): (Int, Vector[String]) =
     val lines = Vector.newBuilder[String]
-    val code  = Process(Seq(bin.toString, mode, tsv.toString, dir.toString))
+    val code  = Process(Seq(bin.toString, mode, tsv.toString, dir.toString) ++ data)
       .!(ProcessLogger(l => lines.synchronized(lines += l), l => lines.synchronized(lines += l)))
     (code, lines.result())
 
-  /** A query's facts as qod-node answered them, planned on eight nodes: the facts' hash and the
-    * graph, or the planner's reason. The estimates are multiplied by 10000 and the gets read as
-    * DuckLake gets, as [[TpchStageGraphsSpec]] reads the 22.
+  /** A query's facts as qod-node answered them, planned on eight nodes over `catalog`: the facts'
+    * hash and the graph, or the refusal or the planner's reason. The estimates are multiplied by
+    * `scale` and the gets read as DuckLake gets, as [[TpchStageGraphsSpec]] reads the 22.
     */
   def plan(
       text: String,
       settings: EngineSettings,
-      cost: CostModel
+      cost: CostModel,
+      catalog: SplitCatalogReads,
+      scale: Long
   ): Either[String, (String, StageGraph)] =
-    val doc    = parse(text).fold(e => throw e, identity)
-    val hash   = doc.hcursor.get[String]("hash").fold(e => throw e, identity)
-    val scaled = doc.hcursor
-      .downField("operators")
-      .withFocus(_.mapArray(_.map { op =>
-        val c        = op.hcursor
-        val estimate = c.get[Long]("estimate").fold(e => throw e, identity)
-        val out      = op.deepMerge(Json.obj("estimate" -> Json.fromLong(estimate * 10000L)))
-        if c.get[String]("type").toOption.contains("get") then
-          out.deepMerge(Json.obj("kind" -> Json.fromString("ducklake")))
-        else out
-      }))
-      .top
-      .get
-    EnginePlanner
-      .plan(PlanFacts.read(scaled), TpchStageGraphsSpec.catalog, "memory", 1L, 8, settings, cost)
-      .outcome
-      .map(p => (hash, p.graph))
+    val doc = parse(text).fold(e => throw e, identity)
+    doc.hcursor.get[String]("refusal").toOption.filter(_.nonEmpty) match
+      case Some(code) => Left(code)
+      case None       =>
+        val hash   = doc.hcursor.get[String]("hash").fold(e => throw e, identity)
+        val scaled = doc.hcursor
+          .downField("operators")
+          .withFocus(_.mapArray(_.map { op =>
+            val c        = op.hcursor
+            val estimate = c.get[Long]("estimate").fold(e => throw e, identity)
+            val out      = op.deepMerge(Json.obj("estimate" -> Json.fromLong(estimate * scale)))
+            if c.get[String]("type").toOption.contains("get") then
+              out.deepMerge(Json.obj("kind" -> Json.fromString("ducklake")))
+            else out
+          }))
+          .top
+          .get
+        EnginePlanner
+          .plan(PlanFacts.read(scaled), catalog, "memory", 1L, 8, settings, cost)
+          .outcome
+          .map(p => (hash, p.graph))
 
   /** What `graphs` cover: their stage, task and exchange counts by kind. */
   def coverage(graphs: List[StageGraph]): String =
@@ -180,3 +300,113 @@ object EngineDifferentialSpec:
       graphs.flatMap(_.exchanges.map(_.kind.wire)).groupBy(identity).view.mapValues(_.size)
     s"stages ${graphs.map(_.stages.size).sum}, tasks ${graphs.map(_.taskCount).sum}, exchanges " +
       kinds.toList.sorted.map((k, n) => s"$k $n").mkString(", ")
+
+  /** The TPC-DS queries whose ORDER BY leaves ties at scale factor 0.01, by the result columns it
+    * orders by: q59 orders by `s_store_name1, s_store_id1, d_week_seq1` and its 100th and 101st
+    * rows tie on all three, so which of them its LIMIT keeps is not determined. Found by running
+    * each query alone at SF0.01 with its LIMIT raised by one and reading its rows on the ORDER BY
+    * keys that are result columns: no other query answers two rows that tie on them and differ
+    * elsewhere, among its rows or across its LIMIT. Such a query is compared on what it determines
+    * (as many rows, the same keys row by row, the same rows within each run of tied keys but the
+    * last); every other ordered query in order, exactly.
+    */
+  val TpcdsTies: Map[String, List[Int]] = Map("q59" -> List(0, 1, 2))
+
+  /** How `--compose` compares a TPC-DS query's answers: `keys:<columns>` for one of [[TpcdsTies]],
+    * `1` (in order) when its facts in `dir` order the result, else `0` (as multisets).
+    */
+  def tpcdsOrder(name: String, dir: Path): String =
+    val facts = dir.resolve(s"$name.facts")
+    TpcdsTies.get(name) match
+      case Some(keys) => keys.mkString("keys:", ",", "")
+      case None       =>
+        val ordered = Files.exists(facts) && (PlanFacts.read(Files.readString(facts)) match
+          case Right(FactsAnswer.Described(f)) => ordersResult(f)
+          case _                               => false)
+        if ordered then "1" else "0"
+
+  /** Whether the result's rows come out of an order or a top-n, under nothing but projections,
+    * limits and materialized CTEs (through their consumer, `children(1)`).
+    */
+  def ordersResult(facts: PlanFacts): Boolean =
+    @annotation.tailrec
+    def from(id: Int): Boolean =
+      val op = facts.op(id)
+      op.body match
+        case OpBody.Order(_) | OpBody.TopN(_, _, _) => true
+        case OpBody.Projection | OpBody.Limit(_, _) => from(op.children.head)
+        case OpBody.MaterializedCte(_)              => from(op.children(1))
+        case _                                      => false
+    from(facts.root)
+
+  /** The queries file of `names`: each TPC-DS text on one line, with its comparison `order`. */
+  def tpcdsTsv(names: List[String], order: String => String): String =
+    names.map(q => s"$q\t${order(q)}\t${oneLine(TpcdsSf1000.Texts(q))}\n").mkString
+
+  /** A TPC-DS text on one line: each line without its `--` comment (q72 holds one), trimmed and
+    * joined to the next by a blank, the final `;` left out.
+    */
+  def oneLine(text: String): String =
+    text.linesIterator
+      .map(withoutComment)
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .mkString(" ")
+      .stripSuffix(";")
+      .trim
+
+  /** `line` up to its first `--` outside a quoted string. */
+  private def withoutComment(line: String): String =
+    val quotes = line.scanLeft(0)((n, c) => if c == '\'' then n + 1 else n)
+    line.indices
+      .find(i => line.startsWith("--", i) && quotes(i) % 2 == 0)
+      .fold(line)(line.substring(0, _))
+
+  /** dsdgen's TPC-DS at scale factor 0.01 (DuckDB v2.0.1's tpcds extension): the least and the
+    * greatest key of each of the ten tables the SF1000 recording sorts by a key.
+    */
+  val TpcdsSf001Keys: Map[String, (Long, Long)] = Map(
+    "store_sales"           -> (1L, 2400L),
+    "store_returns"         -> (1L, 2400L),
+    "catalog_sales"         -> (1L, 1600L),
+    "catalog_returns"       -> (2L, 1600L),
+    "web_sales"             -> (1L, 600L),
+    "web_returns"           -> (1L, 600L),
+    "inventory"             -> (2450815L, 2452635L),
+    "customer"              -> (1L, 1000L),
+    "customer_address"      -> (1L, 500L),
+    "customer_demographics" -> (1L, 19208L)
+  )
+
+  /** The catalog the TPC-DS queries plan over: the SF1000 recording's tables, files and statistics
+    * ([[TpcdsSf1000]], schema `by_key`, read as `main`), but each sorted table's key, whose files'
+    * ranges are moved linearly from its SF1000 range onto its SF0.01 one ([[TpcdsSf001Keys]]), so
+    * that the cuts land on the local data's keys and split real work, as [[TpchStageGraphsSpec]]'s
+    * catalog does for TPC-H.
+    */
+  lazy val tpcdsCatalog: RecordedCatalog =
+    val record = RecordedCatalog.read(
+      Files.readString(TpcdsSf1000.Dir.resolve("by_key").resolve("catalog.json"))
+    )
+    new RecordedCatalog(record.copy(tables = record.tables.map(atSf001)))
+
+  private def atSf001(t: RecordedCatalog.RecordedTable): RecordedCatalog.RecordedTable =
+    val keys = (for
+      range  <- TpcdsSf001Keys.get(t.name).toList
+      sorted <- t.sortExpressions
+      column <- t.columns.find(_.name == sorted.stripPrefix("\"").stripSuffix("\""))
+    yield column.id -> range).toMap
+    t.copy(
+      schema = "main",
+      columnStats =
+        t.columnStats.map((id, stats) => id -> keys.get(id).fold(stats)(moved(stats, _)))
+    )
+
+  /** `stats` with every bound moved linearly from the stats' own range onto `to`. */
+  private def moved(stats: List[FileStat], to: (Long, Long)): List[FileStat] =
+    val values                = stats.flatMap(s => s.min.toList ++ s.max.toList).map(_.toLong)
+    val (low, top)            = (values.min, values.max)
+    val (lo, hi)              = to
+    def at(v: String): String =
+      (lo + (v.toLong - low) * (hi - lo) / math.max(top - low, 1L)).toString
+    stats.map(s => s.copy(min = s.min.map(at), max = s.max.map(at)))
