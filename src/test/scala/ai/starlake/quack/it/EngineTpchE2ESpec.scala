@@ -15,10 +15,11 @@ import scala.sys.process.{Process, ProcessLogger}
   * node with it off, both on one DuckLake database), the split forced by configuration
   * ([[EngineTpchWorld.forced]]). Each of the 22 queries answers on `split`, distributed, what it
   * answers on `one`; so does each query a policy reaches, for a user under a row policy on
-  * `lineitem` and a mask on `customer`. Then the faults, each ending in a rerun on one node with
-  * the right answer and nothing of the run left on any node: every stream between nodes cut, a
-  * worker frozen past the run's time (its directive expires), a worker killed while it runs a stage
-  * task.
+  * `lineitem` and a mask on `customer`, except q01, whose grouped averages over `lineitem` that
+  * user runs on one node (`policy_average`). Then the faults, each ending in a rerun on one node
+  * with the right answer and nothing of the run left on any node: every stream between nodes cut,
+  * a worker frozen past the run's time (its directive expires), a worker killed while it runs a
+  * stage task.
   *
   * Scale factor 1, or `QOD_ENGINE_TPCH_SF`. Linux only (the CI job's platform: four nodes over 1 GB
   * of data are a laptop suite's worth of time); `QOD_ENGINE_TPCH_E2E=1` runs it elsewhere. Every
@@ -145,6 +146,18 @@ class EngineTpchE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
         masked.foreach(column => all(answer.map(_.split(",", -1)(column))) shouldBe Mask)
       }
     }
+
+  it should "answer a row policy's holder's grouped average on one node, as one node does" in {
+    // q01 averages DECIMAL columns of `lineitem` by group, and carol's row policy covers
+    // `lineitem`: behind the policy boundary DuckDB cannot prove those columns hold no NULL, so
+    // the node may keep an average native that a split rewrites to SUM / COUNT, a different
+    // double. The facts call refuses it and the statement runs on one node.
+    val sql           = marked("q01")
+    val (answer, row) = world.recorded("split", sql)(carol("split", sql))
+    same(answer, carol("one", sql))
+    (runMode(row), reason(row)) shouldBe ("one_node", Some("policy_average"))
+    answer should not be alice("one", sql)
+  }
 
   // ---------- faults (the kill last: it takes a node away) ----------
 
@@ -323,9 +336,10 @@ object EngineTpchE2ESpec:
   /** What carol reads of `customer.c_name`. */
   val Mask = "***"
 
-  /** The queries the policies reach, each with the column of its answer that carries
-    * `customer.c_name` (masked), if any: q01 and q12 read `lineitem` only (q12 counts MAIL and SHIP
-    * lines), q10 and q18 also show customers' names.
+  /** The queries the policies reach that run distributed, each with the column of its answer that
+    * carries `customer.c_name` (masked), if any: q12 meets the row policy only (it counts MAIL and
+    * SHIP lines), q10 and q18 also show customers' names. q01, which the row policy reaches too,
+    * runs on one node (its grouped averages).
     */
   val PolicyQueries: List[(String, Option[Int])] =
-    List("q01" -> None, "q12" -> None, "q10" -> Some(1), "q18" -> Some(0))
+    List("q12" -> None, "q10" -> Some(1), "q18" -> Some(0))
