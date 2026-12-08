@@ -1,10 +1,11 @@
-// The differential test of the distributed SELECT engine (plan 6): queries over a data set generated at scale factor
-// 0.01 (dbgen's TPC-H by default, dsdgen's TPC-DS with `--data tpcds`), each composed from the stage graph the
-// manager's planner chose for its facts and compared with the query's own answer. The manager's EngineDifferentialSpec
-// drives it in two passes over one queries file (`<name>\t<order>\t<sql>` per line, the SQL on one line; `order` is
-// `1` when the query's answer is one ordered list (it orders every column it answers, or no two of its rows tie on
-// its ORDER BY), `0` when it does not order its rows, `keys:<i>,<j>,...` when its ORDER BY, on those result columns,
-// leaves rows that tie on every key and differ elsewhere, among the rows it answers or across its LIMIT):
+// The differential test of the distributed SELECT engine (plan 6): queries over a generated data set (dbgen's TPC-H by
+// default, dsdgen's TPC-DS with `--data tpcds`, at scale factor 0.01 unless `--scale` names another), each composed
+// from the stage graph the manager's planner chose for its facts and compared with the query's own answer. The
+// manager's EngineDifferentialSpec drives it in two passes over one queries file (`<name>\t<order>\t<sql>` per line,
+// the SQL on one line; `order` is `1` when the query's answer is one ordered list (it orders every column it answers,
+// or no two of its rows tie on its ORDER BY), `0` when it does not order its rows, `keys:<i>,<j>,...` when its ORDER
+// BY, on those result columns, leaves rows that tie on every key and differ elsewhere, among the rows it answers or
+// across its LIMIT, followed by `;limit:<n>` when its answer comes out of a LIMIT of n rows):
 //
 //   stage_sql_diff_test --facts <queries.tsv> <dir>    writes each query's facts to <dir>/<name>.facts, or the facts
 //                                                     call's error to <dir>/<name>.nofacts
@@ -15,19 +16,22 @@
 //                                                     stage's rows with the query's: in order for `1`, as multisets
 //                                                     for `0`, on what the query determines for `keys:` (as many
 //                                                     rows, the same keys row by row, the same rows within each run
-//                                                     of tied keys but the last, which the LIMIT may cut); a DOUBLE
-//                                                     or FLOAT cell within a relative 1e-9, every other cell exactly.
-//                                                     A statement that fails answers its error: the query's goes to
-//                                                     <dir>/<name>.err, the stages' (the first task that fails) to
+//                                                     of tied keys, but the last when the query answers its LIMIT's
+//                                                     n rows, which the LIMIT may cut); a DOUBLE or FLOAT cell within
+//                                                     a relative 1e-9, every other cell exactly. A statement that
+//                                                     fails answers its error: the query's goes to <dir>/<name>.err,
+//                                                     the stages' (the first task that fails) to
 //                                                     <dir>/<name>.stages.err, and both must fail with the same
 //                                                     message, DuckDB's excerpt of the failed statement left out
+//                                                     (stage_diff.hpp)
 //
-// Both take `--data tpch|tpcds` last (tpch when absent). Each composed query prints `<name>: same, S stages, T tasks`
-// (`same error`, or `same on its determined part` for `keys:`) or `DIFFERS <name>: ...`; the last line is
-// `stage_sql_diff: composed C, differ D`. Exit 1 on a difference or any other failure, 77 when the data set's
-// extension does not load (a failure under QOD_NODE_REQUIRE_TPCH=1, or QOD_NODE_REQUIRE_TPCDS=1 for tpcds). Built
-// with -DQOD_NODE_TESTS=ON.
+// Both take `--data tpch|tpcds` (tpch when absent) and `--scale <factor>` (0.01 when absent) after the operands. Each
+// composed query prints `<name>: same, S stages, T tasks` (`same error`, or `same on its determined part` for
+// `keys:`) or `DIFFERS <name>: ...`; the last line is `stage_sql_diff: composed C, differ D`. Exit 1 on a difference
+// or any other failure, 77 when the data set's extension does not load (a failure under QOD_NODE_REQUIRE_TPCH=1, or
+// QOD_NODE_REQUIRE_TPCDS=1 for tpcds). Built with -DQOD_NODE_TESTS=ON.
 
+#include "stage_diff.hpp"
 #include "stage_runs.hpp"
 
 #include "json.hpp"
@@ -35,6 +39,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -43,13 +48,13 @@ using namespace stage_test;
 
 namespace {
 
-using Rows = std::vector<std::vector<std::string>>;
-
 struct Query {
 	std::string name;
 	bool ordered = false;
 	//! The result columns of an ORDER BY that leaves ties (`keys:`), empty otherwise.
 	std::vector<size_t> tie_keys;
+	//! The LIMIT such a query's answer comes out of (`;limit:<n>`), 0 when none.
+	size_t limit = 0;
 	std::string sql;
 };
 
@@ -87,15 +92,22 @@ std::vector<Query> ReadQueries(const std::string &path) {
 		auto order = line.substr(first + 1, second - first - 1);
 		if (order.rfind("keys:", 0) == 0) {
 			q.ordered = true;
-			q.tie_keys = ReadKeys(order.substr(5));
+			auto keys = order.substr(5);
+			auto limit = keys.find(";limit:");
+			if (limit != std::string::npos) {
+				auto n = ReadKeys(keys.substr(limit + 7));
+				q.limit = n.size() == 1 ? n[0] : 0;
+				keys = q.limit == 0 ? "" : keys.substr(0, limit);
+			}
+			q.tie_keys = ReadKeys(keys);
 			if (q.tie_keys.empty()) {
-				Expect(false, q.name + ": an order of 0, 1 or keys:<columns>, not " + order);
+				Expect(false, q.name + ": an order of 0, 1 or keys:<columns>[;limit:<n>], not " + order);
 				continue;
 			}
 		} else if (order == "0" || order == "1") {
 			q.ordered = order == "1";
 		} else {
-			Expect(false, q.name + ": an order of 0, 1 or keys:<columns>, not " + order);
+			Expect(false, q.name + ": an order of 0, 1 or keys:<columns>[;limit:<n>], not " + order);
 			continue;
 		}
 		out.push_back(std::move(q));
@@ -103,7 +115,7 @@ std::vector<Query> ReadQueries(const std::string &path) {
 	return out;
 }
 
-//! The data set a run generates: the extension, the call that generates scale factor 0.01, and the variable under
+//! The data set a run generates: the extension, the call that generates it at a scale factor, and the variable under
 //! which an extension that does not load is a failure rather than a skip.
 struct DataSet {
 	std::string extension;
@@ -116,6 +128,11 @@ DataSet DataSetOf(const std::string &name) {
 		return {"tpcds", "dsdgen", "QOD_NODE_REQUIRE_TPCDS"};
 	}
 	return {"tpch", "dbgen", "QOD_NODE_REQUIRE_TPCH"};
+}
+
+//! Whether `text` is a scale factor: a positive decimal number, digits with at most one '.' between them.
+bool IsScale(const std::string &text) {
+	return std::regex_match(text, std::regex("[0-9]+(\\.[0-9]+)?")) && std::strtod(text.c_str(), nullptr) > 0;
 }
 
 bool Exists(const std::string &path) {
@@ -154,98 +171,6 @@ size_t FirstDifference(Rows &a, Rows &b, bool ordered, const std::vector<std::st
 	return std::min(a.size(), b.size());
 }
 
-//! Two answers of a query whose ORDER BY, on the result columns `keys`, leaves ties, alike on what the query
-//! determines: as many rows, the same keys row by row, and the same rows, as multisets, within each run of rows that
-//! tie on every key, but the last run, which the LIMIT may cut anywhere among the tied rows. The runs are the query
-//! alone's (`b`); cells compare as SameRows compares them.
-bool SameDetermined(const Rows &a, const Rows &b, const std::vector<size_t> &keys,
-                    const std::vector<std::string> &types) {
-	if (a.size() != b.size()) {
-		return false;
-	}
-	for (auto *rows : {&a, &b}) {
-		for (auto &row : *rows) {
-			if (row.size() != types.size()) {
-				return false;
-			}
-		}
-	}
-	auto key_of = [&](const std::vector<std::string> &row) {
-		std::vector<std::string> key;
-		for (auto k : keys) {
-			key.push_back(row[k]);
-		}
-		return key;
-	};
-	std::vector<std::string> key_types;
-	for (auto k : keys) {
-		key_types.push_back(types[k]);
-	}
-	for (size_t r = 0; r < a.size(); r++) {
-		if (!SameRows({key_of(a[r])}, {key_of(b[r])}, true, key_types)) {
-			return false;
-		}
-	}
-	size_t start = 0;
-	for (size_t r = 1; r <= b.size(); r++) {
-		if (r < b.size() && key_of(b[r]) == key_of(b[start])) {
-			continue;
-		}
-		if (r == b.size()) {
-			break;
-		}
-		Rows run_a(a.begin() + static_cast<std::ptrdiff_t>(start), a.begin() + static_cast<std::ptrdiff_t>(r));
-		Rows run_b(b.begin() + static_cast<std::ptrdiff_t>(start), b.begin() + static_cast<std::ptrdiff_t>(r));
-		if (!SameRows(std::move(run_a), std::move(run_b), false, types)) {
-			return false;
-		}
-		start = r;
-	}
-	return true;
-}
-
-//! `message` without DuckDB's excerpt of the statement that failed (QueryErrorContext::Format: the blanks before
-//! `LINE <n>:`, at the start of the message or after a blank, that line, and the line of carets under it when there
-//! is one), which quotes a stage task on one side and the query on the other. Nothing else is left out.
-std::string WithoutExcerpt(const std::string &message) {
-	std::string out;
-	size_t at = 0;
-	while (at < message.size()) {
-		auto line = message.find("LINE ", at);
-		if (line == std::string::npos) {
-			out += message.substr(at);
-			break;
-		}
-		auto digits = line + 5;
-		auto colon = digits;
-		while (colon < message.size() && std::isdigit(static_cast<unsigned char>(message[colon]))) {
-			colon++;
-		}
-		auto opens = line == 0 || std::isspace(static_cast<unsigned char>(message[line - 1]));
-		if (!opens || colon == digits || colon >= message.size() || message[colon] != ':') {
-			out += message.substr(at, digits - at);
-			at = digits;
-			continue;
-		}
-		out += message.substr(at, line - at);
-		while (!out.empty() && std::isspace(static_cast<unsigned char>(out.back()))) {
-			out.pop_back();
-		}
-		auto end = message.find('\n', line);
-		if (end == std::string::npos) {
-			break;
-		}
-		at = end;
-		auto next = end + 1;
-		auto blanks = message.find_first_not_of(" \t", next);
-		if (blanks != std::string::npos && message[blanks] == '^') {
-			auto caret_end = message.find('\n', blanks);
-			at = caret_end == std::string::npos ? message.size() : caret_end;
-		}
-	}
-	return out;
-}
-
 //! What a side answered, for a DIFFERS line: its rows or its error's first line, the verb in the plural for the
 //! stages.
 std::string Outcome(const Answer &answer, bool plural) {
@@ -258,16 +183,30 @@ std::string Outcome(const Answer &answer, bool plural) {
 } // namespace
 
 int main(int argc, char **argv) {
-	auto data_named = argc == 6 && std::string(argv[4]) == "--data" &&
-	                  (std::string(argv[5]) == "tpch" || std::string(argv[5]) == "tpcds");
-	if ((argc != 4 && !data_named) || (std::string(argv[1]) != "--facts" && std::string(argv[1]) != "--compose")) {
+	auto usage = argc < 4 || (argc - 4) % 2 != 0 ||
+	             (std::string(argv[1]) != "--facts" && std::string(argv[1]) != "--compose");
+	std::string data_name = "tpch";
+	std::string scale = "0.01";
+	for (int i = 4; !usage && i + 1 < argc; i += 2) {
+		std::string option = argv[i];
+		std::string value = argv[i + 1];
+		if (option == "--data" && (value == "tpch" || value == "tpcds")) {
+			data_name = value;
+		} else if (option == "--scale" && IsScale(value)) {
+			scale = value;
+		} else {
+			usage = true;
+		}
+	}
+	if (usage) {
 		std::cerr << "usage: stage_sql_diff_test --facts|--compose <queries.tsv> <dir> [--data tpch|tpcds]"
+		             " [--scale <factor>]"
 		          << std::endl;
 		return 2;
 	}
 	auto facts_mode = std::string(argv[1]) == "--facts";
 	std::string dir = argv[3];
-	auto data = DataSetOf(data_named ? argv[5] : "tpch");
+	auto data = DataSetOf(data_name);
 	auto queries = ReadQueries(argv[2]);
 	Node node;
 	duckdb::Connection setup(node.db);
@@ -282,7 +221,7 @@ int main(int argc, char **argv) {
 		std::cout << "stage_sql_diff: the " << data.extension << " extension does not load, skipped" << std::endl;
 		return 77;
 	}
-	ExpectOk(setup, "CALL " + data.generator + "(sf = 0.01)", data.generator);
+	ExpectOk(setup, "CALL " + data.generator + "(sf = " + scale + ")", data.generator);
 	duckdb::Connection user(node.db);
 	TagAsQuackSession(user);
 	duckdb::Connection system(node.db);
@@ -361,8 +300,7 @@ int main(int argc, char **argv) {
 				std::ofstream(dir + "/" + name + ".stages.err") << staged.error << "\n";
 			}
 			composed++;
-			if (!staged.error.empty() && !expected.error.empty() &&
-			    WithoutExcerpt(staged.error) == WithoutExcerpt(expected.error)) {
+			if (SameError(staged.error, expected.error)) {
 				std::cout << name << ": same error, " << shape << std::endl;
 			} else {
 				differ++;
@@ -385,7 +323,7 @@ int main(int argc, char **argv) {
 		}
 		composed++;
 		auto tied = !q.tie_keys.empty();
-		if (tied ? SameDetermined(staged.rows, expected.rows, q.tie_keys, types)
+		if (tied ? SameDetermined(staged.rows, expected.rows, q.tie_keys, types, q.limit)
 		         : SameRows(staged.rows, expected.rows, q.ordered, types)) {
 			std::string keys;
 			for (auto key : q.tie_keys) {

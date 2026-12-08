@@ -22,10 +22,11 @@ import scala.sys.process.{Process, ProcessLogger}
   * splits whatever the planner can cut, into small partitions and with no broadcast past 4 KiB.
   *
   * The 99 TPC-DS queries ([[TpcdsSf1000]]'s texts) run the same way over dsdgen's scale factor
-  * 0.01: planned from their facts there, the estimates times 100000, over [[tpcdsCatalog]] (the
-  * SF1000 recording's sizes, SF0.01's key ranges). A query whose facts the node refuses (or that
-  * the planner keeps on one node) is listed with its reason, not failed. An ordered query is
-  * compared in order, but for the ones in [[TpcdsTies]], compared on what they determine.
+  * [[TpcdsSf]], where each answers rows (27 answer none at 0.01): planned from their facts there,
+  * the estimates times [[TpcdsScale]], over [[tpcdsCatalog]] (the SF1000 recording's sizes,
+  * [[TpcdsSf]]'s key ranges). A query whose facts the node refuses (or that the planner keeps on
+  * one node) is listed with its reason, not failed. An ordered query is compared in order, but for
+  * the ones in [[TpcdsTies]], compared on what they determine.
   *
   * `QOD_DIFF_SEED` (default 1) and `QOD_DIFF_COUNT` (default 160) pick the generated queries,
   * `QOD_DIFF_TPCDS` (comma-separated names, default all 99) the TPC-DS ones. Needs
@@ -110,7 +111,7 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
       }
   }
 
-  behavior of "the TPC-DS queries at scale factor 0.01"
+  behavior of s"the TPC-DS queries at scale factor $TpcdsSf"
 
   Profiles.foreach { (profile, settings, cost, kinds) =>
     they should s"answer, composed from the planner's stages, what each answers alone ($profile)" in
@@ -168,6 +169,19 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
       }
   }
 
+  they should "be compared in order, or for a tied one on its keys and the LIMIT that cuts it" in
+    withTpcdsFacts { (_, dir) =>
+      assume(
+        Set("q09", "q59", "q73").subsetOf(tpcdsNames.toSet),
+        "q09, q59 and q73 among the queries"
+      )
+      val tied = Map("q59" -> List(0, 1, 2), "q73" -> List(5, 0, 4))
+      tpcdsOrder("q59", dir, tied) shouldBe "keys:0,1,2;limit:100"
+      tpcdsOrder("q73", dir, tied) shouldBe "keys:5,0,4"
+      tpcdsOrder("q59", dir, TpcdsTies) shouldBe "1"
+      tpcdsOrder("q09", dir, TpcdsTies) shouldBe "0"
+    }
+
   /** The queries file and their facts, written once per run by `--facts`. */
   private lazy val facts: Either[String, (Path, Path)] =
     binary.toRight("stage_sql_diff_test (a qod-node build with -DQOD_NODE_TESTS=ON)").flatMap {
@@ -195,7 +209,7 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         val (code, lines) = diffTest(bin, "--facts", tsv, dir, TpcdsData)
         code match
           case 0 =>
-            Files.writeString(tsv, tpcdsTsv(tpcdsNames, q => tpcdsOrder(q, dir)))
+            Files.writeString(tsv, tpcdsTsv(tpcdsNames, q => tpcdsOrder(q, dir, TpcdsTies)))
             Right((tsv, dir))
           case 77 => Left("DuckDB's tpcds extension")
           case _  =>
@@ -229,13 +243,22 @@ object EngineDifferentialSpec:
     )
   )
 
-  /** `stage_sql_diff_test`'s data set options: TPC-H (dbgen) and TPC-DS (dsdgen). */
-  val TpchData: Seq[String]  = Nil
-  val TpcdsData: Seq[String] = Seq("--data", "tpcds")
+  /** The scale factor of the TPC-DS data set, the largest of 1, 0.3 and 0.1 at which its cases (the
+    * facts and both profiles) run within five minutes; TPC-H stays at 0.01.
+    */
+  val TpcdsSf: String = "1"
 
-  /** What the estimates are multiplied by: SF0.01 to TPC-H's SF100, and to TPC-DS's SF1000. */
+  /** `stage_sql_diff_test`'s data set options: TPC-H (dbgen) at 0.01, TPC-DS (dsdgen) at
+    * [[TpcdsSf]].
+    */
+  val TpchData: Seq[String]  = Nil
+  val TpcdsData: Seq[String] = Seq("--data", "tpcds", "--scale", TpcdsSf)
+
+  /** What the estimates are multiplied by: SF0.01 to TPC-H's SF100, and [[TpcdsSf]] to TPC-DS's
+    * SF1000.
+    */
   val TpchScale: Long  = 10000L
-  val TpcdsScale: Long = 100000L
+  val TpcdsScale: Long = 1000L
 
   /** `stage_sql_diff_test`: `QOD_NODE_DIFF_TEST`, else beside the qod-node build. */
   lazy val binary: Option[Path] =
@@ -301,29 +324,35 @@ object EngineDifferentialSpec:
     s"stages ${graphs.map(_.stages.size).sum}, tasks ${graphs.map(_.taskCount).sum}, exchanges " +
       kinds.toList.sorted.map((k, n) => s"$k $n").mkString(", ")
 
-  /** The TPC-DS queries whose ORDER BY leaves ties at scale factor 0.01, by the result columns it
-    * orders by: q59 orders by `s_store_name1, s_store_id1, d_week_seq1` and its 100th and 101st
-    * rows tie on all three, so which of them its LIMIT keeps is not determined. Found by running
-    * each query alone at SF0.01 with its LIMIT raised by one and reading its rows on the ORDER BY
-    * keys that are result columns: no other query answers two rows that tie on them and differ
-    * elsewhere, among its rows or across its LIMIT. Such a query is compared on what it determines
-    * (as many rows, the same keys row by row, the same rows within each run of tied keys but the
-    * last); every other ordered query in order, exactly.
+  /** The TPC-DS queries whose answer at [[TpcdsSf]] is not unique, by the result columns their
+    * ORDER BY keys are: none. Found by running each query alone at SF1 with its LIMIT raised by
+    * 5000 and reading its rows on those keys (a key that is no result column is left out, which can
+    * only find more ties): an answer is not unique when two of its rows tie on every key and differ
+    * elsewhere, or when the run of rows tied with its last row goes on past its LIMIT and holds two
+    * different rows, as which of them the LIMIT keeps is then not determined. q59's last rows tie
+    * past its LIMIT, but the 49 rows of that run are identical, so its answer is unique. A query
+    * listed here is compared on what it determines (as many rows, the same keys row by row, the
+    * same rows within each run of tied keys, but a last run its LIMIT may cut); every other ordered
+    * query in order, exactly.
     */
-  val TpcdsTies: Map[String, List[Int]] = Map("q59" -> List(0, 1, 2))
+  val TpcdsTies: Map[String, List[Int]] = Map.empty
 
-  /** How `--compose` compares a TPC-DS query's answers: `keys:<columns>` for one of [[TpcdsTies]],
-    * `1` (in order) when its facts in `dir` order the result, else `0` (as multisets).
+  /** How `--compose` compares a TPC-DS query's answers: `keys:<columns>` for one of `ties`,
+    * followed by `;limit:<n>` when the LIMIT of its facts in `dir` keeps n rows ([[resultLimit]]);
+    * `1` (in order) when its facts order the result ([[ordersResult]]); else `0` (as multisets).
     */
-  def tpcdsOrder(name: String, dir: Path): String =
-    val facts = dir.resolve(s"$name.facts")
-    TpcdsTies.get(name) match
-      case Some(keys) => keys.mkString("keys:", ",", "")
-      case None       =>
-        val ordered = Files.exists(facts) && (PlanFacts.read(Files.readString(facts)) match
-          case Right(FactsAnswer.Described(f)) => ordersResult(f)
-          case _                               => false)
-        if ordered then "1" else "0"
+  def tpcdsOrder(name: String, dir: Path, ties: Map[String, List[Int]]): String =
+    val path  = dir.resolve(s"$name.facts")
+    val facts =
+      if Files.exists(path) then
+        PlanFacts.read(Files.readString(path)) match
+          case Right(FactsAnswer.Described(f)) => Some(f)
+          case _                               => None
+      else None
+    ties.get(name) match
+      case Some(keys) =>
+        keys.mkString("keys:", ",", "") + facts.flatMap(resultLimit).fold("")(n => s";limit:$n")
+      case None => if facts.exists(ordersResult) then "1" else "0"
 
   /** Whether the result's rows come out of an order or a top-n, under nothing but projections,
     * limits and materialized CTEs (through their consumer, `children(1)`).
@@ -338,6 +367,26 @@ object EngineDifferentialSpec:
         case OpBody.MaterializedCte(_)              => from(op.children(1))
         case _                                      => false
     from(facts.root)
+
+  /** How many rows the result keeps at most: the least of the limits and the top-n [[ordersResult]]
+    * walks through, if any. An OFFSET could cut the first run of tied rows too, which `--compose`
+    * does not read: refused.
+    */
+  def resultLimit(facts: PlanFacts): Option[Long] =
+    @annotation.tailrec
+    def from(id: Int, limit: Option[Long]): Option[Long] =
+      val op = facts.op(id)
+      op.body match
+        case OpBody.TopN(_, n, offset) =>
+          require(offset == 0, "a top-n with an OFFSET")
+          (limit.toList :+ n).minOption
+        case OpBody.Limit(n, offset) =>
+          require(offset.forall(_ == 0), "a limit with an OFFSET")
+          from(op.children.head, (limit.toList ++ n).minOption)
+        case OpBody.Projection         => from(op.children.head, limit)
+        case OpBody.MaterializedCte(_) => from(op.children(1), limit)
+        case _                         => limit
+    from(facts.root, None)
 
   /** The queries file of `names`: each TPC-DS text on one line, with its comparison `order`. */
   def tpcdsTsv(names: List[String], order: String => String): String =
@@ -362,37 +411,37 @@ object EngineDifferentialSpec:
       .find(i => line.startsWith("--", i) && quotes(i) % 2 == 0)
       .fold(line)(line.substring(0, _))
 
-  /** dsdgen's TPC-DS at scale factor 0.01 (DuckDB v2.0.1's tpcds extension): the least and the
-    * greatest key of each of the ten tables the SF1000 recording sorts by a key.
+  /** dsdgen's TPC-DS at scale factor 1, [[TpcdsSf]] (DuckDB v2.0.1's tpcds extension): the least
+    * and the greatest key of each of the ten tables the SF1000 recording sorts by a key.
     */
-  val TpcdsSf001Keys: Map[String, (Long, Long)] = Map(
-    "store_sales"           -> (1L, 2400L),
-    "store_returns"         -> (1L, 2400L),
-    "catalog_sales"         -> (1L, 1600L),
-    "catalog_returns"       -> (2L, 1600L),
-    "web_sales"             -> (1L, 600L),
-    "web_returns"           -> (1L, 600L),
+  val TpcdsSf1Keys: Map[String, (Long, Long)] = Map(
+    "store_sales"           -> (1L, 240000L),
+    "store_returns"         -> (1L, 240000L),
+    "catalog_sales"         -> (1L, 160000L),
+    "catalog_returns"       -> (2L, 160000L),
+    "web_sales"             -> (1L, 60000L),
+    "web_returns"           -> (1L, 59997L),
     "inventory"             -> (2450815L, 2452635L),
-    "customer"              -> (1L, 1000L),
-    "customer_address"      -> (1L, 500L),
-    "customer_demographics" -> (1L, 19208L)
+    "customer"              -> (1L, 100000L),
+    "customer_address"      -> (1L, 50000L),
+    "customer_demographics" -> (1L, 1920800L)
   )
 
   /** The catalog the TPC-DS queries plan over: the SF1000 recording's tables, files and statistics
     * ([[TpcdsSf1000]], schema `by_key`, read as `main`), but each sorted table's key, whose files'
-    * ranges are moved linearly from its SF1000 range onto its SF0.01 one ([[TpcdsSf001Keys]]), so
-    * that the cuts land on the local data's keys and split real work, as [[TpchStageGraphsSpec]]'s
+    * ranges are moved linearly from its SF1000 range onto its SF1 one ([[TpcdsSf1Keys]]), so that
+    * the cuts land on the local data's keys and split real work, as [[TpchStageGraphsSpec]]'s
     * catalog does for TPC-H.
     */
   lazy val tpcdsCatalog: RecordedCatalog =
     val record = RecordedCatalog.read(
       Files.readString(TpcdsSf1000.Dir.resolve("by_key").resolve("catalog.json"))
     )
-    new RecordedCatalog(record.copy(tables = record.tables.map(atSf001)))
+    new RecordedCatalog(record.copy(tables = record.tables.map(atSf1)))
 
-  private def atSf001(t: RecordedCatalog.RecordedTable): RecordedCatalog.RecordedTable =
+  private def atSf1(t: RecordedCatalog.RecordedTable): RecordedCatalog.RecordedTable =
     val keys = (for
-      range  <- TpcdsSf001Keys.get(t.name).toList
+      range  <- TpcdsSf1Keys.get(t.name).toList
       sorted <- t.sortExpressions
       column <- t.columns.find(_.name == sorted.stripPrefix("\"").stripSuffix("\""))
     yield column.id -> range).toMap
