@@ -193,6 +193,10 @@ void TestClearedProxy() {
 	duckdb::Connection con(db);
 	Run(con, "LOAD httpfs; LOAD aws");
 	Run(con, "SET aws_network_calls_via_duckdb = true");
+	// curl still consults environment proxies when DuckDB's proxy is empty, including uppercase
+	// HTTP_PROXY on Windows. Use httplib to test overriding the database's environment default;
+	// renewal must also restore this selected transport in the private database.
+	Run(con, "SET GLOBAL httpfs_client_implementation = 'httplib'");
 	Run(con, "SET GLOBAL http_proxy = ''; SET GLOBAL http_timeout = 2; SET GLOBAL http_retries = 0");
 	Run(con, "CREATE SECRET qod_proxy (TYPE s3, PROVIDER credential_chain, CHAIN 'container', REGION 'us-east-1', "
 	         "REFRESH 'auto', SCOPE 's3://qod-proxy-test/')");
