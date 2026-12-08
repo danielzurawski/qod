@@ -85,7 +85,45 @@ object EngineBenchmark:
       warmups: Int,
       boundSec: Int,
       statements: Option[List[String]],
-      out: Path
+      out: Path,
+      suite: Suite = Suite.Tpch,
+      splitBoundSec: Option[Int] = None
+  )
+
+  /** The query set a remote run measures: `QOD_BENCH_SUITE`, `tpch` [the default] or `tpcds`. */
+  enum Suite(val wire: String):
+    case Tpch  extends Suite("tpch")
+    case Tpcds extends Suite("tpcds")
+
+  /** DuckDB v2.0.1's 99 TPC-DS texts (`tpcds_queries()`), q09's thresholds scaled to scale factor
+    * 1000 as qgen draws them, each opened by a comment naming it.
+    */
+  val TpcdsQueryDir: Path = Paths.get("src/test/resources/engine/tpcds-sf1000/queries")
+
+  lazy val TpcdsStatements: List[(String, String)] =
+    (1 to 99).toList.map { i =>
+      val name = f"q$i%02d"
+      name -> (s"-- tpcds $name\n" + Files.readString(TpcdsQueryDir.resolve(s"$name.sql")))
+    }
+
+  def statementsOf(suite: Suite): List[(String, String)] = suite match
+    case Suite.Tpch  => Statements
+    case Suite.Tpcds => TpcdsStatements
+
+  /** The TPC-DS tables whose files the run line lists, the facts first. */
+  val TpcdsTables: List[String] = List(
+    "store_sales",
+    "catalog_sales",
+    "web_sales",
+    "inventory",
+    "store_returns",
+    "catalog_returns",
+    "web_returns",
+    "customer",
+    "customer_address",
+    "customer_demographics",
+    "item",
+    "date_dim"
   )
 
   /** The statements measured, by name: the 22 TPC-H queries, then [[TpchLake.Shapes]] (among them
@@ -104,10 +142,11 @@ object EngineBenchmark:
         case Some(v) => parse(v).toRight(s"$name: cannot use $v")
     def required(name: String): Either[String, String] =
       env.get(name).map(_.trim).filter(_.nonEmpty).toRight(s"$name is required")
-    def statements: Either[String, Option[List[String]]] =
+    def statements: Either[String, Option[List[String]]] = statementsIn(Statements)
+    def statementsIn(known: List[(String, String)]): Either[String, Option[List[String]]] =
       apply("QOD_BENCH_STATEMENTS", Option.empty[List[String]])(v =>
         val names = v.split(",").toList.map(_.trim)
-        Option.when(names.forall(n => Statements.exists(_._1 == n)))(Some(names))
+        Option.when(names.forall(n => known.exists(_._1 == n)))(Some(names))
       )
     def path(default: String): Either[String, Path] =
       apply("QOD_BENCH_OUT", Paths.get(default))(v => Try(Paths.get(v)).toOption)
@@ -152,9 +191,15 @@ object EngineBenchmark:
         database <- read.required("QOD_BENCH_DATABASE")
         pool     <- read.required("QOD_BENCH_POOL")
         schema   <- read("QOD_BENCH_SCHEMA", "by_key")(v => Option.when(v.nonEmpty)(v))
+        suite    <- read("QOD_BENCH_SUITE", Suite.Tpch)(v => Suite.values.find(_.wire == v))
         expect   <- read("QOD_BENCH_EXPECT", Expect.Pinned)(v => Expect.values.find(_.wire == v))
         _        <- Either.cond(
-          expect != Expect.Pinned || TpchSf1000.Schemas.contains(schema),
+          suite == Suite.Tpch || expect != Expect.Pinned,
+          (),
+          "QOD_BENCH_SUITE=tpcds has no pinned decisions: QOD_BENCH_EXPECT=report or distribute"
+        )
+        _ <- Either.cond(
+          suite != Suite.Tpch || expect != Expect.Pinned || TpchSf1000.Schemas.contains(schema),
           (),
           s"QOD_BENCH_EXPECT=pinned: QOD_BENCH_SCHEMA must be one of " +
             TpchSf1000.Schemas.mkString(", ")
@@ -164,7 +209,10 @@ object EngineBenchmark:
         runs       <- read("QOD_BENCH_RUNS", 3)(_.toIntOption.filter(_ >= 1))
         warmups    <- read("QOD_BENCH_WARMUPS", 1)(_.toIntOption.filter(_ >= 0))
         bound      <- read("QOD_BENCH_ONE_NODE_BOUND_SEC", 3600)(_.toIntOption.filter(_ >= 1))
-        statements <- read.statements
+        splitBound <- read("QOD_BENCH_SPLIT_BOUND_SEC", Option.empty[Int])(v =>
+          v.toIntOption.filter(_ >= 1).map(Some(_))
+        )
+        statements <- read.statementsIn(statementsOf(suite))
         out        <- read.path("target/engine-benchmark-remote.csv")
       yield Remote(
         base.toString,
@@ -183,7 +231,9 @@ object EngineBenchmark:
         warmups,
         bound,
         statements,
-        out
+        out,
+        suite,
+        splitBound
       )
     }
 
@@ -363,8 +413,11 @@ object EngineBenchmark:
 
   /** The data files of each TPC-H table, in [[TpchLake.Tables]]' order. */
   def fileLine(counts: Map[String, Int]): String =
-    TpchLake.Tables
-      .map(t => s"${t.table} ${counts.getOrElse(t.table, 0)}")
+    fileLineOf(counts, TpchLake.Tables.map(_.table))
+
+  def fileLineOf(counts: Map[String, Int], tables: List[String]): String =
+    tables
+      .map(t => s"$t ${counts.getOrElse(t, 0)}")
       .mkString("files: ", ", ", "")
 
   // ---------- acceptance ----------

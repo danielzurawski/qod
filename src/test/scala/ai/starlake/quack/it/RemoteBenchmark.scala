@@ -296,10 +296,13 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
   )
 
   def run(): Report =
-    val chosen  = Statements.filter((name, _) => r.statements.forall(_.contains(name)))
-    val tpch    = TpchLake.Queries.toSet
-    val pool    = nodes()
-    val failure = ListBuffer.empty[String]
+    val chosen =
+      statementsOf(r.suite).filter((name, _) => r.statements.forall(_.contains(name)))
+    val tpch = TpchLake.Queries.toSet
+    // Every TPC-DS query's answer is kept: none of them is larger than a few hundred rows.
+    def keeps(name: String): Boolean = r.suite == Suite.Tpcds || tpch.contains(name)
+    val pool                         = nodes()
+    val failure                      = ListBuffer.empty[String]
     defaultSchema() match
       case Some(s) if s == r.schema => ()
       case other                    =>
@@ -326,7 +329,10 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
       s"pool ${r.pool}: ${pool.size} nodes; ${rtt.fold("every node on this host")(ms =>
           f"round trip $ms%.3f ms to the nodes"
         )}",
-      s"schema ${r.schema}, ${fileLine(files)}"
+      s"schema ${r.schema}, ${r.suite match
+          case Suite.Tpch  => fileLine(files)
+          case Suite.Tpcds => fileLineOf(files, TpcdsTables)
+        }"
     )
     lines.foreach(log)
 
@@ -336,12 +342,12 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
     val meterOf = scala.collection.mutable.Map.empty[String, StatementMeters]
     var bases   = Map.empty[String, Double]
     chosen.foreach { (name, sql) =>
-      val keep = tpch.contains(name)
-      (1 to r.warmups).foreach(_ => query(sql, keep = false))
+      val keep = keeps(name)
+      (1 to r.warmups).foreach(_ => query(sql, keep = false, r.splitBoundSec))
       val before = meters()
       val runs   = (1 to r.runs).toList.flatMap { run =>
         val seen = history(sql).size
-        query(sql, keep) match
+        query(sql, keep, r.splitBoundSec) match
           case Outcome.Done(t) => Some(Split(newRow(sql, seen), t))
           case other           =>
             failure += s"$name run $run distributed: $other"
@@ -361,7 +367,7 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
     setSplit(false)
     try
       chosen.foreach { (name, sql) =>
-        val keep = tpch.contains(name)
+        val keep = keeps(name)
         var past = false
         one(name) = (1 to r.runs).toList.map { run =>
           if past then None
@@ -387,7 +393,12 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
           if s.t.rows != t.rows then
             answers(name) = answers.getOrElse(name, Nil) :+
               s"run ${i + 1}: ${s.t.rows} rows against ${t.rows}"
-          for a <- s.t.answer; b <- t.answer; d <- difference(a, b) do
+          // TPC-DS orders some answers on keys with ties (and cuts them with LIMIT): compared in
+          // order, then as sorted rows, a difference counts only when both differ.
+          def differs(a: List[String], b: List[String]): Option[String] =
+            difference(a, b)
+              .filter(_ => r.suite == Suite.Tpch || difference(a.sorted, b.sorted).nonEmpty)
+          for a <- s.t.answer; b <- t.answer; d <- differs(a, b) do
             answers(name) = answers.getOrElse(name, Nil) :+ s"run ${i + 1}: $d"
         }
         Row(
