@@ -24,8 +24,17 @@ spec:
               {{- include "qod.selectorLabels" . | nindent 14 }}
       ports:
         - protocol: TCP
-          port: {{ .Values.networkPolicy.nodePortRange.from }}
-          endPort: {{ .Values.networkPolicy.nodePortRange.to }}
+          port: {{ include "qod.nodePort" . }}
+    # Node to node: the distributed engine's exchange (Flight streams between the nodes of a
+    # pool), from node pods of this namespace only. Every stream carries a credential the
+    # receiving node's key signs.
+    - from:
+        - podSelector:
+            matchLabels:
+              managed-by: quack-on-demand
+      ports:
+        - protocol: TCP
+          port: {{ include "qod.nodeExchangePort" . }}
   egress:
     # The manager's verdict listener: every node calls the replica that minted its statement's
     # handle, on that replica's pod IP and container port (QOD_POD_IP, 20901).
@@ -36,6 +45,14 @@ spec:
       ports:
         - protocol: TCP
           port: 20901
+    # The other node pods' exchange ports (the ingress rule above, from the sending side).
+    - to:
+        - podSelector:
+            matchLabels:
+              managed-by: quack-on-demand
+      ports:
+        - protocol: TCP
+          port: {{ include "qod.nodeExchangePort" . }}
     # DNS
     - to:
         - namespaceSelector: {}

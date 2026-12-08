@@ -3,6 +3,7 @@ package ai.starlake.quack.ondemand.demo
 import ai.starlake.quack.Main
 import ai.starlake.quack.observability.metrics.MetricsConfigCodec
 import ai.starlake.quack.{FlightConfig, ManagerConfig, QuackNativeConfig}
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import ai.starlake.quack.ondemand.storage.{ManagedStoreClient, S3ManagedStoreClient}
 import cats.effect.{ExitCode, IO}
 import com.typesafe.scalalogging.LazyLogging
@@ -194,7 +195,7 @@ object DemoRunner extends LazyLogging:
     val ms      = configs.manager.defaultMetastore
     val authCfg = baseAuthCfg.copy(
       database = baseAuthCfg.database.copy(
-        jdbcUrl = s"jdbc:postgresql://${ms.pgHost}:${ms.pgPort}/${ms.dbName}",
+        jdbcUrl = PgJdbcUrl.build(ms.pgHost, ms.pgPort, ms.dbName, PgTls.empty),
         username = ms.pgUser,
         password = ms.pgPassword
       )

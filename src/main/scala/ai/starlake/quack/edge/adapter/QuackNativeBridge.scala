@@ -198,9 +198,50 @@ object QuackNativeSupport extends com.typesafe.scalalogging.LazyLogging:
       })
       .map(_.toAbsolutePath.getParent)
 
+  /** Why an Intel Mac (osx-x86_64) does not boot: no native is built for it any more. */
+  val IntelMacUnsupported: String =
+    "Intel Macs (osx-x86_64) are not supported: run QoD in Docker (the starlakeai/quack-on-demand " +
+      "image, https://docs.starlake.ai/qod/operating/deploy-docker), or point the qod CLI at a " +
+      "manager running elsewhere."
+
+  /** Why an x86_64 JVM on Apple Silicon (Rosetta) does not boot: it reads as an Intel Mac. */
+  val RosettaJvm: String =
+    "This JVM is an x86_64 build running under Rosetta on Apple Silicon, and Intel Macs " +
+      "(osx-x86_64) are not supported: run the manager with an arm64 JVM."
+
+  /** Whether this Mac is Apple Silicon, whatever the JVM's own architecture: `hw.optional.arm64`
+    * reads 1 there, under Rosetta too, and does not exist on an Intel Mac.
+    */
+  private def hostIsAppleSilicon(): Boolean =
+    scala.util
+      .Try {
+        val process = new ProcessBuilder("/usr/sbin/sysctl", "-n", "hw.optional.arm64")
+          .redirectErrorStream(true)
+          .start()
+        val out = new String(process.getInputStream.readAllBytes(), "US-ASCII").trim
+        process.waitFor()
+        out == "1"
+      }
+      .getOrElse(false)
+
+  /** Why this host cannot run the manager, None when it can: an Intel Mac, or an x86_64 JVM on
+    * Apple Silicon (Rosetta). `appleSilicon` is asked only on an x86_64 Mac. Main asks it before
+    * anything starts, the demo's or the embedded control plane's Postgres included, as none is
+    * shipped for an Intel Mac; [[bootCheck]] asks it first too.
+    */
+  def hostRefusal(
+      osName: String = sys.props.getOrElse("os.name", "unknown"),
+      osArch: String = sys.props.getOrElse("os.arch", "unknown"),
+      appleSilicon: => Boolean = hostIsAppleSilicon()
+  ): Option[String] =
+    if platform(osName, osArch).contains("osx-x86_64") then
+      Some(if appleSilicon then RosettaJvm else IntelMacUnsupported)
+    else None
+
   /** The boot gate: Right when the native client can run here, else a message naming the platform,
     * the `libquackwire/binaries/<platform>` binary the jar should have bundled and the
-    * `DUCKDB_CACHE_DIR` hint. Main turns a Left into a boot failure.
+    * `DUCKDB_CACHE_DIR` hint. Main turns a Left into a boot failure. An Intel Mac, or an x86_64 JVM
+    * on Apple Silicon, is refused first, with what to run instead.
     *
     * `load` runs only when a native is bundled (touching the bridge on a platform without one only
     * adds a link error to the report); in production it is [[requireLoaded]], so the one real JNI
@@ -211,7 +252,19 @@ object QuackNativeSupport extends com.typesafe.scalalogging.LazyLogging:
       load: () => Unit = () => requireLoaded(),
       osName: String = sys.props.getOrElse("os.name", "unknown"),
       osArch: String = sys.props.getOrElse("os.arch", "unknown"),
-      preloaded: => Option[Path] = LibDuckDbPreload.lastLoaded
+      preloaded: => Option[Path] = LibDuckDbPreload.lastLoaded,
+      appleSilicon: => Boolean = hostIsAppleSilicon()
+  ): Either[String, Unit] =
+    hostRefusal(osName, osArch, appleSilicon) match
+      case Some(refusal) => Left(refusal)
+      case None          => checkBundled(bundled, load, osName, osArch, preloaded)
+
+  private def checkBundled(
+      bundled: Boolean,
+      load: () => Unit,
+      osName: String,
+      osArch: String,
+      preloaded: => Option[Path]
   ): Either[String, Unit] =
     val platform =
       s"os.name=$osName, os.arch=$osArch (libquackwire/binaries/${expectedBinary(osName, osArch)})"

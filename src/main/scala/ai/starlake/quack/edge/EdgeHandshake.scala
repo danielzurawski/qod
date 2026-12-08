@@ -33,7 +33,11 @@ final case class HandshakeBound(
     poolKey: PoolKey,
     user: String,
     grants: SessionGrants,
-    profile: Option[AuthenticatedProfile]
+    profile: Option[AuthenticatedProfile],
+    /** The personal access token this session runs under, for audit and revocation. */
+    patId: Option[String] = None,
+    /** The session must not outlive this instant: the token's expiry. */
+    notAfter: Option[java.time.Instant] = None
 )
 
 /** The credential-to-session handshake shared by every data-plane front door (Arrow FlightSQL,
@@ -88,7 +92,12 @@ final class EdgeHandshake(
     versions: ai.starlake.quack.edge.authz.PolicyClock,
     sessionLookup: String => SessionTokenStore.LookupResult,
     audit: HandshakeAudit,
-    edge: String = "flightsql"
+    edge: String = "flightsql",
+    /** Resolves a `qod_pat_` credential (live, its owner enabled), or None. The FlightSQL edge
+      * passes `PatAuthenticator.resolve`; the Quack front door passes nothing, so it keeps refusing
+      * personal access tokens.
+      */
+    patOf: String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal] = _ => None
 ) extends LazyLogging:
 
   /** `client` is the address the connection came from (its host, no port), for the audit row of a
@@ -106,10 +115,15 @@ final class EdgeHandshake(
       case Right(bound)                                                       => Right(bound)
       case Left(EdgeHandshake.Refused(f: HandshakeFailure.Unavailable, _, _)) => Left(f)
       case Left(EdgeHandshake.Refused(failure, reason, who))                  =>
+        // A token's Basic user name is whatever the client typed ('token' or anything else):
+        // only the owner the token resolved to (decidePat's Who) names the user.
+        val named =
+          if EdgeHandshake.patTokenOf(bearer, basicPair).isDefined then who.user
+          else who.user.orElse(basicPair.map(_._1))
         audit.refused(
           edge,
           HandshakeRefusal(
-            user = who.user.orElse(basicPair.map(_._1)),
+            user = named,
             tenant = who.tenant.orElse(tenantHdr.map(_.trim)),
             pool = who.pool.orElse(poolHdr.map(_.trim)),
             superuser = superuser,
@@ -119,8 +133,136 @@ final class EdgeHandshake(
         )
         Left(failure)
 
-  /** The handshake proper: a bound principal, or the refusal with its audit reason. */
+  /** A personal access token takes its own path; any other credential the existing one. */
   private def decide(
+      bearer: Option[String],
+      basicPair: Option[(String, String)],
+      poolHdr: Option[String],
+      tenantHdr: Option[String],
+      superuser: Boolean
+  ): Either[EdgeHandshake.Refused, HandshakeBound] =
+    EdgeHandshake.patTokenOf(bearer, basicPair) match
+      case Some(token) => decidePat(token, basicPair.map(_._1), poolHdr, tenantHdr, superuser)
+      case None        => decideCredential(bearer, basicPair, poolHdr, tenantHdr, superuser)
+
+  /** A tenant user's token: its owner, in its owner's tenant, on the named pool, attenuated by the
+    * token's restriction (which reaches the node's decide step through the AuthzRequest).
+    */
+  private def decidePat(
+      token: String,
+      basicUser: Option[String],
+      poolHdr: Option[String],
+      tenantHdr: Option[String],
+      superuser: Boolean
+  ): Either[EdgeHandshake.Refused, HandshakeBound] =
+    import EdgeHandshake.{Refused, Who}
+    val hdrTenant = tenantHdr.map(_.trim).filter(_.nonEmpty)
+    val hdrPool   = poolHdr.map(_.trim).filter(_.nonEmpty)
+    val asNamed   = Who(None, hdrTenant, hdrPool)
+    def refuse(f: HandshakeFailure, reason: String, who: Who) = Left(Refused(f, reason, who))
+    def unauthenticated(msg: String, who: Who)                =
+      refuse(HandshakeFailure.Unauthenticated(msg), HandshakeAudit.InvalidCredentials, who)
+    patOf(token) match
+      case None    => unauthenticated(EdgeHandshake.PatInvalid, asNamed)
+      case Some(p) =>
+        val who = asNamed.copy(user = Some(p.user.username))
+        p.user.tenant match
+          case None                 => unauthenticated(EdgeHandshake.PatNotTenant, who)
+          case Some(_) if superuser => unauthenticated(EdgeHandshake.PatNotTenant, who)
+          case Some(_)
+              if basicUser.exists(u => u != EdgeHandshake.PatBasicUser && u != p.user.username) =>
+            unauthenticated(EdgeHandshake.PatBasicUserRefusal, who)
+          case Some(tenantId) =>
+            p.restriction.flightSqlRefusal match
+              case Some(why) =>
+                refuse(HandshakeFailure.Unauthorized(why), HandshakeAudit.NoPoolAccess, who)
+              case None if hdrTenant.exists(!_.equalsIgnoreCase(tenantId)) =>
+                refuse(
+                  HandshakeFailure.Unauthorized(
+                    s"permission denied: user '${p.user.username}' is not registered in tenant " +
+                      s"'${hdrTenant.get}'"
+                  ),
+                  HandshakeAudit.TenantForbidden,
+                  who
+                )
+              case None =>
+                hdrPool match
+                  case None =>
+                    refuse(
+                      HandshakeFailure.Unauthenticated("no pool named: send the pool header"),
+                      HandshakeAudit.UnknownTarget,
+                      who
+                    )
+                  case Some(pool) =>
+                    lookupPool(tenantId, pool) match
+                      case Left(err) =>
+                        refuse(
+                          HandshakeFailure.Unauthenticated(err),
+                          HandshakeAudit.UnknownTarget,
+                          who
+                        )
+                      case Right(tenantDb) =>
+                        val target = Who(Some(p.user.username), Some(tenantId), Some(pool))
+                        if !p.restriction.allowsDatabase(tenantDb) ||
+                          !p.restriction.allowsPool(pool)
+                        then
+                          refuse(
+                            HandshakeFailure.Unauthorized(
+                              s"permission denied: this token does not allow pool '$pool' of " +
+                                s"database '$tenantDb'"
+                            ),
+                            HandshakeAudit.NoPoolAccess,
+                            target
+                          )
+                        else
+                          SessionGrants.authorize(
+                            AuthzRequest(
+                              tenantId,
+                              pool,
+                              p.user.username,
+                              superuserAdmissible = false,
+                              edge = edge,
+                              restriction = p.restriction
+                            ),
+                            authorize,
+                            versions
+                          ) match
+                            case Left(HandshakeDenial.Denied(err)) =>
+                              refuse(
+                                HandshakeFailure.Unauthorized(s"permission denied: $err"),
+                                HandshakeAudit.NoPoolAccess,
+                                target
+                              )
+                            case Left(HandshakeDenial.Unavailable(err)) =>
+                              refuse(
+                                HandshakeFailure.Unavailable(
+                                  s"authorization service unavailable: $err"
+                                ),
+                                "",
+                                target
+                              )
+                            case Right((_, grants)) =>
+                              val profile = AuthenticatedProfile(
+                                p.user.username,
+                                p.user.kind,
+                                Set.empty,
+                                Map.empty,
+                                EdgeHandshake.PatAuthMethod,
+                                Some(tenantId)
+                              )
+                              Right(
+                                HandshakeBound(
+                                  PoolKey(tenantId, tenantDb, pool),
+                                  p.user.username,
+                                  grants,
+                                  Some(profile),
+                                  patId = Some(p.patId),
+                                  notAfter = p.restriction.expiresAt
+                                )
+                              )
+
+  /** The handshake proper: a bound principal, or the refusal with its audit reason. */
+  private def decideCredential(
       bearer: Option[String],
       basicPair: Option[(String, String)],
       poolHdr: Option[String],
@@ -334,6 +476,25 @@ final class EdgeHandshake(
             )
 
 object EdgeHandshake:
+
+  /** The credential when it is a personal access token: the bearer, else the Basic password. */
+  def patTokenOf(
+      bearer: Option[String],
+      basicPair: Option[(String, String)]
+  ): Option[String] =
+    val prefix = ai.starlake.quack.ondemand.state.PatStore.TokenPrefix
+    bearer
+      .filter(_.startsWith(prefix))
+      .orElse(basicPair.collect { case (_, pw) if pw.startsWith(prefix) => pw })
+
+  val PatInvalid: String   = "invalid, revoked or expired token"
+  val PatNotTenant: String =
+    "this token's owner is not a user of a tenant: superuser and staff tokens are refused on " +
+      "FlightSQL"
+  val PatBasicUser: String        = "token"
+  val PatBasicUserRefusal: String =
+    "with a token as the password, the user name must be 'token' or the token owner's"
+  val PatAuthMethod: String = "pat"
 
   /** Who a refused handshake named, as far as it got: the user, the tenant id and the pool. */
   private final case class Who(user: Option[String], tenant: Option[String], pool: Option[String])

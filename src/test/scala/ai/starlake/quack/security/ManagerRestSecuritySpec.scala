@@ -3,6 +3,7 @@ package ai.starlake.quack.security
 
 import ai.starlake.quack.RestLimitsConfig
 import ai.starlake.quack.edge.{BoundedBody, ConnectionBudget}
+import ai.starlake.quack.model.{Pool, RoleDistribution, TenantDb, TenantDbKind}
 import ai.starlake.quack.observability.metrics.MetricsEndpoint
 import ai.starlake.quack.ondemand.api.{BranchHandlers, ExecCaller}
 import ai.starlake.quack.ondemand.branch.{
@@ -13,6 +14,7 @@ import ai.starlake.quack.ondemand.branch.{
   ZeroRowsMergeExecutor
 }
 import ai.starlake.quack.ondemand.catalog.DuckLakeCatalogReader
+import ai.starlake.quack.ondemand.state.PoolPermission
 import cats.effect.IO
 import io.circe.parser._
 import io.micrometer.prometheusmetrics.{PrometheusConfig, PrometheusMeterRegistry}
@@ -488,6 +490,122 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
     finally h.shutdown()
   }
 
+  it should "let a non-admin session reach its own statement run, on whole segments only" in {
+    val fix = SecurityFixtures.freshStore()
+    val h   = ManagerServerHarness.boot(fix.store)
+    try
+      val token = h.mintToken(
+        SecurityFixtures.BobUsername,
+        SecurityFixtures.BobPassword,
+        tenant = Some(SecurityFixtures.TenantId)
+      )
+      // The handler answers (no history here: 404 not_found), so the guard admitted it.
+      val own =
+        get(h.httpClient, s"${h.baseUrl}/api/profile/statements/12/run", apiKey = Some(token))
+      withClue(own.body()) {
+        own.statusCode() shouldBe 404
+        errorCode(own.body()) should contain("not_found")
+      }
+      for path <- List(
+          "/api/profile/statements/12/run/x",
+          "/api/profile/statements/12/run/",
+          "/api/profile/statements//run",
+          "/api/profile/statements/12",
+          "/api/history/statements/12/run"
+        )
+      do
+        val r = get(h.httpClient, s"${h.baseUrl}$path", apiKey = Some(token))
+        withClue(s"$path: ${r.body()}") {
+          r.statusCode() shouldBe 403
+          errorCode(r.body()) should contain("admin_required")
+        }
+    finally h.shutdown()
+  }
+
+  it should "list a member only the databases it holds a grant on, never another tenant's" in {
+    val fix = SecurityFixtures.freshStore()
+    SecurityFixtures.addTenantB(fix)
+    val s = fix.store
+    // bob is granted `sales` (acme_main); acme_ops' pool `ops` he is not.
+    s.insertPoolPermission(
+      PoolPermission(
+        id = "pp-bob-sales",
+        tenantId = SecurityFixtures.TenantId,
+        poolId = Some(SecurityFixtures.PoolId),
+        userId = Some(fix.bobUserId)
+      )
+    )
+    s.upsertTenantDb(
+      TenantDb(
+        id = "td-ops0001",
+        tenantId = SecurityFixtures.TenantId,
+        name = "acme_ops",
+        kind = TenantDbKind.InMemory,
+        metastore = Map.empty,
+        dataPath = ""
+      )
+    )
+    s.upsertPool(
+      Pool(
+        id = "p-ops0001",
+        tenantId = SecurityFixtures.TenantId,
+        tenantDbId = "td-ops0001",
+        name = "ops",
+        size = 1,
+        distribution = RoleDistribution(0, 0, 1)
+      )
+    )
+    // Another bob, in globex, granted globex_main's pool: same name, another user.
+    s.upsertPool(
+      Pool(
+        id = "p-gx0001",
+        tenantId = SecurityFixtures.GlobexTenantId,
+        tenantDbId = SecurityFixtures.GlobexTenantDbId,
+        name = "gx",
+        size = 1,
+        distribution = RoleDistribution(0, 0, 1)
+      )
+    )
+    val globexBob = s.upsertUserWithHash(
+      Some(SecurityFixtures.GlobexTenantId),
+      SecurityFixtures.BobUsername,
+      "x",
+      "user"
+    )
+    s.insertPoolPermission(
+      PoolPermission(
+        id = "pp-gbob-gx",
+        tenantId = SecurityFixtures.GlobexTenantId,
+        poolId = Some("p-gx0001"),
+        userId = Some(globexBob)
+      )
+    )
+    val h = ManagerServerHarness.boot(s)
+    try
+      val bob = h.mintToken(
+        SecurityFixtures.BobUsername,
+        SecurityFixtures.BobPassword,
+        tenant = Some(SecurityFixtures.TenantId)
+      )
+      val mine = get(h.httpClient, s"${h.baseUrl}/api/profile/databases", Some(bob))
+      withClue(s"GET /api/profile/databases body: ${mine.body()}") {
+        mine.statusCode() shouldBe 200
+        mine.body() shouldBe
+          """{"databases":[{"tenant":"acme","tenantDb":"acme_main","tableCount":null,"branchOf":null}]}"""
+      }
+      // Naming another tenant is refused before the handler, whatever it holds.
+      List(SecurityFixtures.GlobexTenantName, SecurityFixtures.GlobexTenantId).foreach { t =>
+        val other = get(h.httpClient, s"${h.baseUrl}/api/profile/databases?tenant=$t", Some(bob))
+        withClue(s"GET /api/profile/databases?tenant=$t body: ${other.body()}") {
+          other.statusCode() shouldBe 403
+          errorCode(other.body()) should contain("tenant_forbidden")
+        }
+      }
+      // No credential: the anonymous 401.
+      get(h.httpClient, s"${h.baseUrl}/api/profile/databases", None).statusCode() shouldBe 401
+    finally h.shutdown()
+  }
+
   it should "match the profile allowlist on whole segments, never across an encoded slash" in {
     // A `%2F` decodes to `/` in the joined path, so `auth%2Fwhoami` once read as the allowlisted
     // `/api/auth/whoami`, while the router sees one segment `auth/whoami`, which a module route
@@ -946,13 +1064,20 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
 
   it should "list the modules' console links in the client config, to anyone" in {
     import ai.starlake.quack.ondemand.module.ResolvedConsoleLink
-    import ai.starlake.quack.spi.ConsoleLinkAudience
+    import ai.starlake.quack.spi.{ConsoleLinkAudience, ConsoleLinkGroup}
     val fix = SecurityFixtures.freshStore()
     val h   = ManagerServerHarness.boot(
       fix.store,
       consoleLinks = List(
         ResolvedConsoleLink("hosted", "portal", "Portal", "/portal/", ConsoleLinkAudience.Tenant),
-        ResolvedConsoleLink("hosted", "ops", "Operations", "/ops/", ConsoleLinkAudience.Staff)
+        ResolvedConsoleLink(
+          "hosted",
+          "ops",
+          "Operations",
+          "/ops/",
+          ConsoleLinkAudience.Staff,
+          ConsoleLinkGroup.Audit
+        )
       )
     )
     try
@@ -966,8 +1091,8 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
           .map(_.noSpaces)
         links shouldBe Some(
           "[" +
-            """{"module":"hosted","id":"portal","label":"Portal","href":"/portal/","audience":"tenant"},""" +
-            """{"module":"hosted","id":"ops","label":"Operations","href":"/ops/","audience":"staff"}""" +
+            """{"module":"hosted","id":"portal","label":"Portal","href":"/portal/","audience":"tenant","group":"top"},""" +
+            """{"module":"hosted","id":"ops","label":"Operations","href":"/ops/","audience":"staff","group":"audit"}""" +
             "]"
         )
       }

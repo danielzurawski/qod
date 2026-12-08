@@ -21,6 +21,7 @@ import ai.starlake.quack.ondemand.api.{
   SetPoolDisabledRequest,
   SetPoolInitSqlRequest,
   SetPoolResourcesRequest,
+  SetPoolSplitRequest,
   SetPoolTemplateRequest,
   StopPoolRequest,
   SuspendPoolRequest,
@@ -89,6 +90,7 @@ final class McpAdminTools(
     setPoolInitSqlTool,
     setPoolPodTemplateTool,
     setPoolAutoscaleTool,
+    setPoolSplitTool,
     setNodeMaxConcurrentTool,
     createDatabaseTool,
     listDatabasesAdminTool,
@@ -614,6 +616,7 @@ final class McpAdminTools(
       "memory"                  -> strProp("K8s memory quantity, e.g. '2Gi'."),
       "min_nodes"               -> intProp("Autoscale floor."),
       "max_nodes"               -> intProp("Autoscale ceiling."),
+      "split" -> boolProp("Let qualifying queries run on several nodes (default false)."),
       tenantProp
     ),
     adminOnly = true,
@@ -642,7 +645,8 @@ final class McpAdminTools(
                 cpu = str(args, "cpu").getOrElse(""),
                 memory = str(args, "memory").getOrElse(""),
                 minNodes = int(args, "min_nodes"),
-                maxNodes = int(args, "max_nodes")
+                maxNodes = int(args, "max_nodes"),
+                split = bool(args, "split").getOrElse(false)
               ),
               keyOf(principal)
             )(scopeOf)
@@ -830,6 +834,35 @@ final class McpAdminTools(
                 minNodes = int(args, "min_nodes"),
                 maxNodes = int(args, "max_nodes")
               ),
+              keyOf(principal)
+            )(scopeOf)
+            .map(res => bridge(res).map(_.asJson))
+  )
+
+  private val setPoolSplitTool = McpToolDef(
+    name = "set_pool_split",
+    description = "Turn a pool's distributed queries on or off.",
+    inputSchema = objectSchema(
+      required = List("database", "pool", "split"),
+      props = "database" -> strProp("Database (tenant-db) name."),
+      "pool"  -> strProp("Pool name."),
+      "split" -> boolProp(
+        "true lets the pool's qualifying queries run on several nodes; " +
+          "false runs every statement on one node."
+      ),
+      tenantProp
+    ),
+    adminOnly = true,
+    run = (principal, args) =>
+      (for
+        target <- poolTarget(principal, args)
+        split  <- bool(args, "split").toRight("the 'split' argument is required")
+      yield (target, split)) match
+        case Left(err)                                => IO.pure(Left(err))
+        case Right(((tenant, database, pool), split)) =>
+          pools
+            .setPoolSplit(
+              SetPoolSplitRequest(tenant, database, pool, split),
               keyOf(principal)
             )(scopeOf)
             .map(res => bridge(res).map(_.asJson))

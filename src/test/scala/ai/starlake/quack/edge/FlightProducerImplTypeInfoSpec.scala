@@ -2,7 +2,14 @@ package ai.starlake.quack.edge
 
 import ai.starlake.quack.edge.adapter._
 import ai.starlake.quack.edge.meta.MetadataFilterRewriter
-import ai.starlake.quack.model.{NodeSpec, PoolKey, RoleDistribution, RunningNode, Tenant, TenantDbKind}
+import ai.starlake.quack.model.{
+  NodeSpec,
+  PoolKey,
+  RoleDistribution,
+  RunningNode,
+  Tenant,
+  TenantDbKind
+}
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.runtime.QuackBackend
 import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
@@ -26,20 +33,29 @@ class FlightProducerImplTypeInfoSpec extends AnyFlatSpec with Matchers:
     val backend = new QuackBackend:
       def allowsLocalFiles = true
 
-      private val n = TrieMap.empty[String, RunningNode]
+      private val n          = TrieMap.empty[String, RunningNode]
       def start(s: NodeSpec) = IO {
-        val r = RunningNode(s.nodeId, s.poolKey, s.role, "127.0.0.1",
-                            25000 + n.size, "tok", Some(1L), None, Instant.EPOCH,
-                            maxConcurrent = s.maxConcurrent)
+        val r = RunningNode(
+          s.nodeId,
+          s.poolKey,
+          s.role,
+          "127.0.0.1",
+          25000 + n.size,
+          "tok",
+          Some(1L),
+          None,
+          Instant.EPOCH,
+          maxConcurrent = s.maxConcurrent
+        )
         n.put(s.nodeId, r); r
       }
       def stop(key: PoolKey, id: String) = IO { n.remove(id); () }
-      def isAlive(id: String) = n.contains(id)
-      def discoverExisting()  = IO.pure(n.values.toList)
-      def cleanup()           = IO { n.clear() }
-    val tracker = new NodeLoadTracker
+      def isAlive(id: String)            = n.contains(id)
+      def discoverExisting()             = IO.pure(n.values.toList)
+      def cleanup()                      = IO(n.clear())
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
-    val client = new QuackHttpClient(TestArrow.sharedAllocator):
+    val client  = new QuackHttpClient(TestArrow.sharedAllocator):
       override def query(
           endpoint: String,
           token: String,
@@ -48,8 +64,9 @@ class FlightProducerImplTypeInfoSpec extends AnyFlatSpec with Matchers:
           authorize: () => String
       ) =
         IO.pure(TestArrow.okResponse())
-    val adapter = new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
-    val router  = new FlightSqlRouter(
+    val adapter =
+      new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
+    val router = new FlightSqlRouter(
       sup,
       new SessionRegistry,
       tracker,
@@ -60,19 +77,19 @@ class FlightProducerImplTypeInfoSpec extends AnyFlatSpec with Matchers:
     new FlightProducerImpl(router, preparedIdleTtlSec = 3600L)
 
   private val emptyHeaders = new org.apache.arrow.flight.CallHeaders:
-    def get(k: String)             = null
-    def getByte(k: String)         = null
-    def getAll(k: String)          = java.util.Collections.emptyList[String]()
-    def getAllByte(k: String)      = java.util.Collections.emptyList[Array[Byte]]()
+    def get(k: String)                          = null
+    def getByte(k: String)                      = null
+    def getAll(k: String)                       = java.util.Collections.emptyList[String]()
+    def getAllByte(k: String)                   = java.util.Collections.emptyList[Array[Byte]]()
     def insert(k: String, v: String): Unit      = ()
     def insert(k: String, v: Array[Byte]): Unit = ()
-    def keys()                     = java.util.Collections.emptySet[String]()
-    def containsKey(k: String)     = false
+    def keys()                                  = java.util.Collections.emptySet[String]()
+    def containsKey(k: String)                  = false
 
   private val fakeContext: CallContext = new CallContext:
-    def peerIdentity()         = "test-peer"
-    def isCancelled()          = false
-    def getHeaders()           = emptyHeaders
+    def peerIdentity() = "test-peer"
+    def isCancelled()  = false
+    def getHeaders()   = emptyHeaders
     def getMiddleware[T <: org.apache.arrow.flight.FlightServerMiddleware](
         key: org.apache.arrow.flight.FlightServerMiddleware.Key[T]
     ): T = null.asInstanceOf[T]
@@ -81,20 +98,20 @@ class FlightProducerImplTypeInfoSpec extends AnyFlatSpec with Matchers:
       org.apache.arrow.flight.FlightServerMiddleware
     ]()
 
-  /** Captures the VectorSchemaRoot snapshot that the producer emits via `putNext`. We snapshot
-    * the row count and type_name column (when present) before the root is freed - the producer
-    * closes the root after `completed()` so we cannot defer reads.
+  /** Captures the VectorSchemaRoot snapshot that the producer emits via `putNext`. We snapshot the
+    * row count and type_name column (when present) before the root is freed - the producer closes
+    * the root after `completed()` so we cannot defer reads.
     */
   private final class CapturingListener extends ServerStreamListener:
     @volatile var schema: org.apache.arrow.vector.types.pojo.Schema = null
-    @volatile var rowCount: Int                                    = -1
-    val typeNames   = scala.collection.mutable.ListBuffer.empty[String]
-    val dataTypes   = scala.collection.mutable.ListBuffer.empty[Int]
-    val infoNames   = scala.collection.mutable.ListBuffer.empty[Long]
-    val int32Values = scala.collection.mutable.ListBuffer.empty[Int]
-    @volatile var done: Boolean             = false
-    @volatile var errored: Throwable        = null
-    private var root: VectorSchemaRoot      = null
+    @volatile var rowCount: Int                                     = -1
+    val typeNames                      = scala.collection.mutable.ListBuffer.empty[String]
+    val dataTypes                      = scala.collection.mutable.ListBuffer.empty[Int]
+    val infoNames                      = scala.collection.mutable.ListBuffer.empty[Long]
+    val int32Values                    = scala.collection.mutable.ListBuffer.empty[Int]
+    @volatile var done: Boolean        = false
+    @volatile var errored: Throwable   = null
+    private var root: VectorSchemaRoot = null
     override def start(root: VectorSchemaRoot): Unit =
       this.root = root
       this.schema = root.getSchema
@@ -137,8 +154,8 @@ class FlightProducerImplTypeInfoSpec extends AnyFlatSpec with Matchers:
       // int32_bitmask child (typeId 3). Read it back so tests can pin the
       // exact reported value.
       Option(root.getVector("value")).foreach { v =>
-        val union   = v.asInstanceOf[org.apache.arrow.vector.complex.DenseUnionVector]
-        var i       = 0
+        val union = v.asInstanceOf[org.apache.arrow.vector.complex.DenseUnionVector]
+        var i     = 0
         while i < rowCount do
           val tid = union.getTypeId(i)
           if tid == 3 then
@@ -161,51 +178,123 @@ class FlightProducerImplTypeInfoSpec extends AnyFlatSpec with Matchers:
   // the result schema from FlightInfo.schema for metadata result sets too,
   // not just for queries. Each getFlightInfo* handler must embed the
   // canonical Flight SQL schema instead of null.
-  "FlightProducerImpl metadata handlers" should
-    "populate FlightInfo.schema on every getFlightInfo* metadata override" in:
+  "FlightProducerImpl metadata handlers" should "populate FlightInfo.schema on every getFlightInfo* metadata override" in:
     import org.apache.arrow.flight.sql.FlightSqlProducer.Schemas
     val producer = setupProducer()
     val desc     = org.apache.arrow.flight.FlightDescriptor.command(Array.emptyByteArray)
-    val pairs: List[(String, () => org.apache.arrow.flight.FlightInfo, org.apache.arrow.vector.types.pojo.Schema)] = List(
-      ("Catalogs",  () => producer.getFlightInfoCatalogs(
-        FlightSql.CommandGetCatalogs.newBuilder().build(), fakeContext, desc),
-        Schemas.GET_CATALOGS_SCHEMA),
-      ("Schemas",   () => producer.getFlightInfoSchemas(
-        FlightSql.CommandGetDbSchemas.newBuilder().build(), fakeContext, desc),
-        Schemas.GET_SCHEMAS_SCHEMA),
-      ("Tables",    () => producer.getFlightInfoTables(
-        FlightSql.CommandGetTables.newBuilder().setIncludeSchema(false).build(),
-        fakeContext, desc),
-        Schemas.GET_TABLES_SCHEMA_NO_SCHEMA),
-      ("Tables+schema", () => producer.getFlightInfoTables(
-        FlightSql.CommandGetTables.newBuilder().setIncludeSchema(true).build(),
-        fakeContext, desc),
-        Schemas.GET_TABLES_SCHEMA),
-      ("TableTypes", () => producer.getFlightInfoTableTypes(
-        FlightSql.CommandGetTableTypes.newBuilder().build(), fakeContext, desc),
-        Schemas.GET_TABLE_TYPES_SCHEMA),
-      ("PrimaryKeys", () => producer.getFlightInfoPrimaryKeys(
-        FlightSql.CommandGetPrimaryKeys.newBuilder().setTable("t").build(),
-        fakeContext, desc),
-        Schemas.GET_PRIMARY_KEYS_SCHEMA),
-      ("ImportedKeys", () => producer.getFlightInfoImportedKeys(
-        FlightSql.CommandGetImportedKeys.newBuilder().setTable("t").build(),
-        fakeContext, desc),
-        Schemas.GET_IMPORTED_KEYS_SCHEMA),
-      ("ExportedKeys", () => producer.getFlightInfoExportedKeys(
-        FlightSql.CommandGetExportedKeys.newBuilder().setTable("t").build(),
-        fakeContext, desc),
-        Schemas.GET_EXPORTED_KEYS_SCHEMA),
-      ("CrossReference", () => producer.getFlightInfoCrossReference(
-        FlightSql.CommandGetCrossReference.newBuilder().setPkTable("p").setFkTable("f").build(),
-        fakeContext, desc),
-        Schemas.GET_CROSS_REFERENCE_SCHEMA),
-      ("TypeInfo",  () => producer.getFlightInfoTypeInfo(
-        FlightSql.CommandGetXdbcTypeInfo.newBuilder().build(), fakeContext, desc),
-        Schemas.GET_TYPE_INFO_SCHEMA),
-      ("SqlInfo",   () => producer.getFlightInfoSqlInfo(
-        FlightSql.CommandGetSqlInfo.newBuilder().build(), fakeContext, desc),
-        Schemas.GET_SQL_INFO_SCHEMA),
+    val pairs: List[
+      (String, () => org.apache.arrow.flight.FlightInfo, org.apache.arrow.vector.types.pojo.Schema)
+    ] = List(
+      (
+        "Catalogs",
+        () =>
+          producer.getFlightInfoCatalogs(
+            FlightSql.CommandGetCatalogs.newBuilder().build(),
+            fakeContext,
+            desc
+          ),
+        Schemas.GET_CATALOGS_SCHEMA
+      ),
+      (
+        "Schemas",
+        () =>
+          producer.getFlightInfoSchemas(
+            FlightSql.CommandGetDbSchemas.newBuilder().build(),
+            fakeContext,
+            desc
+          ),
+        Schemas.GET_SCHEMAS_SCHEMA
+      ),
+      (
+        "Tables",
+        () =>
+          producer.getFlightInfoTables(
+            FlightSql.CommandGetTables.newBuilder().setIncludeSchema(false).build(),
+            fakeContext,
+            desc
+          ),
+        Schemas.GET_TABLES_SCHEMA_NO_SCHEMA
+      ),
+      (
+        "Tables+schema",
+        () =>
+          producer.getFlightInfoTables(
+            FlightSql.CommandGetTables.newBuilder().setIncludeSchema(true).build(),
+            fakeContext,
+            desc
+          ),
+        Schemas.GET_TABLES_SCHEMA
+      ),
+      (
+        "TableTypes",
+        () =>
+          producer.getFlightInfoTableTypes(
+            FlightSql.CommandGetTableTypes.newBuilder().build(),
+            fakeContext,
+            desc
+          ),
+        Schemas.GET_TABLE_TYPES_SCHEMA
+      ),
+      (
+        "PrimaryKeys",
+        () =>
+          producer.getFlightInfoPrimaryKeys(
+            FlightSql.CommandGetPrimaryKeys.newBuilder().setTable("t").build(),
+            fakeContext,
+            desc
+          ),
+        Schemas.GET_PRIMARY_KEYS_SCHEMA
+      ),
+      (
+        "ImportedKeys",
+        () =>
+          producer.getFlightInfoImportedKeys(
+            FlightSql.CommandGetImportedKeys.newBuilder().setTable("t").build(),
+            fakeContext,
+            desc
+          ),
+        Schemas.GET_IMPORTED_KEYS_SCHEMA
+      ),
+      (
+        "ExportedKeys",
+        () =>
+          producer.getFlightInfoExportedKeys(
+            FlightSql.CommandGetExportedKeys.newBuilder().setTable("t").build(),
+            fakeContext,
+            desc
+          ),
+        Schemas.GET_EXPORTED_KEYS_SCHEMA
+      ),
+      (
+        "CrossReference",
+        () =>
+          producer.getFlightInfoCrossReference(
+            FlightSql.CommandGetCrossReference.newBuilder().setPkTable("p").setFkTable("f").build(),
+            fakeContext,
+            desc
+          ),
+        Schemas.GET_CROSS_REFERENCE_SCHEMA
+      ),
+      (
+        "TypeInfo",
+        () =>
+          producer.getFlightInfoTypeInfo(
+            FlightSql.CommandGetXdbcTypeInfo.newBuilder().build(),
+            fakeContext,
+            desc
+          ),
+        Schemas.GET_TYPE_INFO_SCHEMA
+      ),
+      (
+        "SqlInfo",
+        () =>
+          producer.getFlightInfoSqlInfo(
+            FlightSql.CommandGetSqlInfo.newBuilder().build(),
+            fakeContext,
+            desc
+          ),
+        Schemas.GET_SQL_INFO_SCHEMA
+      )
     )
     pairs.foreach { case (label, fn, expected) =>
       withClue(s"$label: ") {
@@ -215,8 +304,7 @@ class FlightProducerImplTypeInfoSpec extends AnyFlatSpec with Matchers:
       }
     }
 
-  "FlightProducerImpl.getStreamTypeInfo" should
-    "emit a row per DuckDB type matching TypeInfoCatalog" in:
+  "FlightProducerImpl.getStreamTypeInfo" should "emit a row per DuckDB type matching TypeInfoCatalog" in:
     val producer = setupProducer()
     val cmd      = FlightSql.CommandGetXdbcTypeInfo.newBuilder().build()
     val listener = new CapturingListener
@@ -225,7 +313,12 @@ class FlightProducerImplTypeInfoSpec extends AnyFlatSpec with Matchers:
     listener.done shouldBe true
     listener.rowCount shouldBe TypeInfoCatalog.rows.size
     listener.typeNames.toList should contain allOf (
-      "BOOLEAN", "BIGINT", "DECIMAL", "VARCHAR", "DATE", "TIMESTAMP"
+      "BOOLEAN",
+      "BIGINT",
+      "DECIMAL",
+      "VARCHAR",
+      "DATE",
+      "TIMESTAMP"
     )
 
   it should "filter by data_type when the request specifies one" in:
@@ -249,8 +342,8 @@ class FlightProducerImplTypeInfoSpec extends AnyFlatSpec with Matchers:
     val listener = new CapturingListener
     producer.getStreamTypeInfo(cmd, fakeContext, listener)
     listener.done shouldBe true
-    listener.rowCount  shouldBe 0
-    listener.schema      should not be null
+    listener.rowCount shouldBe 0
+    listener.schema should not be null
     listener.schema.findField("type_name") should not be null
 
   import org.apache.arrow.flight.sql.impl.FlightSql.SqlInfo
@@ -355,8 +448,7 @@ class FlightProducerImplTypeInfoSpec extends AnyFlatSpec with Matchers:
     SqlInfo.SQL_STORED_FUNCTIONS_USING_CALL_SYNTAX_SUPPORTED_VALUE
   )
 
-  "FlightProducerImpl.getStreamSqlInfo" should
-    "echo back the info_names the client requested" in:
+  "FlightProducerImpl.getStreamSqlInfo" should "echo back the info_names the client requested" in:
     val producer = setupProducer()
     val cmd      = FlightSql.CommandGetSqlInfo
       .newBuilder()
@@ -368,7 +460,8 @@ class FlightProducerImplTypeInfoSpec extends AnyFlatSpec with Matchers:
     listener.errored shouldBe null
     listener.done shouldBe true
     listener.infoNames.toSet should contain allOf (
-      FLIGHT_SQL_SERVER_NAME.toLong, FLIGHT_SQL_SERVER_VERSION.toLong
+      FLIGHT_SQL_SERVER_NAME.toLong,
+      FLIGHT_SQL_SERVER_VERSION.toLong
     )
 
   // R7 fix-up after R15 redeploy: advertising
@@ -377,7 +470,7 @@ class FlightProducerImplTypeInfoSpec extends AnyFlatSpec with Matchers:
   // implement and which throws UNIMPLEMENTED. Honest answer: NONE.
   it should "report SQL_SUPPORTED_TRANSACTION_NONE for FlightSqlServerTransaction" in:
     val producer = setupProducer()
-    val cmd = FlightSql.CommandGetSqlInfo
+    val cmd      = FlightSql.CommandGetSqlInfo
       .newBuilder()
       .addInfo(SqlInfo.FLIGHT_SQL_SERVER_TRANSACTION_VALUE)
       .build()

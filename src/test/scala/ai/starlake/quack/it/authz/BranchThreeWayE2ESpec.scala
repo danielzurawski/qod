@@ -25,7 +25,8 @@ import scala.util.{Failure, Success, Try, Using}
   * hold, encryption, a stage past one session handle's life, and no cell value left behind in the
   * control plane; then what a plain user may do and read of a branch, by session and by token, and
   * that a mask holds through a proposal. Manager on 20975 (REST) / 31375 (FlightSQL) / 29511 (front
-  * door), relay 20985, nodes 23280-23289.
+  * door), relay 20985, nodes 23620-23639: twenty ports, as each node takes two (its own and the
+  * exchange port above it).
   */
 class BranchThreeWayE2ESpec
     extends AnyFlatSpec
@@ -77,8 +78,8 @@ class BranchThreeWayE2ESpec
         31375,
         29511,
         20985,
-        23280,
-        23289,
+        23620,
+        23639,
         filesRoot = root,
         stackPrefixes = List("acmebr3x"),
         // The default, 60 s, is a third of what the maintenance case waits for its run.
@@ -415,7 +416,8 @@ class BranchThreeWayE2ESpec
             "SELECT sleep_ms(61000)",
             "COMMIT"
           ),
-          NodePrincipal.System
+          NodePrincipal.System,
+          () => false
         )
         .unsafeRunSync()
       answer shouldBe Right(())
@@ -1249,19 +1251,25 @@ class BranchThreeWayE2ESpec
       List("***")
     def on(branch: String) = as("carol", CarolPw, "masked", Some(branch))
 
-    /** A guess written into their own branch: native CLS refuses them every write to a table their
+    /** A guess written into their own branch: the node refuses them every write to a table their
       * column policy covers, so the guess is placed there by a superuser, and what they are shown
       * of the proposal is judged as if they had written it.
       */
-    def guessOn(branch: String, statement: String): Unit =
+    def guessOn(branch: String, statement: String, refusal: String): Unit =
       stack.flight(statement, "carol", CarolPw, Acme, "masked", branch = Some(branch)) match
-        case Left(err) =>
-          err should include("writes to a column-policy table are not supported in native CLS")
+        case Left(err)   => err should include(refusal)
         case Right(rows) => fail(s"carol wrote to the masked table on $branch: $rows")
       sql("masked", statement, Some(branch))
+    // An UPDATE scans the table, and the mask's projection over that scan passes the row id's
+    // `filename` through, which the node's location rule reads as a read of the column: that
+    // refusal comes while the plan is described, before native CLS's write rule. An INSERT scans
+    // nothing of it, so native CLS's own refusal answers.
+    val updateRefused =
+      s"reading the filename column of $td.main.fact names where its data files are stored"
+    val insertRefused = "writes to a column-policy table are not supported in native CLS"
     // On their own branches: an UPDATE of the masked cell, and a row keyed on the masked column.
     List("cell-right" -> "top-secret", "cell-wrong" -> "not-it").foreach { (branch, guess) =>
-      guessOn(branch, s"UPDATE $td.main.fact SET note = '$guess' WHERE id = 5")
+      guessOn(branch, s"UPDATE $td.main.fact SET note = '$guess' WHERE id = 5", updateRefused)
       on(branch)(s"UPDATE $td.main.beside SET qty = 1 WHERE id = 5")
     }
     // The change feed is no relation a mask applies to: no diff for them, no value by that way.
@@ -1274,7 +1282,7 @@ class BranchThreeWayE2ESpec
       }
     }
     List("key-right" -> "also-secret", "key-wrong" -> "not-it").foreach { (branch, guess) =>
-      guessOn(branch, s"INSERT INTO $td.main.fact VALUES (60000, '$guess', 1)")
+      guessOn(branch, s"INSERT INTO $td.main.fact VALUES (60000, '$guess', 1)", insertRefused)
       on(branch)(s"UPDATE $td.main.beside SET qty = 1 WHERE id = 5")
     }
 

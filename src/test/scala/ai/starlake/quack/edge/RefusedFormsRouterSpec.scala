@@ -68,7 +68,7 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
       def isAlive(id: String)            = n.contains(id)
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(ai.starlake.quack.model.Tenant(poolKey.tenant)).unsafeRunSync()
     sup
@@ -206,7 +206,7 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
         poolKey,
         "SUMMARIZE t",
         Some(tenantUser),
-        (node, wrappedSql, _, _, principal) =>
+        (node, wrappedSql, _, _, principal, _) =>
           router.adapter.send(node, wrappedSql, principal, None).map(NodeOutcome.fromQuackResponse),
         purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
       )
@@ -265,7 +265,7 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
 
   /** The Arrow transport's evaluator and relay, as a test passes them to `executeWith`. */
   private def transport(router: FlightSqlRouter) =
-    val evaluate: FlightSqlRouter.NodeSend[NodeRows] = (node, wrappedSql, _, _, principal) =>
+    val evaluate: FlightSqlRouter.NodeSend[NodeRows] = (node, wrappedSql, _, _, principal, _) =>
       router.adapter.send(node, wrappedSql, principal, None).map {
         case QuackResponse.Ok(rows, ms, close) =>
           try
@@ -275,7 +275,7 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
         case QuackResponse.Failed(QuackError.Transient(m, unsent), ms) =>
           NodeOutcome.Transient(m, ms, unsent)
       }
-    val relay: FlightSqlRouter.NodeSend[Unit] = (node, wrappedSql, _, _, principal) =>
+    val relay: FlightSqlRouter.NodeSend[Unit] = (node, wrappedSql, _, _, principal, _) =>
       router.adapter.send(node, wrappedSql, principal, None).map {
         case QuackResponse.Ok(_, ms, close) => NodeOutcome.Ok((), ms, close)
         case QuackResponse.Failed(err, ms)  => NodeOutcome.Permanent(err.toString, ms)

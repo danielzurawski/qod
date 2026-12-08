@@ -729,6 +729,121 @@ class LocalQuackBackendSpec extends AnyFlatSpec with Matchers with org.scalatest
     orphan.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
     orphan.isAlive shouldBe false
 
+  it should "lease each node its port and the exchange port above it when qod-node serves the exchange" in:
+    val captures = List.fill(2)(java.io.File.createTempFile("env-capture-exchange-", ".txt"))
+    captures.foreach(_.deleteOnExit())
+    val backend = new LocalQuackBackend(
+      min = 23250,
+      max = 23253,
+      commandFor = (spec, _, _) =>
+        envDumpCmd(captures(if spec.nodeId == "node-x1" then 0 else 1).getAbsolutePath, 5),
+      nodeKeys = ai.starlake.quack.edge.authz.NodeKeys.ephemeral(),
+      nodeAuthzLimits = ai.starlake.quack.NodeAuthzLimitsConfig(),
+      nodeFiles = ai.starlake.quack.NodeFilesConfig(),
+      exchange = true
+    )
+    val key   = PoolKey("t", "t_default", "p")
+    val nodes = List("node-x1", "node-x2").map { id =>
+      backend.start(NodeSpec(key, id, Role.Dual, Map.empty, Map.empty)).unsafeRunSync()
+    }
+    try
+      // Two ports each: 23250/23251 and 23252/23253, so a third node finds no pair.
+      nodes.map(_.port).sorted shouldBe List(23250, 23252)
+      nodes.foreach(n => backend.exchangePort(n) shouldBe Some(n.port + 1))
+      nodes.zip(captures).foreach { (n, capture) =>
+        val deadline = System.currentTimeMillis() + 3000
+        while capture.length() == 0 && System.currentTimeMillis() < deadline do Thread.sleep(50)
+        java.nio.file.Files.readString(capture.toPath) should include(
+          s"${ExchangePort.EnvVar}=${n.port + 1}"
+        )
+      }
+      an[Exception] should be thrownBy
+        backend.start(NodeSpec(key, "node-x3", Role.Dual, Map.empty, Map.empty)).unsafeRunSync()
+    finally nodes.foreach(n => backend.stop(key, n.nodeId).unsafeRunSync())
+
+  it should "name no exchange port when qod-node does not serve the exchange" in:
+    val capture = java.io.File.createTempFile("env-capture-noexchange-", ".txt")
+    capture.deleteOnExit()
+    val backend = new LocalQuackBackend(
+      min = 23254,
+      max = 23255,
+      commandFor = (_, _, _) => envDumpCmd(capture.getAbsolutePath, 5),
+      nodeKeys = ai.starlake.quack.edge.authz.NodeKeys.ephemeral(),
+      nodeAuthzLimits = ai.starlake.quack.NodeAuthzLimitsConfig(),
+      nodeFiles = ai.starlake.quack.NodeFilesConfig()
+    )
+    val key  = PoolKey("t", "t_default", "p")
+    val node =
+      backend.start(NodeSpec(key, "node-nx", Role.Dual, Map.empty, Map.empty)).unsafeRunSync()
+    try
+      backend.exchangePort(node) shouldBe None
+      val deadline = System.currentTimeMillis() + 3000
+      while capture.length() == 0 && System.currentTimeMillis() < deadline do Thread.sleep(50)
+      java.nio.file.Files.readString(capture.toPath) should not include s"${ExchangePort.EnvVar}="
+    finally backend.stop(key, "node-nx").unsafeRunSync()
+
+  it should "give libpq resolved QOD TLS aliases and an absolute persistent CA path" in:
+    val cwd     = java.nio.file.Paths.get(".").toAbsolutePath.normalize()
+    val ca      = java.nio.file.Files.createTempFile(cwd, "qod-local-ca-", ".pem")
+    val capture = java.io.File.createTempFile("env-capture-pg-tls-", ".txt")
+    val tlsEnv  = Map(
+      "QOD_PG_SSLMODE"     -> "verify-full",
+      "PGSSLMODE"          -> "disable",
+      "QOD_PG_SSLROOTCERT" -> ca.getFileName.toString,
+      "PGSSLROOTCERT"      -> "/unavailable/lower-priority-ca.pem"
+    )
+    val backend = new LocalQuackBackend(
+      min = 23256,
+      max = 23257,
+      commandFor = (_, _, _) => envDumpCmd(capture.getAbsolutePath, 5),
+      nodeKeys = ai.starlake.quack.edge.authz.NodeKeys.ephemeral(),
+      nodeAuthzLimits = ai.starlake.quack.NodeAuthzLimitsConfig(),
+      nodeFiles = ai.starlake.quack.NodeFilesConfig(),
+      pgTls = ai.starlake.quack.ondemand.PgTls.fromEnv(tlsEnv.get)
+    )
+    val key  = PoolKey("t", "t_default", "p")
+    val spec = NodeSpec(key, "node-pg-tls", Role.Dual, Map.empty, Map.empty)
+    try
+      java.nio.file.Files.writeString(ca, "CA bundle remains available for later connections\n")
+      backend.start(spec).unsafeRunSync()
+      val deadline = System.currentTimeMillis() + 3000
+      while capture.length() == 0 && System.currentTimeMillis() < deadline do Thread.sleep(50)
+      val out = java.nio.file.Files.readString(capture.toPath)
+      out should include("PGSSLMODE=verify-full")
+      out should include(s"PGSSLROOTCERT=$ca")
+      java.nio.file.Files.isReadable(ca) shouldBe true
+      backend.stop(key, spec.nodeId).unsafeRunSync()
+      // The manager owns the shared bundle; node cleanup must not remove it.
+      java.nio.file.Files.isReadable(ca) shouldBe true
+    finally
+      backend.stop(key, spec.nodeId).unsafeRunSync()
+      java.nio.file.Files.deleteIfExists(ca)
+      java.nio.file.Files.deleteIfExists(capture.toPath)
+
+  it should "forward no libpq TLS variables for explicitly empty settings" in:
+    val capture = java.io.File.createTempFile("env-capture-pg-empty-", ".txt")
+    val backend = new LocalQuackBackend(
+      min = 23258,
+      max = 23259,
+      commandFor = (_, _, _) => envDumpCmd(capture.getAbsolutePath, 5),
+      nodeKeys = ai.starlake.quack.edge.authz.NodeKeys.ephemeral(),
+      nodeAuthzLimits = ai.starlake.quack.NodeAuthzLimitsConfig(),
+      nodeFiles = ai.starlake.quack.NodeFilesConfig(),
+      pgTls = ai.starlake.quack.ondemand.PgTls()
+    )
+    val key  = PoolKey("t", "t_default", "p")
+    val spec = NodeSpec(key, "node-pg-empty", Role.Dual, Map.empty, Map.empty)
+    try
+      backend.start(spec).unsafeRunSync()
+      val deadline = System.currentTimeMillis() + 3000
+      while capture.length() == 0 && System.currentTimeMillis() < deadline do Thread.sleep(50)
+      val lines = java.nio.file.Files.readString(capture.toPath).linesIterator.toList
+      lines.exists(_.startsWith("PGSSLMODE=")) shouldBe false
+      lines.exists(_.startsWith("PGSSLROOTCERT=")) shouldBe false
+    finally
+      backend.stop(key, spec.nodeId).unsafeRunSync()
+      java.nio.file.Files.deleteIfExists(capture.toPath)
+
 object LocalQuackBackendSpec:
   val isWindows: Boolean = sys.props.getOrElse("os.name", "").toLowerCase.contains("win")
 

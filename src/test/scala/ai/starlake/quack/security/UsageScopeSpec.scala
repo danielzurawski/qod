@@ -347,6 +347,54 @@ class UsageScopeSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers 
     } finally h.shutdown()
   }
 
+  it should "show a split run's compute time on the admin usage, and only the wall time on a user's own" in {
+    val ts  = new RecordingTelemetryStore
+    val fix = SecurityFixtures.freshStore()
+    val h   = ManagerServerHarness.boot(fix.store, telemetryStore = ts)
+    try {
+      val at = Instant.now().minusSeconds(86400L)
+      ts.appendStatements(
+        List(
+          E1.copy(
+            ts = at,
+            durationMs = 100L,
+            runMode = "engine",
+            fragments = Some(2),
+            computeMs = Some(275L)
+          )
+        )
+      )
+      ts.recomputeRollups(None, Instant.now().plusSeconds(2 * 86400L))
+      val from = at.minusSeconds(2 * 86400L)
+      val to   = Instant.now().plusSeconds(2 * 86400L)
+      val root = h.mintToken(SecurityFixtures.RootUsername, SecurityFixtures.RootPassword)
+      val all  = get(
+        h.httpClient,
+        s"${h.baseUrl}/api/usage?groupBy=tenant&tenant=$AcmeTenantId&from=$from&to=$to",
+        apiKey = Some(root)
+      )
+      withClue(s"admin usage body: ${all.body()}") {
+        all.statusCode() shouldBe 200
+        val acme = groupsOf(all.body()).head
+        engineMsOf(acme) shouldBe Some(100L)
+        acme.hcursor.get[Long]("computeMs").toOption shouldBe Some(275L)
+        daysOf(acme).map(_.hcursor.get[Long]("computeMs").toOption) shouldBe List(Some(275L))
+      }
+      val alice =
+        h.mintToken(
+          SecurityFixtures.AliceUsername,
+          SecurityFixtures.AlicePassword,
+          Some(AcmeTenantId)
+        )
+      val mine = get(h.httpClient, s"${h.baseUrl}/api/profile/usage?days=7", apiKey = Some(alice))
+      withClue(s"profile usage body: ${mine.body()}") {
+        mine.statusCode() shouldBe 200
+        groupsOf(mine.body()).flatMap(engineMsOf) shouldBe List(100L)
+        mine.body() should not include "\"computeMs\""
+      }
+    } finally h.shutdown()
+  }
+
   it should "return 400 invalid_time for an invalid ?from= value" in {
     val (h, _, _) = bootHarness()
     try {

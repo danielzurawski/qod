@@ -71,6 +71,7 @@ class NodeHandlesVerifySpec extends AnyFlatSpec with Matchers:
     "rowPolicies"    -> Json.arr(),
     "columnPolicies" -> Json.arr(),
     "policyBundle"   -> Json.fromString(""),
+    "task"           -> Json.fromString(""),
     "nonce"          -> Json.fromString("0123456789abcdef0123456789abcdef"),
     "exp"            -> Json.fromLong(Now + 60_000L)
   )
@@ -139,6 +140,8 @@ class NodeHandlesVerifySpec extends AnyFlatSpec with Matchers:
     verified(Payload.mapObject(_.add("readOnly", Json.arr(Json.fromString("crm"))))).map(
       _.readOnly
     ) shouldBe Right(List("crm"))
+    verified(Payload.mapObject(_.add("task", Json.fromString("facts")))).map(_.task) shouldBe
+      Right(NodeTask.Facts)
     List(
       Payload.mapObject(_.remove("policyBundle")),
       Payload.mapObject(_.add("policyBundle", Json.fromString("not-a-digest"))),
@@ -163,6 +166,10 @@ class NodeHandlesVerifySpec extends AnyFlatSpec with Matchers:
       Payload.mapObject(_.add("creds", Json.fromString("D" * 64))),
       Payload.mapObject(_.add("creds", Json.fromString("d" * 63))),
       Payload.mapObject(_.remove("principal")),
+      Payload.mapObject(_.remove("task")),
+      Payload.mapObject(_.add("task", Json.fromString("PLAN"))),
+      Payload.mapObject(_.add("task", Json.fromString("shuffle"))),
+      Payload.mapObject(_.add("task", Json.Null)),
       Payload.mapObject(_.remove("readOnly")),
       Payload.mapObject(_.add("readOnly", Json.fromString("crm"))),
       Payload.mapObject(_.add("readOnly", Json.arr(Json.fromInt(7)))),

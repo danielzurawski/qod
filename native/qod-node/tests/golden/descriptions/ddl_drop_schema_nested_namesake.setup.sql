@@ -1,0 +1,3 @@
+CREATE SCHEMA a;
+CREATE SCHEMA memory.a.s1;
+CREATE SCHEMA memory.a.s1.kid;

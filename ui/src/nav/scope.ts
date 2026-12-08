@@ -4,6 +4,12 @@ export type Scope = { kind: 'all' } | { kind: 'tenant'; tenant: string };
 
 export const ALL: Scope = { kind: 'all' };
 
+/** Where the scoped catch-all route (`/t/:tenant/*`, `/all/*`) sends an unknown path: the scope's
+  * dashboard. React Router 7 resolves a relative path in a splat route from the whole matched URL,
+  * so a bare `dashboard` would send `/t/acme/x` to `/t/acme/x/dashboard`, which the splat matches
+  * again, forever; `..` climbs to the scope's own route first. */
+export const SCOPE_CATCH_ALL = '../dashboard';
+
 /** Sections (first segment after the scope prefix) that only make sense for one tenant. */
 const TENANT_ONLY = new Set([
   'databases', 'catalog', 'pools', 'maintenance', 'branches',

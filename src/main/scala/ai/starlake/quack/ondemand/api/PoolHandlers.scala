@@ -1,7 +1,7 @@
 package ai.starlake.quack.ondemand.api
 
 import ai.starlake.quack.edge.adapter.{EngineStatsTracker, NodeLoadTracker}
-import ai.starlake.quack.model.{AutoscaleBand, PoolKey, QuantitySyntax}
+import ai.starlake.quack.model.{AutoscaleBand, PoolKey, QuantitySyntax, SplitSettings}
 import ai.starlake.quack.route.{NodeLoad, NodeUnhealthy}
 import ai.starlake.quack.ondemand.{PoolState, PoolSupervisor, SupervisorError}
 import ai.starlake.quack.ondemand.auth.SessionScope
@@ -44,9 +44,15 @@ final class PoolHandlers(
     */
   def fleetEnabled: Boolean = sup.fleetEnabled
 
-  /** An error's text as a caller who is not a superuser reads it. */
+  /** An error's text as a caller who is not a superuser reads it, as to QoD's Postgres server (the
+    * managed bucket is [[managedBucketMask]]'s, applied to the whole answer).
+    */
   def textForTenant(text: String): String =
     ai.starlake.quack.model.TenantDb.textShownToTenant(text, sup.metastoreDefaults)
+
+  /** What a caller who is not a superuser reads in place of the managed bucket's location. */
+  def managedBucketMask: ai.starlake.quack.ondemand.storage.ManagedBucketMask =
+    sup.managedBucketMask
 
   /** Fleet server liveness by name, read ONCE per listing request off the compute pool. Any error
     * degrades to empty (serverState None): server state is decoration, the listing must not fail
@@ -76,13 +82,14 @@ final class PoolHandlers(
       val block =
         if viewer.superuser then sup.poolBlockReason(key) else sup.poolBlockReasonForTenant(key)
       // Set for a node the health probe holds out of routing, which `status` does not say.
-      val held = p.nodes.flatMap(n => tracker.snapshot(n.nodeId).localFilesNotOff)
+      val held  = p.nodes.flatMap(n => tracker.snapshot(n).localFilesNotOff)
+      val split = sup.splitSettings(key).getOrElse(SplitSettings.Default)
       PoolResponse(
         tenant = key.tenant,
         tenantDb = key.tenantDb,
         pool = key.pool,
         nodes = p.nodes.map { n =>
-          val load            = tracker.snapshot(n.nodeId)
+          val load            = tracker.snapshot(n)
           val (p50, p95, p99) = tracker.latencyPercentiles(n.nodeId)
           val engine          = engineStats.snapshot(n.nodeId)
           NodeInfo(
@@ -120,18 +127,25 @@ final class PoolHandlers(
               PoolSupervisor.tenantDisabledMessage(p.key.tenant)
             )
           )
-          .orElse(Option.when(held.nonEmpty)(held.mkString(" "))),
+          .orElse(Option.when(held.nonEmpty)(held.mkString(" ")))
+          .map(d => if viewer.superuser then d else sup.managedBucketMask.maskError(d)),
         metastore = HandlerResolvers.metastoreFor(
           viewer,
           p.metastore,
           sup.findTenantDb(key.tenant, key.tenantDb).fold(Map.empty[String, String])(_.metastore),
-          sup.metastoreDefaults
+          sup.metastoreDefaults,
+          sup.managedBucketMask
         ),
         disabled = p.disabled,
         suspended = p.suspended,
         id = sup.poolId(key).getOrElse(""),
         cohorts = poolEntityCohorts.map(PoolCohortDto.fromModel),
-        initSql = p.initSql,
+        // Strict: a tenant admin sends it back to edit it (setInitSql restores the real value). One
+        // a tenant wrote reads as written: masking it would confirm a guess it holds.
+        initSql =
+          if viewer.superuser || !sup.poolId(key).flatMap(sup.poolEntity).exists(_.initSqlTrusted)
+          then p.initSql
+          else sup.managedBucketMask.mask(p.initSql),
         cpu = p.cpu,
         memory = p.memory,
         minNodes = band.map(_._1),
@@ -139,7 +153,8 @@ final class PoolHandlers(
         pending = sup.pendingCount(key),
         pendingReason = sup.pendingReason(key),
         pendingDetail = sup.pendingDetail(key),
-        initSqlTrusted = sup.poolId(key).flatMap(sup.poolEntity).exists(_.initSqlTrusted)
+        initSqlTrusted = sup.poolId(key).flatMap(sup.poolEntity).exists(_.initSqlTrusted),
+        split = split.enabled
       )
     }
 
@@ -217,9 +232,18 @@ final class PoolHandlers(
           bandShapeErr.getOrElse("elastic pools cannot use authored cohorts (scaling clears them)")
         )
       else bandShapeErr
-    // The marker text, and a tenant admin's initSql over the size cap.
+    // The marker text, a tenant admin's initSql over the size cap or naming the display bucket.
     val initSqlRefusal = req.initSql.flatMap(sql =>
-      InitSqlTrust.markerRefusal(sql).orElse(InitSqlTrust.sizeRefusal(sql, gateBypass))
+      InitSqlTrust
+        .markerRefusal(sql)
+        .orElse(InitSqlTrust.sizeRefusal(sql, gateBypass))
+        .orElse(
+          Option
+            .when(!gateBypass)(
+              sup.managedBucketMask.writtenBack("initSql", sql, None).left.toOption
+            )
+            .flatten
+        )
     )
     if req.cpu.nonEmpty && !QuantitySyntax.validCpu(req.cpu) then
       IO.pure(
@@ -325,6 +349,7 @@ final class PoolHandlers(
                         podTemplateYaml = req.podTemplateYaml,
                         minNodes = req.minNodes,
                         maxNodes = req.maxNodes,
+                        split = SplitSettings(enabled = req.split),
                         // -1 is the DTO's "not provided" sentinel: inherit the manager-wide
                         // hibernation default. 0 opts the pool out; positive sets its window.
                         idleTimeoutSec = Some(req.idleTimeoutSec).filter(_ >= 0),
@@ -365,6 +390,16 @@ final class PoolHandlers(
                             (
                               StatusCode.BadRequest,
                               ErrorResponse(PoolSupervisor.LocalFilesOffCode, off.getMessage)
+                            )
+                          )
+                        case off: PoolSupervisor.AzureAccountRequired =>
+                          Left(
+                            (
+                              StatusCode.BadRequest,
+                              ErrorResponse(
+                                PoolSupervisor.AzureAccountRequiredCode,
+                                off.getMessage
+                              )
                             )
                           )
                         case off: PoolSupervisor.TenantDisabledOff =>
@@ -424,8 +459,8 @@ final class PoolHandlers(
                 (
                   StatusCode.Conflict,
                   ErrorResponse(
-                    "pool_suspended",
-                    s"pool $key is suspended; resume it before scaling"
+                    PoolSupervisor.PoolSuspendedCode,
+                    PoolSupervisor.poolSuspendedMessage(key)
                   )
                 )
               )
@@ -484,12 +519,35 @@ final class PoolHandlers(
                             )
                           )
                         )
+                      case Left(off: PoolSupervisor.AzureAccountRequired) =>
+                        IO.pure(
+                          Left(
+                            (
+                              StatusCode.BadRequest,
+                              ErrorResponse(
+                                PoolSupervisor.AzureAccountRequiredCode,
+                                off.getMessage
+                              )
+                            )
+                          )
+                        )
                       case Left(off: PoolSupervisor.TenantDisabledOff) =>
                         IO.pure(
                           Left(
                             (
                               StatusCode.Conflict,
                               ErrorResponse(PoolSupervisor.TenantDisabledCode, off.getMessage)
+                            )
+                          )
+                        )
+                      // The stored row is suspended though the cache was not (a peer's suspend
+                      // this replica has not restored yet): the pre-check's answer.
+                      case Left(off: PoolSupervisor.PoolSuspended) =>
+                        IO.pure(
+                          Left(
+                            (
+                              StatusCode.Conflict,
+                              ErrorResponse(PoolSupervisor.PoolSuspendedCode, off.getMessage)
                             )
                           )
                         )
@@ -725,44 +783,63 @@ final class PoolHandlers(
         val key           = PoolKey(req.tenant, req.tenantDb, req.pool)
         val writerTrusted = SuperuserCheck.reject(apiKey)(scopeOf).isEmpty
         val stored        = sup.poolId(key).flatMap(sup.poolEntity).map(_.initSql)
-        InitSqlTrust
-          .markerRefusal(req.initSql)
-          .orElse(InitSqlTrust.sizeRefusal(req.initSql, writerTrusted)) match
-          case Some(msg) =>
-            IO.pure(Left((StatusCode.BadRequest, ErrorResponse("init_sql_refused", msg))))
-          case None if stored.isEmpty =>
-            IO.pure(Left((StatusCode.NotFound, ErrorResponse("not_found", s"pool $key not found"))))
-          case None =>
-            InitSqlChecker
-              .writeCheck(initSqlChecker, writerTrusted, req.initSql, stored)
-              .flatMap {
-                case Left(message) =>
-                  IO.pure(Left((StatusCode.BadRequest, ErrorResponse("init_sql_refused", message))))
-                case Right(warning) =>
-                  sup.setPoolInitSql(key, req.initSql, writerTrusted).map {
-                    case Left(err) =>
-                      Left((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
-                    case Right(_) =>
-                      // The field name only, never the SQL: init SQL may carry credentials.
-                      audit.rest(
-                        apiKey,
-                        "control-plane",
-                        AuditActions.PoolSetInitSql,
-                        "ok",
-                        tenant = Some(req.tenant),
-                        target = Some(key.toString)
+        // What a tenant admin sends back as it was shown is the stored text; a text newly naming
+        // the display bucket is refused (TenantDbHandlers.shownWrittenBack).
+        val written =
+          if writerTrusted then Right(req.initSql)
+          else sup.managedBucketMask.writtenBack("initSql", req.initSql, stored)
+        written match
+          case Left(msg) =>
+            IO.pure(Left((StatusCode.BadRequest, ErrorResponse("masked_location", msg))))
+          case Right(sql) =>
+            setInitSqlWritten(req.copy(initSql = sql), key, writerTrusted, stored, apiKey)(scopeOf)
+
+  /** [[setInitSql]] of the text to store. */
+  private def setInitSqlWritten(
+      req: SetPoolInitSqlRequest,
+      key: PoolKey,
+      writerTrusted: Boolean,
+      stored: Option[String],
+      apiKey: Option[String]
+  )(scopeOf: SessionScope.Resolver): Out[PoolResponse] =
+    InitSqlTrust
+      .markerRefusal(req.initSql)
+      .orElse(InitSqlTrust.sizeRefusal(req.initSql, writerTrusted)) match
+      case Some(msg) =>
+        IO.pure(Left((StatusCode.BadRequest, ErrorResponse("init_sql_refused", msg))))
+      case None if stored.isEmpty =>
+        IO.pure(Left((StatusCode.NotFound, ErrorResponse("not_found", s"pool $key not found"))))
+      case None =>
+        InitSqlChecker
+          .writeCheck(initSqlChecker, writerTrusted, req.initSql, stored)
+          .flatMap {
+            case Left(message) =>
+              IO.pure(Left((StatusCode.BadRequest, ErrorResponse("init_sql_refused", message))))
+            case Right(warning) =>
+              sup.setPoolInitSql(key, req.initSql, writerTrusted).map {
+                case Left(err) =>
+                  Left((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
+                case Right(_) =>
+                  // The field name only, never the SQL: init SQL may carry credentials.
+                  audit.rest(
+                    apiKey,
+                    "control-plane",
+                    AuditActions.PoolSetInitSql,
+                    "ok",
+                    tenant = Some(req.tenant),
+                    target = Some(key.toString)
+                  )
+                  respond(key, Map.empty, scopeOf(apiKey)) match
+                    case Some(r) => Right(r.copy(initSqlWarning = warning))
+                    case None    =>
+                      Left(
+                        (
+                          StatusCode.NotFound,
+                          ErrorResponse("not_found", s"pool $key disappeared after update")
+                        )
                       )
-                      respond(key, Map.empty, scopeOf(apiKey)) match
-                        case Some(r) => Right(r.copy(initSqlWarning = warning))
-                        case None    =>
-                          Left(
-                            (
-                              StatusCode.NotFound,
-                              ErrorResponse("not_found", s"pool $key disappeared after update")
-                            )
-                          )
-                  }
               }
+          }
 
   def setResources(req: SetPoolResourcesRequest, apiKey: Option[String])(
       scopeOf: SessionScope.Resolver
@@ -963,6 +1040,52 @@ final class PoolHandlers(
                       )
                     )
             }
+
+  /** Turns a pool's distributed queries on or off (the update applies under the pool's lock). A
+    * tenant admin of the pool's tenant or a superuser.
+    */
+  def setPoolSplit(req: SetPoolSplitRequest, apiKey: Option[String])(
+      scopeOf: SessionScope.Resolver
+  ): Out[PoolResponse] =
+    TenantScopeCheck.reject(apiKey, req.tenant)(scopeOf) match
+      case Some(err) =>
+        audit.rest(
+          apiKey,
+          "control-plane",
+          AuditActions.PoolSetSplit,
+          "denied",
+          tenant = Some(req.tenant)
+        )
+        IO.pure(Left(err))
+      case None =>
+        val key = PoolKey(req.tenant, req.tenantDb, req.pool)
+        sup
+          .setPoolSplit(key, _.copy(enabled = req.split))
+          .map {
+            case Left(err: SupervisorError.NotFound) =>
+              Left((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
+            case Left(err) =>
+              Left((StatusCode.Conflict, ErrorResponse("update_failed", err.message)))
+            case Right(pool) =>
+              audit.rest(
+                apiKey,
+                "control-plane",
+                AuditActions.PoolSetSplit,
+                "ok",
+                tenant = Some(req.tenant),
+                target = Some(key.toString),
+                detail = Map("split" -> pool.split.enabled.toString)
+              )
+              respond(key, Map.empty, scopeOf(apiKey)) match
+                case Some(r) => Right(r)
+                case None    =>
+                  Left(
+                    (
+                      StatusCode.NotFound,
+                      ErrorResponse("not_found", s"pool $key disappeared after update")
+                    )
+                  )
+          }
 
 object PoolHandlers:
 

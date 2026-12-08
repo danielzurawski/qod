@@ -68,6 +68,11 @@ struct Installed {
 	std::vector<std::string> read_only;
 	std::vector<RowPolicy> row_policies;
 	std::vector<ColumnPolicy> column_policies;
+	//! The handle's task (node protocol 12): "facts" answers the next statement's plan facts v2 instead of
+	//! running it (plan_facts.hpp), "stage" runs one task of a distributed run under `stage`; "" runs it.
+	std::string task;
+	//! A stage task's directive (task "stage"): what qod_input and qod_exchange_send admit.
+	StageDirective stage;
 };
 
 //! What one verdict admitted: the plan it was taken for and the session it holds for.
@@ -83,6 +88,12 @@ struct Admitted {
 	std::vector<std::string> read_only;
 	std::vector<RowPolicy> row_policies;
 	std::vector<ColumnPolicy> column_policies;
+	//! The handle's task (node protocol 12): a statement prepared as a facts call answers its plan facts,
+	//! an ordinary one runs, so neither is executed under the other's handle without a rebind.
+	std::string task;
+	//! A stage task's directive: a statement prepared for one run, exchange or partition never executes
+	//! for another without a rebind, which binds qod_input and qod_exchange_send again.
+	StageDirective stage;
 };
 
 constexpr int64_t kNeverExpires = std::numeric_limits<int64_t>::max();
@@ -103,8 +114,8 @@ bool ExpiredInPlanning(const Admitted *pending, const Installed &current, int64_
 
 //! True when a prepared statement must be bound (described and decided) again before it executes:
 //! no verdict is stored with it (`stored` null), or the stored one was taken for another principal,
-//! policy version, session context or set of read-only catalogs than `current`, or has expired at
-//! `now_ms`.
+//! policy version, session context, set of read-only catalogs, policies, task or stage directive than `current`, or has
+//! expired at `now_ms`.
 bool RebindRequired(const Admitted *stored, const Installed &current, int64_t now_ms);
 
 //! Decision 24: empty to admit a statement whose plan writes into or targets `written` (lowercased
@@ -112,6 +123,19 @@ bool RebindRequired(const Admitted *stored, const Installed &current, int64_t no
 //! alias of `read_only` (a verified handle's, sorted) among them. For every principal, the system's
 //! included, before any verdict is reused or asked for.
 std::string ReadOnlyRefusal(const std::set<std::string> &written, const std::vector<std::string> &read_only);
+
+//! The prefix of the catalog names QoD keeps for its own use (the manager's DuckDbCatalogs.ReservedPrefix,
+//! decision 15): no principal but the system one names such a catalog (node protocol 13).
+constexpr const char *kReservedCatalogPrefix = "__qod_";
+
+//! Whether `name` starts with kReservedCatalogPrefix, its ASCII letters folded as DuckDB folds names.
+bool IsReservedCatalog(const std::string &name);
+
+//! Empty to admit a statement that names `catalogs` (Described::catalogs: what its plan reads, writes, creates,
+//! drops, alters, attaches or detaches; or what the parse screen found, ReservedCatalogNamed), else "QoD: catalog
+//! <name> is reserved" for the first of them IsReservedCatalog, unless the principal is the system one. For every
+//! other principal, superusers included, before any verdict is reused or asked for.
+std::string ReservedCatalogRefusal(const std::set<std::string> &catalogs, bool system);
 
 //! Why `next` may not install on a connection that holds `current` (null: none yet); empty when it
 //! may. The first handle installs its principal; a later one only refreshes it: the same principal,

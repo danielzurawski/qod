@@ -21,6 +21,7 @@ import ai.starlake.quack.model.{
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicLong
 import scala.collection.concurrent.TrieMap
+import scala.concurrent.duration.FiniteDuration
 
 /** Process-local fixture for unit tests that exercise the supervisor or handlers without standing
   * up a Postgres. Tracks the same per-entity shape as [[PostgresControlPlaneStore]] and enforces FK
@@ -230,7 +231,13 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
       throw new java.sql.SQLException(s"tenant-db $id has pool children")
     tenantDbs.remove(id)
 
-  def upsertPool(p: Pool): Unit                 = pools.put(p.id, p)
+  def upsertPool(p: Pool): Unit =
+    pools.put(p.id, pools.get(p.id).fold(p)(e => p.copy(split = e.split)))
+  def setPoolSplit(poolId: String, split: ai.starlake.quack.model.SplitSettings): Boolean =
+    pools.get(poolId).exists { e =>
+      pools.put(poolId, e.copy(split = split))
+      true
+    }
   def listPools(tenantDbId: String): List[Pool] =
     pools.values.filter(_.tenantDbId == tenantDbId).toList.sortBy(_.name)
   def deletePool(id: String): Unit =
@@ -288,6 +295,29 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
   def upsertNode(n: RunningNode, poolId: String): Unit =
     nodes.put(n.nodeId, n)
     nodeIndex.put(n.nodeId, poolId)
+
+  // The fleet store whose claims fence a fleet node's row, as Postgres's qodstate_fleet_server does.
+  @volatile private var fleet: Option[InMemoryFleetServerStore] = None
+
+  /** Pairs this store with `f` both ways: a fleet node's row is written only while `f` holds its
+    * claim, and `f`'s orphan release reads this store's node rows.
+    */
+  def fenceFleetNodesWith(f: InMemoryFleetServerStore): Unit =
+    fleet = Some(f)
+    f.readNodeRowsFrom(nodeExists)
+
+  // Mirrors Postgres: a fleet node (serverName set) is written only while its server holds its
+  // claim, judged under the fleet store's lock. A node with no serverName is not fenced. An
+  // unpaired store has no fleet store to judge against (a spec whose backend fakes fleet nodes
+  // without one) and writes every row.
+  def publishNode(n: RunningNode, poolId: String): Boolean = (n.serverName, fleet) match
+    case (Some(server), Some(f)) =>
+      f.whileClaimHeld(FleetClaim(server, n.nodeId, n.token))(upsertNode(n, poolId))
+    case _ =>
+      upsertNode(n, poolId)
+      true
+  def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean =
+    nodes.get(nodeId).map(n => nodes.put(nodeId, n.copy(maxConcurrent = max))).isDefined
   def listNodes(poolId: String): List[RunningNode] =
     nodeIndex.collect { case (nid, pid) if pid == poolId => nodes(nid) }.toList.sortBy(_.nodeId)
   def deleteNode(nodeId: String): Unit =
@@ -648,27 +678,54 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
     rowPolicies.put(p.id, p); p
   }
 
-  def updateRowPolicy(id: String, predicateSql: String): Boolean =
-    rowPolicies.get(id) match {
-      case Some(p) => rowPolicies.put(id, p.copy(predicateSql = predicateSql)); true
-      case None    => false
-    }
+  def listTenantRowPolicies(tenantId: String): List[RoleRowPolicy] =
+    val roleIds = listRoles(tenantId).map(_.id).toSet
+    rowPolicies.values.filter(p => roleIds.contains(p.roleId)).toList.sortBy(_.id)
 
-  def insertRowPolicyIfScopeFree(p: RoleRowPolicy): Either[RoleRowPolicy, RoleRowPolicy] =
+  def insertRowPolicyIfNameFree(
+      p: RoleRowPolicy,
+      tenantId: String
+  ): Either[RoleRowPolicy, RoleRowPolicy] =
     synchronized {
-      listRowPolicies(p.roleId).find(
-        ai.starlake.quack.ondemand.rbac.PolicyScope.of(_) ==
-          ai.starlake.quack.ondemand.rbac.PolicyScope.of(p)
+      val key = ai.starlake.quack.ondemand.rbac.PolicyScope.of(p)
+      listTenantRowPolicies(tenantId).find(
+        ai.starlake.quack.ondemand.rbac.PolicyScope.of(_) == key
       ) match
         case Some(existing) => Left(existing)
         case None           => Right(insertRowPolicy(p))
     }
 
-  def replaceRowPolicy(p: RoleRowPolicy): Boolean =
-    rowPolicies.get(p.id) match {
-      case Some(old) => rowPolicies.put(p.id, p.copy(roleId = old.roleId)); true
-      case None      => false
+  // Reads row `id` and applies only the changes given, under the store's lock: concurrent alters
+  // of one policy compose, and none reverts a field another changed.
+  def alterRowPolicyIfNameFree(
+      id: String,
+      tenantId: String,
+      name: Option[String],
+      roleId: Option[String],
+      predicateSql: Option[String]
+  ): Either[RoleRowPolicy, Option[RowPolicyAltered]] =
+    synchronized {
+      rowPolicies.get(id) match
+        case None         => Right(None)
+        case Some(stored) =>
+          val updated = stored.copy(
+            roleId = roleId.getOrElse(stored.roleId),
+            name = name.getOrElse(stored.name),
+            predicateSql = predicateSql.getOrElse(stored.predicateSql)
+          )
+          val key = ai.starlake.quack.ondemand.rbac.PolicyScope.of(updated)
+          listTenantRowPolicies(tenantId).find(o =>
+            o.id != id && ai.starlake.quack.ondemand.rbac.PolicyScope.of(o) == key
+          ) match
+            case Some(other) => Left(other)
+            case None        =>
+              rowPolicies.put(id, updated)
+              Right(Some(RowPolicyAltered(stored, updated)))
     }
+
+  // No lock to take: this double has no transactions (see atomically), and its writers of names
+  // check and write under `synchronized`. Specs that pin the lock run on Postgres.
+  def lockRowPolicyNames(tenantIds: Seq[String]): Unit = ()
 
   def deleteRowPolicy(id: String): Boolean = rowPolicies.remove(id).isDefined
 
@@ -1044,6 +1101,9 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
     * outcome run on Postgres (ManifestImportAtomicitySpec).
     */
   def atomically[A](f: => A): A = f
+
+  def whenNoTenants[A](lockTimeout: FiniteDuration)(f: => A): Option[A] =
+    synchronized(Option.when(tenants.isEmpty)(f))
 
   // A semaphore, not a lock: the holder may release it from another thread (an IO Resource).
   private val pinLocks = TrieMap.empty[(String, String), java.util.concurrent.Semaphore]

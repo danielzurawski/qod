@@ -13,8 +13,9 @@ import scala.compiletime.uninitialized
 import scala.jdk.CollectionConverters.*
 
 /** Which qod-node a local node runs, and that it starts here ([[QodNodeBinary]]). Stand-in binaries
-  * are shell scripts printing a build marker; the last case installs the vendored binary of this
-  * platform for real and runs it through its relative rpath.
+  * are shell scripts printing a build marker; the last case installs the bundled binary of this
+  * platform (CI's, staged or fetched before the build: git tracks none) for real and runs it
+  * through its relative rpath.
   */
 class QodNodeBinarySpec extends AnyFlatSpec with Matchers with BeforeAndAfterEach:
 
@@ -46,9 +47,25 @@ class QodNodeBinarySpec extends AnyFlatSpec with Matchers with BeforeAndAfterEac
   "the build marker" should "parse into protocol, DuckDB release and source id" in {
     QodNodeBinary.parseMarker("noise\n" + marker() + "\n") shouldBe
       Some(
-        QodNodeBinary.BuildInfo(QodNodeBinary.Protocol, QodNodeBinary.expectedDuckdb, "d54cbbe3df")
+        QodNodeBinary.BuildInfo(
+          QodNodeBinary.Protocol,
+          QodNodeBinary.expectedDuckdb,
+          "d54cbbe3df",
+          exchange = false
+        )
       )
     QodNodeBinary.parseMarker("qod-node 1.0") shouldBe None
+  }
+
+  it should "say whether the binary serves the exchange" in {
+    QodNodeBinary.parseMarker(marker() + ";exchange=true").map(_.exchange) shouldBe Some(true)
+    QodNodeBinary.parseMarker(marker() + ";exchange=false").map(_.exchange) shouldBe Some(false)
+    QodNodeBinary.parseMarker(marker() + ";exchange=true;extra=search").map(_.exchange) shouldBe
+      Some(true)
+    val bin = tmp.resolve("qod-node")
+    QodNodeBinary.servesExchange(bin, _ => Right(marker() + ";exchange=true\n")) shouldBe true
+    QodNodeBinary.servesExchange(bin, _ => Right(marker() + ";exchange=false\n")) shouldBe false
+    QodNodeBinary.servesExchange(bin, _ => Left("does not start")) shouldBe false
   }
 
   it should "name the node protocol native/qod-node/CMakeLists.txt compiles in" in {
@@ -63,6 +80,14 @@ class QodNodeBinarySpec extends AnyFlatSpec with Matchers with BeforeAndAfterEac
     dockerfile should include(
       "grep -q \"qod-node-build-info:protocol=${QOD_NODE_PROTOCOL};duckdb=v${DUCKDB_VERSION};\""
     )
+    // Kubernetes pods serve the exchange (KubernetesQuackBackend.exchangePort): the image's must.
+    dockerfile should include("grep -q ';exchange=true'")
+  }
+
+  it should "be served by the fleet worker image's qod-node" in {
+    // qod fleet join refuses a qod-node without the exchange, so the image refuses to build with one.
+    val dockerfile = Files.readString(Paths.get("Dockerfile"))
+    dockerfile should include("/opt/qod-node/bin/qod-node --build-info | grep -q ';exchange=true'")
   }
 
   it should "expect the pinned DuckDB release" in {
@@ -114,10 +139,11 @@ class QodNodeBinarySpec extends AnyFlatSpec with Matchers with BeforeAndAfterEac
     left.left.toOption.get should (include("does not start here") and include("libduckdb"))
   }
 
-  "with no QOD_NODE_BIN" should "name QOD_NODE_BIN when nothing is bundled for the platform" in {
+  "with no QOD_NODE_BIN" should "name both ways to a qod-node when nothing is bundled" in {
     val left =
-      QodNodeBinary.resolve(Map.empty, Some("windows-x86_64"), None, bundled = _ => None)
-    left.left.toOption.get should (include("windows-x86_64") and include(QodNodeBinary.EnvVar))
+      QodNodeBinary.resolve(Map.empty, Some("osx-aarch64"), None, bundled = _ => None)
+    left.left.toOption.get should (include("osx-aarch64") and include(QodNodeBinary.EnvVar) and
+      include("scripts/dev/fetch-qod-node-binaries.sh"))
   }
 
   it should "install the bundled binary beside the libduckdb cache, linked to its lib" in {
@@ -162,10 +188,13 @@ class QodNodeBinarySpec extends AnyFlatSpec with Matchers with BeforeAndAfterEac
       .map(d => Paths.get(d, abi, "lib"))
       .filter(dir => Files.isRegularFile(dir.resolve(System.mapLibraryName("duckdb"))))
 
-  "the vendored qod-node of this platform" should "install and start through its relative rpath" in {
+  "the bundled qod-node of this platform" should "install and start through its relative rpath" in {
     val platform = QuackNativeSupport.platform()
     val bytes    = platform.flatMap(QodNodeBinary.bundledBytes)
-    assume(bytes.nonEmpty, s"no qod-node is vendored for ${platform.getOrElse("this platform")}")
+    assume(
+      bytes.nonEmpty,
+      s"no qod-node is bundled for ${platform.getOrElse("this platform")} (stage or fetch CI's)"
+    )
     val realLib = provisionedLibDir
     assume(realLib.nonEmpty, "no provisioned libduckdb (DUCKDB_CACHE_DIR)")
     // A cache of this test's own, its lib/ a link to the real one, so nothing is written there.

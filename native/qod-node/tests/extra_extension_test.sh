@@ -12,7 +12,9 @@ c++ -std=c++17 -c "$src/tests/extra_extension_fixture.cpp" -I "$src/src" -I "$in
 ar rcs "$work/lib/libqod_extra_fixture.a" "$work/lib/fixture.o"
 "$cmake" -S "$src" -B "$work/linked" -DCMAKE_BUILD_TYPE=Release -DQOD_NODE_TESTS=OFF -DDUCKDB_HOME="$duckdb_home" \
   -DQOD_EXTRA_EXTENSIONS="qod_extra_fixture=$work/lib/libqod_extra_fixture.a" >/dev/null
-"$cmake" --build "$work/linked" --target qod-node -j >/dev/null
+# One compile job per CPU: a bare -j is unbounded under Makefiles, and every translation unit at once
+# ran a CI runner out of memory.
+"$cmake" --build "$work/linked" --target qod-node --parallel "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)" >/dev/null
 marker=$("$work/linked/qod-node" --build-info)
 case "$marker" in *";extra=qod_extra_fixture"*) ;; *) echo "FAIL linked marker: $marker"; exit 1;; esac
 functions=$("$work/linked/qod-node" --list-functions)

@@ -57,7 +57,11 @@ final class QuackFrontDoor(
       link: QuackNodeLink,
       response: Array[Byte],
       stamped: Boolean,
-      txReused: Boolean
+      txReused: Boolean,
+      // The statement of the system principal (an admin result, whose text is the manager's) or
+      // of a stage task (an engine run's final stage, whose text is the writer's): its errors
+      // reach every caller without DuckDB's excerpt (decision 29).
+      systemAnswered: Boolean
   )
 
   private val Supported = Set(
@@ -93,7 +97,7 @@ final class QuackFrontDoor(
               expire(s).as(encodeError("Connection heartbeat lease expired"))
             else
               s.renewLease(now)
-              dispatch(s, f)
+              dispatch(s, f).map(shownToSession(s, _))
 
   /** Whether `connectionId` names a session here: how much of a message's body the listener reads.
     */
@@ -216,6 +220,7 @@ final class QuackFrontDoor(
     decodePrepareRequest(f) match
       case Left(e)     => IO.pure(encodeError(s"malformed PREPARE_REQUEST: ${e.message}"))
       case Right(prep) =>
+        s.statementText.set(prep.sql)
         // A new statement supersedes the previous one; an abandoned result is never committed.
         finishCurrent(s, commit = false) *> {
           s.txAborted.get() match
@@ -317,47 +322,59 @@ final class QuackFrontDoor(
       catalogRead: Boolean,
       eff: ai.starlake.quack.ondemand.rbac.EffectiveSet
   ): IO[Array[Byte]] =
-    router
-      .executeWith[PrepareOutcome](
-        s.connectionId,
-        s.bound.user,
-        s.bound.poolKey,
-        prep.sql,
-        Some(eff),
-        relaySend(s, cq, prep, reopenTx),
-        source = "quack",
-        preferredNode = if catalogRead then s.catalogNode.get() else None,
-        softPinOverCapacity = catalogRead,
-        // The one edge that relays SEND_DATA on the statement's own node connection, so the
-        // one edge where a 2.0 client's scan_data_from_quack_client can ever be fed.
-        clientDataScans = true,
-        evaluate = Some(evaluateSend(s, cq)),
-        // A computed file location inside a client transaction is computed on the transaction's
-        // link and fails hard (CONTRACT Addendum 4 items 25-25b).
-        failInTransaction = Some(answer => fenceTx(s, answer)),
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
-      )
-      .flatMap {
+    // The router's answer is taken over under a mask (`afterPrepare` stores its statement first),
+    // with one point left where a cancel may land before then: there the answer itself is closed
+    // (its registry entry, its link, and a split run's caller and partials: plan E), not only the
+    // link. Once stored, the statement owns that close. `afterPrepare`, and the `finishStatement`
+    // it runs for a statement served in full (its deferred COMMIT included), run masked: a cancel
+    // then waits for them. The router's call and the answer to a failure stay cancelable.
+    IO.uncancelable { poll =>
+      poll(
+        router.executeWith[PrepareOutcome](
+          s.connectionId,
+          s.bound.user,
+          s.bound.poolKey,
+          prep.sql,
+          Some(eff),
+          relaySend(s, cq, prep, reopenTx),
+          source = "quack",
+          preferredNode = if catalogRead then s.catalogNode.get() else None,
+          softPinOverCapacity = catalogRead,
+          // The one edge that relays SEND_DATA on the statement's own node connection, so the
+          // one edge where a 2.0 client's scan_data_from_quack_client can ever be fed.
+          clientDataScans = true,
+          evaluate = Some(evaluateSend(s, cq)),
+          // A computed file location inside a client transaction is computed on the
+          // transaction's link and fails hard (CONTRACT Addendum 4 items 25-25b).
+          failInTransaction = Some(answer => fenceTx(s, answer)),
+          purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        )
+      ).flatMap {
         case Left(fail) =>
-          s.txAborted.get() match
-            // The statement failed on its transaction's link (its session handle, or the link
-            // itself) and fenced the session (`linkFailed`): the fence was down when the statement
-            // began, and no other statement was live to be killed meanwhile. It is answered as the
-            // fence answers, so a ROLLBACK runs at once on a fresh link.
-            case Some(answer) if !reopenTx => fenced(s, f, prep, answer)
-            case _                         => IO.pure(encodeError(fail.reason))
+          poll(IO.defer {
+            s.txAborted.get() match
+              // The statement failed on its transaction's link (its session handle, or the link
+              // itself) and fenced the session (`linkFailed`): the fence was down when the
+              // statement began, and no other statement was live to be killed meanwhile. It is
+              // answered as the fence answers, so a ROLLBACK runs at once on a fresh link.
+              case Some(answer) if !reopenTx => fenced(s, f, prep, answer)
+              case _                         => IO.pure(encodeError(fail.reason))
+          })
         case Right(routed) =>
           if catalogRead then s.catalogNode.set(Some(routed.nodeId))
           // A failed recovery keeps the fence: the client is still inside its dead transaction.
           if reopenTx then s.txAborted.set(None)
-          afterPrepare(
-            s,
-            cq,
-            prep.sql,
-            routed,
-            ai.starlake.quack.edge.policy.StatementExcerpt.withheldFor(Some(eff))
-          )
+          poll(IO.unit).onCancel(IO.blocking(routed.close())) *>
+            afterPrepare(
+              s,
+              cq,
+              prep.sql,
+              routed,
+              ai.starlake.quack.edge.policy.StatementExcerpt.withheldFor(Some(eff)) ||
+                routed.value.systemAnswered
+            )
       }
+    }
       // A link the node answered on but no statement took (a cancel between the router's Ok and
       // `afterPrepare`) is released here, with its hold on the node.
       .guarantee(IO.defer(s.handoff.getAndSet(None).fold(IO.unit)(_.close())))
@@ -466,14 +483,14 @@ final class QuackFrontDoor(
     * kill (a REST thread) and `finishStatement` (which runs it on the blocking pool) both need the
     * node to have seen the message when they return.
     *
-    * The pinned node refuses CANCEL_REQUEST and has no interrupt: DISCONNECT is the only kill it
-    * supports, and a streaming result cannot advance once its connection is gone. A fresh link is
-    * therefore simply DISCONNECTed, which both releases it and kills whatever runs on it. A link
-    * reused inside a client transaction must outlive the statement (`releaseTx` disconnects it on
-    * COMMIT / ROLLBACK), so its handle only acts while the statement is still the session's live
-    * one, that is, on an admin kill: it ends the transaction ([[abortTx]]), and the fence answers
-    * [[QuackFrontDoor.TxKilledMessage]]. Once `finishStatement` has retired the statement the same
-    * handle is a no-op.
+    * The handle kills with DISCONNECT (a run's final stage is interrupted with CANCEL_REQUEST
+    * instead, through [[QuackNodeLink.prepare]]'s interrupt): a streaming result cannot advance
+    * once its connection is gone, so a fresh link is simply DISCONNECTed, which both releases it
+    * and kills whatever runs on it. A link reused inside a client transaction must outlive the
+    * statement (`releaseTx` disconnects it on COMMIT / ROLLBACK), so its handle only acts while the
+    * statement is still the session's live one, that is, on an admin kill: it ends the transaction
+    * ([[abortTx]]), and the fence answers [[QuackFrontDoor.TxKilledMessage]]. Once
+    * `finishStatement` has retired the statement the same handle is a no-op.
     */
   private def closer(
       s: QuackSession,
@@ -555,7 +572,7 @@ final class QuackFrontDoor(
   private def onLink[A](s: QuackSession, cq: Long)(
       body: (QuackNodeLink, Boolean, Boolean, () => IO[Long]) => IO[NodeOutcome[A]]
   ): FlightSqlRouter.NodeSend[A] =
-    (node, _, prelude, recordLoad, principal) =>
+    (node, _, prelude, recordLoad, principal, _) =>
       IO.defer {
         val reuse = s.txLink.get().filter(_._1 == node.nodeId).map(_._2)
         val stale = reuse.filterNot(_.node.sameProcessAs(node))
@@ -635,7 +652,7 @@ final class QuackFrontDoor(
     val kind         = router.classifier.classify(prep.sql)
     val opensTx      = kind == StatementKind.Begin
     val clientCommit = kind == StatementKind.Commit
-    (node, wrappedSql, prelude, recordLoad, principal) =>
+    (node, wrappedSql, prelude, recordLoad, principal, interrupt) =>
       onLink[PrepareOutcome](s, cq) { (link, stamped, reused, elapsed) =>
         val reopen: IO[Either[LinkFailure, Unit]] =
           if reopenTx then link.runDiscard("BEGIN", cq) else IO.pure(Right(()))
@@ -643,7 +660,7 @@ final class QuackFrontDoor(
           // The reopened BEGIN of a client's ROLLBACK: no COMMIT is in flight.
           case Left(fail) => linkFailed(s, link, reused, fail, elapsed, clientCommit = false)
           case Right(())  =>
-            link.prepare(prep.copy(sql = wrappedSql), cq).flatMap {
+            link.prepare(prep.copy(sql = wrappedSql), cq, interrupt).flatMap {
               case Left(fail)  => linkFailed(s, link, reused, fail, elapsed, clientCommit)
               case Right(resp) =>
                 if messageType(resp) == Type.ErrorResponse then
@@ -655,14 +672,20 @@ final class QuackFrontDoor(
                   // stores its statement (`QuackSession.handoff`).
                   IO(if !reused then s.handoff.set(Some(link))) *> elapsed().map(ms =>
                     NodeOutcome.Ok(
-                      PrepareOutcome(link, resp, stamped, reused),
+                      PrepareOutcome(
+                        link,
+                        resp,
+                        stamped,
+                        reused,
+                        principal.system || principal.stage.isDefined
+                      ),
                       ms,
                       closer(s, link, cq, reused || opensTx)
                     )
                   )
             }
         }
-      }(node, wrappedSql, prelude, recordLoad, principal)
+      }(node, wrappedSql, prelude, recordLoad, principal, interrupt)
 
   /** The router's [[FlightSqlRouter.NodeSend]] that reads a small result back for the manager
     * ([[NodeRows]]): a SUMMARIZE's columns, a computed file location's value. Inside a client
@@ -672,7 +695,7 @@ final class QuackFrontDoor(
     * by the native bridge, as on the Arrow path, never encoded.
     */
   private[quack] def evaluateSend(s: QuackSession, cq: Long): FlightSqlRouter.NodeSend[NodeRows] =
-    (node, wrappedSql, _, recordLoad, principal) =>
+    (node, wrappedSql, _, recordLoad, principal, _) =>
       IO.defer {
         val tx    = s.txLink.get()
         val stale = tx.collect {
@@ -926,6 +949,28 @@ final class QuackFrontDoor(
         )
         encodeError(ai.starlake.quack.edge.policy.StatementExcerpt.Unreadable)
 
+  /** An answer as the session's principal reads it: a node's error can name the managed bucket (an
+    * httpfs error quotes the object's URL), and the front door relays a FETCH's or SEND_DATA's
+    * answer as the node sent it, so an ERROR_RESPONSE's message names the display bucket instead
+    * ([[ai.starlake.quack.ondemand.PoolSupervisor.managedBucketMask]]) for anyone but a superuser,
+    * but for what the client's statement wrote itself (its echo), so a correct guess reads like a
+    * wrong one. Every other byte stays; an error the manager cannot read is not relayed to such a
+    * session.
+    */
+  private def shownToSession(s: QuackSession, resp: Array[Byte]): Array[Byte] =
+    val mask = router.supervisor.managedBucketMask
+    if mask.isNoop || messageType(resp) != Type.ErrorResponse ||
+      s.bound.grants.rollbackOnly.user.isSuperuser
+    then resp
+    else
+      QuackWire.mapErrorMessage(resp, mask.maskError(_, s.statementText.get()), Set.empty) match
+        case Right(out) => out
+        case Left(why)  =>
+          logger.error(
+            s"unreadable node error on quack session ${s.connectionId.take(8)}: ${why.getMessage}"
+          )
+          encodeError(QuackFrontDoor.UnreadableNodeError)
+
   private def forwardToCurrent(s: QuackSession, f: Frame, onNone: Array[Byte]): IO[Array[Byte]] =
     s.current.get() match
       case None     => IO.pure(onNone)
@@ -1047,6 +1092,12 @@ final class QuackFrontDoor(
 object QuackFrontDoor:
   /** The one Quack protocol version the front door speaks: DuckDB 2.0 clients only. */
   val ProtocolVersion: Long = 3L
+
+  /** What a session that is not a superuser's reads in place of a node error the manager cannot
+    * read, which may name the managed bucket.
+    */
+  val UnreadableNodeError: String =
+    "the node answered an error the manager cannot read: see its log"
 
   def clientVersionMessage(hello: QuackWire.ConnectionRequest): String =
     s"quack-on-demand requires a DuckDB 2.0 client (Quack protocol $ProtocolVersion); this " +

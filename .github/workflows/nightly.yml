@@ -11,11 +11,12 @@
 # The fixtures are those of a full local run, so the live specs run rather than cancel: Postgres
 # (service, under both SL_TEST_PG_* and the manager's QOD_PG_*), the pinned DuckDB release (its
 # CLI, libduckdb in DUCKDB_CACHE_DIR, and the extensions a node cannot install itself, autoinstall
-# being off on nodes), the vendored qod-node in the {bin,lib} layout a manager installs, the
+# being off on nodes), this commit's qod-node in the {bin,lib} layout a manager installs (built by
+# qod-node.yml in this run and staged like a release's: git tracks no qod-node binary), the
 # Iceberg REST fixture, the duckdb-quack submodule, opa and uv (PowerShell is on the runner).
 # Every cancelled test is listed in the summary with its reason. Expected there: the Windows-only
 # and root-only cases, the opt-in ones (QOD_AUTHZ_LATENCY, QOD_BENCH_*, QOD_E2E_SMOKE),
-# OldProtocolNodeSpec while the vendored qod-node speaks the current protocol, and the fixtures not
+# OldProtocolNodeSpec, as the staged qod-node speaks the current protocol, and the fixtures not
 # provisioned yet: an object store (QOD_S3_*, QOD_DEMO_WEED_BIN) and MySQL (SL_TEST_MYSQL_*, which
 # also needs a DuckDB mysql extension).
 name: nightly
@@ -36,8 +37,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # This commit's qod-node, built and tested on its six platforms; the scala job stages its Linux and
+  # macOS binaries.
+  qod-node:
+    uses: ./.github/workflows/qod-node.yml
+
   scala:
     name: sbt test
+    needs: qod-node
     # Forks get the file too; only this repository runs it on a schedule.
     if: github.event_name != 'schedule' || github.repository == 'starlake-ai/qod'
     runs-on: ubuntu-latest
@@ -134,14 +141,24 @@ jobs:
           done
           ls -l "$home/lib"
 
-      # The vendored binary's only rpath is ../lib, so it runs from a {bin,lib} layout next to the
+      # This run's qod-node binaries, staged where the jar's build reads them (QodNodeBinarySpec
+      # installs the bundled one, OldProtocolNodeSpec reads the staged one).
+      - name: Download this run's qod-node binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: qod-node-{linux,osx}-*
+          path: ${{ runner.temp }}/qod-node-artifacts
+
+      - name: Stage the qod-node binaries
+        run: scripts/release/stage-qod-node-binaries.sh "$RUNNER_TEMP/qod-node-artifacts"
+
+      # The shipped binary's only rpath is ../lib, so it runs from a {bin,lib} layout next to the
       # pinned libduckdb, the way QodNodeBinary installs it. --build-info checks the libduckdb it
       # loaded.
-      - name: Install the vendored qod-node
+      - name: Install the staged qod-node
         run: |
           set -euo pipefail
           src=native/qod-node/binaries/linux-x86_64
-          echo "$(cat "$src/qod-node.sha256")  $src/qod-node" | sha256sum -c -
           root="$RUNNER_TEMP/qod-node"
           mkdir -p "$root/bin"
           install -m 0755 "$src/qod-node" "$root/bin/qod-node"
@@ -175,9 +192,44 @@ jobs:
           echo "catalog never became ready"
           exit 1
 
+      # Compiled apart, with the job's 4 GB for sbt (the compiler peaks near that), so that the test
+      # run can start a fresh sbt with a smaller heap: a JVM keeps the memory it grew to, and with
+      # sbt's 4 GB beside the test JVM's 2 GB, Postgres and the fixtures, a 2-core, 7.9 GB runner
+      # swapped until it was lost.
+      - name: Compile
+        run: sbt -no-colors Test/fullClasspath
+
       - name: sbt test
+        env:
+          # Nothing is left to compile here; 2 GB holds sbt's build, its incremental check and the
+          # test events.
+          SBT_OPTS: "-Xss8M -Xmx2G"
         run: |
           set -euo pipefail
+          # Once a minute, `[mon]` lines in this step's own output (never in the summary's log):
+          # memory, swap, load, free disk, the running qod-node processes, the kernel's OOM kills and
+          # the five largest processes. The step's output streams as it runs, so a run whose runner
+          # is lost or killed still shows what it ran short of.
+          echo "[mon] runner: $(nproc) cores, $(free -m | awk '/^Mem:/ {print $2}') MiB memory, $(df -h --output=avail / | tail -1 | tr -d ' ') free disk"
+          # `set +e`: a failing probe (or `ps | head`'s broken pipe under pipefail) must not end it.
+          ( set +e; while sleep 60; do
+              echo "[mon] $(date -u +%H:%M:%S)" \
+                "$(free -m | awk '/^Mem:/ {print "mem used " $3 " avail " $7}')" \
+                "$(free -m | awk '/^Swap:/ {print "swap used " $3}') MiB," \
+                "load $(cut -d' ' -f1-3 /proc/loadavg)," \
+                "disk free $(df -h --output=avail / | tail -1 | tr -d ' ')," \
+                "qod-node $(pgrep -c -x qod-node || true)," \
+                "oom kills $(sudo dmesg 2>/dev/null | grep -c -i 'killed process' || true)"
+              # Each process by its program's name (never its arguments), the two JVMs told apart.
+              ps -eo rss=,args= --sort=-rss | head -5 | awk '{
+                n = $2; sub(".*/", "", n)
+                if ($0 ~ /sbt\.ForkMain/) n = "java (tests)"
+                else if ($0 ~ /sbt-launch/) n = "java (sbt)"
+                printf "[mon]   %6d MiB %s\n", $1 / 1024, n
+              }'
+            done ) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
           # -no-colors: the summary step greps plain `[info]` lines.
           sbt -no-colors test 2>&1 | tee "$RUNNER_TEMP/sbt-test.log"
 

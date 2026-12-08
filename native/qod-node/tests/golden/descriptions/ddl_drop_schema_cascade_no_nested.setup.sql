@@ -1,0 +1,1 @@
+CREATE TABLE s1.inner_t (i INTEGER);

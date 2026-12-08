@@ -7,11 +7,11 @@
 
 # Quack on Demand
 
-**The open-source, agent-safe data plane for DuckDB and DuckLake.** One governed endpoint for people, BI tools and AI agents: table, row and column level security decided inside the engine, branch-based writes a human merges, and Arrow Flight SQL, ADBC, MCP and native DuckDB on the wire, on any cloud or on-prem.
+**The open-source, agent-safe data plane for DuckDB and DuckLake.** One governed endpoint for people, BI tools and AI agents: table, row and column level security decided inside the engine, branch-based writes a human merges, heavy queries split across the DuckDB nodes of a pool, and Arrow Flight SQL, ADBC, MCP and native DuckDB on the wire, on any cloud or on-prem.
 
-[![Build](https://github.com/starlake-ai/quack-on-demand/actions/workflows/snapshot.yml/badge.svg)](https://github.com/starlake-ai/quack-on-demand/actions/workflows/snapshot.yml)
-[![GitHub Release](https://img.shields.io/github/v/release/starlake-ai/quack-on-demand?label=release)](https://github.com/starlake-ai/quack-on-demand/releases/latest)
-[![PyPI Downloads](https://static.pepy.tech/badge/YOUR_PACKAGE)](https://pepy.tech/projects/qod)
+[![Build](https://github.com/starlake-ai/qod/actions/workflows/snapshot.yml/badge.svg)](https://github.com/starlake-ai/qod/actions/workflows/snapshot.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/starlake-ai/qod?label=release)](https://github.com/starlake-ai/qod/releases/latest)
+[![PyPI Downloads](https://static.pepy.tech/badge/qod)](https://pepy.tech/projects/qod)
 [![Docker Pulls](https://img.shields.io/docker/pulls/starlakeai/quack-on-demand.svg)](https://hub.docker.com/r/starlakeai/quack-on-demand)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Discord](https://img.shields.io/badge/discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/xHj9D6Rebp)
@@ -76,6 +76,13 @@ curl -H "Authorization: Bearer qod_pat_..." \
   "http://localhost:20900/data/v1/tenant/acme/database/acme_tpch/schemas/tpch1/tables/customer/rows?select=c_custkey,c_name&c_mktsegment=eq.BUILDING&order=c_custkey&limit=100"
 ```
 
+The same token connects SQL tools over FlightSQL:
+
+```bash
+QOD_TOKEN=qod_pat_... qod sql "SELECT 42" --tenant acme --pool bi
+# JDBC: jdbc:arrow-flight-sql://host:31338?useEncryption=true&token=qod_pat_...&tenant=acme&pool=bi
+```
+
 The four endpoints are `/schemas`, `/schemas/{s}/tables`, `/schemas/{s}/tables/{t}` and `/schemas/{s}/tables/{t}/rows`, all under `/data/v1/tenant/{tenant}/database/{db}`, with filters (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`, `ilike`, `in`, `is`, `not.`), `order`, `limit`/`offset` and, on DuckLake tables, `asOf`/`asOfTag`/`asOfTs` (a table's page carries `X-QoD-Snapshot`, the snapshot it was read at; send it back as `asOf` for stable paging; views carry none and refuse `asOf*`, and so does, with the same `400 invalid_selector`, a table renamed, recreated or missing a column in its history for a caller under a column or row policy). Only personal access tokens are accepted, as `Authorization: Bearer`, never the session cookie, the static API key or a password; a superuser's token is refused: a token with no `--tool` restriction may use the edge, a token restricted with `--tool` must list `rest`. An object the caller may not read answers `404` exactly like a missing one, and so does a table with a column under a deny policy (it stays in the table listing). A reserved parameter name (`limit`, `order`, ...) in any case with a filter-shaped value answers `400 reserved_column`. Pages are capped by rows (`QOD_DATA_EDGE_DEFAULT_LIMIT` 1000 per page by default, `QOD_DATA_EDGE_MAX_ROWS` 100000 at most) and by `QOD_DATA_EDGE_MAX_RESPONSE_BYTES` (16 MiB, at most 64 MiB), cut at a row boundary with `X-QoD-Truncated`, and the pages in flight share a fifth of the manager's heap (past it, `503 edge_busy`). At most `QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS` (256) edge requests are answered at once, so data traffic cannot take all of the manager listener's work (past it, `503 edge_busy` too). A statement waits at most `QOD_DATA_EDGE_STMT_TIMEOUT_SEC` (90 s), which must exceed `PROXY_RESUME_HOLD_TIMEOUT_SEC` so a cold pool answers a retryable `503 pool_resuming`. CSV is written exactly as stored, without formula escaping. `X-QoD-Snapshot` shows any reader of a DuckLake database when it was last written to. The edge has no per-client throttle or per-user concurrency cap yet: the reverse proxy in front of it must rate-limit per client and per `Authorization` value (see below).
 
 #### Exposing the data edge
@@ -132,13 +139,27 @@ With a managed load balancer, route the same prefix and nothing else:
 
 Managed load balancers do not refuse dot segments and encoded slashes the way the nginx `$request_uri` check does; the edge's claim of every request under `/data/` is the backstop. Rate limiting per client and per `Authorization` value then belongs to the load balancer's WAF or the controller.
 
+### Distributed queries: one SELECT across several nodes
+
+A pool normally runs each statement on one DuckDB node. Turn distributed queries on for a pool and a large `SELECT` over its DuckLake tables can run on several of its idle nodes at once: each node reads its own range of a table's files, the nodes send each other the rows a join or an aggregate needs over Arrow Flight, and one node answers. The client sends one statement and gets one result, as from a single node.
+
+```bash
+qod pool set-split --tenant acme --db sales --pool bi --split   # off by default, per pool
+```
+
+- **Only when it pays.** The manager asks a node for DuckDB's own optimized plan, prices one node against the best distributed plan from the tables' sizes and rates it learns from past runs, and splits only when one node is predicted to take at least 5 s and the split to be at least 1.5 times faster. Everything else runs on one node, as before.
+- **Same answer, same rights.** Every task runs as the caller, under the caller's grants and row and column policies, and every task reads the same DuckLake snapshot. A run that fails before its first result byte reruns the statement on one node: the client loses time, never an answer.
+- **Visible.** In the console, a distributed statement's detail shows its stage graph (operators, cuts, exchanges and the bytes they moved) above a timeline of every task on every node; `qod history run <id>` prints the same profile.
+
+On TPC-H at scale factor 1000, eight nodes ran the 22 queries 4.1 times faster than one, and every answer matched ([how it works, and the benchmark](https://blog.starlake.ai/qod-distributed-queries)). It distributes a lone `SELECT` over the pool's DuckLake catalog on Linux and macOS nodes; writes, transactions and queries over other catalogs run on one node. Nodes exchange rows on their node port plus one, which a fleet must open between its servers. Setup, settings and the reasons a statement stays on one node: [Distributed queries](https://docs.starlake.ai/qod/next/operating/distributed-queries).
+
 ![Admin console - live per-node metrics, statement history, Users page](assets/metrics.jpg)
 
 ## The missing serving layer
 
 DuckLake gives you a Postgres-backed lakehouse catalog. DuckDB gives you the engine. Between them and a room full of analysts sits the part DuckLake [explicitly leaves out](https://ducklake.select/faq) by design: concurrent users, authentication, authorization, and connection routing.
 
-Quack on Demand is that part. It turns a DuckLake lakehouse into a multi-tenant SQL warehouse your whole org can query: on-demand DuckDB nodes, least-loaded routing, table-level RBAC with column-level security and dynamic data masking, and Arrow Flight SQL on the wire so Power BI, Tableau, DBeaver, and any JDBC / ODBC / ADBC client just connect. AI agents get the same identity and grants over MCP, and write on branches that a human merges. It runs on your own infrastructure, on any cloud or on-prem, and your bucket stays yours. Single binary.
+Quack on Demand is that part. It turns a DuckLake lakehouse into a multi-tenant SQL warehouse your whole org can query: on-demand DuckDB nodes, least-loaded routing, queries split across nodes when it pays, table-level RBAC with column-level security and dynamic data masking, and Arrow Flight SQL on the wire so Power BI, Tableau, DBeaver, and any JDBC / ODBC / ADBC client just connect. AI agents get the same identity and grants over MCP, and write on branches that a human merges. It runs on your own infrastructure, on any cloud or on-prem, and your bucket stays yours. Single binary.
 
 ## Who is this for?
 
@@ -151,7 +172,7 @@ Quack on Demand is that part. It turns a DuckLake lakehouse into a multi-tenant 
 **Look elsewhere if you:**
 
 - Just need a single embedded DuckDB inside one application: use DuckDB directly
-- Need a distributed query engine with cross-node shuffles and joins on TB-scale tables: look at Trino / Dremio / StarRocks. Quack on Demand routes each statement to a single node; it doesn't fan out across them
+- Need a distributed engine for hundreds of workers, with task-level retries and distributed writes: look at Trino / Dremio / StarRocks. Quack on Demand distributes a lone `SELECT` over a pool's DuckLake tables across a few nodes up to a few dozen, and reruns a failed run on one node; writes run on one node
 
 ---
 
@@ -159,7 +180,7 @@ Quack on Demand is that part. It turns a DuckLake lakehouse into a multi-tenant 
 
 ### Native Linux / macOS / Windows
 
-The command below boots a fully seeded instance against an **embedded, throwaway Postgres**. With [uv](https://docs.astral.sh/uv/) installed there are no other prerequisites - the launcher fetches everything it needs (sha256-verified against the GitHub release) and caches it under your user cache dir.
+The command below boots a fully seeded instance against an **embedded, throwaway Postgres**. On macOS this needs Apple Silicon: Intel Macs are not supported, so run the [Docker](#docker) image there. With [uv](https://docs.astral.sh/uv/) installed there are no other prerequisites - the launcher fetches everything it needs (sha256-verified against the GitHub release) and caches it under your user cache dir.
 
 ```bash
 uvx qod@latest serve --demo   # the full gateway on your laptop: no install, no Postgres
@@ -256,7 +277,7 @@ Pick the deployment shape in the docs:
 - **[Single-server production deployment](https://docs.starlake.ai/qod/operating/deploy-single-server)** - end-to-end walkthrough on one large server: sizing, existing Postgres + S3-compatible store, pool provisioning, RBAC, monitoring, with runnable scripts
 - **[Docker Compose](https://docs.starlake.ai/qod/operating/deploy-docker)** - manager + Postgres as containers on a single host, persistent state bind-mounted
 - **[Kubernetes](https://docs.starlake.ai/qod/operating/deploy-kubernetes)** - manager pod spawning node pods on demand; the Helm chart and a kind smoke-test rig live under [`deploy/charts/quack-on-demand/`](deploy/charts/quack-on-demand/)
-- **Fleet of servers, no Kubernetes** - run the manager with `QOD_RUNTIME_TYPE=fleet`, a join token and `QOD_INTERNAL_URL=http://<its address on the servers' network>:20901` (open that port to the servers only), then start `qod fleet join` (for example `uvx qod fleet join --manager https://mgr --advertise-host <data-ip>`, where `https://mgr` is a TLS-terminating proxy in front of the REST port) under systemd or launchd on each Linux or macOS server; every joined server runs one node, and pools are scheduled onto free servers as they join
+- **Fleet of servers, no Kubernetes** - run the manager with `QOD_RUNTIME_TYPE=fleet`, a join token and `QOD_INTERNAL_URL=http://<its address on the servers' network>:20901` (open that port to the servers only), then start `qod fleet join` (for example `uvx qod fleet join --manager https://mgr --advertise-host <data-ip>`, where `https://mgr` is a TLS-terminating proxy in front of the REST port) under systemd or launchd on each Linux or Apple Silicon macOS server; every joined server runs one node, and pools are scheduled onto free servers as they join
 
 Then harden it: **[Production hardening](https://docs.starlake.ai/qod/operating/hardening)**, **[TLS](https://docs.starlake.ai/qod/operating/tls)**, and the **[configuration reference](https://docs.starlake.ai/qod/reference/configuration)** (every `QOD_*` / `PROXY_*` env var).
 
@@ -310,6 +331,7 @@ Each table lists what Quack on Demand adds on top of a bare DuckDB process plus 
 | Cache-aware routing | Reader affinity so repeated scans hit warm nodes | Better cache hit rates than random placement across N processes |
 | Self-healing on restart | The registry is reconciled against the runtime backend; dead nodes are respawned before the edge accepts traffic. Full matrix in [Resilience](https://docs.starlake.ai/qod/operating/resilience) | Nothing in DuckDB restarts a crashed engine for you |
 | Resume-on-query | A suspended pool wakes on the first statement with a bounded hold | Scale-to-zero without client-side retry logic |
+| Distributed queries | Per pool (`qod pool set-split`, off by default): a large lone `SELECT` over the pool's DuckLake tables runs on several idle nodes as stages that read ranges of the tables' files and exchange rows node to node over Arrow Flight, when the planner predicts a gain. Every task runs as the caller on one DuckLake snapshot; a failed run reruns on one node. The console shows each run's stage graph and node timeline | One DuckDB process uses one machine. QoD turns a pool's idle nodes into one faster query, under the same grants and policies |
 
 Non-force scale-down, stop, delete and suspension wait for the current manager's work on the
 draining nodes to finish: FlightSQL statements in flight and, except on suspension, native front
@@ -376,7 +398,7 @@ answered.
 
 | Feature | Description | Added value |
 |---|---|---|
-| React admin console | `http://localhost:20900/ui/`: left sidebar with a tenant switcher, tenant-scoped pages with bookmarkable URLs (`/ui/t/acme/pools`), tenant / pool / user CRUD, per-user "Effective permissions" drilldown, live node dashboard (in-flight, total served, EWMA latency), incident-response actions | Ops visibility DuckDB never had |
+| React admin console | `http://localhost:20900/ui/`: left sidebar with a tenant switcher, tenant-scoped pages with bookmarkable URLs (`/ui/t/acme/pools`), Quick Connect for tenant members (`/ui/connect`: a database, a pool, one token, the setup of each tool), tenant / pool / user CRUD, per-user "Effective permissions" drilldown, live node dashboard (in-flight, total served, EWMA latency), incident-response actions | Ops visibility DuckDB never had |
 | Python CLI `qod` | Full REST parity with a pytest gate, profiles, install via `uvx` and PyPI | Scriptable operations, same contract as the API |
 | Admin REST API | Every operation guarded by a session from `/api/auth/login` (`qod login`) or a personal access token, sent as `X-API-Key` (the browser rides an HttpOnly cookie), tenant scope checked on every RBAC endpoint | Automation hook for IaC and portals |
 | SQL admin dialect | Administer users, grants and pools over FlightSQL itself | DBA tools become admin tools |
@@ -387,9 +409,9 @@ answered.
 | Incident response | Reader eviction, node restart, pool stop, blunt node reset | Operator levers for a live fleet |
 | Manager module SPI | Jars on the classpath add tables, endpoints, SPA mounts, event sinks and leader-gated tasks | Hosted-service extensions without forking |
 | Configuration | Every config key is overridable via a `QOD_*` env var | Twelve-factor deployment out of the box |
-| Distribution | Single binary or Docker, native Linux / macOS / Windows including ARM, GitHub Releases, Claude Code plugin with the operator runbook | Install path measured in one command |
+| Distribution | Single binary or Docker, native Linux / Apple Silicon macOS / Windows including ARM, GitHub Releases, Claude Code plugin with the operator runbook | Install path measured in one command |
 
-What QoD deliberately does not add: distributed joins across nodes. Each statement runs on exactly one DuckDB node, so TB-scale shuffle workloads still belong to Trino or Dremio.
+What QoD does not do yet: task-level retries and a shuffle through object storage. A distributed run streams rows between a few nodes up to a few dozen and reruns on one node when it fails, so workloads that need hundreds of workers still belong to Trino or Dremio.
 
 ---
 
@@ -436,6 +458,51 @@ There is no static API key: a set `QOD_API_KEY` is ignored, with a warning at bo
 the admin UI) and automation uses personal access tokens (`qod auth pat create`).
 
 Full reference: [Configuration](https://docs.starlake.ai/qod/reference/configuration).
+
+### PostgreSQL TLS
+
+Set these on the manager when the control plane or DuckLake catalogs use PostgreSQL over TLS:
+
+| Setting | Preferred env var | Fallback env var |
+|---|---|---|
+| TLS mode | `QOD_PG_SSLMODE` | `PGSSLMODE` |
+| PEM CA bundle path | `QOD_PG_SSLROOTCERT` | `PGSSLROOTCERT` |
+
+The `QOD_*` variable takes precedence when set. With neither spelling set, QoD leaves that
+setting to the client's default. Accepted modes are `disable`, `allow`, `prefer`, `require`,
+`verify-ca`, and `verify-full`. Use `verify-full` to verify both the certificate chain and the
+server hostname; `QOD_PG_HOST` must match the certificate:
+
+```bash
+export QOD_PG_HOST=postgres.example.com
+export QOD_PG_SSLMODE=verify-full
+export QOD_PG_SSLROOTCERT=/etc/qod/postgres/root-ca.pem
+qod start
+```
+
+The CA file must be readable by the manager. QoD refuses to start for an unsupported mode or an
+unreadable configured CA path. These settings form one manager-wide policy for control-plane,
+auth and catalog JDBC connections and the manager's DuckLake initialization. Local and Kubernetes
+nodes receive the same policy through libpq's `PGSSL*` variables, so it also applies to their
+PostgreSQL federation connections. Use a bundle that trusts every PostgreSQL server those
+connections need. Explicit `sslmode` (or `ssl`) and `sslrootcert` parameters in a custom
+`QOD_AUTH_DB_JDBC_URL` take precedence over the corresponding manager defaults.
+
+The CA reaches nodes according to the runtime:
+
+- **Local:** relative CA paths are resolved against the manager's working directory and passed
+  as absolute paths. Keep the file readable for the nodes' lifetime.
+- **Kubernetes:** mount the CA on the manager. It copies the bundle into each node's Secret and
+  mounts it read-only at `/var/run/qod-secrets/postgres-root-ca.pem` for the pod's lifetime.
+  See the [Helm example](deploy/charts/quack-on-demand/README.md#postgresql-tls).
+- **Fleet:** install the CA on every fleet host and set `PGSSLMODE` and an absolute
+  `PGSSLROOTCERT` in each `qod fleet join` service's environment. The manager does not distribute
+  its `QOD_PG_SSL*` settings or CA file to fleet servers.
+
+Restart the manager and existing nodes after changing the policy or CA bundle. Existing
+Kubernetes pods keep their original copied bundle until they are recreated.
+
+### Data-plane hardening
 
 Hosted / self-serve deployments should also harden the data plane:
 

@@ -12,6 +12,7 @@ import ai.starlake.quack.ondemand.fleet.{
 import ai.starlake.quack.ondemand.state.{
   ClaimMiss,
   FleetAssignment,
+  FleetClaim,
   FleetServerRow,
   FleetServerStore
 }
@@ -183,7 +184,8 @@ final class FleetQuackBackend(
             }
           }
         case Right(row) =>
-          val waited = awaitRunning(row.name, spec.nodeId).map { _ =>
+          val claim  = FleetClaim(row.name, spec.nodeId, token)
+          val waited = awaitRunning(claim).map { _ =>
             RunningNode(
               nodeId = spec.nodeId,
               poolKey = spec.poolKey,
@@ -200,34 +202,42 @@ final class FleetQuackBackend(
           }
           poll(waited).guaranteeCase {
             case Outcome.Succeeded(_) => IO.unit
-            case _                    => IO.blocking(store.release(spec.nodeId)).attempt.void
+            case _                    => IO.blocking(store.releaseClaim(claim)).attempt.void
           }
       }
     }
     claimAndWait
 
-  /** True when `row`'s node state answers the current claim of `nodeId`. Claim and release never
-    * reset node_state, so a `running` or `failed` left by the previous assignment would otherwise
-    * read as the current one. Only a heartbeat recorded after the claim counts; both timestamps are
-    * the store's clock (Postgres now()), so HA replicas agree.
+  /** True when `row`'s node state answers `claim`: the row still holds that very claim, and the
+    * stored report names the claim's token. Claim and release never reset node_state, so a
+    * `running` or `failed` left by the previous assignment would otherwise read as the current one;
+    * and a heartbeat stamps its row at its transaction's start, so a report about the previous
+    * claim can carry a later stamp than this claim. A join process that sends no token digest
+    * (older than this release) is judged by time instead: a heartbeat recorded after the claim,
+    * both stamps on the store's clock (Postgres now()), so HA replicas agree.
     */
-  private def reportsFor(row: FleetServerRow, nodeId: String): Boolean =
-    row.assignedNodeId.contains(nodeId) && row.claimedAt.exists(c => row.lastHeartbeatAt.isAfter(c))
+  private def reportsFor(row: FleetServerRow, claim: FleetClaim): Boolean =
+    FleetClaim.of(row).contains(claim) && (row.nodeTokenSha256 match
+      case Some(digest) => digest == FleetClaim.tokenSha256(claim.token)
+      case None         => row.claimedAt.exists(c => row.lastHeartbeatAt.isAfter(c)))
 
-  private def awaitRunning(server: String, nodeId: String): IO[Unit] =
+  private def awaitRunning(claim: FleetClaim): IO[Unit] =
     val deadline       = clock().plusSeconds(cfg.startupTimeoutSec.toLong)
     def loop: IO[Unit] =
-      IO.blocking(store.get(server)).flatMap {
-        case Some(row) if reportsFor(row, nodeId) && row.nodeState == "running" => IO.unit
-        case Some(row) if reportsFor(row, nodeId) && row.nodeState == "failed"  =>
-          IO.raiseError(FleetNodeFailed(server, nodeId, row.nodeError.getOrElse("unknown")))
-        // The claim was taken away (drain, remove, a concurrent release): nothing can answer it
-        // any more, so fail now instead of holding the per-pool lock to the startup deadline.
-        // The caller's release on failure is then a no-op.
-        case r if !r.exists(_.assignedNodeId.contains(nodeId)) =>
-          IO.raiseError(FleetClaimLost(server, nodeId))
+      IO.blocking(store.get(claim.server)).flatMap {
+        case Some(row) if reportsFor(row, claim) && row.nodeState == "running" => IO.unit
+        case Some(row) if reportsFor(row, claim) && row.nodeState == "failed"  =>
+          IO.raiseError(
+            FleetNodeFailed(claim.server, claim.nodeId, row.nodeError.getOrElse("unknown"))
+          )
+        // The claim was taken away or replaced (drain, remove, a release, a newer claim of the same
+        // node): nothing can answer it any more, so fail now instead of holding the per-pool lock
+        // to the startup deadline, and never take a newer claim's node for this one. The caller's
+        // release on failure is then a no-op.
+        case r if !r.flatMap(FleetClaim.of).contains(claim) =>
+          IO.raiseError(FleetClaimLost(claim.server, claim.nodeId))
         case _ if !clock().isBefore(deadline) =>
-          IO.raiseError(FleetStartTimeout(server, nodeId, cfg.startupTimeoutSec))
+          IO.raiseError(FleetStartTimeout(claim.server, claim.nodeId, cfg.startupTimeoutSec))
         case _ => IO.sleep(pollInterval) *> loop
       }
     loop
@@ -262,6 +272,9 @@ final class FleetQuackBackend(
       .byNodeId(nodeId)
       .exists(r => livenessOf(r) == ServerLiveness.Reachable && r.nodeState == "running")
 
+  /** `qod fleet join` runs only a qod-node that serves the exchange, beside the node's port. */
+  override def exchangePort(node: RunningNode): Option[Int] = Some(ExchangePort.of(node.port))
+
   /** The server holding `node`'s assignment is the truth: `start` writes its address and the
     * assignment's token into the node, but a manager that dies between the claim and the node row
     * write leaves the row naming the previous server.
@@ -293,14 +306,30 @@ final class FleetQuackBackend(
     )
   }
 
+  /** The silence past which [[livenessOf]] calls a server dead, for the store's orphan release:
+    * None when it never does (`reassignAfterSec = -1`).
+    */
+  private def deadAfterSec: Option[Long] =
+    Option.when(cfg.reassignAfterSec != -1)(
+      math.max(cfg.heartbeatTimeoutSec, cfg.reassignAfterSec).toLong
+    )
+
   /** Leader duty at boot / promotion. Nothing to adopt (node rows live in the store already); the
     * useful work is releasing claims a crashed manager left behind before the node row was written.
     *
-    * Only claims that never reached `running` are released here. A `running` claim with no node row
-    * is deliberately left alone, for two reasons:
+    * Only claims whose server's stored report says their node does not run are released here,
+    * judged by the store at the release (`FleetServerStore.orphanReportReleases`): a report about
+    * another claim of the server (a late `stopped` of the previous one, a `none` recorded before
+    * the claim) keeps the claim, until the server has been silent longer than the fleet calls a
+    * server dead (the larger of `heartbeatTimeoutSec` and `reassignAfterSec`, [[deadAfterSec]], the
+    * threshold at which reconcile moves its pool nodes; never with `reassignAfterSec = -1`), past
+    * which any claim with no node row is released whatever its last report. A `running` claim with
+    * no node row on a server that is not dead is deliberately left alone, for two reasons:
     *   - ephemeral maintenance and merge nodes are claimed, run and released without ever getting a
-    *     node row; releasing them here would kill a job in flight. They are safe only because of
-    *     this `running` exemption.
+    *     node row; releasing them here would kill a job in flight. They are safe only because the
+    *     release reads `running`, or a report about their own claim, and nothing else, as theirs (a
+    *     join process older than the token digest is judged by its state alone, so a late report of
+    *     its previous claim can still release one).
     *   - a `running` crash orphan is owned by the reconcile's missing-slot fill: the supervisor
     *     starts the slot's node id again and `start` (through `claimReplacing`) releases the holder
     *     and claims in one transaction: a reachable orphan is re-claimed in place under a new epoch
@@ -308,15 +337,21 @@ final class FleetQuackBackend(
     */
   def discoverExisting(): IO[List[RunningNode]] = IO.blocking {
     store.list().foreach { r =>
-      r.assignedNodeId.foreach { id =>
-        // Claim age comes from the store's clock, never this JVM's: a newly promoted manager
-        // whose clock runs ahead would otherwise release a fresh claim another replica is still
-        // starting.
-        val orphan =
-          r.nodeState != "running" && r.claimAgeSeconds.exists(_ > cfg.startupTimeoutSec.toLong)
-        if orphan && !nodeRowExists(id) then
-          logger.warn(s"fleet: releasing orphan assignment $id on ${r.name} (state=${r.nodeState})")
-          store.release(id)
+      FleetClaim.of(r).foreach { claim =>
+        // A cheap filter only: the store's judgment at the release is the decision. Claim age
+        // comes from the store's clock, never this JVM's: a newly promoted manager whose clock
+        // runs ahead would otherwise release a fresh claim another replica is still starting. The
+        // store judges it again at the release, with the stored report and whether that report is
+        // about this claim, so a claim replaced or reported running since this read is kept.
+        val orphan = r.claimAgeSeconds.exists(_ > cfg.startupTimeoutSec.toLong) &&
+          (r.nodeState != "running" || livenessOf(r) == ServerLiveness.Dead)
+        if orphan && !nodeRowExists(claim.nodeId) &&
+          store.releaseOrphanClaim(claim, cfg.startupTimeoutSec.toLong, deadAfterSec)
+        then
+          logger.warn(
+            s"fleet: releasing orphan assignment ${claim.nodeId} on ${r.name} " +
+              s"(state=${r.nodeState})"
+          )
       }
     }
     Nil

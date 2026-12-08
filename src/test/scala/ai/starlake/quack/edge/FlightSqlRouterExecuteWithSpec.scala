@@ -39,7 +39,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   )
 
   private def setup(
-      nodeCount: Int = 1
+      nodeCount: Int = 1,
+      managedStore: Option[ai.starlake.quack.ManagedObjectStoreConfig] = None
   ): Fixture =
     val backend = new QuackBackend:
       def allowsLocalFiles = true
@@ -64,8 +65,14 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
       def isAlive(id: String)            = n.contains(id)
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
-    val tracker = new NodeLoadTracker
-    val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
+    val sup     =
+      new PoolSupervisor(
+        backend,
+        tracker,
+        new InMemoryControlPlaneStore(),
+        managedStore = managedStore
+      )
     sup.createTenant(Tenant(poolKey.tenant)).unsafeRunSync()
     sup
       .createTenantDb(
@@ -96,7 +103,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   "executeWith" should "run the pipeline around a custom node call and record the outcome" in:
     val fx   = setup()
     var seen = List.empty[(String, String, Option[String], Boolean)]
-    val send: FlightSqlRouter.NodeSend[String] = (node, sql, prelude, recordLoad, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (node, sql, prelude, recordLoad, _, _) =>
       IO {
         seen = seen :+ (node.nodeId, sql, prelude, recordLoad)
         NodeOutcome.Ok("payload", 7L, () => ())
@@ -126,7 +133,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "keep the statement registered until the caller closes it" in:
     val fx                                     = setup()
     var during                                 = -1
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _, _) =>
       IO {
         during = fx.router.registry.list().size
         NodeOutcome.Ok("payload", 1L, () => ())
@@ -150,7 +157,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "retry a transient failure on another node" in:
     val fx                                     = setup(nodeCount = 2)
     var calls                                  = List.empty[String]
-    val send: FlightSqlRouter.NodeSend[String] = (node, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (node, _, _, _, _, _) =>
       IO {
         calls = calls :+ node.nodeId
         if calls.size == 1 then NodeOutcome.Transient("connection refused", 2L)
@@ -173,7 +180,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "give up on a transient failure when no other node exists" in:
     val fx                                     = setup()
     val send: FlightSqlRouter.NodeSend[String] =
-      (_, _, _, _, _) => IO.pure(NodeOutcome.Transient("connection refused", 2L))
+      (_, _, _, _, _, _) => IO.pure(NodeOutcome.Transient("connection refused", 2L))
     val out = fx.router
       .executeWith(
         "c-4",
@@ -201,7 +208,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
     it should s"not retry a possibly-sent transient failure of a write: $sql" in:
       val fx                                     = setup(nodeCount = 2)
       var calls                                  = 0
-      val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+      val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _, _) =>
         IO {
           calls += 1
           if calls == 1 then NodeOutcome.Transient("connection reset", 2L)
@@ -228,7 +235,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "retry a write on another node when the failure never sent it" in:
     val fx                                     = setup(nodeCount = 2)
     var calls                                  = List.empty[String]
-    val send: FlightSqlRouter.NodeSend[String] = (node, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (node, _, _, _, _, _) =>
       IO {
         calls = calls :+ node.nodeId
         if calls.size == 1 then NodeOutcome.Transient("connection refused", 2L, notSent = true)
@@ -251,7 +258,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "answer the unknown outcome when a write's retry fails after it was sent" in:
     val fx                                     = setup(nodeCount = 2)
     var calls                                  = 0
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _, _) =>
       IO {
         calls += 1
         if calls == 1 then NodeOutcome.Transient("connection refused", 2L, notSent = true)
@@ -276,7 +283,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "classify a permanent node error without retrying" in:
     val fx                                     = setup(nodeCount = 2)
     var calls                                  = 0
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _, _) =>
       IO {
         calls += 1
         NodeOutcome.Permanent("Catalog Error: Table with name t does not exist", 2L)
@@ -300,7 +307,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "record a node's refusal as a denial under the caller's source" in:
     val fx                                     = setup()
     var calls                                  = 0
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _, _) =>
       IO {
         calls += 1
         NodeOutcome.Permanent("Permission Error: QoD: user:alice lacks grants on t", 1L)
@@ -329,7 +336,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "stamp a successful write's audit event with the caller's source" in:
     val fx                                     = setup()
     val send: FlightSqlRouter.NodeSend[String] =
-      (_, _, _, _, _) => IO.pure(NodeOutcome.Ok("count", 1L, () => ()))
+      (_, _, _, _, _, _) => IO.pure(NodeOutcome.Ok("count", 1L, () => ()))
     fx.router
       .executeWith(
         "c-7",
@@ -350,7 +357,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "hand every node call the principal of the statement's effective set" in:
     val fx   = setup(nodeCount = 2)
     var seen = List.empty[ai.starlake.quack.edge.authz.NodePrincipal]
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, principal) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, principal, _) =>
       IO {
         seen = seen :+ principal
         if seen.size == 1 then NodeOutcome.Transient("connection refused", 1L)
@@ -395,7 +402,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   "a dry run's statement" should "reach the node call with a DryRun context and record nothing" in:
     val fx   = setup()
     var seen = List.empty[ai.starlake.quack.edge.authz.NodePrincipal]
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, principal) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, principal, _) =>
       IO {
         seen = seen :+ principal
         NodeOutcome.Permanent("Permission Error: QoD: dry run", 1L)
@@ -439,7 +446,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "never wake a suspended pool" in:
     val fx                                     = setup()
     var calls                                  = 0
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _, _) =>
       IO {
         calls += 1
         NodeOutcome.Ok("ran", 1L, () => ())
@@ -465,7 +472,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "be refused for a superuser and for the system, before any pool lookup or node call" in:
     val fx                                     = setup()
     var calls                                  = 0
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _, _) =>
       IO {
         calls += 1
         NodeOutcome.Ok("ran", 1L, () => ())
@@ -517,7 +524,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
     val keys    = ai.starlake.quack.edge.authz.NodeKeys.ephemeral()
     val adapter = new QuackHttpAdapter(
       new QuackHttpClient(TestArrow.sharedAllocator),
-      new NodeLoadTracker,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
       keys
     )
     val seen = scala.collection.mutable.ListBuffer.empty[ai.starlake.quack.edge.authz.MintedHandle]
@@ -529,3 +536,83 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
     val preludes = List(authorize(), authorize())
     seen.map(m => ai.starlake.quack.edge.authz.NodeHandles.prelude(m.text)).toList shouldBe preludes
     seen.map(_.nonce).distinct should have size 2
+
+  // ---------- Managed storage: the real bucket is a superuser's to see ----------
+
+  private val managedCfg = ai.starlake.quack.ManagedObjectStoreConfig(
+    enabled = true,
+    endpoint = "http://127.0.0.1:19000",
+    bucket = "qod-managed"
+  )
+
+  private val nodeError =
+    "IO Error: HTTP GET error on 'http://127.0.0.1:19000/qod-managed/acme_x-1/f.parquet' (404)"
+
+  private def failingOn(
+      fx: Fixture,
+      effectiveSet: Option[ai.starlake.quack.ondemand.rbac.EffectiveSet]
+  ) =
+    val send: FlightSqlRouter.NodeSend[String] =
+      (_, _, _, _, _, _) => IO.pure(NodeOutcome.Permanent(nodeError, 1L))
+    fx.router
+      .executeWith(
+        "c-managed",
+        "alice",
+        poolKey,
+        "SELECT * FROM t",
+        effectiveSet,
+        send,
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+      )
+      .unsafeRunSync()
+
+  "executeWith (managed storage)" should "name the display bucket in a node's error" in:
+    val fx     = setup(managedStore = Some(managedCfg))
+    val reason = failingOn(fx, None).left.toOption.get.reason
+    reason should include("s3://managed-storage/acme_x-1/f.parquet")
+    reason should not include "qod-managed"
+    reason should not include "127.0.0.1:19000"
+
+  it should "answer a superuser's session with the real location" in:
+    val fx   = setup(managedStore = Some(managedCfg))
+    val root = ai.starlake.quack.ondemand.rbac.EffectiveSet(
+      ai.starlake.quack.ondemand.state.RbacUser("u-root", None, "root", kind = "admin"),
+      Nil,
+      Nil,
+      Nil,
+      Nil
+    )
+    failingOn(fx, Some(root)).left.toOption.get.reason should include(
+      "http://127.0.0.1:19000/qod-managed/acme_x-1/f.parquet"
+    )
+
+  it should "leave in a node's error what the statement wrote, a correct guess like a wrong one" in:
+    val fx                            = setup(managedStore = Some(managedCfg))
+    def reason(guess: String): String =
+      val sql  = s"SELECT CAST('$guess' AS INT)"
+      val echo = s"Conversion Error: Could not convert string '$guess' to INT32\n\nLINE 1: $sql"
+      val send: FlightSqlRouter.NodeSend[String] =
+        (_, _, _, _, _, _) => IO.pure(NodeOutcome.Permanent(echo, 1L))
+      val got = fx.router
+        .executeWith(
+          "c-guess",
+          "alice",
+          poolKey,
+          sql,
+          None,
+          send,
+          purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        )
+        .unsafeRunSync()
+        .left
+        .toOption
+        .get
+        .reason
+      got should include(echo)
+      got
+    for (right, wrong) <- List(
+        "s3://qod-managed/x"                   -> "s3://not-it-at/x",
+        "qod-managed"                          -> "not-it-at",
+        "http://127.0.0.1:19000/qod-managed/x" -> "http://127.0.0.1:19000/not-it-at/x"
+      )
+    do withClue(right)(reason(right).replace(right, wrong) shouldBe reason(wrong))

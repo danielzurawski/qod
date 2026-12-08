@@ -1,7 +1,7 @@
 // src/test/scala/ai/starlake/quack/security/OidcAuthChainSpec.scala
 package ai.starlake.quack.security
 
-import ai.starlake.quack.edge.auth.{AuthenticationService, AuthScope, OidcBearerAuthenticator}
+import ai.starlake.quack.edge.auth.{AuthScope, AuthenticationService, OidcBearerAuthenticator}
 import ai.starlake.quack.edge.config.*
 import com.github.tomakehurst.wiremock.client.WireMock.*
 import com.nimbusds.jose.crypto.RSASSASigner
@@ -18,23 +18,23 @@ import java.util.{Date, UUID}
   *
   * No Flight server, no manager. Pure auth-chain testing.
   *
-  * Each test boots its own MockOidcServer instance via try/finally so ports are
-  * always released even on test failure.
+  * Each test boots its own MockOidcServer instance via try/finally so ports are always released
+  * even on test failure.
   *
   * Keycloak URL conventions used here:
-  *   - JWKS:  {baseUrl}/realms/{realm}/protocol/openid-connect/certs
-  *   - ROPC:  {baseUrl}/realms/{realm}/protocol/openid-connect/token
+  *   - JWKS: {baseUrl}/realms/{realm}/protocol/openid-connect/certs
+  *   - ROPC: {baseUrl}/realms/{realm}/protocol/openid-connect/token
   *   - Issuer: {baseUrl}/realms/{realm}
   *
-  * Google / Azure / AWS bearer tests construct OidcBearerAuthenticator directly
-  * (bypassing OidcProviderFactory) so they can point the JWKS URL at the mock
-  * server instead of the hardcoded production endpoints those factories use.
+  * Google / Azure / AWS bearer tests construct OidcBearerAuthenticator directly (bypassing
+  * OidcProviderFactory) so they can point the JWKS URL at the mock server instead of the hardcoded
+  * production endpoints those factories use.
   */
 class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
 
-  private val Realm      = "master"
-  private val ClientId   = "test-client"
-  private val RoleClaim  = "role"
+  private val Realm     = "master"
+  private val ClientId  = "test-client"
+  private val RoleClaim = "role"
 
   // ---------------------------------------------------------------------------
   // Helpers
@@ -44,46 +44,46 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
   private def keycloakConfig(baseUrl: String): AuthenticationConfig =
     AuthenticationConfig(
       roleClaim = RoleClaim,
-      database  = DatabaseAuthConfig(
-        enabled     = false,
-        jdbcUrl     = "",
-        username    = "",
-        password    = "",
+      database = DatabaseAuthConfig(
+        enabled = false,
+        jdbcUrl = "",
+        username = "",
+        password = "",
         systemQuery = "",
         tenantQuery = ""
       ),
-      keycloak  = KeycloakAuthConfig(
-        enabled      = true,
-        baseUrl      = baseUrl,
-        realm        = Realm,
-        clientId     = ClientId,
+      keycloak = KeycloakAuthConfig(
+        enabled = true,
+        baseUrl = baseUrl,
+        realm = Realm,
+        clientId = ClientId,
         clientSecret = "test-secret"
       ),
-      google    = GoogleAuthConfig(
-        enabled               = false,
-        clientId              = "",
-        clientSecret          = "",
-        groupsLookup          = false,
+      google = GoogleAuthConfig(
+        enabled = false,
+        clientId = "",
+        clientSecret = "",
+        groupsLookup = false,
         serviceAccountKeyPath = "",
         groupsCacheTtlSeconds = 0L
       ),
-      azure     = AzureAuthConfig(
-        enabled      = false,
-        tenantId     = "",
-        clientId     = "",
+      azure = AzureAuthConfig(
+        enabled = false,
+        tenantId = "",
+        clientId = "",
         clientSecret = ""
       ),
-      aws       = AwsAuthConfig(
-        enabled    = false,
-        region     = "",
+      aws = AwsAuthConfig(
+        enabled = false,
+        region = "",
         userPoolId = "",
-        clientId   = ""
+        clientId = ""
       ),
-      jwt       = JwtAuthConfig(
-        secretKey     = "",
+      jwt = JwtAuthConfig(
+        secretKey = "",
         publicKeyPath = "",
-        issuer        = "",
-        audience      = ""
+        issuer = "",
+        audience = ""
       )
     )
 
@@ -101,8 +101,8 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
     // seeded-user response that the root /token stub already serves.
     // We stub it separately to match the Keycloak-flavored path.
     val accessToken = JwtTestSigner.mint(
-      payload  = Map("sub" -> "oidcuser", "role" -> "admin", "groups" -> ""),
-      issuer   = s"${mock.baseUrl}/realms/$Realm",
+      payload = Map("sub" -> "oidcuser", "role" -> "admin", "groups" -> ""),
+      issuer = s"${mock.baseUrl}/realms/$Realm",
       audience = Some(ClientId)
     )
     val tokenBody =
@@ -137,31 +137,29 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
   // A. Bearer JWT verification (Keycloak path)
   // ---------------------------------------------------------------------------
 
-  "OidcAuthChainSpec (A1)" should
-    "accept a valid JWT signed by MockOidcServer's key" in:
+  "OidcAuthChainSpec (A1)" should "accept a valid JWT signed by MockOidcServer's key" in:
     val mock = MockOidcServer.boot()
     addKeycloakStubs(mock)
     val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "")
     try
       val keycloakIssuer = s"${mock.baseUrl}/realms/$Realm"
-      val jwt = JwtTestSigner.mint(
-        payload  = Map("sub" -> "u", "role" -> "admin"),
-        issuer   = keycloakIssuer,
+      val jwt            = JwtTestSigner.mint(
+        payload = Map("sub" -> "u", "role" -> "admin"),
+        issuer = keycloakIssuer,
         audience = Some(ClientId),
-        expIn    = Duration.ofMinutes(5)
+        expIn = Duration.ofMinutes(5)
       )
       val result = svc.authenticateBearer(jwt)
       result shouldBe a[Right[?, ?]]
       val profile = result.toOption.get
       // OidcBearerAuthenticator uses preferred_username -> email -> sub fallback
       profile.username shouldBe "u"
-      profile.role     shouldBe "admin"
+      profile.role shouldBe "admin"
     finally
       svc.close()
       mock.shutdown()
 
-  "OidcAuthChainSpec (A2)" should
-    "reject a JWT signed by a different (unknown) RSA key" in:
+  "OidcAuthChainSpec (A2)" should "reject a JWT signed by a different (unknown) RSA key" in:
     val mock = MockOidcServer.boot()
     addKeycloakStubs(mock)
     val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "")
@@ -190,8 +188,7 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
       svc.close()
       mock.shutdown()
 
-  "OidcAuthChainSpec (A3)" should
-    "reject an expired JWT" in:
+  "OidcAuthChainSpec (A3)" should "reject an expired JWT" in:
     val mock = MockOidcServer.boot()
     addKeycloakStubs(mock)
     val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "")
@@ -199,10 +196,10 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
       val keycloakIssuer = s"${mock.baseUrl}/realms/$Realm"
       // Negative duration -> exp is in the past
       val jwt = JwtTestSigner.mint(
-        payload  = Map("sub" -> "u", "role" -> "admin"),
-        issuer   = keycloakIssuer,
+        payload = Map("sub" -> "u", "role" -> "admin"),
+        issuer = keycloakIssuer,
         audience = Some(ClientId),
-        expIn    = Duration.ofMinutes(-1)
+        expIn = Duration.ofMinutes(-1)
       )
       val result = svc.authenticateBearer(jwt)
       result shouldBe a[Left[?, ?]]
@@ -213,17 +210,16 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
       svc.close()
       mock.shutdown()
 
-  "OidcAuthChainSpec (A4)" should
-    "reject a JWT with the wrong issuer" in:
+  "OidcAuthChainSpec (A4)" should "reject a JWT with the wrong issuer" in:
     val mock = MockOidcServer.boot()
     addKeycloakStubs(mock)
     val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "")
     try
       val jwt = JwtTestSigner.mint(
-        payload  = Map("sub" -> "u", "role" -> "admin"),
-        issuer   = "https://evil.example.com",
+        payload = Map("sub" -> "u", "role" -> "admin"),
+        issuer = "https://evil.example.com",
         audience = Some(ClientId),
-        expIn    = Duration.ofMinutes(5)
+        expIn = Duration.ofMinutes(5)
       )
       val result = svc.authenticateBearer(jwt)
       result shouldBe a[Left[?, ?]]
@@ -231,8 +227,7 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
       svc.close()
       mock.shutdown()
 
-  "OidcAuthChainSpec (A5)" should
-    "reject a JWT with the wrong audience (audience enforcement is enabled when clientId is set)" in:
+  "OidcAuthChainSpec (A5)" should "reject a JWT with the wrong audience (audience enforcement is enabled when clientId is set)" in:
     val mock = MockOidcServer.boot()
     addKeycloakStubs(mock)
     val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "")
@@ -242,10 +237,10 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
       // OidcProviderFactory.createKeycloak passes config.clientId as the expected audience.
       // clientId = "test-client", so a JWT with aud = "not-our-client" must be rejected.
       val jwt = JwtTestSigner.mint(
-        payload  = Map("sub" -> "u", "role" -> "admin"),
-        issuer   = keycloakIssuer,
+        payload = Map("sub" -> "u", "role" -> "admin"),
+        issuer = keycloakIssuer,
         audience = Some("not-our-client"),
-        expIn    = Duration.ofMinutes(5)
+        expIn = Duration.ofMinutes(5)
       )
       val result = svc.authenticateBearer(jwt)
       result shouldBe a[Left[?, ?]]
@@ -257,8 +252,7 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
   // B. ROPC (Resource Owner Password Credentials) for Keycloak
   // ---------------------------------------------------------------------------
 
-  "OidcAuthChainSpec (B6)" should
-    "authenticate via ROPC with correct credentials" in:
+  "OidcAuthChainSpec (B6)" should "authenticate via ROPC with correct credentials" in:
     val mock = MockOidcServer.boot()
     addKeycloakStubs(mock)
     val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "")
@@ -267,13 +261,12 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
       result shouldBe a[Right[?, ?]]
       val profile = result.toOption.get
       profile.username shouldBe "oidcuser"
-      profile.role     shouldBe "admin"
+      profile.role shouldBe "admin"
     finally
       svc.close()
       mock.shutdown()
 
-  "OidcAuthChainSpec (B7)" should
-    "reject ROPC authentication with wrong password" in:
+  "OidcAuthChainSpec (B7)" should "reject ROPC authentication with wrong password" in:
     val mock = MockOidcServer.boot()
     addKeycloakStubs(mock)
     val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "")
@@ -296,87 +289,89 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
   // extraction) for all three provider shapes.
   // ---------------------------------------------------------------------------
 
-  "OidcAuthChainSpec (C8)" should
-    "accept a Google-shaped bearer JWT via OidcBearerAuthenticator" in:
+  "OidcAuthChainSpec (C8)" should "accept a Google-shaped bearer JWT via OidcBearerAuthenticator" in:
     val mock = MockOidcServer.boot()
     try
       // Google's expected issuer per OidcProviderFactory.createGoogle is
       // "https://accounts.google.com". For the test we use the mock's issuer
       // so the JWT and the authenticator agree.
-      val mockIssuer = mock.issuer
+      val mockIssuer    = mock.issuer
       val authenticator = new OidcBearerAuthenticator(
-        providerName     = "google",
-        jwksUrl          = s"${mock.baseUrl}/jwks",
-        expectedIssuer   = mockIssuer,
+        providerName = "google",
+        jwksUrl = s"${mock.baseUrl}/jwks",
+        expectedIssuer = mockIssuer,
         expectedAudience = "google-client-id",
-        roleClaim        = RoleClaim
+        roleClaim = RoleClaim
       )
       val jwt = JwtTestSigner.mint(
-        payload  = Map("sub" -> "google-user", "role" -> "viewer", "email" -> "google-user@example.com"),
-        issuer   = mockIssuer,
+        payload =
+          Map("sub" -> "google-user", "role" -> "viewer", "email" -> "google-user@example.com"),
+        issuer = mockIssuer,
         audience = Some("google-client-id"),
-        expIn    = Duration.ofMinutes(5)
+        expIn = Duration.ofMinutes(5)
       )
       val result = authenticator.authenticate(jwt)
       result shouldBe a[Right[?, ?]]
       val profile = result.toOption.get
       // preferred_username absent -> email fallback
       profile.username shouldBe "google-user@example.com"
-      profile.role     shouldBe "viewer"
+      profile.role shouldBe "viewer"
     finally mock.shutdown()
 
-  "OidcAuthChainSpec (C9)" should
-    "accept an Azure-shaped bearer JWT via OidcBearerAuthenticator" in:
+  "OidcAuthChainSpec (C9)" should "accept an Azure-shaped bearer JWT via OidcBearerAuthenticator" in:
     val mock = MockOidcServer.boot()
     try
       val mockIssuer = mock.issuer
       // Azure's issuer per factory: https://login.microsoftonline.com/{tenantId}/v2.0
       // We use the mock's issuer for both sides to keep the test self-contained.
       val authenticator = new OidcBearerAuthenticator(
-        providerName     = "azure",
-        jwksUrl          = s"${mock.baseUrl}/jwks",
-        expectedIssuer   = mockIssuer,
+        providerName = "azure",
+        jwksUrl = s"${mock.baseUrl}/jwks",
+        expectedIssuer = mockIssuer,
         expectedAudience = "azure-client-id",
-        roleClaim        = RoleClaim
+        roleClaim = RoleClaim
       )
       val jwt = JwtTestSigner.mint(
-        payload  = Map("sub" -> "azure-user", "role" -> "analyst", "preferred_username" -> "azure-user@corp.com"),
-        issuer   = mockIssuer,
+        payload = Map(
+          "sub"                -> "azure-user",
+          "role"               -> "analyst",
+          "preferred_username" -> "azure-user@corp.com"
+        ),
+        issuer = mockIssuer,
         audience = Some("azure-client-id"),
-        expIn    = Duration.ofMinutes(5)
+        expIn = Duration.ofMinutes(5)
       )
       val result = authenticator.authenticate(jwt)
       result shouldBe a[Right[?, ?]]
       val profile = result.toOption.get
       profile.username shouldBe "azure-user@corp.com"
-      profile.role     shouldBe "analyst"
+      profile.role shouldBe "analyst"
     finally mock.shutdown()
 
-  "OidcAuthChainSpec (C10)" should
-    "accept an AWS Cognito-shaped bearer JWT via OidcBearerAuthenticator" in:
+  "OidcAuthChainSpec (C10)" should "accept an AWS Cognito-shaped bearer JWT via OidcBearerAuthenticator" in:
     val mock = MockOidcServer.boot()
     try
       // AWS Cognito's JWKS URL per factory:
       //   https://cognito-idp.{region}.amazonaws.com/{userPoolId}/.well-known/jwks.json
       // The issuer is the same base URL without the jwks suffix.
       // We use the mock server's /jwks endpoint and issuer for both sides.
-      val mockIssuer = mock.issuer
+      val mockIssuer    = mock.issuer
       val authenticator = new OidcBearerAuthenticator(
-        providerName     = "aws-cognito",
-        jwksUrl          = s"${mock.baseUrl}/jwks",
-        expectedIssuer   = mockIssuer,
+        providerName = "aws-cognito",
+        jwksUrl = s"${mock.baseUrl}/jwks",
+        expectedIssuer = mockIssuer,
         expectedAudience = "cognito-app-client-id",
-        roleClaim        = RoleClaim
+        roleClaim = RoleClaim
       )
       val jwt = JwtTestSigner.mint(
-        payload  = Map("sub" -> "cognito-user", "role" -> "reader"),
-        issuer   = mockIssuer,
+        payload = Map("sub" -> "cognito-user", "role" -> "reader"),
+        issuer = mockIssuer,
         audience = Some("cognito-app-client-id"),
-        expIn    = Duration.ofMinutes(5)
+        expIn = Duration.ofMinutes(5)
       )
       val result = authenticator.authenticate(jwt)
       result shouldBe a[Right[?, ?]]
       val profile = result.toOption.get
       profile.username shouldBe "cognito-user"
-      profile.role     shouldBe "reader"
+      profile.role shouldBe "reader"
     finally mock.shutdown()

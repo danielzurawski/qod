@@ -2,6 +2,7 @@ package ai.starlake.quack.edge.adapter
 
 import ai.starlake.quack.edge.authz.NodeHandles
 import cats.effect.{IO, Poll}
+import cats.effect.kernel.DeferredSource
 import cats.effect.unsafe.IORuntime
 import com.typesafe.scalalogging.LazyLogging
 import org.apache.arrow.memory.BufferAllocator
@@ -30,7 +31,7 @@ import scala.concurrent.duration.FiniteDuration
   */
 open class QuackHttpClient(
     allocator: BufferAllocator,
-    nodeLeaseSec: Int = QuackProtocol.DefaultNodeLeaseSec,
+    val nodeLeaseSec: Int = QuackProtocol.DefaultNodeLeaseSec,
     protocolFactory: Option[BufferAllocator => QuackProtocol] = None
 ) extends LazyLogging:
 
@@ -57,13 +58,33 @@ open class QuackHttpClient(
   ): IO[QuackResponse] =
     queryNative(endpoint, token, sql, Some(authorize), within = None)
 
+  /** [[query]] for an engine run's final stage: `interrupt` completed before `sql` left keeps it
+    * unsent (Transient, `notSent`), and completed while it runs has the node interrupt it, the call
+    * still ending with the node's answer ([[NodeInterrupt]]).
+    */
+  def queryInterruptible(
+      endpoint: String,
+      token: String,
+      sql: String,
+      authorize: () => String,
+      interrupt: DeferredSource[IO, Unit]
+  ): IO[QuackResponse] =
+    queryNative(endpoint, token, sql, Some(authorize), within = None, interrupt = Some(interrupt))
+
+  /** The node lease as a duration: how long a node may go without answering before it is not
+    * serving ([[QuackHttpAdapter.probe]] bounds the health probe by it).
+    */
+  def nodeLease: scala.concurrent.duration.FiniteDuration =
+    scala.concurrent.duration.DurationInt(nodeLeaseSec).seconds
+
   /** [[query]] with every request it sends the node bounded by `within`
     * ([[QuackTransport.bounded]]): one the node has not begun to answer by then fails Transient
     * (`notSent` unless `sql` had gone out), and the connection it opened is closed, its heartbeat
     * stopped and its DISCONNECT bounded too. So the call ends by itself, holding nothing, on a node
-    * that accepts and never answers. For the wake's readiness check alone
-    * ([[QuackHttpAdapter.answers]]), whose caller may stop waiting for it: a statement's requests
-    * are never bounded, as [[query]]'s are not.
+    * that accepts and never answers. For the wake's readiness check ([[QuackHttpAdapter.answers]]),
+    * the health probe ([[QuackHttpAdapter.probe]]) and the reads the health loop sends after a
+    * healthy probe ([[QuackHttpAdapter.systemRead]]), none of which is a statement: a statement's
+    * requests are never bounded, as [[query]]'s are not.
     */
   def queryWithin(
       endpoint: String,
@@ -79,6 +100,31 @@ open class QuackHttpClient(
     */
   def queryWithoutHandle(endpoint: String, token: String, sql: String): IO[QuackResponse] =
     queryNative(endpoint, token, sql, None, within = None)
+
+  /** The engine's facts call and the manager's own statements: each `setup` statement (the pool's
+    * USE) as its own PREPARE after a fresh handle from its minter, its result dropped, then `sql`
+    * after a handle from `authorize` (a `facts` task's, or the system principal's), every request
+    * bounded by `within`, as [[queryWithin]]. A setup statement that fails ends the call before
+    * `sql` is sent, with its own error.
+    */
+  def queryPlan(
+      endpoint: String,
+      token: String,
+      setup: List[(String, () => String)],
+      sql: String,
+      authorize: () => String,
+      within: FiniteDuration
+  ): IO[QuackResponse] =
+    queryNative(endpoint, token, sql, Some(authorize), Some(within), setup)
+
+  /** [[queryWithoutHandle]] with every request bounded by `within`, as [[queryWithin]]'s. */
+  def queryWithoutHandleWithin(
+      endpoint: String,
+      token: String,
+      sql: String,
+      within: FiniteDuration
+  ): IO[QuackResponse] =
+    queryNative(endpoint, token, sql, None, Some(within))
 
   /** The JNI-backed native path. Opens a fresh [[QuackProtocol]] [[Connection]], runs `sql`, and
     * returns a [[QuackResponse.Ok]] whose `close` callback closes the chained Arrow reader.
@@ -102,7 +148,9 @@ open class QuackHttpClient(
       token: String,
       sql: String,
       authorize: Option[() => String],
-      within: Option[FiniteDuration]
+      within: Option[FiniteDuration],
+      setup: List[(String, () => String)] = Nil,
+      interrupt: Option[DeferredSource[IO, Unit]] = None
   ): IO[QuackResponse] =
     IO.uncancelable { poll =>
       IO.monotonic.flatMap { startNanos =>
@@ -117,8 +165,8 @@ open class QuackHttpClient(
         nativeProtocol
           .open(endpoint, token, within)
           .flatMap { conn =>
-            (checkpoint(poll, conn.close()) *> install(poll, conn, authorize) *>
-              IO(sent.set(true)) *> conn.execute(sql))
+            (checkpoint(poll, conn.close()) *> runSetup(poll, conn, setup) *>
+              install(poll, conn, authorize) *> executed(conn, sql, interrupt, sent))
               .handleErrorWith(t => conn.close() *> IO.raiseError(t))
           }
           .attempt
@@ -140,6 +188,26 @@ open class QuackHttpClient(
       }
     }
 
+  /** `sql` on `conn`, `sent` set right before it goes out. With an `interrupt`: one already
+    * completed sends nothing ([[NodeInterrupt.Unsent]], Transient, so `notSent`), and one that
+    * completes while `sql` runs has the node interrupt it ([[NodeInterrupt.around]]).
+    */
+  private def executed(
+      conn: Connection,
+      sql: String,
+      interrupt: Option[DeferredSource[IO, Unit]],
+      sent: java.util.concurrent.atomic.AtomicBoolean
+  )(using IORuntime): IO[org.apache.arrow.vector.ipc.ArrowReader] =
+    interrupt match
+      case None    => IO(sent.set(true)) *> conn.execute(sql)
+      case Some(i) =>
+        i.tryGet.flatMap {
+          case Some(_) => IO.raiseError(QuackWireError.Transient(NodeInterrupt.Unsent))
+          case None    =>
+            IO(sent.set(true)) *>
+              NodeInterrupt.around(i, conn.interrupt(NodeInterrupt.Within))(conn.execute(sql))
+        }
+
   /** A cancel point between two masked node calls: a cancel requested meanwhile is observed here,
     * and `release` frees what the step before acquired. Without it a timed-out caller would still
     * send the next PREPARE (and, for a write, run it).
@@ -156,6 +224,19 @@ open class QuackHttpClient(
     authorize match
       case None       => IO.unit
       case Some(mint) => runPrelude(conn, mint) *> checkpoint(poll, conn.close())
+
+  /** Each `setup` statement on `conn` as its own PREPARE after a fresh handle from its minter, its
+    * result read and dropped, a cancel point after each ([[queryPlan]]).
+    */
+  private def runSetup(
+      poll: Poll[IO],
+      conn: Connection,
+      setup: List[(String, () => String)]
+  )(using IORuntime): IO[Unit] =
+    setup.foldLeft(IO.unit) { case (done, (statement, mint)) =>
+      done *> install(poll, conn, Some(mint)) *> conn.executeDiscard(statement) *>
+        checkpoint(poll, conn.close())
+    }
 
   /** A fresh session handle's prelude from `mint`, as its own PREPARE on `conn`. The node's error
     * on it (its ERROR_RESPONSE) becomes [[QuackHttpClient.HandleRefused]]; a transport failure
@@ -214,17 +295,23 @@ open class QuackHttpClient(
     * The first failure ends the list, a refused handle included, and answers which entry it was at:
     * a caller can tell a statement the node answered from one whose answer was lost, which may have
     * run. A cancel ends the list too, seen once the statement in flight has answered, since the JDK
-    * send is uninterruptible: the statement after it is never sent, so a caller's timeout is
-    * followed by a COMMIT only when the client had already begun to send it. Whatever ends the list
-    * closes the connection, and DISCONNECT rolls back a transaction still open. A client that dies
-    * mid-list sends no DISCONNECT: the statement in flight runs to its end, nothing follows it, and
-    * its transaction stays open on the node, uncommitted, until the node goes.
+    * send is uninterruptible: the statement after it is never sent. `abandoned` ends it as well,
+    * read before each handle and each statement: once it answers true, nothing more goes out, and
+    * the list fails [[QuackHttpClient.ListAbandoned]] at the entry it reached. A caller that stops
+    * waiting sets it before answering its own caller, which a cancel does not ensure:
+    * `timeoutAndForget` answers before the fiber it starts to deliver the cancel has run, and the
+    * statement in flight can answer in between. So a caller's timeout is followed by a COMMIT only
+    * when the client had already begun to send it. Whatever ends the list closes the connection,
+    * and DISCONNECT rolls back a transaction still open. A client that dies mid-list sends no
+    * DISCONNECT: the statement in flight runs to its end, nothing follows it, and its transaction
+    * stays open on the node, uncommitted, until the node goes.
     */
   def queryAll(
       endpoint: String,
       token: String,
       authorize: () => String,
-      statements: List[String]
+      statements: List[String],
+      abandoned: () => Boolean
   ): IO[Either[ListFailure, Unit]] =
     IO.uncancelable { poll =>
       given IORuntime = IORuntime.global
@@ -232,13 +319,16 @@ open class QuackHttpClient(
       // right before it does, as in queryNative.
       val at   = new java.util.concurrent.atomic.AtomicReference(Option.empty[Int])
       val sent = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val goOn = IO.defer(
+        if abandoned() then IO.raiseError(QuackHttpClient.ListAbandoned()) else IO.unit
+      )
       nativeProtocol
         .open(endpoint, token)
         .flatMap { conn =>
           val all = statements.zipWithIndex.foldLeft(checkpoint(poll, conn.close())) {
             case (done, (sql, entry)) =>
-              done *> IO { at.set(Some(entry)); sent.set(false) } *>
-                install(poll, conn, Some(authorize)) *> IO(sent.set(true)) *>
+              done *> IO { at.set(Some(entry)); sent.set(false) } *> goOn *>
+                install(poll, conn, Some(authorize)) *> goOn *> IO(sent.set(true)) *>
                 conn.executeDiscard(sql) *> checkpoint(poll, conn.close())
           }
           // A failed DISCONNECT must not take the place of what ended the list.
@@ -252,12 +342,14 @@ open class QuackHttpClient(
     * no answer came, whatever the node did with the statement. It is the case a list's caller must
     * not read as the node's refusal. A 200 whose body cannot be read lands here too, since Arrow's
     * reader throws an `IOException` on a malformed stream: for a COMMIT that is the safe side,
-    * since such an answer does not say what became of it.
+    * since such an answer does not say what became of it. An abandoned list is Transient and not
+    * sent: the entry it names never went out.
     */
   private def listError(t: Throwable, sent: Boolean): QuackError = t match
     case e: java.io.IOException =>
       QuackError.Transient(Option(e.getMessage).getOrElse(e.toString), notSent = !sent)
-    case other => errorOf(other, sent)
+    case e: QuackHttpClient.ListAbandoned => QuackError.Transient(e.getMessage, notSent = true)
+    case other                            => errorOf(other, sent)
 
   /** Stamped-write bracket (EPIC P1). Runs `prelude` (BEGIN + ducklake_set_commit_message), then
     * `sql`, as separate PREPAREs on ONE wire connection (= one server-side DuckDB session), so
@@ -388,12 +480,27 @@ open class QuackHttpClient(
       case Some(factory) => factory(allocator)
       case None          =>
         new QuackProtocol(
-          new QuackProtocol.JdkHttpTransport(java.net.http.HttpClient.newHttpClient()),
+          // HTTP/1.1 only, as the front door's client: the JDK offers `Upgrade: h2c` on every
+          // http:// request, and its HTTP/2 reader queues inbound frames with no bound.
+          new QuackProtocol.JdkHttpTransport(
+            java.net.http.HttpClient
+              .newBuilder()
+              .version(java.net.http.HttpClient.Version.HTTP_1_1)
+              .connectTimeout(java.time.Duration.ofNanos(QuackProtocol.NodeConnectTimeout.toNanos))
+              .build()
+          ),
           allocator,
           nodeLeaseSec
         )
 
 object QuackHttpClient:
+
+  /** A list's caller stopped waiting for it ([[QuackHttpClient.queryAll]]'s `abandoned`): the entry
+    * it names was never sent, and nothing after it was either.
+    */
+  final class ListAbandoned
+      extends RuntimeException("the caller stopped waiting for the list")
+      with scala.util.control.NoStackTrace
 
   /** The node refused a statement's session handle (its ERROR_RESPONSE to the prelude); the
     * statement itself was never sent.

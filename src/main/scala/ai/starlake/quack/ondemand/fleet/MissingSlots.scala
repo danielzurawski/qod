@@ -87,5 +87,6 @@ object MissingSlots:
         (base + Math.floorMod(h - 1 - base, size) + 1, roleAt(h))
       }
 
-  private def indexOf(nodeId: String): Option[Int] =
+  /** A node's slot index: the number its id ends with (`...--<index>`, `...-<hash>-<index>`). */
+  def indexOf(nodeId: String): Option[Int] =
     nodeId.split('-').lastOption.flatMap(_.toIntOption)

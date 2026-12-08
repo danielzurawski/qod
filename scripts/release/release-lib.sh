@@ -6,7 +6,9 @@
 #   release-docker.sh        - manual FALLBACK for a broken CI Docker channel
 #   release.yml (CI)         - sources this file for cli_version,
 #                               next_manager_snapshot, set_cli_* and
-#                               verify_quackwire_binaries, verify_qod_node_binaries
+#                               verify_quackwire_binaries
+#   stage-qod-node-binaries.sh - verify_qod_node_binaries, on CI's qod-node
+#                               binaries before it places them
 #
 # Source this file; do not execute it. It anchors CWD at the repo root and
 # exposes the version-math helpers plus verify_quackwire_binaries (the
@@ -22,12 +24,16 @@ cd "$REPO_DIR"
 # quackwire_check_build_marker, used by verify_quackwire_binaries.
 # shellcheck source=SCRIPTDIR/quackwire-build-info.sh
 source "$REPO_DIR/scripts/release/quackwire-build-info.sh"
-# qod_node_check_marker and the platform list, used by verify_qod_node_binaries.
+# qod_node_check_marker, qod_node_macos_floor_check and the platform list, used by
+# verify_qod_node_binaries.
 # shellcheck source=SCRIPTDIR/qod-node-build-info.sh
 source "$REPO_DIR/scripts/release/qod-node-build-info.sh"
 # glibc_floor_check, used by both verify_* functions on the Linux binaries.
 # shellcheck source=SCRIPTDIR/glibc-floor.sh
 source "$REPO_DIR/scripts/release/glibc-floor.sh"
+# macos_floor_check, used by both verify_* functions on the macOS binaries (skipped off macOS).
+# shellcheck source=SCRIPTDIR/macos-floor.sh
+source "$REPO_DIR/scripts/release/macos-floor.sh"
 
 REGISTRY_IMAGE="${REGISTRY_IMAGE:-starlakeai/quack-on-demand}"
 # Larger heap/stack for the signed publish + scaladoc steps.
@@ -103,7 +109,9 @@ sha256_of() {
 # working tree's libquackwire/binaries/ match the pinned version, its own
 # checksums and, per binary, its compiled build marker" rather than "is it on
 # Central". The VERSION stamp alone vouches for the whole set, so only the
-# marker catches a binary left over from an earlier DuckDB. Shared by
+# marker catches a binary left over from an earlier DuckDB. Linux binaries are
+# held to the glibc floor, macOS ones to the deployment target (on a Mac only:
+# macos-floor.sh). Shared by
 # release.sh's phase 1 and by release.yml before any CI channel publishes.
 verify_quackwire_binaries() {
   local version stamped
@@ -119,7 +127,6 @@ verify_quackwire_binaries() {
   local mandatory=(
     "linux-x86_64:libquackwire.so"
     "linux-aarch64:libquackwire.so"
-    "osx-x86_64:libquackwire.dylib"
     "osx-aarch64:libquackwire.dylib"
   )
   local entry plat file missing=()
@@ -142,40 +149,38 @@ verify_quackwire_binaries() {
     quackwire_check_build_marker "$f" "$version" || return 1
     if [[ "$f" == libquackwire/binaries/linux-* ]]; then
       glibc_floor_check "$f" || return 1
+    elif [[ "$f" == libquackwire/binaries/osx-* ]]; then
+      macos_floor_check "$f" || return 1
     fi
   done
   echo "phase 1 OK: vendored libquackwire binaries match $version"
 }
 
-# The vendored qod-node binaries (native/qod-node/binaries/, bundled by build.sbt): every Linux and
-# macOS platform present, its checksum right, its build marker on the pin, and one DuckDB source id
-# for the whole set, which the VERSION stamp names. Shared by release.sh's phase 1 and by
-# release.yml / snapshot.yml before any channel publishes.
+# The qod-node binaries a build bundles, which CI builds and git does not track: every Linux and macOS
+# platform present under <root> (default native/qod-node/binaries, where stage-qod-node-binaries.sh
+# places them), its build marker on the pin and serving the exchange, the Linux ones within the glibc
+# floor, the macOS ones running on QOD_NODE_MACOS_TARGET, and one DuckDB source id for the whole set. Run
+# by stage-qod-node-binaries.sh before it places anything.
 verify_qod_node_binaries() {
-  local root=native/qod-node/binaries plat f id ids=() missing=()
+  local root="${1:-native/qod-node/binaries}" plat f id ids=() missing=()
   for plat in "${QOD_NODE_UNIX_PLATFORMS[@]}"; do
     [[ -f "$root/$plat/qod-node" ]] || missing+=("$plat")
   done
   [[ ${#missing[@]} -eq 0 ]] \
-    || { echo "missing vendored qod-node binaries: ${missing[*]}. Run scripts/release/refresh-qod-node-binaries.sh." >&2; return 1; }
+    || { echo "missing qod-node binaries under $root: ${missing[*]}" >&2; return 1; }
   for plat in "${QOD_NODE_UNIX_PLATFORMS[@]}"; do
     f="$root/$plat/qod-node"
-    [[ -f "$f.sha256" ]] || { echo "missing checksum $f.sha256. Run scripts/release/refresh-qod-node-binaries.sh." >&2; return 1; }
-    [[ "$(sha256_of "$f")" == "$(cat "$f.sha256")" ]] \
-      || { echo "checksum mismatch for $f. Run scripts/release/refresh-qod-node-binaries.sh." >&2; return 1; }
-    id="$(qod_node_check_marker "$f")" || return 1
+    id="$(qod_node_check_marker "$f" true)" || return 1
     ids+=("$id")
     if [[ "$plat" == linux-* ]]; then
       glibc_floor_check "$f" || return 1
+    else
+      qod_node_macos_floor_check "$f" || return 1
     fi
   done
   [[ "$(printf '%s\n' "${ids[@]}" | sort -u | wc -l | tr -d ' ')" == "1" ]] \
-    || { echo "the vendored qod-node binaries are built against different DuckDB sources (${ids[*]}). Run scripts/release/refresh-qod-node-binaries.sh." >&2; return 1; }
-  local expected
-  expected="protocol=$(qod_node_pin_protocol);duckdb=$(qod_node_pin_duckdb);duckdb_source=${ids[0]}"
-  [[ "$(cat "$root/VERSION" 2>/dev/null || true)" == "$expected" ]] \
-    || { echo "$root/VERSION does not read $expected. Run scripts/release/refresh-qod-node-binaries.sh." >&2; return 1; }
-  echo "phase 1 OK: vendored qod-node binaries match $expected"
+    || { echo "the qod-node binaries under $root are built against different DuckDB sources (${ids[*]})" >&2; return 1; }
+  echo "qod-node binaries under $root match protocol=$(qod_node_pin_protocol);duckdb=$(qod_node_pin_duckdb);duckdb_source=${ids[0]}"
 }
 
 # 0.3.5 -> 0.3.6-SNAPSHOT (sbt-release's default patch bump).

@@ -43,6 +43,12 @@ path = "src/qod_cli/__init__.py"
 # sdist: Python 3.14's tarfile filter refuses to extract them, killing the
 # PyPI publish. Never ship scratch dirs.
 exclude = [".venv*", "dist", "**/__pycache__"]
+# The qod-node binaries CI builds, staged here before a build and ignored by git.
+# An artifact is packed whatever the ignore files hatchling reads say; the sdist
+# carries them so that a wheel built from it, as `python -m build` and `uv build`
+# build one, does too.
+artifacts = ["src/qod_cli/qod-node/*/qod-node"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/qod_cli"]
+artifacts = ["src/qod_cli/qod-node/*/qod-node"]

@@ -1,6 +1,6 @@
 package ai.starlake.quack
 
-import java.sql.DriverManager
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 
 /** Operator-facing boot output. Everything here prints to stdout unconditionally: the default log
   * level is ERROR (quiet boot), but the operator must always see which Postgres the manager is
@@ -13,9 +13,13 @@ object Banner:
   /** Where client connection strings (DuckDB, JDBC, ADBC, ODBC) are documented. */
   val ClientsDocUrl = "https://docs.starlake.ai/qod/connecting/clients"
 
-  def jdbcControlPlaneUrl(meta: Map[String, String]): String =
-    s"jdbc:postgresql://${meta.getOrElse("pgHost", "localhost")}:${meta
-        .getOrElse("pgPort", "5432")}/${meta.getOrElse("dbName", "qod")}"
+  def jdbcControlPlaneUrl(meta: Map[String, String], tls: PgTls = PgTls.fromEnv()): String =
+    PgJdbcUrl.build(
+      meta.getOrElse("pgHost", "localhost"),
+      meta.getOrElse("pgPort", "5432"),
+      meta.getOrElse("dbName", "qod"),
+      tls
+    )
 
   /** Probe the control-plane Postgres BEFORE anything else touches it, creating the control-plane
     * database when the server is up but the database is missing (SQLState 3D000), so a fresh
@@ -23,12 +27,16 @@ object Banner:
     * created) within `timeoutSec`; Left(operator message) on any other failure. Pure of exit
     * decisions so it is unit-testable; Main prints the message and exits on Left.
     */
-  def postgresPreflight(meta: Map[String, String], timeoutSec: Int = 5): Either[String, Unit] =
-    val url  = jdbcControlPlaneUrl(meta)
+  def postgresPreflight(
+      meta: Map[String, String],
+      timeoutSec: Int = 5,
+      tls: PgTls = PgTls.fromEnv()
+  ): Either[String, Unit] =
+    val url  = jdbcControlPlaneUrl(meta, tls)
     val user = meta.getOrElse("pgUser", "postgres")
     println(s"control-plane Postgres: $url (user $user)")
     ai.starlake.quack.ondemand.state.ControlPlaneBootstrap
-      .ensureDatabase(meta, timeoutSec = timeoutSec) match
+      .ensureDatabase(meta, timeoutSec = timeoutSec, tls = tls) match
       case Right(created) =>
         if created then
           println(
@@ -84,7 +92,8 @@ object Banner:
       /** What boot found wrong (`PoolSupervisor.startupProblems`): listed under PROBLEMS and
         * counted on the "is up" line, so a blocked database is never hidden behind a clean banner.
         */
-      problems: List[ai.starlake.quack.ondemand.PoolSupervisor.StartupProblem] = Nil
+      problems: List[ai.starlake.quack.ondemand.PoolSupervisor.StartupProblem] = Nil,
+      pgTls: PgTls = PgTls.fromEnv()
   ): String =
     // Constant since Phase D: every node checks every statement, and nothing switches it off.
     val aclLine =
@@ -108,7 +117,7 @@ object Banner:
     // line of it starting with `|` would lose its margin.
     s"""$Line
        | $upLine$configLine
-       |   control plane : ${jdbcControlPlaneUrl(meta)}
+       |   control plane : ${jdbcControlPlaneUrl(meta, pgTls)}
        |   REST API + UI : http://$rh:$restPort  (UI: http://$rh:$restPort/ui)
        |   FlightSQL     : $scheme://$fh:$flightPort$quackLine$restBannerLine
        |$aclLine

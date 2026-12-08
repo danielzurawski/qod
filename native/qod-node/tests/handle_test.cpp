@@ -8,6 +8,7 @@
 #include "json.hpp"
 
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -50,11 +51,11 @@ const std::string kCtx(64, 'c');
 //! right before "nonce". Node protocol 5: every handle carries ctx, creds, path and readOnly.
 std::string Payload(const std::string &node = kNode, int64_t exp = kNow + 60000, const std::string &tenant = "\"acme\"",
                     const std::string &members = ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"",
-                    const std::string &read_only = ",\"readOnly\":[]") {
-	return std::string("{\"v\":8,\"node\":\"") + node +
+                    const std::string &read_only = ",\"readOnly\":[]", const std::string &task = ",\"task\":\"\"") {
+	return std::string("{\"v\":11,\"node\":\"") + node +
 		   "\",\"replica\":\"http://10.0.0.1:20900\",\"principal\":{\"id\":\"u-1\",\"name\":\"alice\",\"tenant\":" +
 		   tenant + ",\"superuser\":false,\"system\":false},\"pool\":\"acme/acme_db/bi\",\"policyVersion\":42" +
-		   members + read_only + ",\"policyBundle\":\"\",\"rowPolicies\":[],\"columnPolicies\":[],\"nonce\":\"" + kNonce +
+		   members + task + read_only + ",\"policyBundle\":\"\",\"rowPolicies\":[],\"columnPolicies\":[],\"nonce\":\"" + kNonce +
 		   "\",\"exp\":" + std::to_string(exp) + "}";
 }
 
@@ -125,6 +126,7 @@ void VerifyGolden(const std::string &path) {
 		Expect(!ctx.empty() && handle.ctx == ctx, "golden ctx");
 		Expect(!creds.empty() && handle.creds == creds, "golden creds");
 		Expect(!use_path.empty() && handle.path == use_path, "golden path");
+		Expect(handle.task.empty(), "golden task: an ordinary statement");
 		std::string joined;
 		for (auto &alias : handle.read_only) {
 			joined += (joined.empty() ? "" : ",") + alias;
@@ -252,37 +254,257 @@ int main(int argc, char **argv) {
 	ExpectRefused([&] { qod::VerifyHandle("!!" + good.substr(good.find('.')), kKey, kNode, kNow); }, "payload",
 	              "bad base64");
 	auto no_principal =
-		std::string("{\"v\":8,\"node\":\"") + kNode +
+		std::string("{\"v\":11,\"node\":\"") + kNode +
 		"\",\"replica\":\"r\",\"pool\":\"p\",\"policyVersion\":1,\"ctx\":\"" + kCtx +
-		"\",\"creds\":\"\",\"path\":\"\",\"readOnly\":[],\"policyBundle\":\"\",\"rowPolicies\":[],\"columnPolicies\":[],\"nonce\":\"" +
+		"\",\"creds\":\"\",\"path\":\"\",\"task\":\"\",\"readOnly\":[],\"policyBundle\":\"\",\"rowPolicies\":[],\"columnPolicies\":[],\"nonce\":\"" +
 		kNonce + "\",\"exp\":" + std::to_string(kNow + 1000) + "}";
 	ExpectRefused([&] { qod::VerifyHandle(Sign(no_principal), kKey, kNode, kNow); }, "principal", "no principal");
-	auto v6 = Payload();
-	v6.replace(v6.find("\"v\":8"), 5, "\"v\":9");
-	ExpectRefused([&] { qod::VerifyHandle(Sign(v6), kKey, kNode, kNow); }, "version", "future version 8");
-	for (auto version : {"5", "6"}) {
+	auto future = Payload();
+	future.replace(future.find("\"v\":11"), 6, "\"v\":12");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(future), kKey, kNode, kNow); }, "version", "future version 12");
+	for (auto version : {"5", "6", "7", "8"}) {
 		auto old = Payload();
-		old.replace(old.find("\"v\":8"), 5, std::string("\"v\":") + version);
-		ExpectRefused([&] { qod::VerifyHandle(Sign(old), kKey, kNode, kNow); }, "version", "pre-snapshot handle");
+		old.replace(old.find("\"v\":11"), 6, std::string("\"v\":") + version);
+		ExpectRefused([&] { qod::VerifyHandle(Sign(old), kKey, kNode, kNow); }, "version", "a handle of a node without the filename refusal");
 	}
 	auto v4 = Payload();
-	v4.replace(v4.find("\"v\":8"), 5, "\"v\":4");
+	v4.replace(v4.find("\"v\":11"), 6, "\"v\":4");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(v4), kKey, kNode, kNow); }, "version", "version 4 without native RLS");
 	// Version 3 is node protocol 5's, whose nodes describe a DuckLake read at an earlier snapshot under
 	// the name it had then (review M1): a node of this build refuses it, and such a node refuses a version 4
 	// handle.
 	auto v3 = Payload();
-	v3.replace(v3.find("\"v\":8"), 5, "\"v\":3");
+	v3.replace(v3.find("\"v\":11"), 6, "\"v\":3");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(v3), kKey, kNode, kNow); }, "version", "version 3");
 	// Version 2 is the handle of node protocols 3 and 4, which do not read readOnly: a node of this build
 	// refuses it, and a node of those protocols refuses a version 3 handle, the probe's included, so it
 	// stays unroutable. Version 1 is node protocol 2's, whose nodes enforce nothing in the engine.
 	auto v2 = Payload();
-	v2.replace(v2.find("\"v\":8"), 5, "\"v\":2");
+	v2.replace(v2.find("\"v\":11"), 6, "\"v\":2");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(v2), kKey, kNode, kNow); }, "version", "version 2");
 	auto v1 = Payload();
-	v1.replace(v1.find("\"v\":8"), 5, "\"v\":1");
+	v1.replace(v1.find("\"v\":11"), 6, "\"v\":1");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(v1), kKey, kNode, kNow); }, "version", "version 1");
+	// Version 9 is node protocol 11's, whose nodes ignore a task and would run a planning call as an
+	// ordinary statement: a node of this build refuses it.
+	auto v9 = Payload();
+	v9.replace(v9.find("\"v\":11"), 6, "\"v\":9");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(v9), kKey, kNode, kNow); }, "version", "version 9, without a task");
+	// Version 10 is node protocol 12's, whose nodes run plan E's planning call and attach __qod_split at start: a
+	// node of this build refuses it.
+	auto v10 = Payload();
+	v10.replace(v10.find("\"v\":11"), 6, "\"v\":10");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(v10), kKey, kNode, kNow); }, "version", "version 10, with a planning call");
+
+	// ---- node protocol 12: every handle carries its task, "", "facts" or "stage"; protocol 13 reads no "plan"
+	auto plain = qod::VerifyHandle(Sign(Payload()), kKey, kNode, kNow);
+	Expect(plain.task.empty(), "an ordinary statement's task is empty");
+	auto plan = Payload(kNode, kNow + 60000, "\"acme\"", ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"",
+	                    ",\"readOnly\":[]", ",\"task\":\"plan\"");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(plan), kKey, kNode, kNow); }, "bad task", "plan E's planning call");
+	auto facts = Payload(kNode, kNow + 60000, "\"acme\"", ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"",
+	                     ",\"readOnly\":[]", ",\"task\":\"facts\"");
+	Expect(qod::VerifyHandle(Sign(facts), kKey, kNode, kNow).task == "facts", "a facts call's task");
+	auto other_task = Payload(kNode, kNow + 60000, "\"acme\"", ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"",
+	                          ",\"readOnly\":[]", ",\"task\":\"fragment\"");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(other_task), kKey, kNode, kNow); }, "bad task", "an unknown task");
+	auto number_task = Payload(kNode, kNow + 60000, "\"acme\"", ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"",
+	                           ",\"readOnly\":[]", ",\"task\":1");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(number_task), kKey, kNode, kNow); }, "task", "a task that is no string");
+	auto no_task = Payload(kNode, kNow + 60000, "\"acme\"", ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"",
+	                       ",\"readOnly\":[]", "");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(no_task), kKey, kNode, kNow); }, "task", "a handle without a task");
+
+	// ---- a stage task (the distributed SELECT engine, plan 3): task "stage" carries its directive, no other task one
+	const std::string kRun = "0123456789abcdef0123456789abcdef";
+	auto stage_task = [&](const std::string &stage) {
+		return Payload(kNode, kNow + 60000, "\"acme\"", ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"",
+		               ",\"readOnly\":[]", ",\"task\":\"stage\"" + stage);
+	};
+	const std::string kClock = "\"clock\":{\"calendar\":\"gregorian\",\"start\":1761200000000000,\"timeZone\":\"Europe/Paris\"},";
+	auto directed = qod::VerifyHandle(
+	    Sign(stage_task(",\"stage\":{" + kClock + "\"run\":\"" + kRun +
+	                    "\",\"sends\":[{\"exchange\":2,\"partitions\":8}],\"reads\":[{\"exchange\":0,"
+	                    "\"partition\":3,\"senders\":[{\"node\":\"n-1\",\"rows\":120},{\"node\":\"n-2\","
+	                    "\"rows\":0}]},{\"exchange\":1,\"partition\":0,\"senders\":[]}]}")),
+	    kKey, kNode, kNow);
+	Expect(directed.task == "stage" && directed.stage.run == kRun, "a stage task's run");
+	Expect(directed.stage.clock.start == 1761200000000000 && directed.stage.clock.time_zone == "Europe/Paris" &&
+	           directed.stage.clock.calendar == "gregorian",
+	       "a stage task's clock");
+	Expect(directed.stage.sends.size() == 1 && directed.stage.sends[0].exchange == 2 &&
+	           directed.stage.sends[0].partitions == 8,
+	       "a stage task's sends");
+	Expect(directed.stage.receives.size() == 2 && directed.stage.receives[0].exchange == 0 &&
+	           directed.stage.receives[0].partition == 3 &&
+	           directed.stage.receives[0].senders == std::vector<qod::StageSender> {{"n-1", 120}, {"n-2", 0}} &&
+	           directed.stage.receives[1].senders.empty(),
+	       "a stage task's reads, each sender with its own count");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task("")), kKey, kNode, kNow); }, "bad stage directive",
+	              "a stage task without a directive");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":null")), kKey, kNode, kNow); },
+	              "bad stage directive", "a stage task with a null directive");
+	auto facts_with_stage = Payload(kNode, kNow + 60000, "\"acme\"",
+	                                ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"", ",\"readOnly\":[]",
+	                                ",\"task\":\"facts\",\"stage\":{" + kClock + "\"run\":\"" + kRun +
+	                                    "\",\"sends\":[{\"exchange\":0,\"partitions\":1}],\"reads\":[]}");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(facts_with_stage), kKey, kNode, kNow); }, "bad stage directive",
+	              "a directive on another task");
+	auto bad_stage = [&](const std::string &stage, const std::string &what) {
+		ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":" + stage)), kKey, kNode, kNow); },
+		              "bad stage directive", what);
+	};
+	auto with = [&](const std::string &run, const std::string &sends, const std::string &reads) {
+		return "{" + kClock + "\"run\":\"" + run + "\",\"sends\":" + sends + ",\"reads\":" + reads + "}";
+	};
+	auto timed = [&](const std::string &clock) {
+		return "{\"clock\":" + clock + ",\"run\":\"" + kRun + "\",\"sends\":[{\"exchange\":0,\"partitions\":1}],\"reads\":[]}";
+	};
+	Expect(qod::VerifyHandle(Sign(stage_task(",\"stage\":" +
+	                                         timed("{\"calendar\":\"\",\"start\":0,\"timeZone\":\"\"}"))),
+	                         kKey, kNode, kNow)
+	               .stage.clock.time_zone.empty(),
+	       "a clock without zone or calendar (no ICU on the planning node)");
+	bad_stage(timed("{\"calendar\":\"gregorian\",\"start\":0,\"timeZone\":\"Europe/Paris'\"}"),
+	          "a zone holding a quote");
+	bad_stage(timed("{\"calendar\":\"gregorian\",\"start\":0,\"timeZone\":\"" + std::string(65, 'a') + "\"}"),
+	          "a zone past 64 characters");
+	bad_stage(timed("{\"calendar\":\"greg orian\",\"start\":0,\"timeZone\":\"UTC\"}"), "a calendar holding a space");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":" + timed("{\"calendar\":\"gregorian\",\"start\":\"0\",\"timeZone\":\"UTC\"}"))),
+	                                    kKey, kNode, kNow); },
+	              "\"start\" is not an integer", "a start that is no number");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":{\"run\":\"" + kRun +
+	                                                   "\",\"sends\":[{\"exchange\":0,\"partitions\":1}],\"reads\":[]}")),
+	                                    kKey, kNode, kNow); },
+	              "\"clock\" is missing", "a directive without its clock");
+	bad_stage(with(kRun.substr(1), "[{\"exchange\":0,\"partitions\":1}]", "[]"), "a short run");
+	bad_stage(with("0123456789ABCDEF0123456789ABCDEF", "[{\"exchange\":0,\"partitions\":1}]", "[]"),
+	          "an uppercase run");
+	bad_stage(with(kRun, "[]", "[]"), "nothing to send or read");
+	bad_stage(with(kRun, "[{\"exchange\":0,\"partitions\":0}]", "[]"), "no partition");
+	bad_stage(with(kRun, "[{\"exchange\":0,\"partitions\":257}]", "[]"), "more partitions than tasks");
+	bad_stage(with(kRun, "[{\"exchange\":-1,\"partitions\":1}]", "[]"), "a negative exchange");
+	bad_stage(with(kRun, "[{\"exchange\":4096,\"partitions\":1}]", "[]"), "an exchange id past the bound");
+	bad_stage(with(kRun, "[{\"exchange\":0,\"partitions\":1},{\"exchange\":0,\"partitions\":2}]", "[]"),
+	          "one exchange fed twice");
+	auto read_from = [](const std::string &partition, const std::string &senders) {
+		return "[{\"exchange\":0,\"partition\":" + partition + ",\"senders\":" + senders + "}]";
+	};
+	bad_stage(with(kRun, "[]", read_from("256", "[{\"node\":\"n-1\",\"rows\":1}]")), "a partition past the bound");
+	bad_stage(with(kRun, "[]", read_from("0", "[{\"node\":\"n-1\",\"rows\":-1}]")), "negative rows");
+	bad_stage(with(kRun, "[]",
+	               "[{\"exchange\":0,\"partition\":1,\"senders\":[]},"
+	               "{\"exchange\":0,\"partition\":1,\"senders\":[]}]"),
+	          "one partition read twice");
+	bad_stage(with(kRun, "[]", read_from("0", "[{\"node\":\"n-1\",\"rows\":1},{\"node\":\"n-1\",\"rows\":1}]")),
+	          "a sender named twice");
+	bad_stage(with(kRun, "[]", read_from("0", "[{\"node\":\"n 1\",\"rows\":1}]")), "a sender that is no node id");
+	bad_stage(with(kRun, "[]", read_from("0", "[{\"node\":\"\",\"rows\":1}]")), "a sender with no name");
+	auto refused_reads = [&](const std::string &reads, const std::string &why, const std::string &what) {
+		ExpectRefused(
+		    [&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":" + with(kRun, "[]", reads))), kKey, kNode, kNow); },
+		    why, what);
+	};
+	refused_reads(read_from("0", "[{\"node\":\"n-1\"}]"), "\"rows\" is missing", "a sender without its count");
+	refused_reads("[{\"exchange\":0,\"partition\":0,\"rows\":1}]", "\"senders\" is missing",
+	              "a read counting its senders together (plan 3's form)");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":{" + kClock + "\"run\":\"" + kRun +
+	                                                   "\",\"sends\":[]}")),
+	                                    kKey, kNode, kNow); },
+	              "\"reads\" is missing", "a directive without reads");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":[]")), kKey, kNode, kNow); }, "stage",
+	              "a directive that is no object");
+
+	// ---- a send's receivers (plan 4): every partition owned once, or by several on a one-partition exchange
+	auto target = [](const std::string &node, const std::string &address, const std::string &partitions) {
+		return "{\"address\":\"" + address + "\",\"credential\":\"c.0\",\"node\":\"" + node +
+		       "\",\"partitions\":" + partitions + "}";
+	};
+	auto sending_to = [&](int partitions, const std::string &to) {
+		return with(kRun, "[{\"exchange\":2,\"partitions\":" + std::to_string(partitions) + ",\"to\":[" + to + "]}]",
+		            "[]");
+	};
+	auto targeted = qod::VerifyHandle(
+	    Sign(stage_task(",\"stage\":" + sending_to(3, target("n-1", "10.0.0.1:21901", "[0,2]") + "," +
+	                                                      target("n-2", "[fd00::2]:21901", "[1]")))),
+	    kKey, kNode, kNow);
+	Expect(targeted.stage.sends[0].targets.size() == 2 && targeted.stage.sends[0].targets[0].node == "n-1" &&
+	           targeted.stage.sends[0].targets[0].address == "10.0.0.1:21901" &&
+	           targeted.stage.sends[0].targets[0].partitions == std::vector<int64_t>({0, 2}) &&
+	           targeted.stage.sends[0].targets[0].credential == "c.0" &&
+	           targeted.stage.sends[0].targets[1].address == "[fd00::2]:21901",
+	       "a send's receivers");
+	auto broadcast = qod::VerifyHandle(
+	    Sign(stage_task(",\"stage\":" + sending_to(1, target("n-1", "a.svc:1", "[0]") + "," +
+	                                                      target("n-2", "b.svc:65535", "[0]")))),
+	    kKey, kNode, kNow);
+	Expect(broadcast.stage.sends[0].targets.size() == 2, "a one-partition exchange goes to several nodes");
+	bad_stage(sending_to(2, ""), "an empty receiver list");
+	bad_stage(sending_to(2, target("n-1", "h:1", "[0]")), "a partition no node owns");
+	bad_stage(sending_to(2, target("n-1", "h:1", "[0,1]") + "," + target("n-2", "h:2", "[1]")),
+	          "a partition two nodes own");
+	bad_stage(sending_to(1, target("n-1", "h:1", "[0]") + "," + target("n-1", "h:2", "[0]")), "a node named twice");
+	bad_stage(sending_to(2, target("n-1", "h:1", "[0,2]")), "a partition past the exchange's");
+	bad_stage(sending_to(1, target("n 1", "h:1", "[0]")), "a node id holding a space");
+	bad_stage(sending_to(1, target("n-1", "h", "[0]")), "an address without its port");
+	bad_stage(sending_to(1, target("n-1", "h:0", "[0]")), "port 0");
+	bad_stage(sending_to(1, target("n-1", "h:65536", "[0]")), "a port past 65535");
+	bad_stage(sending_to(1, target("n-1", "h/x:1", "[0]")), "a host holding a slash");
+	bad_stage(sending_to(1, target("n-1", "[fd00::2:1", "[0]")), "an unclosed IPv6 address");
+	bad_stage(sending_to(1, "{\"address\":\"h:1\",\"credential\":\"\",\"node\":\"n-1\",\"partitions\":[0]}"),
+	          "an empty credential");
+
+	// ---- the directive's bounds, at each bound and one past it: 256 sends, 256 reads and a `to` of 256 nodes
+	// (kMaxStageDirectiveEntries), exchange 4095 (kMaxStageExchangeId), 256 partitions and partition 255
+	// (kMaxStagePartitions)
+	auto listed = [](int count, const std::function<std::string(int)> &item) {
+		std::string out = "[";
+		for (int i = 0; i < count; i++) {
+			out += (i ? "," : "") + item(i);
+		}
+		return out + "]";
+	};
+	auto sends_of = [&](int count) {
+		return listed(count, [](int i) { return "{\"exchange\":" + std::to_string(i) + ",\"partitions\":1}"; });
+	};
+	auto reads_of = [&](int count) {
+		return listed(count,
+		              [](int i) { return "{\"exchange\":" + std::to_string(i) + ",\"partition\":0,\"senders\":[]}"; });
+	};
+	auto senders_of = [&](int count) {
+		auto senders = listed(count, [](int i) {
+			return "{\"node\":\"n-" + std::to_string(i) + "\",\"rows\":" + std::to_string(i) + "}";
+		});
+		return "[{\"exchange\":0,\"partition\":0,\"senders\":" + senders + "}]";
+	};
+	auto nodes_of = [&](int count, bool one_each) {
+		auto list = listed(count, [&](int i) {
+			return target("n-" + std::to_string(i), "h:1", "[" + std::to_string(one_each ? i : 0) + "]");
+		});
+		return list.substr(1, list.size() - 2);
+	};
+	auto read_stage = [&](const std::string &stage) {
+		return qod::VerifyHandle(Sign(stage_task(",\"stage\":" + stage)), kKey, kNode, kNow).stage;
+	};
+	Expect(read_stage(with(kRun, sends_of(256), "[]")).sends.size() == 256, "256 sends");
+	bad_stage(with(kRun, sends_of(257), "[]"), "257 sends");
+	Expect(read_stage(with(kRun, "[]", reads_of(256))).receives.size() == 256, "256 reads");
+	bad_stage(with(kRun, "[]", reads_of(257)), "257 reads");
+	auto many = read_stage(with(kRun, "[]", senders_of(256)));
+	Expect(many.receives.size() == 1 && many.receives[0].senders.size() == 256 &&
+	           many.receives[0].senders[255].node == "n-255" && many.receives[0].senders[255].rows == 255,
+	       "a read from 256 senders");
+	bad_stage(with(kRun, "[]", senders_of(257)), "a read from 257 senders");
+	Expect(read_stage(sending_to(1, nodes_of(256, false))).sends[0].targets.size() == 256,
+	       "a one-partition exchange to 256 nodes");
+	bad_stage(sending_to(1, nodes_of(257, false)), "a one-partition exchange to 257 nodes");
+	Expect(read_stage(sending_to(256, nodes_of(256, true))).sends[0].targets.size() == 256,
+	       "256 partitions to 256 nodes, one each");
+	auto edge = read_stage(with(kRun, "[{\"exchange\":4095,\"partitions\":256}]",
+	                            "[{\"exchange\":4095,\"partition\":255,\"senders\":[]}]"));
+	Expect(edge.sends.size() == 1 && edge.sends[0].exchange == 4095 && edge.sends[0].partitions == 256 &&
+	           edge.receives.size() == 1 && edge.receives[0].partition == 255,
+	       "exchange 4095, 256 partitions and partition 255");
 
 	// ---- the session context digest
 	Expect(qod::VerifyHandle(Sign(PayloadWithCtx("\"" + kCtx + "\"")), kKey, kNode, kNow).ctx == kCtx,
@@ -332,17 +554,17 @@ int main(int argc, char **argv) {
 
 	// Run without the golden file, the cross-language checks would be skipped and the run still pass.
 	if (argc < 2) {
-		std::cerr << "FAIL: no golden file: run handle_test with the path of tests/golden/handle-v8.txt" << std::endl;
+		std::cerr << "FAIL: no golden file: run handle_test with the path of tests/golden/handle-v11.txt" << std::endl;
 		failures++;
 	} else {
 		VerifyGolden(argv[1]);
 	}
 
 	// ---- node protocol 3: every handle carries the session's authorization context digest
-	auto without_ctx = std::string("{\"v\":8,\"node\":\"") + kNode +
+	auto without_ctx = std::string("{\"v\":11,\"node\":\"") + kNode +
 					   "\",\"replica\":\"http://10.0.0.1:20900\",\"principal\":{\"id\":\"u-1\",\"name\":\"alice\","
 					   "\"tenant\":\"acme\",\"superuser\":false,\"system\":false},\"pool\":\"acme/acme_db/bi\","
-					   "\"policyVersion\":42,\"creds\":\"\",\"path\":\"\",\"readOnly\":[],\"policyBundle\":\"\","
+					   "\"policyVersion\":42,\"creds\":\"\",\"path\":\"\",\"task\":\"\",\"readOnly\":[],\"policyBundle\":\"\","
 					   "\"rowPolicies\":[],\"columnPolicies\":[],\"nonce\":\"" +
 					   kNonce + "\",\"exp\":" + std::to_string(kNow + 60000) + "}";
 	ExpectRefused([&] { qod::VerifyHandle(Sign(without_ctx), kKey, kNode, kNow); }, "ctx", "a handle without ctx");

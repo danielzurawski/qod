@@ -30,7 +30,11 @@ class RoutedExecutorSpec extends AnyFlatSpec with Matchers:
   private final class Fixture:
     val store = new InMemoryControlPlaneStore()
     val sup   =
-      new PoolSupervisor(StubQuackBackend.noop(countingPorts = true), new NodeLoadTracker, store)
+      new PoolSupervisor(
+        StubQuackBackend.noop(countingPorts = true),
+        new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
+        store
+      )
     sup.createTenant(Tenant(id = "acme", displayName = "acme", authProvider = "db")).unsafeRunSync()
     sup
       .createTenantDb(

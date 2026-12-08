@@ -1,5 +1,7 @@
 package ai.starlake.quack.edge.admin
 
+import ai.starlake.quack.ondemand.state.RowPolicyCommand
+
 import java.util.Locale
 
 /** Parser for the SQL admin dialect (spec 2026-09-09-sql-admin-dialect-design.md).
@@ -20,6 +22,15 @@ object AdminSqlParser:
     * every sink agrees on the placeholder and none of them can drift into logging the real SQL.
     */
   val RedactedPlaceholder: String = "<admin statement redacted>"
+
+  def ForRoleRefusal(kind: String): String =
+    s"FOR ROLE was replaced by TO <role>: write $kind POLICY ... TO <role>"
+
+  val OrReplaceRowRefusal: String =
+    "CREATE OR REPLACE ROW POLICY was replaced by ALTER ROW POLICY <name> ON <table> [TO <role>] [USING (...)] [WITH CHECK (...)]"
+
+  val UnnamedRowRefusal: String =
+    "a row policy needs a name: CREATE ROW POLICY <name> ON <table> ..."
 
   /** Recognized privilege keywords for GRANT/REVOKE ON TABLE; shared by [[privileges]]. */
   private val PrivWords = Set("SELECT", "INSERT", "UPDATE", "DELETE", "DDL", "ALL")
@@ -51,7 +62,8 @@ object AdminSqlParser:
             kw(1) == "ROLE" || kw(1) == "USER" ||
             (kw(1) == "ROW" && kw(2) == "POLICY") ||
             (kw(1) == "COLUMN" && kw(2) == "POLICY")
-          case "ALTER"  => kw(1) == "GROUP" || kw(1) == "USER"
+          case "ALTER" =>
+            kw(1) == "GROUP" || kw(1) == "USER" || (kw(1) == "ROW" && kw(2) == "POLICY")
           case "UNDROP" => kw(1) == "TABLE"
           case "SHOW"   =>
             kw(1) == "ROLES" || kw(1) == "GRANTS" || kw(1) == "USERS" ||
@@ -445,6 +457,44 @@ object AdminSqlParser:
       if peek() == "IF" && !quotedAt(0) && peek(1) == "EXISTS" && !quotedAt(1) then { i += 2; true }
       else false
 
+    private def forRoleAhead: Boolean =
+      peek() == "FOR" && !peekQuoted && peek(1) == "ROLE" && !quotedAt(1)
+
+    /** `<name> ON [TABLE] <table>` of a row policy; an unquoted ON where the name goes is the old
+      * unnamed form.
+      */
+    private def namedRowTarget(): Either[String, (String, TableRef)] =
+      if peek() == "ON" && !peekQuoted then Left(AdminSqlParser.UnnamedRowRefusal)
+      else
+        for
+          name <- ident("policy name")
+          _    <- kw("ON")
+          _ = optKw("TABLE")
+          ref <- tableRef()
+        yield (name, ref)
+
+    private def command(): Either[String, RowPolicyCommand] =
+      if eof then Left("expected ALL, SELECT, INSERT, UPDATE or DELETE after FOR")
+      else
+        val raw = toks(i).raw
+        RowPolicyCommand.parse(raw).filter(_ => !peekQuoted) match
+          case Some(c) => bump(); Right(c)
+          case None    =>
+            Left(s"expected ALL, SELECT, INSERT, UPDATE or DELETE after FOR, found '$raw'")
+
+    /** `[USING (...)] [WITH CHECK (...)]`. */
+    private def clauses(): Either[String, (Option[String], Option[String])] =
+      for
+        using <- if optKw("USING") then parenExpression("USING").map(Some(_)) else Right(None)
+        check <-
+          if peek() == "WITH" && !peekQuoted then
+            kw("WITH")
+              .flatMap(_ => kw("CHECK"))
+              .flatMap(_ => parenExpression("WITH CHECK"))
+              .map(Some(_))
+          else Right(None)
+      yield (using, check)
+
     private def principal(): Either[String, Principal] =
       if optKw("USER") then ident("user name").map(Principal.User.apply)
       else if optKw("GROUP") then ident("group name").map(Principal.Group.apply)
@@ -625,8 +675,8 @@ object AdminSqlParser:
       * token cursor past the closing paren. The body is passed verbatim to the jsqlparser-based
       * validators downstream - no re-tokenization here.
       */
-    private def parenExpression(): Either[String, String] =
-      if eof || toks(i).quoted || toks(i).raw != "(" then Left("expected ( after USING")
+    private def parenExpression(clause: String): Either[String, String] =
+      if eof || toks(i).quoted || toks(i).raw != "(" then Left(s"expected ( after $clause")
       else
         val open                    = toks(i).start
         var j                       = open
@@ -691,18 +741,26 @@ object AdminSqlParser:
         orReplaceE.flatMap { orReplace =>
           if orReplace && peek() == "ROLE" && !peekQuoted then
             Left("OR REPLACE is not supported for ROLE")
+          else if orReplace && peek() == "ROW" && !peekQuoted then
+            Left(AdminSqlParser.OrReplaceRowRefusal)
           else if optKw("ROW") then
             for
-              _ <- kw("POLICY")
-              _ <- kw("ON")
-              _ = optKw("TABLE")
-              ref  <- tableRef()
-              _    <- kw("FOR")
-              _    <- kw("ROLE")
+              _      <- kw("POLICY")
+              target <- namedRowTarget()
+              cmd    <-
+                if forRoleAhead then Left(AdminSqlParser.ForRoleRefusal("ROW"))
+                else if optKw("FOR") then command()
+                else Right(RowPolicyCommand.All)
+              _    <- kw("TO")
               role <- ident("role name")
-              _    <- kw("USING")
-              pred <- parenExpression()
-              out  <- end(AdminCommand.CreateRowPolicy(ref, role, pred, orReplace))
+              cl   <- clauses()
+              _    <-
+                if cl._1.isEmpty && cl._2.isEmpty then
+                  Left("expected USING (...) or WITH CHECK (...)")
+                else Right(())
+              out <- end(
+                AdminCommand.CreateRowPolicy(target._1, target._2, role, cmd, cl._1, cl._2)
+              )
             yield out
           else if optKw("COLUMN") then
             for
@@ -712,10 +770,10 @@ object AdminSqlParser:
               ref  <- tableRef()
               _    <- kw("COLUMN")
               col  <- ident("column name")
-              _    <- kw("FOR")
-              _    <- kw("ROLE")
-              role <- ident("role name")
-              cmd  <- columnAction(ref, col, role, orReplace)
+              role <-
+                if forRoleAhead then Left(AdminSqlParser.ForRoleRefusal("COLUMN"))
+                else kw("TO").flatMap(_ => ident("role name"))
+              cmd <- columnAction(ref, col, role, orReplace)
             yield cmd
           else if orReplace then
             Left("expected ROW POLICY or COLUMN POLICY after CREATE OR REPLACE")
@@ -733,7 +791,7 @@ object AdminSqlParser:
       else if optKw("MASK") then
         for
           _    <- kw("USING")
-          expr <- parenExpression()
+          expr <- parenExpression("USING")
           out  <-
             end(AdminCommand.CreateColumnPolicy(ref, col, role, "mask", Some(expr), orReplace))
         yield out
@@ -756,13 +814,9 @@ object AdminSqlParser:
         for
           _ <- kw("POLICY")
           ifE = ifExistsOpt()
-          _ <- kw("ON")
-          _ = optKw("TABLE")
-          ref  <- tableRef()
-          _    <- kw("FOR")
-          _    <- kw("ROLE")
-          role <- ident("role name")
-          out  <- end(AdminCommand.DropRowPolicy(ref, role, ifE))
+          target <- namedRowTarget()
+          _      <- if forRoleAhead then Left(ForRoleRefusal("ROW")) else Right(())
+          out    <- end(AdminCommand.DropRowPolicy(target._1, target._2, ifE))
         yield out
       else if optKw("COLUMN") then
         for
@@ -773,10 +827,10 @@ object AdminSqlParser:
           ref  <- tableRef()
           _    <- kw("COLUMN")
           col  <- ident("column name")
-          _    <- kw("FOR")
-          _    <- kw("ROLE")
-          role <- ident("role name")
-          out  <- end(AdminCommand.DropColumnPolicy(ref, col, role, ifE))
+          role <-
+            if forRoleAhead then Left(AdminSqlParser.ForRoleRefusal("COLUMN"))
+            else kw("TO").flatMap(_ => ident("role name"))
+          out <- end(AdminCommand.DropColumnPolicy(ref, col, role, ifE))
         yield out
       else Left("expected ROLE, ROW POLICY or COLUMN POLICY after DROP")
 
@@ -804,7 +858,30 @@ object AdminSqlParser:
           name <- ident("user name")
           cmd  <- alterUserTail(name)
         yield cmd
-      else Left("expected GROUP or USER after ALTER")
+      else if optKw("ROW") then
+        for
+          _      <- kw("POLICY")
+          target <- namedRowTarget()
+          _      <- if forRoleAhead then Left(ForRoleRefusal("ROW")) else Right(())
+          change <-
+            if peek() == "RENAME" && !peekQuoted then
+              for
+                _  <- kw("RENAME")
+                _  <- kw("TO")
+                nn <- ident("policy name")
+              yield RowPolicyChange.Rename(nn)
+            else
+              for
+                role <- if optKw("TO") then ident("role name").map(Some(_)) else Right(None)
+                cl   <- clauses()
+                _    <-
+                  if role.isEmpty && cl._1.isEmpty && cl._2.isEmpty then
+                    Left("expected RENAME TO, TO, USING or WITH CHECK")
+                  else Right(())
+              yield RowPolicyChange.Set(role, cl._1, cl._2)
+          out <- end(AdminCommand.AlterRowPolicy(target._1, target._2, change))
+        yield out
+      else Left("expected GROUP, USER or ROW POLICY after ALTER")
 
     /** Dispatches on what follows `ALTER USER <name>`: password rotation (`[WITH] PASSWORD`, WITH
       * is optional Postgres-style noise), `REQUIRE PASSWORD CHANGE` (flags the account without

@@ -79,7 +79,7 @@ fi
 while IFS= read -r p; do [[ -n "$p" ]] && problems+=("sizing: $p"); done < <(check_sizing "$CPUS" "$MEM" "$WORKERS" "$WORKER_CPUS" "$WORKER_MEM_GIB")
 
 ports=(20900 20901 31338 9494)
-for i in $(seq 1 "$WORKERS"); do ports+=("$(worker_port "$i")"); done
+for i in $(seq 1 "$WORKERS"); do read -ra wp <<<"$(worker_ports "$i")"; ports+=("${wp[@]}"); done
 [[ "$POSTGRES" == bundled ]] && ports+=(5432)
 for p in "${ports[@]}"; do
   [[ -z "$(ss -Hltn "sport = :$p" 2>/dev/null)" ]] || problems+=("port $p is in use")

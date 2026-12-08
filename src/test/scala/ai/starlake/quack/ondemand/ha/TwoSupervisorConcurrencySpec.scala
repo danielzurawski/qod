@@ -27,7 +27,7 @@ class TwoSupervisorConcurrencySpec extends AnyFlatSpec with Matchers:
     finally admin.close()
     try
       new LiquibaseRunner(dbUrl, pgUser, pgPass).run()
-      val locker  = new PgPoolLocker(dbUrl, pgUser, pgPass)
+      val locker  = new PgPoolLocker(dbUrl, pgUser, pgPass, LockSession(1))
       def mkSup() =
         new PoolSupervisor(
           newStubBackend(),

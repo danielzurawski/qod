@@ -1,18 +1,19 @@
 import { FormEvent, useEffect, useState } from 'react';
+import { Navigate, useParams } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
-import { profileSectionsFor } from './profileSections';
+import {
+  DEFAULT_PROFILE_SECTION,
+  PROFILE_SECTIONS,
+  profileSectionPath,
+  profileSectionVisible,
+} from './profileSections';
 import { api, ApiError, errorMessage } from '../api/client';
-import type { UsageDayEntry, StatementHistoryEntry } from '../api/types';
+import type { UsageDayEntry, StatementHistoryRowEntry } from '../api/types';
+import { StatementTable } from '../components/StatementTable';
+import { StatementDrawer } from '../components/StatementDrawer';
 import { PatSection } from '../components/PatSection';
 import { S3CredentialsSection } from '../components/S3CredentialsSection';
 import { RecoverTablesSection } from '../components/RecoverTablesSection';
-
-function shortTs(iso: string): string {
-  try {
-    const d = new Date(iso);
-    return d.toLocaleDateString() + ' ' + d.toLocaleTimeString();
-  } catch { return iso; }
-}
 
 // The profile usage endpoint groups by user only (never by pool), so it
 // normally returns at most one group for a tenant-scoped session - but sum
@@ -34,9 +35,13 @@ function mergeDays(days: UsageDayEntry[][]): UsageDayEntry[] {
   return [...byDay.values()].sort((a, b) => b.day.localeCompare(a.day));
 }
 
+/** One section of the Profile, the one the URL names (`/settings/profile/<section>`); each has its own
+ *  entry under Profile in the sidebar. A section this session cannot open goes to the first one. */
 export default function Profile() {
   const { username, tenant, role, superuser, staff } = useAuth();
-  const sections = profileSectionsFor(staff);
+  const { section } = useParams();
+  const visible = profileSectionVisible(section, { staff, superuser });
+  const needsStats = visible && (section === 'usage' || section === 'statements');
 
   // ---- change password ----
   const [currentPassword, setCurrentPassword] = useState('');
@@ -75,12 +80,15 @@ export default function Profile() {
 
   // ---- usage + statement stats ----
   const [days, setDays] = useState<UsageDayEntry[]>([]);
-  const [statements, setStatements] = useState<StatementHistoryEntry[]>([]);
+  const [statements, setStatements] = useState<StatementHistoryRowEntry[]>([]);
+  const [selected, setSelected] = useState<string | null>(null);
+  const selectedIndex = selected === null ? -1 : statements.findIndex(h => h.id === selected);
+  const selectedRow = selectedIndex >= 0 ? statements[selectedIndex] : null;
   const [statsErr, setStatsErr] = useState('');
   const [statsLoading, setStatsLoading] = useState(true);
 
   useEffect(() => {
-    if (!sections.usage) { setStatsLoading(false); return; }
+    if (!needsStats) { setStatsLoading(false); return; }
     setStatsLoading(true);
     setStatsErr('');
     Promise.all([api.profileUsage(30), api.profileStatements(50)])
@@ -96,12 +104,16 @@ export default function Profile() {
         setStatsErr(msg);
       })
       .finally(() => setStatsLoading(false));
-  }, []);
+  }, [needsStats]);
+
+  if (!visible) return <Navigate to={profileSectionPath(DEFAULT_PROFILE_SECTION)} replace />;
+  const label = PROFILE_SECTIONS.find(s => s.id === section)?.label ?? 'Profile';
 
   return (
     <>
-      <h2>Profile</h2>
+      <h2>{label}</h2>
 
+      {section === 'account' && (
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-title">Account</div>
         <table>
@@ -124,7 +136,9 @@ export default function Profile() {
           Username, tenant and role are managed by your administrator and cannot be changed here.
         </p>
       </div>
+      )}
 
+      {section === 'password' && (
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-title">Change password</div>
         <form onSubmit={submitChangePassword} style={{ maxWidth: 360 }}>
@@ -165,15 +179,15 @@ export default function Profile() {
           </button>
         </form>
       </div>
+      )}
 
-      <PatSection />
+      {section === 'tokens' && <PatSection />}
 
-      {sections.s3 && <S3CredentialsSection />}
+      {section === 's3' && <S3CredentialsSection />}
 
-      {sections.recoverable && !superuser && <RecoverTablesSection />}
+      {section === 'recover' && <RecoverTablesSection />}
 
-      {sections.usage && (
-        <>
+      {section === 'usage' && (
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-title">Usage (last 30 days)</div>
         {statsErr && <p className="login-err">{statsErr}</p>}
@@ -201,53 +215,38 @@ export default function Profile() {
           </table>
         )}
       </div>
+      )}
 
+      {section === 'statements' && (
       <div className="card">
         <div className="card-title">Recent statements</div>
+        {statsErr && <p className="login-err">{statsErr}</p>}
         {!statsErr && statements.length === 0 && !statsLoading && (
           <p className="muted">No statement history yet.</p>
         )}
         {statements.length > 0 && (
-          <table>
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Pool</th>
-                <th style={{ textAlign: 'right' }}>Duration</th>
-                <th>SQL</th>
-              </tr>
-            </thead>
-            <tbody>
-              {statements.map((s, i) => (
-                <tr key={`${s.ts}-${i}`}>
-                  <td className="subtle"><code title={s.ts}>{shortTs(s.ts)}</code></td>
-                  <td>{s.pool}</td>
-                  <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>{s.durationMs} ms</td>
-                  <td>
-                    <code
-                      title={s.sql}
-                      style={{
-                        display: 'block',
-                        maxWidth: 500,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {s.sql.trim()}
-                    </code>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <StatementTable
+            rows={statements}
+            columns={{ user: false, tenant: false, node: false }}
+            selectedId={selected}
+            onSelect={setSelected}
+            emptyText="No statement history yet."
+          />
+        )}
+        {selectedRow && (
+          <StatementDrawer
+            row={selectedRow}
+            fetchRun={api.profileStatementRun}
+            onClose={() => setSelected(null)}
+            onPrev={selectedIndex > 0 ? () => setSelected(statements[selectedIndex - 1].id) : undefined}
+            onNext={selectedIndex < statements.length - 1 ? () => setSelected(statements[selectedIndex + 1].id) : undefined}
+          />
         )}
         <p className="subtle" style={{ textAlign: 'right', marginTop: 8, marginBottom: 0 }}>
-          Newest first, up to 50 shown - the manager keeps a rolling window of your most recent
-          activity, not a full history.
+          Newest first, up to 50 shown, from statement history (a statement shows here a few seconds
+          after it ran) · click a row for its detail
         </p>
       </div>
-        </>
       )}
     </>
   );

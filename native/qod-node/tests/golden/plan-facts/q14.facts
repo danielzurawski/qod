@@ -1,0 +1,17 @@
+refusal ""
+root 4
+schema [{"name":"promo_revenue","type":"DOUBLE"}]
+result [7]
+op {"catalog":"memory","children":[],"filters":[{"column":"l_shipdate","op":">=","type":"DATE","value":"1995-09-01"},{"column":"l_shipdate","op":"<","type":"DATE","value":"1995-10-01"}],"id":0,"keys":["l_partkey"],"kind":"duckdb","masked":[],"output":[0,1,2],"schema":"main","table":"lineitem","type":"get"}
+op {"catalog":"memory","children":[],"filters":[],"id":1,"keys":["p_partkey"],"kind":"duckdb","masked":[],"output":[3,4],"schema":"main","table":"part","type":"get"}
+op {"children":[0,1],"conditions":[{"hashType":"BIGINT","left":{"col":0},"op":"=","right":{"col":3}}],"id":2,"joinType":"inner","output":[0,1,2,3,4],"type":"comparison_join"}
+op {"aggregates":[{"args":[{"cols":[1,2,4],"expr":true,"type":"DECIMAL(18,4)"}],"column":5,"distinct":false,"filter":false,"function":"sum","orderBy":false},{"args":[{"cols":[1,2],"expr":true,"type":"DECIMAL(18,4)"}],"column":6,"distinct":false,"filter":false,"function":"sum","orderBy":false}],"children":[2],"groups":[],"id":3,"output":[5,6],"type":"aggregate"}
+op {"children":[3],"id":4,"output":[7],"type":"projection"}
+col {"id":0,"name":"l_partkey","source":{"column":"l_partkey","op":0},"type":"BIGINT"}
+col {"id":1,"name":"l_extendedprice","source":{"column":"l_extendedprice","op":0},"type":"DECIMAL(15,2)"}
+col {"id":2,"name":"l_discount","source":{"column":"l_discount","op":0},"type":"DECIMAL(15,2)"}
+col {"id":3,"name":"p_partkey","source":{"column":"p_partkey","op":1},"type":"BIGINT"}
+col {"id":4,"name":"p_type","source":{"column":"p_type","op":1},"type":"VARCHAR"}
+col {"id":5,"type":"DECIMAL(38,4)"}
+col {"id":6,"type":"DECIMAL(38,4)"}
+col {"id":7,"type":"DOUBLE"}

@@ -107,7 +107,8 @@ final class FlightProducerImpl(
       preferredNode: Option[String],
       prepareDurationMs: Option[Long],
       datasetSchema: Option[Schema],
-      exec: PreparedExec
+      exec: PreparedExec,
+      patId: Option[String]
   )
 
   /** Zero-field schema: the "dispatch through executeUpdate" marker, and the `parameter_schema`
@@ -451,7 +452,8 @@ final class FlightProducerImpl(
                 preferredNode = p.preferredNode,
                 prepareDurationMs = p.prepareDurationMs,
                 datasetSchema = p.datasetSchema,
-                exec = p
+                exec = p,
+                patId = e.patId
               )
             }
           case _ =>
@@ -478,7 +480,7 @@ final class FlightProducerImpl(
     val peer = Option(context.peerIdentity()).getOrElse("anonymous")
 
     liveSession(peer, noContext(peer)) match
-      case Right((ConnectionContext.Entry(poolKey, connId, user, _, _), eff)) =>
+      case Right((ConnectionContext.Entry(poolKey, connId, user, _, _, patId), eff)) =>
         // Registers the handle and answers the Prepare with the advertised schema (None: absent).
         // `answered` is what the Prepare result itself says, when it differs from `schema`.
         def prepared(
@@ -520,12 +522,21 @@ final class FlightProducerImpl(
         def probeThenPrepare(probeSql: String): Unit =
           scala.util.Try(
             router
-              .execute(connId, user, poolKey, probeSql, eff, recordExecution = false)
+              .execute(
+                connId,
+                user,
+                poolKey,
+                probeSql,
+                eff,
+                recordExecution = false,
+                patId = patId,
+                adminDispatch = patId.isEmpty
+              )
               .unsafeRunSync()
           ) match
             case scala.util.Success(Right(result)) =>
               val schema =
-                try result.rows.getVectorSchemaRoot.getSchema
+                try FlightProducerImpl.shownSchema(result.rows)
                 finally result.close()
               prepared(Some(schema), Some(result.nodeId), Some(result.durationMs))
             case scala.util.Success(Left(f)) =>
@@ -603,13 +614,15 @@ final class FlightProducerImpl(
                 call.poolKey,
                 probeSql,
                 call.effectiveSet,
-                recordExecution = false
+                recordExecution = false,
+                patId = call.patId,
+                adminDispatch = call.patId.isEmpty
               )
               .unsafeRunSync()
           ) match
             case scala.util.Success(Right(result)) =>
               val schema =
-                try result.rows.getVectorSchemaRoot.getSchema
+                try FlightProducerImpl.shownSchema(result.rows)
                 finally result.close()
               preparedStatements.replace(
                 handle,
@@ -683,7 +696,9 @@ final class FlightProducerImpl(
             p.sql,
             p.effectiveSet,
             p.preferredNode,
-            prepareDurationMs = p.prepareDurationMs
+            prepareDurationMs = p.prepareDurationMs,
+            patId = p.patId,
+            adminDispatch = p.patId.isEmpty
           )
           .unsafeToFuture()
           .onComplete {
@@ -815,9 +830,19 @@ final class FlightProducerImpl(
   ): Unit =
     val peer = Option(context.peerIdentity()).getOrElse("anonymous")
     liveSession(peer, noContext(peer)) match
-      case Right((ConnectionContext.Entry(poolKey, connId, user, _, _), eff)) =>
+      case Right((ConnectionContext.Entry(poolKey, connId, user, _, _, patId), eff)) =>
         val tablesAttempt = scala.util.Try(
-          router.execute(connId, user, poolKey, listSql, eff).unsafeRunSync()
+          router
+            .execute(
+              connId,
+              user,
+              poolKey,
+              listSql,
+              eff,
+              patId = patId,
+              adminDispatch = patId.isEmpty
+            )
+            .unsafeRunSync()
         )
         tablesAttempt match
           case scala.util.Failure(t) =>
@@ -827,7 +852,7 @@ final class FlightProducerImpl(
           case scala.util.Success(Right(listResult)) =>
             val rows        = collectRowsAndClose(listResult)
             val withSchemas = rows.map { case (cat, sch, name, typ) =>
-              val schemaBytes = probeTableSchema(connId, user, poolKey, cat, sch, name, eff)
+              val schemaBytes = probeTableSchema(connId, user, poolKey, cat, sch, name, eff, patId)
               (cat, sch, name, typ, schemaBytes)
             }
             emitTablesWithSchema(withSchemas, listener)
@@ -873,17 +898,30 @@ final class FlightProducerImpl(
       cat: String,
       sch: String,
       name: String,
-      effectiveSet: Option[ai.starlake.quack.ondemand.rbac.EffectiveSet] = None
+      effectiveSet: Option[ai.starlake.quack.ondemand.rbac.EffectiveSet] = None,
+      patId: Option[String] = None
   ): Array[Byte] =
     val ident = s""""${cat.replace("\"", "\"\"")}"."${sch
         .replace("\"", "\"\"")}"."${name.replace("\"", "\"\"")}""""
     val probe = s"SELECT * FROM $ident LIMIT 0"
-    scala.util.Try(router.execute(connId, user, poolKey, probe, effectiveSet).unsafeRunSync()) match
+    scala.util.Try(
+      router
+        .execute(
+          connId,
+          user,
+          poolKey,
+          probe,
+          effectiveSet,
+          patId = patId,
+          adminDispatch = patId.isEmpty
+        )
+        .unsafeRunSync()
+    ) match
       case scala.util.Success(Right(qr)) =>
         try
           // Drain one batch so the IPC schema message is fully parsed.
           qr.rows.loadNextBatch()
-          serializeSchema(qr.rows.getVectorSchemaRoot.getSchema).toByteArray
+          serializeSchema(FlightProducerImpl.shownSchema(qr.rows)).toByteArray
         catch
           case t: Throwable =>
             logger.warn(s"probe schema for $ident failed: ${t.getMessage}")
@@ -1127,10 +1165,22 @@ final class FlightProducerImpl(
           peer,
           noContext(peer, _ => "no pool bound to session; authenticate first")
         ) match
-          case Right((ConnectionContext.Entry(poolKey, connId, user, _, _), eff)) =>
+          case Right((ConnectionContext.Entry(poolKey, connId, user, _, _, patId), eff)) =>
             logger.debug(s"acceptPutStatement pool=$poolKey sql='${loggableSql(sql)}'")
             ackUpdateResult(
-              scala.util.Try(router.execute(connId, user, poolKey, sql, eff).unsafeRunSync()),
+              scala.util.Try(
+                router
+                  .execute(
+                    connId,
+                    user,
+                    poolKey,
+                    sql,
+                    eff,
+                    patId = patId,
+                    adminDispatch = patId.isEmpty
+                  )
+                  .unsafeRunSync()
+              ),
               ackStream,
               "acceptPutStatement"
             )
@@ -1167,7 +1217,9 @@ final class FlightProducerImpl(
                     p.sql,
                     p.effectiveSet,
                     p.preferredNode,
-                    prepareDurationMs = p.prepareDurationMs
+                    prepareDurationMs = p.prepareDurationMs,
+                    patId = p.patId,
+                    adminDispatch = p.patId.isEmpty
                   )
                   .unsafeRunSync()
               ),
@@ -1643,7 +1695,7 @@ final class FlightProducerImpl(
       sql: String
   ): Option[Schema] =
     liveSession(peer, noContext(peer)) match
-      case Right((ConnectionContext.Entry(poolKey, connId, user, _, _), eff)) =>
+      case Right((ConnectionContext.Entry(poolKey, connId, user, _, _, patId), eff)) =>
         val probeSqlOpt: Option[String] = strategyOf(sql) match
           case PrepareStrategy.SkipExecute | PrepareStrategy.Unprobed => None
           case PrepareStrategy.ProbeWrap(probe)                       => Some(probe)
@@ -1651,11 +1703,20 @@ final class FlightProducerImpl(
         probeSqlOpt.map { probeSql =>
           scala.util.Try(
             router
-              .execute(connId, user, poolKey, probeSql, eff, recordExecution = false)
+              .execute(
+                connId,
+                user,
+                poolKey,
+                probeSql,
+                eff,
+                recordExecution = false,
+                patId = patId,
+                adminDispatch = patId.isEmpty
+              )
               .unsafeRunSync()
           ) match
             case scala.util.Success(Right(result)) =>
-              try result.rows.getVectorSchemaRoot.getSchema
+              try FlightProducerImpl.shownSchema(result.rows)
               finally result.close()
             case scala.util.Success(Left(f)) =>
               // No DoGet follows a refused probe: its refusal is recorded here (issue #202).
@@ -1700,10 +1761,22 @@ final class FlightProducerImpl(
   ): Unit =
     val peer = Option(context.peerIdentity()).getOrElse("anonymous")
     liveSession(peer, noContext(peer)) match
-      case Right((ConnectionContext.Entry(poolKey, connId, user, _, _), eff)) =>
+      case Right((ConnectionContext.Entry(poolKey, connId, user, _, _, patId), eff)) =>
         logger.debug(s"runStatement pool=$poolKey sql='${loggableSql(sql)}'")
         val outcome =
-          scala.util.Try(router.execute(connId, user, poolKey, sql, eff).unsafeRunSync())
+          scala.util.Try(
+            router
+              .execute(
+                connId,
+                user,
+                poolKey,
+                sql,
+                eff,
+                patId = patId,
+                adminDispatch = patId.isEmpty
+              )
+              .unsafeRunSync()
+          )
         outcome match
           case scala.util.Failure(t) =>
             listener.error(internalError("router.execute", t))
@@ -1746,20 +1819,26 @@ final class FlightProducerImpl(
     if advertisedWasCount then streamAfterExhaustion(reader, listener)
     else
       val root: VectorSchemaRoot = reader.getVectorSchemaRoot
-      val sent                   = announced.fold(root)(FlightProducerImpl.underAnnounced(root, _))
       var hasMore                = reader.loadNextBatch()
-      listener.start(sent)
-      if !hasMore then
-        // Empty result set: emit a zero-row batch so the client receives the
-        // schema even if there's no data.
-        sent.setRowCount(0)
-        listener.putNext()
-      while hasMore && !listener.isCancelled() do
-        // A root of the same vectors keeps its own row count, which the reader does not set.
-        if sent ne root then sent.setRowCount(root.getRowCount)
-        listener.putNext()
-        hasMore = reader.loadNextBatch()
-      listener.completed()
+      // Dictionary-encoded columns (DuckDB's ENUMs) go out as their values (#420).
+      val plain = FlightProducerImpl.plainRootFor(reader, allocator)
+      try
+        val shown = plain.getOrElse(root)
+        val sent  = announced.fold(shown)(FlightProducerImpl.underAnnounced(shown, _))
+        listener.start(sent)
+        if !hasMore then
+          // Empty result set: emit a zero-row batch so the client receives the
+          // schema even if there's no data.
+          sent.setRowCount(0)
+          listener.putNext()
+        while hasMore && !listener.isCancelled() do
+          plain.foreach(DictionaryDecoding.decodeInto(root, _, reader))
+          // A root of the same vectors keeps its own row count, which the reader does not set.
+          if sent ne shown then sent.setRowCount(shown.getRowCount)
+          listener.putNext()
+          hasMore = reader.loadNextBatch()
+        listener.completed()
+      finally plain.foreach(_.close())
 
   /** Answer a statement advertised as [[countSchema]] only once its stream is exhausted, which is
     * what fires a stamped write's deferred COMMIT (`adapter.StampedCommitArrowReader`). The Arrow
@@ -1779,8 +1858,14 @@ final class FlightProducerImpl(
   ): Unit =
     val root    = reader.getVectorSchemaRoot
     val batches = scala.collection.mutable.ListBuffer.empty[ArrowRecordBatch]
+    // Dictionary-encoded columns (DuckDB's ENUMs) are held as their values (#420), decoded under
+    // the dictionary of their own batch.
+    val plain = FlightProducerImpl.plainRootFor(reader, allocator)
+    val held  = plain.getOrElse(root)
     try
-      while reader.loadNextBatch() do batches += new VectorUnloader(root).getRecordBatch
+      while reader.loadNextBatch() do
+        plain.foreach(DictionaryDecoding.decodeInto(root, _, reader))
+        batches += new VectorUnloader(held).getRecordBatch
       val coerced = coerceSuccessToCount(root)
       if coerced ne root then
         try
@@ -1798,8 +1883,8 @@ final class FlightProducerImpl(
       else
         // The held batches share the reader's buffers, which Arrow only lets vectors of an allocator
         // with the same root take over.
-        val owner = root.getFieldVectors.asScala.headOption.fold(allocator)(_.getAllocator)
-        val out   = VectorSchemaRoot.create(root.getSchema, owner)
+        val owner = held.getFieldVectors.asScala.headOption.fold(allocator)(_.getAllocator)
+        val out   = VectorSchemaRoot.create(held.getSchema, owner)
         try
           listener.start(out)
           if batches.isEmpty then
@@ -1811,9 +1896,31 @@ final class FlightProducerImpl(
             listener.putNext()
           listener.completed()
         finally out.close()
-    finally batches.foreach(_.close())
+    finally
+      batches.foreach(_.close())
+      plain.foreach(_.close())
 
 object FlightProducerImpl:
+
+  /** The schema a client is shown for `reader`'s result: dictionary-encoded columns (DuckDB's
+    * ENUMs) as their values, as the stream sends them (#420).
+    */
+  private[edge] def shownSchema(reader: org.apache.arrow.vector.ipc.ArrowReader): Schema =
+    DictionaryDecoding.plainSchema(reader.getVectorSchemaRoot.getSchema, reader)
+
+  /** A root of [[shownSchema]] for a result holding dictionary-encoded columns, else None. Its
+    * vectors take the reader's allocator, as theirs share the reader's buffers.
+    */
+  private[edge] def plainRootFor(
+      reader: org.apache.arrow.vector.ipc.ArrowReader,
+      fallback: org.apache.arrow.memory.BufferAllocator
+  ): Option[VectorSchemaRoot] =
+    val root  = reader.getVectorSchemaRoot
+    val shown = shownSchema(reader)
+    if shown eq root.getSchema then None
+    else
+      val owner = root.getFieldVectors.asScala.headOption.fold(fallback)(_.getAllocator)
+      Some(VectorSchemaRoot.create(shown, owner))
 
   /** `root`'s own vectors under `announced`. A metadata call's FlightInfo gives Arrow's standard
     * schema, some of whose columns are not null, and its rows come from SQL, whose columns are all

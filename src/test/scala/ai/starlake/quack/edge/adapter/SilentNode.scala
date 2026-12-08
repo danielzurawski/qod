@@ -11,7 +11,9 @@ import scala.jdk.CollectionConverters.*
   * answers a request on it, so a JDK send to it waits for as long as its request lets it. With
   * `grantConnection` it answers each CONNECTION_REQUEST as a node would, closing that connection
   * after (`Connection: close`), and stays silent on every other request: a node that granted a
-  * connection and hung after.
+  * connection and hung after. With `stallAnswer` it answers every request with a status line,
+  * headers and the first bytes of a longer body, then sends nothing more: a node that began its
+  * answer and hung, or whose server died, mid-body.
   *
   * [[open]] counts the connections the client still holds, each waiting on a request: one the
   * client closed, or that the node closed once it granted, no longer counts. [[types]] lists the
@@ -19,7 +21,8 @@ import scala.jdk.CollectionConverters.*
   * mode that reads them). [[close]] closes the node's side of every connection, which ends any send
   * still waiting on it.
   */
-final class SilentNode(grantConnection: Boolean = false) extends AutoCloseable:
+final class SilentNode(grantConnection: Boolean = false, stallAnswer: Boolean = false)
+    extends AutoCloseable:
 
   private val server  = new ServerSocket(0, 50, InetAddress.getLoopbackAddress)
   private val sockets = ConcurrentLinkedQueue[Socket]()
@@ -44,7 +47,14 @@ final class SilentNode(grantConnection: Boolean = false) extends AutoCloseable:
 
   private def serve(s: Socket): Unit =
     try
-      val in      = new BufferedInputStream(s.getInputStream)
+      val in = new BufferedInputStream(s.getInputStream)
+      if stallAnswer && readRequest(in).isDefined then
+        val out = s.getOutputStream
+        out.write(
+          ("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.duckdb\r\n" +
+            "Content-Length: 64\r\n\r\n01234567").getBytes(StandardCharsets.US_ASCII)
+        )
+        out.flush()
       val granted = grantConnection && readRequest(in).exists { body =>
         val t = QuackNativeBridge.parseMessageType(body)
         typeLog.add(t)

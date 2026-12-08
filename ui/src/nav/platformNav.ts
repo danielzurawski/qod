@@ -27,9 +27,10 @@ export function platformNavItems(pages: ConsolePageView[]): NavItem[] {
   }];
 }
 
-/** Nav context of a staff session: no Workbench, telemetry or fleet entries, whatever the deployment has on. */
+/** Nav context of a staff session: no telemetry or fleet entries, whatever the deployment has on, and
+ *  only the Profile sections a staff session can load. */
 export function staffNavCtx(): NavCtx {
-  return { superuser: false, admin: false, telemetry: false, fleet: false, starlake: false, scope: { kind: 'all' } };
+  return { superuser: false, admin: false, telemetry: false, fleet: false, starlake: false, scope: { kind: 'all' }, staff: true };
 }
 
 /** Where a caller lands, and where a page they cannot see redirects: their first page, else

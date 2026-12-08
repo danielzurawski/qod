@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useState, ReactNode } from 'react';
 import { api } from '../api/client';
-import type { ConsoleLinkView } from '../api/types';
+import type { ClientConfigResponse, ConsoleLinkView } from '../api/types';
 import { parseScope } from '../nav/scope';
 
 interface AuthState {
@@ -25,6 +25,8 @@ interface AuthState {
   fleetEnabled: boolean;
   // Mirrors ClientConfigResponse.consoleLinks: the modules' sidebar links, every audience.
   consoleLinks: ConsoleLinkView[];
+  // The client config loaded at startup (FlightSQL endpoint etc.); null until loaded.
+  clientConfig: ClientConfigResponse | null;
   login: (username: string, password: string, tenant?: string) => Promise<void>;
   logout: () => Promise<void>;
   // Redirect the browser to the OIDC start endpoint (oidc mode only).
@@ -59,6 +61,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [starlakeUrl, setStarlakeUrl] = useState<string | null>(null);
   const [fleetEnabled, setFleetEnabled] = useState(false);
   const [consoleLinks, setConsoleLinks] = useState<ConsoleLinkView[]>([]);
+  const [clientConfig, setClientConfig] = useState<ClientConfigResponse | null>(null);
 
   // On mount:
   //   1. Read the client config (open endpoint, no token).
@@ -79,6 +82,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setLoading(false);
         return;
       }
+      setClientConfig(cfg);
       setSsoProviderName(cfg.ssoProviderName ?? '');
       setTelemetryEnabled(cfg.telemetryEnabled !== false);
       setStarlakeUrl(cfg.starlakeUrl ?? null);
@@ -175,7 +179,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <AuthContext.Provider value={{ username, role, tenant, superuser, manageableTenants, staff, permissions, loading, identitySource, ssoProviderName, telemetryEnabled, starlakeUrl, fleetEnabled, consoleLinks, login, logout, ssoLogin }}>
+    <AuthContext.Provider value={{ username, role, tenant, superuser, manageableTenants, staff, permissions, loading, identitySource, ssoProviderName, telemetryEnabled, starlakeUrl, fleetEnabled, consoleLinks, clientConfig, login, logout, ssoLogin }}>
       {children}
     </AuthContext.Provider>
   );

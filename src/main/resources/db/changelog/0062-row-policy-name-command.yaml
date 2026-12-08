@@ -1,0 +1,71 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0062-row-policy-name-command
+      author: qod
+      changes:
+        # Governance v2: row policies as PostgreSQL's CREATE POLICY. A policy is named, unique per
+        # tenant and table (checked by the store under a tenant lock, as names fold the way DuckDB
+        # binds them, which no index here can express); it covers the statements of its command;
+        # WITH CHECK validates the rows a write proposes, and a FOR INSERT policy holds no USING,
+        # so predicate_sql becomes nullable. Existing rows become FOR ALL with no WITH CHECK,
+        # which behaves exactly as before.
+        - addColumn:
+            tableName: qodstate_role_row_policy
+            columns:
+              - column: { name: name, type: TEXT }
+              - column:
+                  name: command
+                  type: TEXT
+                  defaultValue: ALL
+                  constraints: { nullable: false }
+              - column: { name: with_check_sql, type: TEXT }
+        # Each existing row is named following the rule of RowPolicyName.generated: the role name
+        # lowercased, here with Postgres' lower() under the database's locale, which lowercases as
+        # Locale.ROOT does under the usual locales (under a Turkish locale 'I' becomes a dotless
+        # i, and other locales may fold other letters their own way); every control character
+        # (U+0001-U+001F, U+007F-U+009F) replaced by '_'; cut to its first 50 characters (left()
+        # counts characters in a UTF8 database); then '_all'; then '_2', '_3', ... numbered within
+        # one tenant, one table and that cut base. The table's names are lowered under COLLATE "C",
+        # which folds ASCII letters only, as DuckDB binds names, whatever the database's locale (a
+        # Turkish one lowers 'I' to a dotless i), so two policies DuckDB reads on one table never
+        # get one name. Every generated name passes the name rule (not blank, at most 128
+        # characters, no control character).
+        - sql:
+            sql: >-
+              UPDATE qodstate_role_row_policy rp
+              SET name = n.base || CASE WHEN n.rn > 1 THEN '_' || n.rn ELSE '' END
+              FROM (
+                SELECT rp2.id,
+                       b.base,
+                       row_number() OVER (
+                         PARTITION BY r.tenant_id, lower(rp2.catalog_name COLLATE "C"),
+                                      lower(rp2.schema_name COLLATE "C"),
+                                      lower(rp2.table_name COLLATE "C"), b.base
+                         ORDER BY rp2.id
+                       ) AS rn
+                FROM qodstate_role_row_policy rp2
+                JOIN qodstate_role r ON r.id = rp2.role_id
+                CROSS JOIN LATERAL (
+                  SELECT left(regexp_replace(lower(r.name), '[\x01-\x1f\x7f-\x9f]', '_', 'g'), 50) || '_all' AS base
+                ) b
+              ) n
+              WHERE n.id = rp.id
+        - addNotNullConstraint:
+            tableName: qodstate_role_row_policy
+            columnName: name
+            columnDataType: TEXT
+        - dropNotNullConstraint:
+            tableName: qodstate_role_row_policy
+            columnName: predicate_sql
+            columnDataType: TEXT
+        - sql:
+            sql: >-
+              ALTER TABLE qodstate_role_row_policy
+              ADD CONSTRAINT ck_qodstate_role_row_policy_name CHECK (btrim(name) <> ''),
+              ADD CONSTRAINT ck_qodstate_role_row_policy_command
+                CHECK (command IN ('ALL', 'SELECT', 'INSERT', 'UPDATE', 'DELETE')),
+              ADD CONSTRAINT ck_qodstate_role_row_policy_clause
+                CHECK (predicate_sql IS NOT NULL OR with_check_sql IS NOT NULL)
+        - dropUniqueConstraint:
+            tableName: qodstate_role_row_policy
+            constraintName: qodstate_role_row_policy_uniq

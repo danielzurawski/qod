@@ -20,6 +20,8 @@ data:
   # always tracks the manager pod's own namespace.
   QOD_K8S_IMAGE:           {{ .Values.quackNode.image | default (printf "starlakeai/quack-on-demand-node:%s" .Chart.AppVersion) | quote }}
   QOD_K8S_SERVICE_ACCOUNT: {{ include "qod.serviceAccountName" . | quote }}
+  # Node pods listen here, and on this port plus one for the exchange; the NetworkPolicies open those two.
+  QOD_K8S_QUACK_PORT:      {{ include "qod.nodePort" . | quote }}
 
   # ---- Admin bootstrap (idempotent) ----------------------------------------
   QOD_ADMIN_USERNAME:      {{ .Values.admin.username | quote }}
@@ -95,4 +97,12 @@ data:
   QOD_S3_REGION:      {{ .Values.s3.region    | quote }}
   QOD_S3_URL_STYLE:   {{ .Values.s3.urlStyle  | quote }}
   QOD_S3_USE_SSL:     {{ .Values.s3.useSsl    | quote }}
+  {{- end }}
+  {{- if .Values.azure }}
+  # ---- Azure Blob through the pod's identity (no account key) --------------
+  # Forwarded to node pods like the s3 settings; see values.yaml `azure`.
+  QOD_AZURE_ACCOUNT_NAME:          {{ .Values.azure.accountName | default "" | quote }}
+  # workloadIdentity.enabled with no chain opts the nodes in with workload_identity.
+  QOD_AZURE_CREDENTIAL_CHAIN:      {{ include "qod.azureChain" . | quote }}
+  QOD_K8S_AZURE_WORKLOAD_IDENTITY: {{ eq (include "qod.azureWorkloadIdentity" .) "true" | quote }}
   {{- end }}

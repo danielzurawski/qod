@@ -445,6 +445,7 @@ abstract class AuthzEndToEndCases(
       "/api/role/row-policy/create",
       obj(
         "roleId"       -> s(fedRows),
+        "name"         -> s("fed_orders"),
         "catalogName"  -> s("pgfed"),
         "schemaName"   -> s("e2e"),
         "tableName"    -> s("orders"),
@@ -456,6 +457,7 @@ abstract class AuthzEndToEndCases(
       "/api/role/row-policy/create",
       obj(
         "roleId"       -> s(fedRows),
+        "name"         -> s("ledger_rows"),
         "catalogName"  -> s(lake),
         "schemaName"   -> s("main"),
         "tableName"    -> s("rp_ledger"),
@@ -2209,6 +2211,77 @@ abstract class AuthzEndToEndCases(
       "lake",
       superuser = true
     ) shouldBe Right(List("0"))
+  }
+
+  "a personal access token on FlightSQL" should "read, and write only without a ceiling" in {
+    ready()
+    val ro = patOf("alice", "flight-ro", "verbCeiling" -> s("RO"))
+    val rw = patOf("alice", "flight-rw")
+    // Basic with the user `token`, as dbt-qod and ADBC send it.
+    stack.flight(s"SELECT count(*) FROM $lake.main.events", "token", ro, Acme, "lake") shouldBe
+      a[Right[?, ?]]
+    stack.flight(
+      s"INSERT INTO $lake.main.events VALUES (200, 'ro')",
+      "token",
+      ro,
+      Acme,
+      "lake"
+    ) match
+      // alice holds RW on events (the rw token's INSERT below goes through): the ceiling clipped
+      // the token's set to its reads, so the node finds no grant left for the insert.
+      case Left(err) =>
+        err should include(s"QoD: user:alice lacks grants on $lake.main.events:insert")
+      case Right(t) => fail(s"the read-only token wrote over FlightSQL: $t")
+    stack.flight(
+      s"INSERT INTO $lake.main.events VALUES (201, 'rw')",
+      "token",
+      rw,
+      Acme,
+      "lake"
+    ) shouldBe
+      a[Right[?, ?]]
+    stack
+      .flight(s"CREATE TABLE $lake.main.pat_flight_$run (id INTEGER)", "token", ro, Acme, "lake")
+      .isLeft shouldBe true
+  }
+
+  it should "be refused once revoked, and outside its databases axis" in {
+    ready()
+    val session = stack.login(Some(Acme), "alice", AlicePw)
+    val created = stack.post(
+      "/api/auth/pat/create",
+      obj("name" -> s(s"flight-revoke-$run"), "dropAdmin" -> Json.False),
+      token = session
+    )
+    val tok = created.hcursor.get[String]("token").fold(e => throw e, identity)
+    val id  = created.hcursor.get[String]("id").fold(e => throw e, identity)
+    stack.flight("SELECT 1", "token", tok, Acme, "lake") shouldBe Right(List("1"))
+    stack.post("/api/auth/pat/revoke", obj("id" -> s(id)), token = session)
+    stack.flight("SELECT 1", "token", tok, Acme, "lake").isLeft shouldBe true
+    val elsewhere = patOf("alice", "flight-elsewhere", "databases" -> Json.arr(s(files)))
+    stack.flight("SELECT 1", "token", elsewhere, Acme, "lake") match
+      case Left(err) => err should include("this token does not allow pool")
+      case Right(t)  => fail(s"a token for another database connected: $t")
+  }
+
+  it should "never reach the admin SQL dialect, even a tenant admin's portal token" in {
+    ready()
+    // The portal's token shape: dropAdmin, no ceiling. On FlightSQL a token session runs no admin
+    // statement (as on REST and MCP), so it cannot mint an admin, nor anything the dialect does.
+    val portal = stack
+      .post(
+        "/api/auth/pat/create",
+        obj("name" -> s(s"flight-portal-$run"), "dropAdmin" -> Json.True),
+        token = session("erin")
+      )
+      .hcursor
+      .get[String]("token")
+      .fold(e => throw e, identity)
+    val minted = s"pat_minted_$run"
+    stack.flight(s"CREATE USER $minted PASSWORD 'x' ADMIN", "token", portal, Acme, "lake") match
+      case Left(_)  => ()
+      case Right(t) => fail(s"a token session ran CREATE USER over FlightSQL: $t")
+    stack.get(s"/api/user/list?tenant=$Acme").noSpaces should not include s"\"$minted\""
   }
 
   // ---------- Phase D acceptance (Task 7): the deleted gateway screens' cases, on the node ----------

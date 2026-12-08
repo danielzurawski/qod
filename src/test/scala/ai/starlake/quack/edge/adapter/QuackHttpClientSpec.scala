@@ -740,6 +740,35 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
       finally allocator.close()
     }
 
+    it("fails a statement sent to an address that never completes the handshake as not sent") {
+      // The address of a server that died: the connect neither completes nor is refused. The
+      // statement's requests are never bounded, so only the client's connect bound ends it; the
+      // router then retries it on another node.
+      val backlog =
+        FullBacklog.open().getOrElse(cancel("this stack does not drop SYNs on a full queue"))
+      val allocator = new RootAllocator()
+      try
+        val client = new QuackHttpClient(allocator)
+        val start  = System.nanoTime()
+        // The wait is bounded here so that a client with no connect bound fails the spec
+        // instead of hanging it.
+        val out = scala.concurrent.Await.result(
+          client
+            .query(s"quack:127.0.0.1:${backlog.port}", token, "SELECT 1", None, () => "handle")
+            .unsafeToFuture(),
+          30.seconds
+        )
+        (System.nanoTime() - start).nanos should be < 10.seconds
+        out match
+          case QuackResponse.Failed(QuackError.Transient(msg, notSent), _) =>
+            msg shouldBe QuackProtocol.CannotConnect
+            notSent shouldBe true
+          case other => fail(s"expected Failed(Transient), got $other")
+      finally
+        backlog.close()
+        allocator.close()
+    }
+
     it("sends no handle at all for the canary") {
       val transport = ScriptedTransport(_ => IO(prepareOk))
       val allocator = new RootAllocator()
@@ -782,10 +811,11 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
     def all(
         transport: QuackTransport,
         allocator: RootAllocator,
-        statements: List[String] = List("BEGIN", "UPDATE t SET i = 1", "COMMIT")
+        statements: List[String] = List("BEGIN", "UPDATE t SET i = 1", "COMMIT"),
+        abandoned: () => Boolean = () => false
     ): IO[Either[ListFailure, Unit]] =
       clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
-        .queryAll(endpoint, token, minting(), statements)
+        .queryAll(endpoint, token, minting(), statements, abandoned)
 
     val empty = QuackTestFixtures.serializeSamplePrepareResponse(BigInt(1).bigInteger, false, false)
 
@@ -960,9 +990,51 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
       try
         val got = all(transport, allocator).timeoutAndForget(100.millis).attempt.unsafeRunSync()
         got.left.toOption.get shouldBe a[java.util.concurrent.TimeoutException]
+        // `timeoutAndForget` answers once it has started the fiber that cancels the list, which
+        // may not have run yet: the handle must not answer before the cancel is delivered.
+        Thread.sleep(500)
         gate.countDown()
         eventually(5.seconds)(transport.count(MessageType.DisconnectMessage) == 1) shouldBe true
         transport.steps shouldBe List("connect", "handle", "disconnect")
+      finally allocator.close()
+    }
+
+    it("sends no handle and no statement once abandoned, naming the entry that never went out") {
+      val gone      = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val transport = ScriptedTransport {
+        case 2 => IO { gone.set(true); empty }
+        case _ => IO(empty)
+      }
+      val allocator = new RootAllocator()
+      try
+        all(transport, allocator, abandoned = () => gone.get).unsafeRunSync() match
+          case Left(ListFailure(entry, QuackError.Transient(msg, notSent))) =>
+            entry shouldBe Some(2)
+            msg should include("stopped waiting")
+            notSent shouldBe true
+          case other => fail(s"expected Transient, got $other")
+        transport.steps shouldBe
+          List("connect", "handle", "prepare", "handle", "prepare", "disconnect")
+      finally allocator.close()
+    }
+
+    it("sends no statement when abandoned while its handle was out") {
+      val gone      = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val transport = ScriptedTransport(
+        _ => IO(empty),
+        onPrelude = {
+          case 2 => IO { gone.set(true); preludeOk }
+          case _ => IO(preludeOk)
+        }
+      )
+      val allocator = new RootAllocator()
+      try
+        all(transport, allocator, abandoned = () => gone.get).unsafeRunSync() match
+          case Left(ListFailure(entry, QuackError.Transient(_, notSent))) =>
+            entry shouldBe Some(1)
+            notSent shouldBe true
+          case other => fail(s"expected Transient, got $other")
+        transport.steps shouldBe List("connect", "handle", "prepare", "handle", "disconnect")
       finally allocator.close()
     }
 
@@ -1153,5 +1225,129 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
             notSent shouldBe true
           case other => unexpected(other, "Failed(Transient)")
         transport.count(MessageType.PrepareRequest) shouldBe 1
+      finally allocator.close()
+    }
+
+  describe("queryPlan (the split planning call)"):
+    val noRows =
+      QuackTestFixtures.serializeSamplePrepareResponse(BigInt(1).bigInteger, false, false)
+    val useHandle: () => String  = () => "CALL system.main.qod_session('use1')"
+    val planHandle: () => String = () => "CALL system.main.qod_session('plan1')"
+
+    it("sends each setup statement after its own handle, then the statement after its own") {
+      val transport = ScriptedTransport(n => IO(if n == 1 then noRows else prepareOk))
+      val allocator = new RootAllocator()
+      try
+        val client = clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
+        client
+          .queryPlan(
+            endpoint,
+            token,
+            List("USE lake.main" -> useHandle),
+            "SELECT 1",
+            planHandle,
+            5.seconds
+          )
+          .unsafeRunSync() match
+          case ok: QuackResponse.Ok => ok.close()
+          case other                => unexpected(other, "Ok")
+        transport.steps.take(5) shouldBe List("connect", "handle", "prepare", "handle", "prepare")
+        transport.handles shouldBe List("use1", "plan1")
+      finally allocator.close()
+    }
+
+    it("never sends the statement when a setup statement fails") {
+      val transport = ScriptedTransport(n =>
+        if n == 1 then IO.raiseError(QuackWireError.Permanent("Catalog Error: no schema"))
+        else IO(prepareOk)
+      )
+      val allocator = new RootAllocator()
+      try
+        val client = clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
+        client
+          .queryPlan(
+            endpoint,
+            token,
+            List("USE lake.nope" -> useHandle),
+            "SELECT 1",
+            planHandle,
+            5.seconds
+          )
+          .unsafeRunSync() match
+          case QuackResponse.Failed(QuackError.Permanent(_), _) => ()
+          case other => unexpected(other, "Failed(Permanent)")
+        transport.count(MessageType.PrepareRequest) shouldBe 1
+        transport.handles shouldBe List("use1")
+        transport.steps.last shouldBe "disconnect"
+      finally allocator.close()
+    }
+
+  describe("queryInterruptible"):
+    /** A node that answers the session handle at once and the statement once a CANCEL_REQUEST
+      * arrived, with DuckDB's interrupt, as qod-node does, or after 3 s with another error, so a
+      * call that sends no cancel fails rather than hangs (the client runs the request masked).
+      * Counts the statements and records the connection of every CANCEL_REQUEST.
+      */
+    final class InterruptingNode extends QuackTransport:
+      private val cancelled                                  = cats.effect.Deferred.unsafe[IO, Unit]
+      val statements                                         = AtomicInteger(0)
+      val cancels                                            = ConcurrentLinkedQueue[String]()
+      def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
+        val t = QuackNativeBridge.parseMessageType(body)
+        if t == MessageType.PrepareRequest.wireOrdinal && isPrelude(body) then IO(preludeOk)
+        else if t == MessageType.PrepareRequest.wireOrdinal then
+          IO(statements.incrementAndGet()) *> IO.race(cancelled.get, IO.sleep(3.seconds)).map {
+            case Left(_) =>
+              QuackTestFixtures.serializeSampleErrorResponse("INTERRUPT Error: Interrupted!")
+            case Right(_) => QuackTestFixtures.serializeSampleErrorResponse("no CANCEL arrived")
+          }
+        else if t == ai.starlake.quack.edge.quack.QuackWire.Type.CancelRequest then
+          val id =
+            ai.starlake.quack.edge.quack.QuackWire.frame(body).toOption.get.header.connectionId
+          IO(cancels.add(id)) *>
+            cancelled.complete(()).as(ai.starlake.quack.edge.quack.QuackWire.encodeSuccess())
+        else IO(QuackTestFixtures.serializeSampleConnectionResponse(connId))
+      }
+
+    it(
+      "has the node interrupt the statement once the interrupt completes, ending with its answer"
+    ) {
+      val transport = InterruptingNode()
+      val allocator = new RootAllocator()
+      try
+        val client  = clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
+        val stop    = cats.effect.Deferred.unsafe[IO, Unit]
+        val started = System.nanoTime()
+        val resp    = (IO.sleep(100.millis) *> stop.complete(())).background
+          .surround(client.queryInterruptible(endpoint, token, "SELECT 42", authorize, stop))
+          .timeout(5.seconds)
+          .unsafeRunSync()
+        resp match
+          case QuackResponse.Failed(QuackError.Permanent(msg), _) =>
+            msg should include("Interrupted")
+          case other => unexpected(other, "Failed(Permanent)")
+        transport.cancels.asScala.toList.distinct shouldBe List(connId)
+        transport.statements.get shouldBe 1
+        (System.nanoTime() - started).nanos should be < 3.seconds
+      finally allocator.close()
+    }
+
+    it("sends no statement once the interrupt completed, answering not sent") {
+      val transport = InterruptingNode()
+      val allocator = new RootAllocator()
+      try
+        val client = clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
+        val stop   = cats.effect.Deferred.unsafe[IO, Unit]
+        stop.complete(()).unsafeRunSync()
+        client
+          .queryInterruptible(endpoint, token, "SELECT 42", authorize, stop)
+          .timeout(5.seconds)
+          .unsafeRunSync() match
+          case QuackResponse.Failed(QuackError.Transient(msg, notSent), _) =>
+            msg shouldBe NodeInterrupt.Unsent
+            notSent shouldBe true
+          case other => unexpected(other, "Failed(Transient)")
+        transport.statements.get shouldBe 0
+        transport.cancels shouldBe empty
       finally allocator.close()
     }

@@ -471,6 +471,7 @@ class SpawnScriptWindowsInitSpec extends AnyFlatSpec with Matchers with SpawnScr
     pairs("--parent-pid").toLong shouldBe p.pid()
     pairs("--init") shouldBe "-"
     args should contain("--secrets-ephemeral")
+    args should not contain "--exchange-port"
     val secretPath = Paths.get(pairs("--secret-directory"))
     secretPath.isAbsolute shouldBe true
     secretPath.toString should endWith("/secrets/none/s")
@@ -597,6 +598,22 @@ class SpawnScriptWindowsInitSpec extends AnyFlatSpec with Matchers with SpawnScr
     Files.exists(probe.resolve("args")) shouldBe false
     nodeDirs(tmp) shouldBe Nil
     Files.exists(secrets) shouldBe false
+  }
+
+  it should "hand qod-node the exchange port when the launcher names one" in {
+    assume(!scala.util.Properties.isWin, "the stand-in qod-node is a shell script")
+    val probe     = Files.createDirectories(tempDir.resolve("probe-exchange"))
+    val (p, _, _) = launch(
+      tempDir.resolve("start-exchange"),
+      fakeQodNode(probe),
+      23963,
+      extraEnv = Seq(ExchangePort.EnvVar -> "23964")
+    )
+    val out = new String(p.getInputStream.readAllBytes(), StandardCharsets.UTF_8)
+    withClue(out)(p.waitFor(60, TimeUnit.SECONDS) shouldBe true)
+    val args  = Files.readAllLines(probe.resolve("args"), StandardCharsets.UTF_8).asScala.toList
+    val pairs = args.sliding(2).collect { case List(k, v) if k.startsWith("--") => k -> v }.toMap
+    pairs("--exchange-port") shouldBe "23964"
   }
 
   "a PowerShell node" should "serve its init tables over quack with the real qod-node" in {

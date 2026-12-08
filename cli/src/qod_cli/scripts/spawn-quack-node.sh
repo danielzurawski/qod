@@ -269,6 +269,47 @@ CREATE OR REPLACE SECRET quack_azure (
   CONNECTION_STRING '$(sql_quote "$QOD_AZURE_CONNECTION_STRING")',
   SCOPE [$data_scopes]
 );"
+    elif [[ -z "${objectStoreSql:-}" && ( -n "${QOD_AZURE_CREDENTIAL_CHAIN:-}" || -n "${QOD_AZURE_ACCOUNT_NAME:-}" ) ]]; then
+      # No connection string, and the operator opted in (either variable set): the instance's own
+      # identity signs (AKS workload identity, a VM's managed identity) through the azure
+      # extension's credential chain. Opt-in, so a node that signs through its own initSql secret
+      # keeps doing so. The AZURE_* variables it reads reach a local node because
+      # LocalQuackBackend keeps AZURE_* (NodeSecretFiles.SdkPrefixes); on Kubernetes the workload
+      # identity webhook injects them. Same rules as AzureCredentialChain on the manager, checked
+      # again here since a fleet storeEnv carries both values.
+      az_tok='(cli|managed_identity|workload_identity|env|default)'
+      az_chain="${QOD_AZURE_CREDENTIAL_CHAIN:-workload_identity}"
+      if [[ ! "$az_chain" =~ ^$az_tok(\;$az_tok)*$ ]]; then
+        echo "ERROR: QOD_AZURE_CREDENTIAL_CHAIN must be ';'-separated tokens of cli, managed_identity, workload_identity, env, default." >&2
+        exit 1
+      fi
+      az_account="${QOD_AZURE_ACCOUNT_NAME:-}"
+      # The letters spelled out: a range such as a-z follows the locale's collation in bash.
+      if [[ -n "$az_account" && ! "$az_account" =~ ^[abcdefghijklmnopqrstuvwxyz0123456789]{3,24}$ ]]; then
+        echo "ERROR: QOD_AZURE_ACCOUNT_NAME must be 3 to 24 lowercase letters or digits." >&2
+        exit 1
+      fi
+      # A path whose authority (between :// and the first /) holds no '.' names no storage
+      # account: the azure extension then reads the account from the secret, and with none it
+      # throws an internal error at the first data read that invalidates the whole database.
+      az_rest="${dataPath#*://}"
+      if [[ -z "$az_account" && "${az_rest%%/*}" != *.* ]]; then
+        echo "ERROR: this database's Azure data path names no storage account: set QOD_AZURE_ACCOUNT_NAME, or use a fully qualified path (az://<account>.blob.core.windows.net/<container>/ or abfss://<container>@<account>.dfs.core.windows.net/)." >&2
+        exit 1
+      fi
+      account_line=""
+      if [[ -n "$az_account" ]]; then
+        account_line="
+  ACCOUNT_NAME '$(sql_quote "$az_account")',"
+      fi
+      set_data_scopes
+      STORAGE_SQL="$STORAGE_SQL
+CREATE OR REPLACE SECRET quack_azure (
+  TYPE azure,
+  PROVIDER credential_chain,
+  CHAIN '$(sql_quote "$az_chain")',$account_line
+  SCOPE [$data_scopes]
+);"
     fi
     ;;
 esac
@@ -722,9 +763,16 @@ INIT_SQL+=$'INSTALL httpfs;\nINSTALL avro;\n'
 # Per-database init SQL (the tenant-db's initSql). Runs before the catalog ATTACH, right after the
 # proxy and resource settings, and long before qod-node loads quack, so engine-level defaults
 # (SET memory_limit, extension INSTALLs) are already in effect when quack starts. The pool's
-# initSql and the federation SQL run further down.
-append_tenant_init_sql database "${tenantDbInitSqlTrusted:-}" trusted
-append_tenant_init_sql database "${tenantDbInitSql:-}" untrusted
+# initSql and the federation SQL run further down. A memory database has no catalog to ATTACH and
+# its initSql reads the store (`qod serve` of a remote prefix creates views there, which list the
+# prefix when created), so its initSql runs after the storage secrets instead, below.
+append_database_init_sql() {
+  append_tenant_init_sql database "${tenantDbInitSqlTrusted:-}" trusted
+  append_tenant_init_sql database "${tenantDbInitSql:-}" untrusted
+}
+if [[ "$kind" != "memory" ]]; then
+  append_database_init_sql
+fi
 
 # Per-database object-store secret (objectStoreSql env, authored by ObjectStoreSecret.scala).
 # A scoped CREATE SECRET for this database's own bucket/credentials, emitted for EVERY kind:
@@ -739,6 +787,11 @@ append_closed_sql "${objectStoreSql:-}"
 # ATTACH.
 if [[ -n "$STORAGE_SQL" ]]; then
   INIT_SQL+="$STORAGE_SQL"$'\n'
+fi
+
+# A memory database's initSql, now that its store's secrets exist (see above).
+if [[ "$kind" == "memory" ]]; then
+  append_database_init_sql
 fi
 
 # Encryption needs OpenSSL, which the httpfs extension provides. Without it DuckDB falls back to
@@ -766,7 +819,9 @@ case "$kind" in
     INIT_SQL+="ATTACH 'host=$pgHost port=$pgPort dbname=$dbName user=$pgUser' AS qod_init_pg (TYPE postgres, SECRET qod_catalog_pg);"$'\n'
     INIT_SQL+="SELECT * FROM postgres_query('qod_init_pg', 'SELECT pg_advisory_lock(hashtext(''qod-ducklake-init:$dbName''))');"$'\n'
     INIT_SQL+="ATTACH 'ducklake:postgres:host=$pgHost port=$pgPort dbname=$dbName user=$pgUser' AS \"$catalogAlias\""$'\n'
-    # Nodes attach as-is: the manager's DuckLakeInitializer migrates older catalogs once per boot.
+    # Nodes attach as-is: the manager's DuckLakeInitializer migrates older catalogs when it
+    # initializes them, which the leader does once per process for each database, again only when
+    # the database's row changed or its last init did not succeed.
     if [[ "${encrypted:-}" == "true" ]]; then
       INIT_SQL+="  (DATA_PATH '$data_path_sql', ENCRYPTED$DATA_PATH_OVERRIDE, METADATA_PARAMETERS MAP {'SECRET': 'qod_catalog_pg'});"$'\n'
     else
@@ -852,6 +907,11 @@ if [[ -n "$MARKER" ]]; then
 fi
 if [[ "${QOD_SECRETS_DIR_EPHEMERAL:-}" == "1" ]]; then
   NODE_ARGS+=(--secrets-ephemeral)
+fi
+# QOD_EXCHANGE_PORT: where the node serves the distributed engine's exchange, beside quack on the same
+# address (the launcher sets it only for a qod-node built with the exchange; qod-node refuses it otherwise).
+if [[ -n "${QOD_EXCHANGE_PORT:-}" ]]; then
+  NODE_ARGS+=(--exchange-port "$QOD_EXCHANGE_PORT")
 fi
 # Decision 17: qod-node fixes allow_community_extensions, allow_unsigned_extensions and
 # autoinstall_known_extensions before its database opens, each off unless the manager's

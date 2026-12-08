@@ -145,20 +145,49 @@ bool ExpiredInPlanning(const Admitted *pending, const Installed &current, int64_
 	return pending && pending->principal_id == current.principal.id &&
 	       pending->policy_version == current.policy_version && pending->ctx == current.ctx &&
 	       pending->read_only == current.read_only && pending->row_policies == current.row_policies && pending->column_policies == current.column_policies &&
-	       pending->expires_at <= now_ms;
+	       pending->task == current.task && pending->stage == current.stage && pending->expires_at <= now_ms;
 }
 
 bool RebindRequired(const Admitted *stored, const Installed &current, int64_t now_ms) {
 	return !stored || stored->principal_id != current.principal.id ||
 	       stored->policy_version != current.policy_version || stored->ctx != current.ctx ||
 	       stored->read_only != current.read_only || stored->row_policies != current.row_policies || stored->column_policies != current.column_policies ||
-	       stored->expires_at <= now_ms;
+	       stored->task != current.task || stored->stage != current.stage || stored->expires_at <= now_ms;
 }
 
 std::string ReadOnlyRefusal(const std::set<std::string> &written, const std::vector<std::string> &read_only) {
 	for (auto &alias : read_only) {
 		if (written.count(alias) != 0) {
 			return "QoD: catalog " + alias + " is read-only";
+		}
+	}
+	return "";
+}
+
+bool IsReservedCatalog(const std::string &name) {
+	static const std::string prefix = kReservedCatalogPrefix;
+	if (name.size() < prefix.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < prefix.size(); i++) {
+		auto c = name[i];
+		if (c >= 'A' && c <= 'Z') {
+			c = static_cast<char>(c - 'A' + 'a');
+		}
+		if (c != prefix[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+std::string ReservedCatalogRefusal(const std::set<std::string> &catalogs, bool system) {
+	if (system) {
+		return "";
+	}
+	for (auto &catalog : catalogs) {
+		if (IsReservedCatalog(catalog)) {
+			return "QoD: catalog " + catalog + " is reserved";
 		}
 	}
 	return "";

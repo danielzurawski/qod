@@ -44,12 +44,17 @@ struct AuthzStatsSizes {
 	int64_t verdict_cache_size = 0;
 	//! S3 credential sets the node keeps (decision 23).
 	int64_t credential_sets_size = 0;
+	//! Distributed runs the node's exchange store holds (ExchangeStore::Holding): none once every run it took part
+	//! in is closed or expired.
+	int64_t exchange_runs = 0;
+	//! Exchange partitions holding rows in the node's exchange store.
+	int64_t exchange_partitions = 0;
 };
 
 //! The columns of qod_authz_stats(), in order: the manager reads them in this order
 //! (NodeAuthzStats.Columns, which a spec pins against this list). Task 8's seven counters first, then
-//! verdict_cache_size, verdict_cache_evictions and credential_sets_size: a new column is appended, never
-//! inserted.
+//! verdict_cache_size, verdict_cache_evictions, credential_sets_size, row_policy_refusals, exchange_runs and
+//! exchange_partitions: a new column is appended, never inserted.
 const std::vector<std::string> &AuthzStatsColumns();
 
 //! Every counter of `stats` and every size of `sizes`, in AuthzStatsColumns' order. Each is loaded on its

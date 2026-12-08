@@ -21,6 +21,7 @@ import ai.starlake.quack.ondemand.telemetry.{
 }
 import ai.starlake.quack.edge.{QueryResult, RouterFailure}
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
+import ai.starlake.quack.edge.rls.RowPolicyDefinition
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.apache.arrow.vector.VarCharVector
@@ -58,7 +59,11 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
   // have in this test; InMemoryControlPlaneStore already holds password hashes inline).
   private def setup(): (PoolSupervisor, InMemoryControlPlaneStore, AdminStatementExecutor) =
     val store = new InMemoryControlPlaneStore()
-    val sup   = new PoolSupervisor(TestBackends.fake(), new NodeLoadTracker, store)
+    val sup   = new PoolSupervisor(
+      TestBackends.fake(),
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
+      store
+    )
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
       .createTenantDb(
@@ -463,13 +468,13 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
       out.result()
     finally qr.close()
 
-  "row policies" should "create, refuse duplicate, OR REPLACE, and drop" in:
+  "row policies" should "create, refuse duplicate, ALTER, and drop" in:
     val (sup, _, exec) = setup()
     run(exec, sup, "CREATE ROLE analyst").isRight shouldBe true
     run(
       exec,
       sup,
-      "CREATE ROW POLICY ON tpch.main.orders FOR ROLE analyst USING (region = ${tenantId})"
+      "CREATE ROW POLICY p ON tpch.main.orders TO analyst USING (region = ${tenantId})"
     ).isRight shouldBe true
     val role = sup.listRoles(tenantId(sup)).find(_.name == "analyst").get
     sup.listRowPoliciesByRole(role.id).unsafeRunSync().map(_.predicateSql) shouldBe
@@ -477,58 +482,58 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
     run(
       exec,
       sup,
-      "CREATE ROW POLICY ON tpch.main.orders FOR ROLE analyst USING (1=1)"
+      "CREATE ROW POLICY p ON tpch.main.orders TO analyst USING (1=1)"
     ) match
       case Left(RouterFailure.AlreadyExists(_)) => succeed
       case other                                => fail(s"expected AlreadyExists, got $other")
     run(
       exec,
       sup,
-      "CREATE OR REPLACE ROW POLICY ON tpch.main.orders FOR ROLE analyst USING (owner = ${user})"
+      "ALTER ROW POLICY p ON tpch.main.orders USING (owner = ${user})"
     ).isRight shouldBe true
     sup.listRowPoliciesByRole(role.id).unsafeRunSync().map(_.predicateSql) shouldBe
       List("owner = ${user}")
-    run(exec, sup, "DROP ROW POLICY ON tpch.main.orders FOR ROLE analyst").isRight shouldBe true
+    run(exec, sup, "DROP ROW POLICY p ON tpch.main.orders").isRight shouldBe true
     sup.listRowPoliciesByRole(role.id).unsafeRunSync() shouldBe empty
-    run(exec, sup, "DROP ROW POLICY ON tpch.main.orders FOR ROLE analyst") match
+    run(exec, sup, "DROP ROW POLICY p ON tpch.main.orders") match
       case Left(RouterFailure.NotFound(_)) => succeed
       case other                           => fail(s"expected NotFound, got $other")
     run(
       exec,
       sup,
-      "DROP ROW POLICY IF EXISTS ON tpch.main.orders FOR ROLE analyst"
+      "DROP ROW POLICY IF EXISTS p ON tpch.main.orders"
     ).isRight shouldBe true
 
   // DuckDB folds ASCII identifier case, and the node ORs every row policy whose names fold to the
-  // table's: a replace spelled in another case must rewrite the one policy, never add a second.
-  it should "replace and drop the policy whose names fold to the statement's" in:
+  // table's: an ALTER or DROP spelled in another case must act on the one named policy.
+  it should "alter and drop the policy whose names fold to the statement's" in:
     val (sup, _, exec) = setup()
     run(exec, sup, "CREATE ROLE analyst").isRight shouldBe true
     run(
       exec,
       sup,
-      "CREATE ROW POLICY ON Tpch.Main.Orders FOR ROLE analyst USING (true)"
+      "CREATE ROW POLICY p ON Tpch.Main.Orders TO analyst USING (true)"
     ).isRight shouldBe true
     val role = sup.listRoles(tenantId(sup)).find(_.name == "analyst").get
     run(
       exec,
       sup,
-      "CREATE ROW POLICY ON tpch.main.orders FOR ROLE analyst USING (1=1)"
+      "CREATE ROW POLICY p ON tpch.main.orders TO analyst USING (1=1)"
     ) match
       case Left(RouterFailure.AlreadyExists(_)) => succeed
       case other                                => fail(s"expected AlreadyExists, got $other")
     run(
       exec,
       sup,
-      "CREATE OR REPLACE ROW POLICY ON tpch.main.orders FOR ROLE analyst USING (region = 'EU')"
+      "ALTER ROW POLICY P ON tpch.main.orders USING (region = 'EU')"
     ).isRight shouldBe true
     sup
       .listRowPoliciesByRole(role.id)
       .unsafeRunSync()
       .map(p => (p.catalogName, p.schemaName, p.tableName, p.predicateSql)) shouldBe List(
-      ("tpch", "main", "orders", "region = 'EU'")
+      ("Tpch", "Main", "Orders", "region = 'EU'")
     )
-    run(exec, sup, "DROP ROW POLICY ON TPCH.MAIN.ORDERS FOR ROLE analyst").isRight shouldBe true
+    run(exec, sup, "DROP ROW POLICY p ON TPCH.MAIN.ORDERS").isRight shouldBe true
     sup.listRowPoliciesByRole(role.id).unsafeRunSync() shouldBe empty
 
   it should "treat a non-ASCII letter of another case as another table" in:
@@ -537,36 +542,48 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
     run(
       exec,
       sup,
-      "CREATE ROW POLICY ON c.main.\"Clés\" FOR ROLE analyst USING (true)"
+      "CREATE ROW POLICY p ON c.main.\"Clés\" TO analyst USING (true)"
     ).isRight shouldBe true
     run(
       exec,
       sup,
-      "CREATE ROW POLICY ON c.main.\"clÉs\" FOR ROLE analyst USING (region = 'EU')"
+      "CREATE ROW POLICY p ON c.main.\"clÉs\" TO analyst USING (region = 'EU')"
     ).isRight shouldBe true
     val role = sup.listRoles(tenantId(sup)).find(_.name == "analyst").get
     sup.listRowPoliciesByRole(role.id).unsafeRunSync() should have size 2
 
-  it should "leave one policy when a replace meets several stored ones that fold alike" in:
+  it should "alter only the stored policy whose name and folded table match" in:
     val (sup, store, exec) = setup()
     run(exec, sup, "CREATE ROLE analyst").isRight shouldBe true
     val role = sup.listRoles(tenantId(sup)).find(_.name == "analyst").get
-    // Stored before writes folded names: both apply today, combined with OR.
     store.insertRowPolicy(
-      ai.starlake.quack.ondemand.state.RoleRowPolicy("rp-a", role.id, "c", "S", "T", "true")
+      ai.starlake.quack.ondemand.state.RoleRowPolicy(
+        "rp-a",
+        role.id,
+        "c",
+        "S",
+        "T",
+        "true",
+        name = "a"
+      )
     )
     store.insertRowPolicy(
-      ai.starlake.quack.ondemand.state.RoleRowPolicy("rp-b", role.id, "c", "s", "t", "true")
+      ai.starlake.quack.ondemand.state.RoleRowPolicy(
+        "rp-b",
+        role.id,
+        "c",
+        "s",
+        "t",
+        "true",
+        name = "b"
+      )
     )
-    run(
-      exec,
-      sup,
-      "CREATE OR REPLACE ROW POLICY ON c.s.T FOR ROLE analyst USING (region = 'EU')"
-    ).isRight shouldBe true
+    run(exec, sup, "ALTER ROW POLICY a ON c.s.T USING (region = 'EU')").isRight shouldBe true
     sup
       .listRowPoliciesByRole(role.id)
       .unsafeRunSync()
-      .map(p => (p.tableName, p.predicateSql)) shouldBe List(("T", "region = 'EU'"))
+      .map(p => (p.name, p.predicateSql))
+      .toSet shouldBe Set(("a", "region = 'EU'"), ("b", "true"))
 
   it should "surface predicate-validator rejections as BadRequest" in:
     val (sup, _, exec) = setup()
@@ -574,7 +591,7 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
     run(
       exec,
       sup,
-      "CREATE ROW POLICY ON t FOR ROLE analyst USING (EXISTS (SELECT 1 FROM x))"
+      "CREATE ROW POLICY p ON t TO analyst USING (EXISTS (SELECT 1 FROM x))"
     ) match
       case Left(RouterFailure.BadRequest(_)) => succeed
       case other                             => fail(s"expected BadRequest, got $other")
@@ -585,13 +602,13 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
     run(
       exec,
       sup,
-      "CREATE COLUMN POLICY ON tpch.main.customers COLUMN email FOR ROLE analyst " +
+      "CREATE COLUMN POLICY ON tpch.main.customers COLUMN email TO analyst " +
         "MASK USING (SHA256(CAST(email AS VARCHAR)))"
     ).isRight shouldBe true
     run(
       exec,
       sup,
-      "CREATE OR REPLACE COLUMN POLICY ON tpch.main.customers COLUMN email FOR ROLE analyst DENY"
+      "CREATE OR REPLACE COLUMN POLICY ON tpch.main.customers COLUMN email TO analyst DENY"
     ).isRight shouldBe true
     val role = sup.listRoles(tenantId(sup)).find(_.name == "analyst").get
     val pols = sup.listColumnPoliciesByRole(role.id).unsafeRunSync()
@@ -600,7 +617,7 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
     run(
       exec,
       sup,
-      "DROP COLUMN POLICY ON tpch.main.customers COLUMN email FOR ROLE analyst"
+      "DROP COLUMN POLICY ON tpch.main.customers COLUMN email TO analyst"
     ).isRight shouldBe true
     sup.listColumnPoliciesByRole(role.id).unsafeRunSync() shouldBe empty
 
@@ -610,12 +627,12 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
     run(
       exec,
       sup,
-      "CREATE COLUMN POLICY ON Tpch.Main.Customers COLUMN Email FOR ROLE analyst DENY"
+      "CREATE COLUMN POLICY ON Tpch.Main.Customers COLUMN Email TO analyst DENY"
     ).isRight shouldBe true
     run(
       exec,
       sup,
-      "CREATE OR REPLACE COLUMN POLICY ON tpch.main.customers COLUMN email FOR ROLE analyst " +
+      "CREATE OR REPLACE COLUMN POLICY ON tpch.main.customers COLUMN email TO analyst " +
         "MASK USING ('***')"
     ).isRight shouldBe true
     val role = sup.listRoles(tenantId(sup)).find(_.name == "analyst").get
@@ -628,7 +645,7 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
     run(
       exec,
       sup,
-      "DROP COLUMN POLICY ON TPCH.MAIN.CUSTOMERS COLUMN EMAIL FOR ROLE analyst"
+      "DROP COLUMN POLICY ON TPCH.MAIN.CUSTOMERS COLUMN EMAIL TO analyst"
     ).isRight shouldBe true
     sup.listColumnPoliciesByRole(role.id).unsafeRunSync() shouldBe empty
 
@@ -638,7 +655,7 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
     run(
       exec,
       sup,
-      "DROP COLUMN POLICY IF EXISTS ON tpch.main.customers COLUMN email FOR ROLE analyst"
+      "DROP COLUMN POLICY IF EXISTS ON tpch.main.customers COLUMN email TO analyst"
     ).isRight shouldBe true
 
   "pool grants" should "resolve the pool by name and grant/revoke per principal" in:
@@ -682,7 +699,7 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
     run(
       exec,
       sup,
-      "CREATE ROW POLICY ON tpch.main.orders FOR ROLE analyst USING (1=1)"
+      "CREATE ROW POLICY p ON tpch.main.orders TO analyst USING (1=1)"
     ).isRight shouldBe true
 
     def rowsOf(sql: String): List[List[Option[String]]] =
@@ -693,7 +710,7 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
     rowsOf("SHOW ROLES").map(_(1)) should contain(Some("analyst"))
     rowsOf("SHOW GRANTS FOR ROLE analyst").map(r => (r(1), r(4))) shouldBe
       List((Some("tpch"), Some("RO")))
-    rowsOf("SHOW ROW POLICIES").map(_.head) shouldBe List(Some("analyst"))
+    rowsOf("SHOW ROW POLICIES").map(_(1)) shouldBe List(Some("analyst"))
     rowsOf("SHOW ROW POLICIES FOR ROLE analyst") should have size 1
     rowsOf("SHOW ROW POLICIES ON tpch.main.orders") should have size 1
     rowsOf("SHOW ROW POLICIES ON tpch.main.other") shouldBe empty
@@ -705,7 +722,7 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
     run(
       exec,
       sup,
-      "CREATE COLUMN POLICY ON tpch.main.customers COLUMN email FOR ROLE analyst DENY"
+      "CREATE COLUMN POLICY ON tpch.main.customers COLUMN email TO analyst DENY"
     ).isRight shouldBe true
 
     def rowsOf(sql: String): List[List[Option[String]]] =
@@ -1052,3 +1069,78 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
     run(exec, sup, "ALTER USER alice ENABLE").isRight shouldBe true
     val enabled = auditStore.events.find(_.action == AuditActions.UserUpdate).get
     enabled.detail shouldBe Map("enabled" -> "true")
+
+  "named row policies" should "be created, altered, renamed and dropped by name" in:
+    val (sup, _, exec)  = setup()
+    def go(sql: String) = run(exec, sup, sql)
+    go("CREATE ROLE rep").isRight shouldBe true
+    go("CREATE ROLE mgr").isRight shouldBe true
+    go("CREATE ROW POLICY a ON t TO rep USING (x = 1)").isRight shouldBe true
+    go("CREATE ROW POLICY b ON t TO rep USING (x = 2)").isRight shouldBe true
+    go("CREATE ROW POLICY A ON t TO mgr USING (x = 3)").left.map(_.getClass.getSimpleName) shouldBe
+      Left("AlreadyExists")
+    go("ALTER ROW POLICY a ON t TO mgr USING (x = 4)").isRight shouldBe true
+    val mgrId = sup.listRoles(tenantId(sup)).find(_.name == "mgr").get.id
+    sup.listRowPoliciesByRole(mgrId).unsafeRunSync().map(p => (p.name, p.predicateSql)) shouldBe
+      List(("a", "x = 4"))
+    go("ALTER ROW POLICY missing ON t USING (x = 1)").left.map(_.reason) shouldBe
+      Left("not_found: row policy missing on *.*.t")
+    go("ALTER ROW POLICY a ON t RENAME TO b").left.map(_.getClass.getSimpleName) shouldBe
+      Left("AlreadyExists")
+    go("ALTER ROW POLICY a ON t RENAME TO c").isRight shouldBe true
+    go("DROP ROW POLICY c ON t").isRight shouldBe true
+    go("DROP ROW POLICY c ON t").left.map(_.reason) shouldBe Left(
+      "not_found: row policy c on *.*.t"
+    )
+    go("DROP ROW POLICY IF EXISTS c ON t").isRight shouldBe true
+
+  it should "audit what an ALTER moved and renamed, and the role of a DROP" in:
+    val (sup, _, exec, events) = setupWithAudit()
+    def go(sql: String)        = run(exec, sup, sql)
+    def last(action: String)   = events.filter(_.action == action).last
+    go("CREATE ROLE rep").isRight shouldBe true
+    go("CREATE ROLE mgr").isRight shouldBe true
+    go("CREATE ROW POLICY a ON t TO rep USING (x = 1)").isRight shouldBe true
+    val id = last(AuditActions.RoleRowPolicySet).target.get
+    go("ALTER ROW POLICY a ON t TO mgr USING (x = 2)").isRight shouldBe true
+    last(AuditActions.RoleRowPolicySet).detail shouldBe Map(
+      "table"   -> "*.*.t",
+      "id"      -> id,
+      "name"    -> "a",
+      "oldRole" -> "rep",
+      "newRole" -> "mgr"
+    )
+    go("ALTER ROW POLICY a ON t RENAME TO b").isRight shouldBe true
+    last(AuditActions.RoleRowPolicySet).detail shouldBe Map(
+      "table"   -> "*.*.t",
+      "id"      -> id,
+      "name"    -> "b",
+      "oldName" -> "a",
+      "newName" -> "b"
+    )
+    go("ALTER ROW POLICY b ON t USING (x = 3)").isRight shouldBe true
+    last(AuditActions.RoleRowPolicySet).detail shouldBe
+      Map("table" -> "*.*.t", "id" -> id, "name" -> "b")
+    go("DROP ROW POLICY b ON t").isRight shouldBe true
+    val dropped = last(AuditActions.RoleRowPolicyDelete)
+    dropped.target shouldBe Some(id)
+    dropped.detail shouldBe Map("role" -> "mgr", "table" -> "*.*.t", "name" -> "b")
+
+  it should "refuse governed-write policies until governed writes ship" in:
+    val (sup, _, exec) = setup()
+    run(exec, sup, "CREATE ROLE r").isRight shouldBe true
+    run(exec, sup, "CREATE ROW POLICY w ON t FOR INSERT TO r WITH CHECK (a = 1)").left
+      .map(_.reason) shouldBe Left(RowPolicyDefinition.GovernedWritesRefusal)
+
+  it should "list name and command in SHOW ROW POLICIES" in:
+    val (sup, _, exec) = setup()
+    run(exec, sup, "CREATE ROLE r").isRight shouldBe true
+    run(exec, sup, "CREATE ROW POLICY reads ON t FOR SELECT TO r USING (1=1)").isRight shouldBe true
+    run(exec, sup, "SHOW ROW POLICIES ON t") match
+      case Right(qr) =>
+        qr.rows.getVectorSchemaRoot.getSchema.getFields.toArray.toList
+          .map(_.asInstanceOf[org.apache.arrow.vector.types.pojo.Field].getName) shouldBe
+          List("name", "role", "catalog", "schema", "table", "command", "predicate")
+        readAll(qr).map(r => (r.head, r(1), r(5))) shouldBe
+          List((Some("reads"), Some("r"), Some("SELECT")))
+      case Left(f) => fail(s"expected rows, got $f")

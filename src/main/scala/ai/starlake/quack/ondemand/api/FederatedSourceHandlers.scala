@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.api
 
 import ai.starlake.quack.model.{
+  DuckDbCatalogs,
   FederatedAlias,
   FederatedSecret,
   FederatedSource,
@@ -154,8 +155,23 @@ final class FederatedSourceHandlers(
     // A valid-but-uppercase alias is deliberately NOT grandfathered: it normalizes, so it keeps
     // being rewritten in place to lowercase, which is what `BootPreflight.checkFederatedAliases`
     // tells the operator will happen.
+    //
+    // QoD's own catalogs take the `__qod_` prefix (decision 15): a NEW alias starting with it is
+    // refused, and a stored one stays editable in place, as the rule above treats its rows. Every
+    // node skips a stored one's ATTACH (node protocol 13), and boot reports it among its problems
+    // (`PoolSupervisor.startupProblems`): recreating the source under another alias is the fix.
     val aliasOrError: Either[(StatusCode, ErrorResponse), String] =
       Names.normalizeOrError(req.alias, "alias") match
+        case Right(normalized)
+            if DuckDbCatalogs.isReserved(normalized) &&
+              !existing.exists(row => FederatedAlias.fold(row.alias) == normalized) =>
+          Left(
+            StatusCode.BadRequest -> ErrorResponse(
+              "reserved_name",
+              s"alias '$normalized' is reserved: names starting with " +
+                s"${DuckDbCatalogs.ReservedPrefix} are QoD's own catalogs"
+            )
+          )
         case Right(normalized) => Right(normalized)
         case Left(rejection)   =>
           val grandfathered = existing.filter(row =>
@@ -379,7 +395,13 @@ final class FederatedSourceHandlers(
                 )
               val id =
                 existing.map(_.id).getOrElse(Names.newSurrogateId("fs"))
-              toSource(id, tenantDbId, tenantIdResolver(tenantName).getOrElse(tenantName), req, existing) match
+              toSource(
+                id,
+                tenantDbId,
+                tenantIdResolver(tenantName).getOrElse(tenantName),
+                req,
+                existing
+              ) match
                 case Left(e) => Left(e)
                 case Right(source)
                     if superuserDenied(apiKey) &&

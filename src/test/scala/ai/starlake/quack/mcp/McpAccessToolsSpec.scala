@@ -89,9 +89,9 @@ class McpAccessToolsSpec extends AnyFlatSpec with Matchers:
     def idOf(out: Either[String, Json]): String =
       out.toOption.get.hcursor.get[String]("id").toOption.get
 
-    def newRoleId(): String =
+    def newRoleId(name: String = "reader"): String =
       roleHandlers
-        .createRole(RoleCreateRequest(Tenant0, "reader"), Some(McpSuperuserPat.Token))(scopeOf)
+        .createRole(RoleCreateRequest(Tenant0, name), Some(McpSuperuserPat.Token))(scopeOf)
         .unsafeRunSync()
         .toOption
         .get
@@ -183,6 +183,7 @@ class McpAccessToolsSpec extends AnyFlatSpec with Matchers:
       "create_row_policy",
       McpSuperuserPat.principal,
       "role_id"       -> Json.fromString(roleId),
+      "name"          -> Json.fromString("p"),
       "predicate_sql" -> Json.fromString("c_mktsegment = 'BUILDING'")
     )
     created.isRight shouldBe true
@@ -203,6 +204,79 @@ class McpAccessToolsSpec extends AnyFlatSpec with Matchers:
       .size shouldBe 1
     f.call("delete_row_policy", McpSuperuserPat.principal, "id" -> Json.fromString(id))
       .isRight shouldBe true
+  }
+
+  it should "pass name and command of create_row_policy through, and rename by update" in {
+    val f       = new Fixture
+    val created = f.call(
+      "create_row_policy",
+      McpSuperuserPat.principal,
+      "role_id"       -> Json.fromString(f.newRoleId()),
+      "name"          -> Json.fromString("building"),
+      "table"         -> Json.fromString("customer"),
+      "predicate_sql" -> Json.fromString("c_mktsegment = 'BUILDING'"),
+      "command"       -> Json.fromString("select")
+    )
+    created.map(j => (j.hcursor.get[String]("name"), j.hcursor.get[String]("command"))) shouldBe
+      Right((Right("building"), Right("SELECT")))
+    f.call(
+      "update_row_policy",
+      McpSuperuserPat.principal,
+      "id"   -> Json.fromString(f.idOf(created)),
+      "name" -> Json.fromString("construction")
+    ).isRight shouldBe true
+    val roleId = created.toOption.get.hcursor.get[String]("roleId").toOption.get
+    val listed =
+      f.call("list_row_policies", McpSuperuserPat.principal, "role_id" -> Json.fromString(roleId))
+    listed.toOption.get.hcursor.downField("policies").downArray.get[String]("name") shouldBe
+      Right("construction")
+  }
+
+  it should "move a row policy to another role by update_row_policy" in {
+    val f       = new Fixture
+    val from    = f.newRoleId()
+    val to      = f.newRoleId("writer")
+    val created = f.call(
+      "create_row_policy",
+      McpSuperuserPat.principal,
+      "role_id"       -> Json.fromString(from),
+      "name"          -> Json.fromString("mv"),
+      "table"         -> Json.fromString("customer"),
+      "predicate_sql" -> Json.fromString("1 = 1")
+    )
+    f.call(
+      "update_row_policy",
+      McpSuperuserPat.principal,
+      "id"      -> Json.fromString(f.idOf(created)),
+      "role_id" -> Json.fromString(to)
+    ).isRight shouldBe true
+    val moved =
+      f.call("list_row_policies", McpSuperuserPat.principal, "role_id" -> Json.fromString(to))
+    moved.toOption.get.hcursor.downField("policies").values.get.size shouldBe 1
+  }
+
+  it should "refuse a governed-writes command and with_check_sql on create_row_policy" in {
+    val f    = new Fixture
+    val base = Seq(
+      "role_id"       -> Json.fromString(f.newRoleId()),
+      "name"          -> Json.fromString("w"),
+      "table"         -> Json.fromString("customer"),
+      "predicate_sql" -> Json.fromString("1 = 1")
+    )
+    val insert = f.call(
+      "create_row_policy",
+      McpSuperuserPat.principal,
+      base :+ ("command" -> Json.fromString("INSERT"))*
+    )
+    insert.isLeft shouldBe true
+    insert.left.toOption.get.toString should include("governed writes")
+    val check = f.call(
+      "create_row_policy",
+      McpSuperuserPat.principal,
+      base :+ ("with_check_sql" -> Json.fromString("1 = 1"))*
+    )
+    check.isLeft shouldBe true
+    check.left.toOption.get.toString should include("governed writes")
   }
 
   "grant_pool_permission" should "grant tenant-wide access to a user and list it" in {

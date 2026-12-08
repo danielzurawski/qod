@@ -31,10 +31,21 @@ class NodeSecretFilesSpec extends AnyFlatSpec with Matchers with SpawnScriptTemp
 
   "the cloud store key lists" should "pin the settings and cover what Kubernetes forwards" in {
     NodeSecretFiles.CloudSettingKeys shouldBe
-      Seq("QOD_S3_ENDPOINT", "QOD_S3_REGION", "QOD_S3_URL_STYLE", "QOD_S3_USE_SSL")
+      Seq(
+        "QOD_S3_ENDPOINT",
+        "QOD_S3_REGION",
+        "QOD_S3_URL_STYLE",
+        "QOD_S3_USE_SSL",
+        "QOD_AZURE_ACCOUNT_NAME",
+        "QOD_AZURE_CREDENTIAL_CHAIN"
+      )
     NodeSecretFiles.CloudSettingKeys.toSet.intersect(NodeSecretFiles.Keys.toSet) shouldBe empty
     KubernetesQuackBackend.cloudCredEnvVars.toSet shouldBe
       (NodeSecretFiles.CloudSettingKeys ++ NodeSecretFiles.CloudCredKeys).toSet
+  }
+
+  it should "reach a local node: no store setting reads as an inherited secret" in {
+    NodeSecretFiles.CloudSettingKeys.filter(NodeSecretFiles.isInheritedSecret) shouldBe empty
   }
 
   it should "be the settings fleet join takes from an assignment's storeEnv" in {
@@ -52,6 +63,8 @@ class NodeSecretFilesSpec extends AnyFlatSpec with Matchers with SpawnScriptTemp
     "QOD_S3_URL_STYLE"            -> "path",
     "QOD_S3_USE_SSL"              -> "false",
     "QOD_AZURE_CONNECTION_STRING" -> "fake-azure",
+    "QOD_AZURE_ACCOUNT_NAME"      -> "fakeacct",
+    "QOD_AZURE_CREDENTIAL_CHAIN"  -> "workload_identity",
     "QOD_GCS_KEY_ID"              -> "fake-gcs-id",
     "QOD_GCS_SECRET"              -> "fake-gcs-secret"
   )

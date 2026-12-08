@@ -10,7 +10,8 @@ import ai.starlake.quack.ondemand.runtime.QuackBackend
 import ai.starlake.quack.ondemand.state.{
   InMemoryControlPlaneStore,
   LiquibaseRunner,
-  PostgresControlPlaneStore
+  PostgresControlPlaneStore,
+  PostgresSplitPinStore
 }
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import ai.starlake.quack.ondemand.telemetry.AuditRecorder
@@ -96,7 +97,8 @@ class MaintenanceWiringSpec extends AnyFlatSpec with Matchers:
         isLeader = isLeaderFn,
         haEnabled = haEnabled,
         audit = AuditRecorder.noop,
-        metrics = MaintenanceMetrics.noop
+        metrics = MaintenanceMetrics.noop,
+        splitPins = new PostgresSplitPinStore(() => store.jdbcDataSource.getConnection)
       )
       try test(wiring, store, sql => TestPostgres.psql(dbName, sql))
       finally store.close()

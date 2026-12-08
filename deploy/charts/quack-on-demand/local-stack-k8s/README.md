@@ -152,7 +152,7 @@ The pieces, one per row of the diagram:
 | `IMAGE` | `quack-on-demand:local` | manager image ref |
 | `NAMESPACE` | `qod` | install namespace |
 | `RELEASE` | `qod` | helm release name |
-| `BUILD` | `0` | `0` reuses local `:local`-tagged images (falling back to `:latest-snapshot` from Docker Hub if absent); `1` runs `docker build` first. Same convention as `scripts/run-jar.sh`. |
+| `BUILD` | `0` | `0` reuses local `:local`-tagged images (falling back to `:latest-snapshot` from Docker Hub if absent); `1` runs `docker build` first, which needs CI's qod-node binaries staged (`scripts/dev/fetch-qod-node-binaries.sh`: git tracks none). Same convention as `scripts/run-jar.sh`. |
 | `NUKE` | `0` | `1` deletes the namespace before reinstalling - wipes the Postgres `emptyDir`, the helm release, and every Quack node pod. Mirrors `NUKE` in `scripts/run-jar.sh`. |
 | `ADMIN_PASSWORD` | `admin` | Password of the chart-seeded superusers (`admin@localhost.local`, `admin`), applied on the first install only. The script logs in with it to configure acme's OIDC (step 5b). |
 | `LOAD_TPC` | unset | Demo seed. Unset = skip; positive integer = scale factor. Seeds acme_tpch (TPC-H, `LOAD_TPC=1` approx 6M lineitem rows), globex_tpcds (TPC-DS, `LOAD_TPC=1` approx 2.8M store_sales rows), and the SSB star schema (acme_tpch schema `ssb1`, derived from TPC-H dbgen) inside the manager pod via the bundled loader scripts. `LOAD_TPCH` / `LOAD_TPCDS` / `LOAD_SSB` opt in per benchmark and override it. No host duckdb required. |

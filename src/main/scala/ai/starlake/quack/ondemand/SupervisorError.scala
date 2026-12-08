@@ -54,6 +54,9 @@ package ai.starlake.quack.ondemand
   *   - [[ai.starlake.quack.ondemand.SupervisorError.LocalFilesOff LocalFilesOff]]: the database's
   *     data path is local and nodes have local files off (`QOD_NODE_ALLOW_LOCAL_FILES=false`); REST
   *     400 `local_files_off`.
+  *   - [[ai.starlake.quack.ondemand.SupervisorError.AzureAccountRequired AzureAccountRequired]]:
+  *     the database's Azure data path names no storage account while the credential chain signs
+  *     with none; 400 `azure_account_required`.
   *   - [[ai.starlake.quack.ondemand.SupervisorError.DefaultDatabaseMismatch DefaultDatabaseMismatch]]:
   *     a `defaultDatabase` names another catalog than the one the database's nodes resolve
   *     unqualified names in (`TenantDb.defaultDatabaseError`); REST 400
@@ -64,6 +67,10 @@ package ai.starlake.quack.ondemand
   *   - [[ai.starlake.quack.ondemand.SupervisorError.PolicyExists PolicyExists]]: the role already
   *     holds a row or column policy whose names DuckDB reads as the new one's (ASCII letters
   *     folded), which the node would apply beside it; REST 409 `policy_exists`, naming its id.
+  *   - [[ai.starlake.quack.ondemand.SupervisorError.ClaimLost ClaimLost]]: a node restart's fleet
+  *     replacement lost its claim before its row was written (a drain or an orphan release in
+  *     between); nothing was recorded for it and reconcile starts the node again; REST 503
+  *     `claim_lost`, retryable.
   */
 enum SupervisorError(val message: String):
   case NotFound(msg: String)                        extends SupervisorError(msg)
@@ -84,6 +91,8 @@ enum SupervisorError(val message: String):
   case SuperuserChoice(msg: String)                 extends SupervisorError(msg)
   case DataPathTaken(msg: String)                   extends SupervisorError(msg)
   case LocalFilesOff(msg: String)                   extends SupervisorError(msg)
+  case AzureAccountRequired(msg: String)            extends SupervisorError(msg)
   case DefaultDatabaseMismatch(msg: String)         extends SupervisorError(msg)
   case NameTaken(msg: String)                       extends SupervisorError(msg)
   case PolicyExists(msg: String)                    extends SupervisorError(msg)
+  case ClaimLost(msg: String)                       extends SupervisorError(msg)

@@ -31,7 +31,9 @@ QOD_IMAGE=starlakeai/quack-on-demand HOST_NAME=h1 WORKER_IDS="1 3" WORKER_CPUS=5
 write_host_env; load_host_env; render_compose
 y="$(cat "$COMPOSE_FILE")"
 eq "two workers rendered" "$(grep -c 'command: \[worker\]' <<<"$y")" 2
-eq "worker 3 has its own name and port" "$(grep -c 'QOD_FLEET_NAME: h1-w3, QOD_FLEET_NODE_PORT: "21903"' <<<"$y")" 1
+eq "worker 3 has its own name and port" "$(grep -c 'QOD_FLEET_NAME: h1-w3, QOD_FLEET_NODE_PORT: "21905"' <<<"$y")" 1
+eq "worker 1's node and exchange ports" "$(worker_ports 1)" "21901 21902"
+eq "worker 2's are the next two" "$(worker_ports 2)" "21903 21904"
 eq "worker 3 spills to its own folder" "$(grep -c -- '- /fastdisk/qod-spill/w3:/duckdb-tmp' <<<"$y")" 1
 eq "the manager's /tmp is exec" "$(grep -c 'tmpfs: \["/tmp:exec"\]' <<<"$y")" 1
 eq "every healthcheck has a timeout" "$(grep -c 'healthcheck:' <<<"$y")" "$(grep -c 'timeout:' <<<"$y")"

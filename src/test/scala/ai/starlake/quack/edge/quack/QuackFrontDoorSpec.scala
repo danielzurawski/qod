@@ -259,7 +259,9 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       /** Told every manager event as it is emitted, on the emitting fiber. */
       onEvent: ManagerEvent => Unit = _ => (),
       /** The column policies the session's principal holds. */
-      columnPolicies: List[RoleColumnPolicy] = Nil
+      columnPolicies: List[RoleColumnPolicy] = Nil,
+      /** Managed object storage, as Main hands it to the supervisor. */
+      managedStore: Option[ai.starlake.quack.ManagedObjectStoreConfig] = None
   ): Fixture =
     val backend = new QuackBackend:
       def allowsLocalFiles = true
@@ -287,7 +289,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       def isAlive(id: String)            = n.contains(id)
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     // The author stamp applies to DuckLake pools only. Creating a DuckLake tenant-db runs a catalog
     // initializer, which must never reach a Postgres from a unit spec.
     val sup = new PoolSupervisor(
@@ -295,7 +297,8 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       tracker,
       new InMemoryControlPlaneStore(),
       duckLakeInitializer = (_, _, _) => (),
-      drainTimeout = drainTimeout
+      drainTimeout = drainTimeout,
+      managedStore = managedStore
     )
     sup.createTenant(Tenant(poolKey.tenant)).unsafeRunSync()
     val (kind, metastore, dataPath) =
@@ -537,6 +540,51 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       resp
     errorText(fetched(List(mask))) shouldBe head
     fetched(Nil) shouldBe err
+
+  it should "name the display bucket to a session that is not a superuser's, the real one else" in:
+    val cfg = ai.starlake.quack.ManagedObjectStoreConfig(
+      enabled = true,
+      endpoint = "http://127.0.0.1:19000",
+      bucket = "qod-managed"
+    )
+    val err = encodeError(
+      "IO Error: HTTP GET error on 'http://127.0.0.1:19000/qod-managed/acme_x-1/f.parquet'"
+    )
+    def fetched(superuser: Boolean): Array[Byte] =
+      val fx = setup(superuser = superuser, managedStore = Some(cfg))
+      fx.transport.prepareNeedsMore = true
+      val connId = connect(fx)
+      prepare(fx, connId, "SELECT 1") shouldBe prepareResp(true)
+      fx.transport.fetchReply = Some(err)
+      fetch(fx, connId)
+    errorText(fetched(superuser = false)) shouldBe
+      "IO Error: HTTP GET error on 's3://managed-storage/acme_x-1/f.parquet'"
+    fetched(superuser = true) shouldBe err
+
+  it should "leave in a relayed error what the statement wrote, a correct guess like a wrong one" in:
+    val cfg = ai.starlake.quack.ManagedObjectStoreConfig(
+      enabled = true,
+      endpoint = "http://127.0.0.1:19000",
+      bucket = "qod-managed"
+    )
+    for guess <- List("s3://qod-managed/x", "s3://not-it-at/x", "qod-managed") do
+      val sql  = s"SELECT CAST('$guess' AS INT)"
+      val echo = s"Conversion Error: Could not convert string '$guess' to INT32\n\nLINE 1: $sql"
+      val fx   = setup(managedStore = Some(cfg))
+      fx.transport.prepareNeedsMore = true
+      val connId = connect(fx)
+      prepare(fx, connId, sql) shouldBe prepareResp(true)
+      fx.transport.fetchReply = Some(encodeError(echo))
+      withClue(guess)(errorText(fetch(fx, connId)) shouldBe echo)
+
+  it should "name the display bucket in a PREPARE's node error to a session that is not a superuser's" in:
+    val cfg    = ai.starlake.quack.ManagedObjectStoreConfig(enabled = true, bucket = "qod-managed")
+    val fx     = setup(managedStore = Some(cfg))
+    val connId = connect(fx)
+    fx.transport.prepareError = Some("IO Error: cannot open s3://qod-managed/acme_x-1/f.parquet")
+    val text = errorText(prepare(fx, connId, "SELECT 1"))
+    text should include("s3://managed-storage/acme_x-1/f.parquet")
+    text should not include "qod-managed"
 
   it should "reach a policy holder without the offsets its extra info carries, others as sent" in:
     // Under errors_as_json a node's error keeps `position` and `location`, offsets into the
@@ -1217,61 +1265,59 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     routerSession.pinnedNodeId shouldBe None
     fx.router.sessions.inTransactionCount shouldBe 0
 
-  "a transaction whose node leaves the pool" should
-    "be fenced until ROLLBACK, never run on another node" in:
-      val fx     = setup()
-      val connId = connect(fx)
-      // The transaction opens on the pool's last node (the first is made busier): the one a scale
-      // down to one node removes.
-      val first = fx.nodes.head.nodeId
-      val last  = fx.nodes.last.nodeId
-      fx.tracker.onStart(first)
-      prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
-      txNode(fx, connId) shouldBe last
-      fx.router.supervisor
-        .scale(poolKey, 1, RoleDistribution(0, 0, 1), force = true)
-        .unsafeRunSync()
-      fx.router.supervisor.get(poolKey).get.nodes.map(_.nodeId) shouldBe List(first)
-      val posted   = fx.transport.posted.size
-      val prepared = fx.transport.prepared.size
-      errorText(prepare(fx, connId, "SELECT 1")) shouldBe FlightSqlRouter.PinLostAnswer
-      // Nothing ran: the transaction's link was DISCONNECTed and no PREPARE went out.
-      fx.transport.prepared.size shouldBe prepared
-      postedSince(fx, posted) shouldBe List((Type.Disconnect, "NODE2"))
-      fx.sessions.get(connId).get.txLink.get() shouldBe None
-      fx.router.sessions.get(connId).get.txOpen shouldBe false
-      // Fenced: the next statement gets the same answer instead of autocommitting on the survivor.
-      errorText(prepare(fx, connId, "SELECT 2")) shouldBe FlightSqlRouter.PinLostAnswer
-      fx.transport.prepared.size shouldBe prepared
-      // ROLLBACK lifts the fence (on the surviving node), and the session runs on there.
-      prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
-      prepare(fx, connId, "SELECT 3") shouldBe prepareResp(false)
-      lastPrepareNode(fx) shouldBe first
+  "a transaction whose node leaves the pool" should "be fenced until ROLLBACK, never run on another node" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    // The transaction opens on the pool's last node (the first is made busier): the one a scale
+    // down to one node removes.
+    val first = fx.nodes.head.nodeId
+    val last  = fx.nodes.last.nodeId
+    fx.tracker.onStart(first)
+    prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
+    txNode(fx, connId) shouldBe last
+    fx.router.supervisor
+      .scale(poolKey, 1, RoleDistribution(0, 0, 1), force = true)
+      .unsafeRunSync()
+    fx.router.supervisor.get(poolKey).get.nodes.map(_.nodeId) shouldBe List(first)
+    val posted   = fx.transport.posted.size
+    val prepared = fx.transport.prepared.size
+    errorText(prepare(fx, connId, "SELECT 1")) shouldBe FlightSqlRouter.PinLostAnswer
+    // Nothing ran: the transaction's link was DISCONNECTed and no PREPARE went out.
+    fx.transport.prepared.size shouldBe prepared
+    postedSince(fx, posted) shouldBe List((Type.Disconnect, "NODE2"))
+    fx.sessions.get(connId).get.txLink.get() shouldBe None
+    fx.router.sessions.get(connId).get.txOpen shouldBe false
+    // Fenced: the next statement gets the same answer instead of autocommitting on the survivor.
+    errorText(prepare(fx, connId, "SELECT 2")) shouldBe FlightSqlRouter.PinLostAnswer
+    fx.transport.prepared.size shouldBe prepared
+    // ROLLBACK lifts the fence (on the surviving node), and the session runs on there.
+    prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
+    prepare(fx, connId, "SELECT 3") shouldBe prepareResp(false)
+    lastPrepareNode(fx) shouldBe first
 
-  "a computed location inside a transaction" should
-    "be refused, never computed, when the transaction's link is on another node" in:
-      // The router routes the evaluation to the transaction's pinned node, while the link the front
-      // door holds says it is on another (as after the router dropped its pin). A statement of the
-      // transaction is never computed outside it: refused before anything is sent (CONTRACT
-      // Addendum 4 item 25a; Phase C review T19 N4).
-      val fx     = setup()
-      val connId = connect(fx)
-      prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
-      val node      = txNode(fx, connId)
-      val session   = fx.sessions.get(connId).get
-      val (_, link) = session.txLink.get().get
-      session.txLink.set(Some(("quack-elsewhere", link)))
-      val posted   = fx.transport.posted.size
-      val prepared = fx.transport.prepared.size
-      errorText(
-        prepare(fx, connId, "SELECT * FROM read_csv('s3://acme-etl/in/' || 'x.csv')")
-      ) shouldBe
-        "computing the file location: permanent failure: the client transaction's node " +
-        s"connection is on quack-elsewhere, not $node: a statement of the transaction is never " +
-        "computed outside it"
-      // Nothing reached a node: no evaluation, no statement, no fresh link.
-      fx.transport.prepared.size shouldBe prepared
-      fx.transport.posted.size shouldBe posted
+  "a computed location inside a transaction" should "be refused, never computed, when the transaction's link is on another node" in:
+    // The router routes the evaluation to the transaction's pinned node, while the link the front
+    // door holds says it is on another (as after the router dropped its pin). A statement of the
+    // transaction is never computed outside it: refused before anything is sent (CONTRACT
+    // Addendum 4 item 25a; Phase C review T19 N4).
+    val fx     = setup()
+    val connId = connect(fx)
+    prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
+    val node      = txNode(fx, connId)
+    val session   = fx.sessions.get(connId).get
+    val (_, link) = session.txLink.get().get
+    session.txLink.set(Some(("quack-elsewhere", link)))
+    val posted   = fx.transport.posted.size
+    val prepared = fx.transport.prepared.size
+    errorText(
+      prepare(fx, connId, "SELECT * FROM read_csv('s3://acme-etl/in/' || 'x.csv')")
+    ) shouldBe
+      "computing the file location: permanent failure: the client transaction's node " +
+      s"connection is on quack-elsewhere, not $node: a statement of the transaction is never " +
+      "computed outside it"
+    // Nothing reached a node: no evaluation, no statement, no fresh link.
+    fx.transport.prepared.size shouldBe prepared
+    fx.transport.posted.size shouldBe posted
 
   // The DuckDB 2.0 client's catalog sync (duckdb-quack QuackSchemaSet / QuackTableSet
   // GetLoadQuery, abridged): two statements the client joins on node-local oids.
@@ -1558,6 +1604,41 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fx.sessions.get(connId).get.current.get() shouldBe None
     fx.transport.types.last shouldBe Type.Disconnect
 
+  it should "close the router's answer, so the statement leaves the active registry" in:
+    val armed   = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val entered = new java.util.concurrent.CountDownLatch(1)
+    val gate    = new java.util.concurrent.CountDownLatch(1)
+    val fx      = setup(onEvent = {
+      case _: ManagerEvent.StatementExecuted if armed.get() =>
+        entered.countDown()
+        gate.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        ()
+      case _ => ()
+    })
+    fx.transport.prepareNeedsMore = true
+    val connId = connect(fx)
+    armed.set(true)
+    val f = fx.door
+      .handle(encodePrepareRequest(connId, 3L, PrepareRequest("SELECT 1", None, None)))
+      .start
+      .unsafeRunSync()
+    entered.await(3, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    // The router answered: the statement is registered, its close not yet any statement's.
+    fx.router.registry.list() should have size 1
+    // The cancel is requested on this thread before the gate opens: the statement's fiber runs
+    // (held in the event), so the request sets its cancel at once, acted on at the fiber's next
+    // cancelable step, and what is left of it is the wait for the fiber's end.
+    val cancelled = f.cancel.syncStep(Int.MaxValue).unsafeRunSync() match
+      case Left(rest) => rest
+      case Right(_)   => IO.unit
+    armed.set(false)
+    gate.countDown()
+    cancelled.timeout(3.seconds).unsafeRunSync()
+    // Its close ran (a split run's would also give its caller and partials back, plan E).
+    fx.router.registry.list() shouldBe empty
+    held(fx) shouldBe 0
+    fx.sessions.get(connId).get.current.get() shouldBe None
+
   "the evaluation of a value on a fresh link" should "be refused Transient by a draining node, sending nothing" in:
     val fx     = setup()
     val connId = connect(fx)
@@ -1570,7 +1651,8 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       "SELECT 1",
       None,
       true,
-      ai.starlake.quack.edge.authz.NodePrincipal.System
+      ai.starlake.quack.edge.authz.NodePrincipal.System,
+      None
     ).unsafeRunSync() match
       case NodeOutcome.Transient(m, _, _) => m should include("is draining")
       case other                          => fail(s"expected Transient, got $other")

@@ -93,6 +93,11 @@ Not sure which command you want?
 | `qod serve ./your-data` | persistent gateway over your own data, secure defaults | nothing |
 | `qod start` | your deployment: your own Postgres, your config | Postgres + `qod setup` |
 
+Intel Macs are not supported: there `qod serve`, `qod start` and `qod fleet join` refuse at once.
+Run the `starlakeai/quack-on-demand` Docker image instead, or point `qod` at a manager running
+elsewhere (`qod login --url <manager URL>`); every command that talks to a manager keeps working.
+An x86_64 Python or JVM under Rosetta on Apple Silicon is refused the same way: use an arm64 one.
+
 On Kubernetes, the Helm chart is published as an OCI artifact per release:
 `helm install qod oci://ghcr.io/starlake-ai/charts/quack-on-demand --version <release>`
 (external Postgres required, `postgres.user` must be set to a dedicated
@@ -631,6 +636,19 @@ qod pool set-autoscale --tenant acme --db acme_tpch --pool bi
 # log with actor "autoscale" and in the manager log as
 # "autoscale: acme/acme_tpch/bi out 2 -> 3 util=0.91".
 
+# Distributed queries: let a large lone SELECT over the pool's DuckLake tables run
+# on several idle readers (readonly or dual) at once. Off by default, per pool;
+# also `--split` on pool create. QOD_SPLIT_ENABLED=false turns it off everywhere.
+qod pool set-split --tenant acme --db acme_tpch --pool bi --split
+# It splits only when one node is predicted to take >= QOD_SPLIT_MIN_SECONDS (5)
+# and the split to be >= QOD_SPLIT_MIN_GAIN (1.5) times faster; anything else, and
+# any run that fails before its answer starts, runs on one node with the same
+# answer. Needs Linux or macOS nodes (a Windows reader: reason no_exchange) and
+# the nodes reaching each other on their node port + 1 (fleet: open 21901 between
+# servers; a worker container publishes both ports). Why a statement stayed on one
+# node: splitReason in `qod --json history statements`; how a run went:
+# `qod history run <id>` (admins), `qod profile statement-run <id>` (own).
+
 # Delete a pool: stops nodes AND removes the pool from the registry
 qod pool delete --tenant acme --db acme_tpch --pool bi --force
 
@@ -1105,11 +1123,11 @@ GRANT SELECT ON tpch.main.orders TO ROLE analyst;
 REVOKE ALL ON tpch.main.orders FROM ROLE analyst;
 
 -- Row policy (RLS)
-CREATE ROW POLICY ON tpch.main.orders FOR ROLE analyst
+CREATE ROW POLICY analyst_rows ON tpch.main.orders TO analyst
   USING (region = ${tenantId} OR owner = ${user});
 
 -- Column policy (CLS mask/deny)
-CREATE COLUMN POLICY ON tpch.main.customers COLUMN email FOR ROLE analyst
+CREATE COLUMN POLICY ON tpch.main.customers COLUMN email TO analyst
   MASK USING (SHA256(CAST(email AS VARCHAR)));
 
 -- Pool access
@@ -1120,6 +1138,15 @@ SHOW GRANTS FOR ROLE analyst;
 SHOW GRANTS FOR USER alice;
 SHOW USERS;
 ```
+
+Row policies are named, as in PostgreSQL: `CREATE ROW POLICY <name> ON <table> [FOR ALL|SELECT] TO
+<role> USING (...)` creates one, `ALTER ROW POLICY analyst_rows ON tpch.main.orders USING (...)`
+changes one (`TO <role>` moves it to another role), `ALTER ... RENAME TO <name>` renames it,
+`DROP ROW POLICY analyst_rows ON tpch.main.orders` drops it. A name is unique per tenant and table;
+several policies of one role on one table combine with OR. `FOR` goes between the table and `TO`;
+`FOR ALL` is the default and `FOR SELECT` is accepted, and today both behave alike: they filter what
+a read returns. `FOR INSERT`, `FOR UPDATE`, `FOR DELETE` and `WITH CHECK` are refused until governed
+writes ship.
 
 The prepared-statement path advertises the correct `(status, detail)` schema
 for a mutating admin statement (dispatch lives inside `execute`, which both
@@ -1438,6 +1465,13 @@ its own bucket with its own keys, and its nodes hold no secret of the manager's
 - `gs://`: `gcs_hmac_key_id`, `gcs_hmac_secret`.
 - `az://` / `azure://` / `abfss://`: `azure_account`, `azure_account_key`.
 
+With no keys of its own and no `QOD_AZURE_CONNECTION_STRING`, an Azure data path can sign with the
+instance's identity: set `QOD_AZURE_CREDENTIAL_CHAIN` (`workload_identity` on AKS, `managed_identity`
+on a VM) and `QOD_AZURE_ACCOUNT_NAME` on the manager, then restart the nodes. On AKS also set
+`QOD_K8S_AZURE_WORKLOAD_IDENTITY=true` (chart: `azure.workloadIdentity.enabled`). A path like
+`az://<container>/` names no storage account and needs `QOD_AZURE_ACCOUNT_NAME`: without it boot
+refuses such a default path and a database on one answers `azure_account_required`.
+
 ```bash
 # Create a database that authenticates its own bucket, distinct from the
 # manager-wide default credentials.
@@ -1486,7 +1520,25 @@ export QOD_MANAGED_STORE_SECRET_ACCESS_KEY=...
 export QOD_MANAGED_STORE_URL_STYLE=path                   # path (S3-compatible) | vhost (AWS)
 export QOD_MANAGED_STORE_RETAIN_DAYS=7                    # retention after delete, 0 = immediate
 export QOD_MANAGED_STORE_PURGE_SWEEP_SEC=300              # purge worker cadence, 60s floor
+export QOD_MANAGED_STORE_DISPLAY_BUCKET=managed-storage    # bucket name tenants are shown
 ```
+
+**Tenants never see the real bucket.** Only a superuser reads the bucket and
+endpoint above. Everyone else (tenant admins, tenant users, their tokens, MCP)
+reads `s3://<display bucket>/<tenant>_<name>-<id8>/` in database, pool and
+catalog answers, in error texts (statement history, maintenance, SQL errors),
+and gets an empty `objectStore` for a managed database. The display name is
+`QOD_MANAGED_STORE_DISPLAY_BUCKET` (`managed-storage` by default), which must
+be an S3 bucket name other than the real one. A tenant's own buckets and
+endpoints are shown as written, even on the same provider, and so are query
+results, SQL text, a tenant's initSql and an error's echo of the caller's own
+statement: a correct guess of the bucket reads like a wrong one. Sending a
+shown value back unchanged keeps the real one; a value that newly names the
+display bucket is refused (`400 masked_location`). Reading a table's
+`filename` column (each data file's URL) is refused to anyone but a superuser,
+and EXPLAIN ANALYZE shows them no file names (node protocol 11). The mask
+hides the location, it does not keep a guessable bucket name secret: use a
+name with a random part when that matters.
 
 **The root bucket must have versioning OFF.** On a versioned bucket a delete
 writes a delete marker instead of removing the object: the purge worker's next
@@ -1500,7 +1552,8 @@ In HA, replicas race that first create, so the losing ones can log one false
 
 ```bash
 # Create a managed database. No data path, no object store: the server resolves
-# both. The response's dataPath is s3://<bucket>/<tenant>_<name>-<id8>/ where
+# both. The response's dataPath is s3://<bucket>/<tenant>_<name>-<id8>/ (for a
+# caller who is not a superuser, s3://<display bucket>/<tenant>_<name>-<id8>/) where
 # id8 is the first 8 chars of the tenant-db surrogate id, so recreating a
 # deleted name always lands on a fresh empty prefix.
 qod database create --tenant acme --name sales --kind ducklake --managed-storage
@@ -2046,8 +2099,11 @@ Per-node fields surfaced via `/api/pool/list`:
   secret or the clocks disagree; `unenforced`; `local_files_on`; `probe_error`; `statement_failed`:
   a statement sent there failed in transport; `fleet_leftover` / `foreign_row`: its row was written
   by a fleet or Kubernetes manager that ran against the same control plane, which a local manager
-  replaces, logging it at ERROR), the manager's one line on it, and when the failures began. The
-  console shows the same on the node's badge
+  replaces, logging it at ERROR; `not_checked`: the node was just started, adopted or restarted
+  elsewhere and this replica's health probe has not checked it yet, which it does within a fraction
+  of a second, or has not yet seen it refuse a statement with no session handle, which it asks
+  again until it does), the manager's one
+  line on it, and when the failures began. The console shows the same on the node's badge
 - `lastProbeAt` - the health probe's last answer for the node
 
 On object-store pools the router biases toward a node that already has the query's tables cached (cache-aware placement, on by default); local-path pools stay pure least-loaded. `QOD_ROUTING_CACHE_AWARE=false` instantly reverts routing decisions to least-loaded everywhere while the locality metrics keep running.
@@ -2510,9 +2566,9 @@ in the URL and the listener binds only that address. Under HA every fleet manage
 or an address several replicas share (the servers may heartbeat to one), since a node's verdict
 calls must reach the replica that minted its handle. A host name there is resolved once per 30 s
 by each node, outside the decision's deadline: use a name that resolves quickly, or an address.
-Every Linux or macOS server: `QOD_FLEET_JOIN_TOKEN=<random> uvx qod fleet join --manager https://mgr --advertise-host <data-ip>`
+Every Linux or Apple Silicon macOS server: `QOD_FLEET_JOIN_TOKEN=<random> uvx qod fleet join --manager https://mgr --advertise-host <data-ip>`
 (`https://mgr` is a TLS-terminating proxy in front of the REST port: the port itself has no TLS, so never point `https://` at `:20900`. `qod fleet join` refuses `http://` because the assignment carries credentials; `--manager http://mgr:20900 --insecure` is for tests on a trusted network only)
-under systemd or launchd (unit files below): `qod fleet join` is long-running, it heartbeats and runs the node the manager assigns until stopped. The node is qod-node, the node binary qod bundles for Linux and macOS (x86_64, aarch64), installed in the qod cache beside the DuckDB library qod downloads; `--qod-node-bin <path>` runs another build. Run the same qod version on the servers as the manager. Pass the token through the environment, never
+under systemd or launchd (unit files below): `qod fleet join` is long-running, it heartbeats and runs the node the manager assigns until stopped. The node is qod-node, the node binary qod bundles for Linux (x86_64, aarch64) and Apple Silicon macOS, installed in the qod cache beside the DuckDB library qod downloads; `--qod-node-bin <path>` runs another build. Run the same qod version on the servers as the manager. Pass the token through the environment, never
 `--join-token`: a command-line argument is visible to every local user in `ps`. A joined server runs exactly one node; pools are scheduled
 onto free servers whose reported RAM covers the pool's `--memory`. `qod pool create --size 3` before three
 servers exist is fine: the pool shows `pending` (reason `none_free`, `none_fits` or `none_match`) until they join.
@@ -2521,7 +2577,8 @@ The join token is as sensitive as the control-plane Postgres password: whoever h
 server and receive the credentials of every pool scheduled onto it. Keep unit files root-only, rotate
 on suspicion (every heartbeat carries the token, so after a rotation restart each `qod fleet join` with the new value; one left on the old token goes unreachable, then dead), and check `qod fleet servers` for names you
 did not install. Managers and servers must share a private network: the manager-to-node hop is
-plain HTTP.
+plain HTTP. Servers must also reach each other on each node's port and the port above it (the node's
+exchange port), so open both between servers in every firewall.
 
 **Approving servers.** `QOD_FLEET_AUTO_APPROVE` on the manager lists the networks (CIDRs,
 comma-separated) whose servers are approved as they join; the default `0.0.0.0/0,::/0` approves
@@ -2605,10 +2662,13 @@ so set them on the `qod fleet join` unit when needed:
 `SSL_CERT_FILE`. Anything else exported on the join process never reaches a node.
 
 Servers hold no storage keys: the manager sends its own default-store settings and keys (`QOD_S3_*`,
-`QOD_AZURE_CONNECTION_STRING`, `QOD_GCS_*`) in each assignment, for a node whose database has no store of
-its own. `qod fleet join` ignores any `QOD_S3_*` / `QOD_AZURE_*` / `QOD_GCS_*` in its own environment and
+`QOD_AZURE_CONNECTION_STRING`, `QOD_AZURE_ACCOUNT_NAME`, `QOD_AZURE_CREDENTIAL_CHAIN`, `QOD_GCS_*`) in each
+assignment, for a node whose database has no store of its own. With the Azure credential chain a fleet
+node gets none of the server's `AZURE_*`, so only the Azure VM's managed identity (`managed_identity`) or
+the join user's `az` login (`cli`, development only) can sign there. `qod fleet join` ignores any `QOD_S3_*` / `QOD_AZURE_*` / `QOD_GCS_*` in its own environment and
 warns once at start: remove them. When servers reach the store at another address than the manager, set
-`QOD_FLEET_NODE_S3_ENDPOINT` (host:port) on the manager. Every HA replica must hold the same `QOD_S3_*`. A
+`QOD_FLEET_NODE_S3_ENDPOINT` (host:port) on the manager. Every HA replica must hold the same `QOD_S3_*`
+and `QOD_AZURE_*`. A
 rotated key reaches a server on its next heartbeat; restart the nodes for it to apply.
 
 - `qod fleet servers` lists servers with liveness (reachable / unreachable / dead) and the node they run.
@@ -2628,7 +2688,7 @@ Manager and servers can all be containers, from the same image: `starlakeai/quac
 loads. One container per server (normally one per host):
 
     docker run -d --name qod-worker --restart unless-stopped --stop-timeout 70 \
-      -p 21900:21900 \
+      -p 21900:21900 -p 21901:21901 \
       -e QOD_MANAGER_URL=http://mgr.internal:20900 -e QOD_FLEET_INSECURE=true \
       -e QOD_FLEET_JOIN_TOKEN=<token> \
       -e QOD_FLEET_NAME=<stable name, e.g. the host name> \
@@ -2644,8 +2704,10 @@ loads. One container per server (normally one per host):
 - `QOD_FLEET_NAME` and `QOD_FLEET_ADVERTISE_HOST` are required: a container's hostname changes on every
   recreate (each would join as a new server) and its own IP is a bridge address the manager cannot reach.
 - Publish the node port with the SAME number on both sides (`-p 21901:21901` with
-  `QOD_FLEET_NODE_PORT=21901`); a remapped port is not supported. Several workers on one host each take
-  their own port, which is also how to try fleet mode on a single machine.
+  `QOD_FLEET_NODE_PORT=21901`), and the port above it too (`-p 21902:21902`): the node's exchange,
+  where the nodes of a pool send each other rows. A remapped port is not supported. Several workers on
+  one host each take their own pair, two apart (21901, 21903, ...), which is also how to try fleet mode
+  on a single machine. The servers must reach each other on the exchange port.
 - `docker run --memory / --cpus` limits are what the server reports as capacity, so `pool create
   --memory` only lands on containers big enough.
 - The manager container needs `QOD_RUNTIME_TYPE=fleet`, the same `QOD_FLEET_JOIN_TOKEN`,
@@ -2959,9 +3021,10 @@ eviction are opt-in knobs.
 
 - **NetworkPolicy** (helm, opt-in) - `--set networkPolicy.enabled=true`
   (default false) renders `networkpolicy-nodes.yaml` (default-deny; ingress
-  from manager pods only on the node port range, egress to the manager pods
-  on `:20901` for each statement's authorization decision, to DNS, Postgres,
-  and the object store) and `networkpolicy-manager.yaml` (ingress on
+  from manager pods only on the node port range and from the other node pods
+  on the exchange port, `networkPolicy.nodeExchangePort` (8081), egress to the
+  manager pods on `:20901` for each statement's authorization decision, to the
+  other node pods' exchange port, to DNS, Postgres, and the object store) and `networkpolicy-manager.yaml` (ingress on
   `:20900`/`:31338`/`:9494` from `networkPolicy.ingressFrom`, plus `:20901` from the
   node pods whatever `ingressFrom` says, egress to node pods, Postgres, DNS,
   optional SMTP). The node-to-manager rule opens the node verdict listener
@@ -2971,8 +3034,8 @@ eviction are opt-in knobs.
   pods alone in a policy of your own. The rules
   match the release namespace only: with `QOD_K8S_NAMESPACE` set to another
   namespace you need `namespaceSelector` rules the chart does not template. Tune `networkPolicy.postgres.cidr`,
-  `networkPolicy.objectStore.cidrs`, and `networkPolicy.nodePortRange` in the
-  chart values (`helm show values oci://ghcr.io/starlake-ai/charts/quack-on-demand`).
+  `networkPolicy.objectStore.cidrs`, and `quackNode.port` (the node pods' port,
+  which the policies open from the manager) in the chart values (`helm show values oci://ghcr.io/starlake-ai/charts/quack-on-demand`).
   Sanity-check a rendered policy with
   `helm template --set networkPolicy.enabled=true` before applying.
 

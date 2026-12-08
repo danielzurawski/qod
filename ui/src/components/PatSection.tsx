@@ -1,10 +1,12 @@
 import { FormEvent, useEffect, useState } from 'react';
 import { api, errorMessage } from '../api/client';
-import type { PatEntry, PatScope, PatToolEntry } from '../api/types';
+import type { PatEntry, PatScope, PatToolEntry, ProfilePool } from '../api/types';
 import {
   TOOL_GROUPS, clearGroup, missesRest, pickedIn, replaceGroup, selectAllInGroup, toolOptions,
   toolsRequest,
 } from '../api/patTools';
+import { useAuth } from '../auth/AuthContext';
+import ConnectTabs from './ConnectTabs';
 import MultiSelectDropdown from './MultiSelectDropdown';
 
 const VERB_CEILINGS = ['RO', 'RW', 'DDL', 'ALL'] as const;
@@ -126,7 +128,10 @@ export function PatSection() {
   const [creating, setCreating] = useState(false);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
-  const [minted, setMinted] = useState<{ name: string; token: string } | null>(null);
+  const [minted, setMinted] = useState<{ name: string; token: string; scope: Pick<PatScope, 'pools' | 'databases'> } | null>(null);
+  const { tenant, superuser, staff, clientConfig } = useAuth();
+  // The caller's pools, for the SQL setups shown under a freshly created token.
+  const [profilePools, setProfilePools] = useState<ProfilePool[]>([]);
   const [copied, setCopied] = useState(false);
   // The names valid on the tools axis, for the picker; null while loading and when loading failed
   // (`toolsFailed`), where the form falls back to the free-text field so it still works.
@@ -151,7 +156,10 @@ export function PatSection() {
     }
   }
 
-  useEffect(() => { void load(); void loadTools(); }, []);
+  useEffect(() => {
+    void load(); void loadTools();
+    api.profilePools().then(r => setProfilePools(r.pools)).catch(() => setProfilePools([]));
+  }, []);
 
   function set<K extends keyof PatForm>(name: K, value: PatForm[K]) {
     setForm(f => ({ ...f, [name]: value }));
@@ -170,7 +178,7 @@ export function PatSection() {
     setCopied(false);
     setBusy(true);
     try {
-      const resp = await api.createPat({
+      const req = {
         name: form.name.trim(),
         // datetime-local yields a zone-less local timestamp; send it as ISO UTC.
         expiresAt: form.expiry ? new Date(form.expiry).toISOString() : null,
@@ -182,8 +190,9 @@ export function PatSection() {
         dropAdmin: form.dropAdmin,
         stmtTimeoutMs: form.stmtTimeoutMs ? Number(form.stmtTimeoutMs) : undefined,
         maxRows: form.maxRows ? Number(form.maxRows) : undefined,
-      });
-      setMinted({ name: resp.name, token: resp.token });
+      };
+      const resp = await api.createPat(req);
+      setMinted({ name: resp.name, token: resp.token, scope: { pools: req.pools, databases: req.databases } });
       setForm(EMPTY_PAT_FORM);
       setCreating(false);
       await load();
@@ -255,6 +264,9 @@ export function PatSection() {
             <button type="button" onClick={copyMinted}>{copied ? 'Copied' : 'Copy'}</button>
             <button type="button" className="secondary" onClick={() => setMinted(null)}>Done</button>
           </div>
+          <ConnectTabs token={minted.token} tenant={tenant ?? ''} origin={window.location.origin}
+            pools={profilePools} scope={minted.scope} clientConfig={clientConfig}
+            who={{ superuser, staff }} />
         </div>
       )}
 

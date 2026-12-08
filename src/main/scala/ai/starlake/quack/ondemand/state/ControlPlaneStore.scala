@@ -18,6 +18,8 @@ import ai.starlake.quack.model.{
   UserS3Credential
 }
 
+import scala.concurrent.duration.FiniteDuration
+
 /** Per-entity persistence for the normalized control plane (`qodstate_tenant`,
   * `qodstate_tenant_db`, `qodstate_pool`, `qodstate_node`) plus the RBAC graph (`qodstate_user`,
   * `qodstate_role`, `qodstate_role_permission`, `qodstate_group`, the
@@ -82,6 +84,12 @@ trait ControlPlaneStore:
   def deleteTenantDb(id: String): Unit
 
   def upsertPool(p: Pool): Unit
+
+  /** The only writer of a pool's split columns after its INSERT (`upsertPool` leaves them alone on
+    * conflict, so a setter writing back a cached row cannot revert a peer's change). True when a
+    * row was updated.
+    */
+  def setPoolSplit(poolId: String, split: ai.starlake.quack.model.SplitSettings): Boolean
   def listPools(tenantDbId: String): List[Pool]
   def deletePool(id: String): Unit
 
@@ -204,6 +212,24 @@ trait ControlPlaneStore:
     * row, so the FK to `qodstate_pool.id` is supplied explicitly by the caller.
     */
   def upsertNode(n: RunningNode, poolId: String): Unit
+
+  /** [[upsertNode]] for a node a start returned. A fleet node (`serverName` set) is written only
+    * while its server still holds its claim (server, node id, token), judged under that server
+    * row's lock in the same transaction as the write: an orphan release holding the lock is waited
+    * for, and once it has released the claim nothing is written. False when nothing was written. A
+    * node with no `serverName` (the local and Kubernetes runtimes) is written as [[upsertNode]]
+    * writes it. Abstract, like [[setNodeMaxConcurrent]], so that no store or wrapper can inherit a
+    * write that skips the claim check (Scala 3's `export` does not forward an override of a
+    * concrete member).
+    */
+  def publishNode(n: RunningNode, poolId: String): Boolean
+
+  /** Sets the max concurrency of the node row `nodeId` and nothing else. It never writes a row: a
+    * node with no row gets none here (its publication writes the value it was started with). False
+    * when no row matched.
+    */
+  def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean
+
   def listNodes(poolId: String): List[RunningNode]
   def deleteNode(nodeId: String): Unit
 
@@ -437,12 +463,42 @@ trait ControlPlaneStore:
   // ----- Row policies -----
   def insertRowPolicy(p: RoleRowPolicy): RoleRowPolicy
 
-  /** [[insertColumnPolicyIfScopeFree]] for a row policy. */
-  def insertRowPolicyIfScopeFree(p: RoleRowPolicy): Either[RoleRowPolicy, RoleRowPolicy]
+  /** Every row policy of every role of `tenantId`. */
+  def listTenantRowPolicies(tenantId: String): List[RoleRowPolicy]
 
-  /** Writes every field of `p` but its id and role onto the row policy `p.id`; false when none. */
-  def replaceRowPolicy(p: RoleRowPolicy): Boolean
-  def updateRowPolicy(id: String, predicateSql: String): Boolean
+  /** Inserts `p` unless a policy of `tenantId` holds its name on its table (`PolicyScope.of`):
+    * Left(that policy). Checked and written atomically.
+    */
+  def insertRowPolicyIfNameFree(
+      p: RoleRowPolicy,
+      tenantId: String
+  ): Either[RoleRowPolicy, RoleRowPolicy]
+
+  /** Alters row policy `id` under `tenantId`'s lock on row-policy names: reads the row there and
+    * writes it back with only the changes given (its name, its role, its USING predicate; never its
+    * table or command), so concurrent alters of one policy compose and none reverts a field another
+    * changed. Left(that policy) when another policy of `tenantId` holds the resulting name on the
+    * row's table (`PolicyScope.of`), Right(None) when no row `id` exists, else Right(Some(the row
+    * as read under the lock and as written)). Read, checked and written in one transaction.
+    */
+  def alterRowPolicyIfNameFree(
+      id: String,
+      tenantId: String,
+      name: Option[String],
+      roleId: Option[String],
+      predicateSql: Option[String]
+  ): Either[RoleRowPolicy, Option[RowPolicyAltered]]
+
+  /** Takes the lock on row-policy names that [[insertRowPolicyIfNameFree]] and
+    * [[alterRowPolicyIfNameFree]] take, for each of `tenantIds`, one after another in one fixed
+    * order, each held until the calling thread's [[atomically]] transaction ends; outside one a
+    * lock would end with its own statement, so it throws. A writer of row-policy names that does
+    * not go through those two (the manifest import) takes it first in its transaction, before any
+    * write: a write that bumps a tenant's policy version row-locks the tenant, which an interactive
+    * writer holding the name lock waits for, so a name lock taken after such a write could deadlock
+    * with it.
+    */
+  def lockRowPolicyNames(tenantIds: Seq[String]): Unit
   def deleteRowPolicy(id: String): Boolean
   def getRowPolicy(id: String): Option[RoleRowPolicy]
   def listRowPolicies(roleId: String): List[RoleRowPolicy]
@@ -459,6 +515,14 @@ trait ControlPlaneStore:
     * must say so in its own implementation rather than inherit a silent no-op.
     */
   def atomically[A](f: => A): A
+
+  /** Runs `f` as one [[atomically]] transaction only while the store holds no tenant, and answers
+    * None without running it otherwise. No other transaction can create a tenant until `f` commits,
+    * so the emptiness `f` relies on still holds when its writes land. A store that already holds a
+    * tenant answers None without taking that lock; waits for the lock and inside `f` are bounded by
+    * `lockTimeout`, past which it throws.
+    */
+  def whenNoTenants[A](lockTimeout: FiniteDuration)(f: => A): Option[A]
 
   /** Takes the snapshot-pin lock of (tenant, tenantDb), blocking while another holder has it, until
     * the returned handle is closed. Maintenance's expiry holds it from reading the pinned snapshots

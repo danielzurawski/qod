@@ -1,11 +1,17 @@
 package ai.starlake.quack.ondemand.api
 
 import ai.starlake.quack.ondemand.auth.SessionScope
-import ai.starlake.quack.ondemand.telemetry.{RollupQuery, StatementQuery, TelemetryStore}
+import ai.starlake.quack.ondemand.telemetry.{
+  RollupQuery,
+  StatementQuery,
+  StatementRow,
+  TelemetryStore
+}
 import cats.effect.IO
 import sttp.model.StatusCode
 
-/** REST handler for `GET /api/history/trends` and `GET /api/history/statements`.
+/** REST handler for `GET /api/history/trends`, `GET /api/history/statements` and `GET
+  * /api/history/statements/{id}/run`.
   *
   * Scoping rules (identical to AuditHandlers):
   *   - Superuser: `tenants` = requested tenant filter (or None).
@@ -108,23 +114,72 @@ final class HistoryHandlers(store: TelemetryStore):
         )
       )
       StatementSearchResponse(
-        statements = rows.map(r =>
-          StatementHistoryRowEntry(
-            id = r.id.toString,
-            ts = r.event.ts.toString,
-            username = r.event.username,
-            tenant = r.event.tenant,
-            pool = r.event.pool,
-            nodeId = r.event.nodeId,
-            sql = r.event.sql,
-            durationMs = r.event.durationMs,
-            prepareMs = r.event.prepareMs,
-            status = r.event.status,
-            error = r.event.error,
-            patId = r.event.patId
-          )
-        ),
+        statements = rows.map(HistoryHandlers.rowEntry),
         nextAfter = afterId.map(a => rows.lastOption.map(_.id).getOrElse(a).toString),
         nextBefore = if afterId.isDefined then None else rows.lastOption.map(_.id.toString)
       )
   }
+
+  /** `GET /api/history/statements/{id}/run`: how one distributed statement ran, for a caller who
+    * may read its tenant's history (a superuser any row, a tenant admin their tenants' rows). A
+    * missing row, a row of another tenant and a one-node row answer the same 404.
+    */
+  def statementRun(id: String, apiKey: Option[String])(
+      scopeOf: SessionScope.Resolver
+  ): Out[StatementRunResponse] = IO.blocking {
+    val tenants = SessionScope.tenantsFilter(scopeOf(apiKey), None)
+    HistoryHandlers.runOf(
+      id.toLongOption.flatMap(store.statementById),
+      r => tenants.forall(_.contains(r.event.tenant))
+    )
+  }
+
+object HistoryHandlers:
+
+  /** A history row as the statement lists answer it. */
+  def rowEntry(r: StatementRow): StatementHistoryRowEntry =
+    StatementHistoryRowEntry(
+      id = r.id.toString,
+      ts = r.event.ts.toString,
+      username = r.event.username,
+      tenant = r.event.tenant,
+      pool = r.event.pool,
+      nodeId = r.event.nodeId,
+      sql = r.event.sql,
+      durationMs = r.event.durationMs,
+      prepareMs = r.event.prepareMs,
+      status = r.event.status,
+      error = r.event.error,
+      patId = r.event.patId,
+      shape = r.event.shape,
+      runMode = r.event.runMode,
+      fragments = r.event.fragments,
+      bytesRead = r.event.bytesRead,
+      splitReason = r.event.splitReason,
+      tasks = r.event.tasks.map(t => StatementTaskEntry(t.node, t.mode, t.durationMs, t.status)),
+      computeMs = r.event.computeMs
+    )
+
+  /** The one answer of a statement no caller may see the run of. */
+  val NoRun: (StatusCode, ErrorResponse) =
+    (StatusCode.NotFound, ErrorResponse("not_found", "no distributed statement with that id"))
+
+  /** How `row` ran, when `allowed` admits it and it ran distributed; else [[NoRun]]. A run's shape
+    * was kept when its stage count was (history's `fragments`): never for a principal holding
+    * column or row policies, whose row then answers `shapeShown: false` and no profile.
+    */
+  def runOf(
+      row: Option[StatementRow],
+      allowed: StatementRow => Boolean
+  ): Either[(StatusCode, ErrorResponse), StatementRunResponse] =
+    row.filter(r => allowed(r) && r.event.runMode != "one_node") match
+      case None    => Left(NoRun)
+      case Some(r) =>
+        val shown = r.event.fragments.isDefined
+        Right(
+          StatementRunResponse(
+            r.event.runMode,
+            shown,
+            if shown then r.event.runProfile.flatMap(io.circe.parser.parse(_).toOption) else None
+          )
+        )

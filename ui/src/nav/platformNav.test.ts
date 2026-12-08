@@ -28,9 +28,9 @@ describe('platformNavItems', () => {
 });
 
 describe('staffNavCtx', () => {
-  it('leaves staff only the profile entry of the base nav', () => {
+  it('leaves staff only the Profile sections a staff session can load', () => {
     const ids = visibleNav(NAV, staffNavCtx()).flatMap(i => [i.id, ...i.children.map(c => c.id)]);
-    expect(ids).toEqual(['settings', 'profile']);
+    expect(ids).toEqual(['profile', 'profile-account', 'profile-password', 'profile-tokens']);
   });
 });
 

@@ -199,13 +199,60 @@
       ]
     },
     {
-      "version": "0.15.4",
+      "version": "0.16.0",
       "changesets": [],
       "min_from_version": "0.10.0",
       "rollback_without_restore": true,
       "rollback_blocked_by": [],
-      "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.15.4/CHANGELOG.md",
-      "steps": []
+      "notes": "https://github.com/starlake-ai/qod/blob/v0.16.0/CHANGELOG.md#upgrading",
+      "steps": [
+        {
+          "when": "before",
+          "boot_refuses_until_done": false,
+          "text": "A user whose password starts with qod_pat_ must change it: FlightSQL and the Quack front door now read such a credential as a personal access token only."
+        },
+        {
+          "when": "after",
+          "boot_refuses_until_done": false,
+          "text": "Restart every node: the nested-schema refusals and the refusal of '.' and '..' segments in remote paths apply only to a node started by this release."
+        }
+      ]
+    },
+    {
+      "version": "0.16.1",
+      "changesets": [],
+      "min_from_version": "0.10.0",
+      "rollback_without_restore": true,
+      "rollback_blocked_by": [],
+      "notes": "https://github.com/starlake-ai/qod/blob/v0.16.1/CHANGELOG.md#upgrading",
+      "steps": [
+        { "when": "after", "boot_refuses_until_done": false, "text": "Restart every node so it runs node protocol 11: a node an earlier release started refuses this manager's handles (version 9) and is never routed to. On Kubernetes pull this release's node image; fleet servers need this release's qod fleet join." }
+      ]
+    },
+    {
+      "version": "0.16.2",
+      "changesets": ["0062-row-policy-name-command", "0063-fleet-heartbeat-node-token"],
+      "min_from_version": "0.10.0",
+      "rollback_without_restore": false,
+      "rollback_blocked_by": [
+        "0062-row-policy-name-command: adds qodstate_role_row_policy.name and .command NOT NULL, drops the per-role unique constraint and lets predicate_sql be NULL; after a rollback an older manager's row-policy creates fail on the NOT NULL name, and its CREATE OR REPLACE ROW POLICY ... FOR ROLE and DROP ROW POLICY ... FOR ROLE replace or delete every named policy of that role on the table"
+      ],
+      "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.16.2/CHANGELOG.md",
+      "steps": [
+        { "when": "before", "boot_refuses_until_done": false, "text": "Back up the control-plane database: Liquibase 0062 names every row policy and cannot be undone." },
+        { "when": "during", "boot_refuses_until_done": false, "text": "Fleet: upgrade qod fleet join on every server with the managers. Until a server runs this release its reports carry no token digest, so a start on it is confirmed by time as before and a late report about its previous claim can still release a maintenance or merge node running there. The claim fencing holds once no manager of an earlier release runs. The order is free: both releases read each other's heartbeats." }
+      ]
+    },
+    {
+      "version": "0.17.0",
+      "changesets": ["0064-pool-split", "0065-stmt-history-split", "0066-split-runs", "0067-stmt-history-run-profile"],
+      "min_from_version": "0.10.0",
+      "rollback_without_restore": true,
+      "rollback_blocked_by": [],
+      "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.17.0/CHANGELOG.md",
+      "steps": [
+        { "when": "after", "boot_refuses_until_done": false, "text": "Restart every node so it runs node protocol 13: a node an earlier release started refuses this manager's handles (version 11) and is never routed to. On Kubernetes pull this release's node image; fleet servers need this release's qod fleet join." }
+      ]
     }
   ]
 }

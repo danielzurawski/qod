@@ -143,11 +143,11 @@ final class ActiveStatementHandlers(
         val allowed = owned.exists(s => kb.tenants.forall(_.contains(s.tenant)))
         if allowed then killAndRecord(kb.id)
 
-  /** Kill every live LOCAL statement issued with one of `patIds`, recording each as killed. Returns
-    * the kill count. The revoke path calls this directly on the serving replica and every replica
-    * reaches it through [[onPatKillBroadcast]].
+  /** Revocation: kill the tokens' running statements and drop their FlightSQL sessions. Runs on the
+    * replica that revoked and, through qod_pat_kill, on every other.
     */
   def killByPats(patIds: Set[String]): Int =
+    ai.starlake.quack.edge.ConnectionContext.dropByPats(patIds)
     val killed = registry.killByPats(patIds)
     killed.foreach(recordKilled)
     killed.size

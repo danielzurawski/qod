@@ -25,3 +25,22 @@ def test_sql_missing_adbc_driver_fails_with_platform_hint(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "adbc-driver-flightsql" in err
     assert "ARM64" in err
+
+
+from qod_cli.config import Settings  # noqa: E402
+from qod_cli.sql import credentials  # noqa: E402
+
+
+def test_pat_in_qod_token_is_sent_as_basic_password():
+    s = Settings(token="qod_pat_abc", sql_user="", sql_password="")
+    assert credentials(s) == ("token", "qod_pat_abc")
+
+
+def test_explicit_password_wins_over_token():
+    s = Settings(token="qod_pat_abc", sql_user="alice", sql_password="pw")
+    assert credentials(s) == ("alice", "pw")
+
+
+def test_session_token_is_not_a_sql_credential():
+    s = Settings(token="eyJhbGciOi.session.jwt", sql_user="alice", sql_password="pw")
+    assert credentials(s) == ("alice", "pw")

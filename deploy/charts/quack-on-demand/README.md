@@ -80,6 +80,7 @@ Every release is published to GHCR as `oci://ghcr.io/starlake-ai/charts/quack-on
 | `Deployment` | The manager pod. Default `replicas: 1` (see the Resilience guide at https://starlake-ai.github.io/quack-on-demand/operating/resilience and #11). |
 | `Service` (REST) | ClusterIP on `:20900` for `/api`, `/ui`, `/metrics`, and `/data/v1` (the read-only REST data edge) when `dataEdge.enabled`. |
 | Container port `internal` | `:20901`, no Service: node pods call the manager pod directly for verdicts. Any pod that reaches it can hold its connection slots, which stops authorization for every tenant, so set `networkPolicy.enabled=true` (off by default), or in a NetworkPolicy of your own open the port to node pods alone. |
+| Node pod port `exchange` | Not a chart object: the manager gives every node pod and its Service a second port, the quack port plus one (`:8081`), where the nodes of a pool stream a distributed query's rows to each other. Each stream carries a credential the receiving node's key signs. With `networkPolicy.enabled`, only node pods of the release namespace reach it (the `quackNode.port` plus one). |
 | `Service` (FlightSQL) | ClusterIP on `:31338` for the Arrow Flight gRPC edge. |
 | `Service` (Quack) | ClusterIP on `:9494` for the native Quack protocol front door, which a DuckDB client `ATTACH`es to (when `quack.enabled`, the default). |
 | `ServiceAccount` | Bound to the `Role` below. |
@@ -107,10 +108,60 @@ See [`values.yaml`](values.yaml) for the full list. The most-used:
 | `flightsql.tls.enabled` | `true` | Manager auto-generates a self-signed cert at boot when no Secret is mounted. |
 | `service.flightsql.type` | `ClusterIP` | Override to `LoadBalancer` / `NodePort` to expose externally. |
 | `dataEdge.enabled` | `false` | Read-only REST data edge under `/data/v1` on the manager port (`QOD_DATA_EDGE_ENABLED`), plain HTTP like the rest of that port. PATs only. Expose it by routing only the `/data/` prefix (a reverse proxy, or `ingress` paths `/data/` with `pathType: Prefix`), never the whole port; the proxy must rate-limit per client and per `Authorization` value. A NetworkPolicy cannot tell `/data/` from the admin API on the same port, so in-cluster callers reach both. |
+| `networkPolicy.enabled` | `false` | Ingress and egress policies for the manager and the node pods. Manager-to-node traffic is opened on `quackNode.port` alone. |
+| `quackNode.port` | `8080` | The port node pods and their Services listen on (`QOD_K8S_QUACK_PORT`), and the one port the NetworkPolicies open from the manager to the nodes. From 1 to 65534, as the exchange takes the port above it. |
 | `ingress.enabled` | `false` | REST/UI only. The default path `/` exposes the whole manager port (admin API, console, `/mcp`, `/metrics`); for the data edge alone use path `/data/`, `pathType: Prefix`. |
 | `serviceMonitor.enabled` | `false` | Set true when you run Prometheus Operator. |
 | `metrics.sink` | `prometheus` | One of `prometheus` \| `aws` \| `azure` \| `gcp` \| `none`. |
 | `loadTpc.enabled` | `false` | Inject `QOD_BOOTSTRAP_YAML=classpath:bootstrap-demo.yaml` to seed the bundled acme + globex demo manifest on boot. |
+
+## PostgreSQL TLS
+
+Use the chart's `env`, `extraVolumes`, and `extraVolumeMounts` to configure PostgreSQL TLS and
+make its PEM CA bundle readable inside the manager pod. Create the CA Secret in the release
+namespace first:
+
+```bash
+kubectl -n qod create secret generic qod-postgres-ca --from-file=root-ca.pem=./root-ca.pem
+```
+
+Merge this into your values file, alongside the existing Postgres and admin credentials:
+
+```yaml
+postgres:
+  host: postgres.example.com       # must match the server certificate
+env:
+  QOD_PG_SSLMODE: verify-full
+  QOD_PG_SSLROOTCERT: /etc/qod/postgres/root-ca.pem
+extraVolumes:
+  - name: postgres-ca
+    secret:
+      secretName: qod-postgres-ca
+      defaultMode: 0440            # readable through the manager pod's fsGroup
+      items:
+        - key: root-ca.pem
+          path: root-ca.pem
+extraVolumeMounts:
+  - name: postgres-ca
+    mountPath: /etc/qod/postgres
+    readOnly: true
+```
+
+`QOD_PG_SSLMODE` and `QOD_PG_SSLROOTCERT` take precedence over `PGSSLMODE` and `PGSSLROOTCERT`.
+Modes are `disable`, `allow`, `prefer`, `require`, `verify-ca`, and `verify-full`; `verify-full`
+checks the certificate chain and hostname. With neither spelling set, the client retains its
+default. The manager checks the mode and CA file's readability before connecting.
+
+The manager reads this mounted file and copies the bundle into every node's Secret. Node pods
+receive `PGSSLROOTCERT=/var/run/qod-secrets/postgres-root-ca.pem`; that read-only file remains
+mounted for the pod's lifetime. The manager creates the node CA projection automatically.
+The same policy covers the manager's JDBC and DuckLake catalog connections and each
+node's libpq PostgreSQL connections, including federation. A custom `QOD_AUTH_DB_JDBC_URL`
+keeps its explicit TLS parameters over the corresponding manager defaults.
+
+After changing the TLS settings or CA bundle, restart every manager replica and recreate the
+existing nodes. Updating the source Secret alone does not replace the CA already copied into
+node Secrets. For local and fleet deployments, see the [runtime-specific setup](../../../README.md#postgresql-tls).
 
 ## Choosing an auth provider
 
@@ -223,6 +274,42 @@ Why that is acceptable:
 - The FlightSQL edge between clients and the manager *does* carry TLS by default (`flightsql.tls.enabled: true`) - that's the surface that crosses trust boundaries.
 
 When you need the wire encrypted (compliance such as SOC2 / HIPAA / PCI), run a service mesh (Istio / Linkerd) that injects mTLS between pods: the spawned nodes are then encrypted transparently, with no chart setting involved. The former `quackNode.tls.enabled` value (which set `QOD_NODE_DISABLE_SSL`) only applied to the embedded fallback client, removed with the DuckDB 2.0 bump.
+
+## Azure Blob with Workload Identity
+
+A data path on Azure Blob / ADLS Gen2 (`az://<container>/<prefix>/` or `abfss://<container>@<account>.dfs.core.windows.net/<prefix>/`) needs no account key on AKS: every node whose database lives there signs it with the service account's Azure identity. The manager signs nothing: its DuckLake init reads and writes no data file.
+
+1. Cluster: OIDC issuer and the workload identity webhook on (`az aks update -g <rg> -n <cluster> --enable-oidc-issuer --enable-workload-identity`).
+2. Identity: a user-assigned managed identity with the role `Storage Blob Data Contributor` on a container that holds QoD data only (the identity reaches everything its role covers, not just the data paths).
+3. Federated credential: `az identity federated-credential create --name qod --identity-name <identity> -g <rg> --issuer <AKS OIDC issuer URL> --subject system:serviceaccount:<namespace>:<serviceAccount name>`. Nodes run under the manager's service account (`QOD_K8S_SERVICE_ACCOUNT`), so the credential names that account.
+4. Values:
+
+```yaml
+serviceAccount:
+  annotations:          # applied when the chart creates the account (serviceAccount.create)
+    azure.workload.identity/client-id: <identity client id>
+azure:
+  accountName: <storage account>      # required for az://<container>/ paths
+  workloadIdentity:
+    enabled: true
+storage:
+  dataPath: az://<container>/<prefix>/
+```
+
+With an existing service account (`serviceAccount.create: false`), annotate it yourself.
+
+Node pods whose database signs through the chain carry the label `azure.workload.identity/use: "true"`; the webhook mounts the federated token and sets `AZURE_*`, which the azure extension's credential chain (`azure.credentialChain`, `workload_identity` by default) reads. Other node pods (another store, a database with its own keys) and the manager pod carry no label and do not depend on the webhook. The chain is opt-in: outside this chart, it signs only when `QOD_AZURE_CREDENTIAL_CHAIN` or `QOD_AZURE_ACCOUNT_NAME` is set; with neither, an Azure data path is signed as before (a connection string, a database's own keys, or whatever the node's own init SQL sets up). A `QOD_AZURE_CONNECTION_STRING` in the manager's environment still wins over the identity, and a database with its own `objectStore` keys signs with those. A path whose host names no account (`az://<container>/`, `azure://<container>/`, `abfss://<container>/`) needs `azure.accountName` (`QOD_AZURE_ACCOUNT_NAME`): the chart refuses to render without it, the manager refuses to boot on such a default path, a database on one is refused at create and blocked at boot, and the spawn scripts refuse to start its node.
+
+Known limits:
+- Every labelled node shares the identity, and a superuser can use it beyond the data paths with a secret of their own. Scope any Azure secret your own init SQL creates to the paths it serves.
+- Settings apply to node pods created after the change: restart the nodes after enabling, changing or disabling them.
+- Each statement that opens a data file makes one token request (an Entra round trip; an IMDS call for `managed_identity`; an `az` run for `cli`). The azure extension keeps the credential for one query only (duckdb-azure#154). IMDS allows about 20 requests per second and 5 concurrent per VM.
+- A broken identity (no webhook, label or federated credential, a missing role) leaves the node running; a statement reading the data path fails with `Failed to get token from ChainedTokenCredential.` (or a 403 `AuthorizationPermissionMismatch` when the token works but the role is missing). Set `AZURE_LOG_LEVEL=verbose` on a node to see Entra's reason. A `duckdb-file` database attaches its file when the node starts, so a node started with a failing identity serves no catalog until it is restarted.
+- A token endpoint that accepts the connection and never answers holds each statement about 4 minutes (4 tries), longer where packets are dropped, and neither an interrupt nor a client timeout ends it on the node. With `networkPolicy.enabled` and a non-empty `networkPolicy.objectStore.cidrs`, allow node pods TCP 443 to the Entra ID authority (`login.microsoftonline.com` on the public cloud) through the list or `extraEgress`.
+- Leave `managed_identity` and `default` out of the chain on AKS: both fall back to IMDS and the node pool's identity (`default` whenever workload identity fails). The chart's node NetworkPolicy keeps IMDS closed.
+- Short paths always go to `*.core.windows.net`; on another cloud use a fully qualified path.
+- Fleet servers (`qod fleet join`): a node gets no `AZURE_*` variable of the server's, so `env` and `workload_identity` find nothing there. `managed_identity` uses the Azure VM's IMDS (not Azure Arc), with its system-assigned identity or its only user-assigned one. `cli` signs with the join user's own `az` login and runs `az` for every statement: for development only.
+- Managed storage (`QOD_MANAGED_STORE_*`) stays S3 only; branch files on an Azure data path are not deleted when a branch ends; the demo loaders sign Azure only with `QOD_AZURE_CONNECTION_STRING`.
 
 ## Operational notes
 

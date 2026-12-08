@@ -58,7 +58,13 @@ final case class K8sConfig(
       description =
         "Pod-level runAsUser/fsGroup applied to spawned node pods. A pod template's own securityContext.runAsUser (if set) wins over this default."
     )
-    runAsUser: Long = 1000L
+    runAsUser: Long = 1000L,
+    @field @ConfigField(
+      envVar = "QOD_K8S_AZURE_WORKLOAD_IDENTITY",
+      description =
+        "Label azure.workload.identity/use=true the node pods whose database signs its Azure data path through the credential chain (QOD_AZURE_CREDENTIAL_CHAIN or QOD_AZURE_ACCOUNT_NAME set, no QOD_AZURE_CONNECTION_STRING, no keys of its own), so the AKS webhook mounts QOD_K8S_SERVICE_ACCOUNT's federated Azure token. The label alone opts nothing in. It applies to pods created after the change: restart the nodes."
+    )
+    azureWorkloadIdentity: Boolean = false
 )
 
 final case class AdminConfig(
@@ -257,7 +263,19 @@ final case class DefaultMetastoreConfig(
       envVar = "QOD_DUCKLAKE_DATA_PATH",
       description = "Root path for DuckLake parquet data files."
     )
-    dataPath: String
+    dataPath: String,
+    @field @ConfigField(
+      envVar = "QOD_PG_SSLMODE",
+      description =
+        "Postgres TLS mode for manager connections and local/Kubernetes nodes. PGSSLMODE is a fallback. Empty preserves the driver's default."
+    )
+    pgSslMode: String = "",
+    @field @ConfigField(
+      envVar = "QOD_PG_SSLROOTCERT",
+      description =
+        "CA bundle on the manager for verified Postgres TLS. PGSSLROOTCERT is a fallback. Kubernetes nodes receive a mounted copy."
+    )
+    pgSslRootCert: String = ""
 ):
   def asMap: Map[String, String] = Map(
     "pgHost"     -> pgHost,
@@ -277,12 +295,22 @@ final case class HaConfig(
     enabled: Boolean = false,
     @field @ConfigField(
       envVar = "QOD_LEADER_RETRY_SEC",
-      description = "Seconds between leader-lock acquisition attempts and LISTEN polls."
+      description =
+        "The HA tick: seconds between leader-lock acquisition attempts and LISTEN polls, 1 to " +
+          "60 (HA refuses to boot otherwise). The HA lock sessions' bounds are multiples of it: " +
+          "a statement on them waits 3 ticks for an answer, a leader stops leading 6 ticks after " +
+          "it sent its last round trip that found the lock held, and Postgres ends the " +
+          "coordinator's session 8 ticks after its last statement, and a lost replica's session " +
+          "8 ticks after it last heard from it, freeing its leader and pool locks."
     )
     leaderRetrySec: Int = 3,
     @field @ConfigField(
       envVar = "QOD_TOPOLOGY_REFRESH_SEC",
-      description = "Seconds between snapshot-refresh fallback passes in HA mode."
+      description =
+        "Seconds between HA refresh ticks: the snapshot-refresh fallback pass, and the retry of " +
+          "the leader duties the current term has not completed (every 10 consecutive failed " +
+          "ticks of their prerequisites log an ERROR). Winning the leader lock wakes the loop at " +
+          "once, so a promotion does not wait for a tick."
     )
     topologyRefreshSec: Int = 30
 )
@@ -721,7 +749,9 @@ final case class ManagerConfig(
       envVar = "QOD_RECONCILE_INTERVAL_SEC",
       description =
         "Seconds between supervisor reconcile passes that respawn dead nodes. 0 disables the " +
-          "periodic loop (reconcile still runs once at boot)."
+          "periodic loop: a single manager then reconciles once at boot, and an HA leader once " +
+          "per leadership term, as a leader duty after the DuckLake inits and discovery, so a " +
+          "failing discovery holds that reconcile back until a later refresh tick."
     )
     reconcileIntervalSec: Int,
     ha: HaConfig = HaConfig(),
@@ -730,6 +760,8 @@ final case class ManagerConfig(
     catalog: CatalogConfig = CatalogConfig(),
     routing: RoutingConfig = RoutingConfig(),
     autoscale: AutoscaleConfig = AutoscaleConfig(),
+    split: SplitConfig = SplitConfig(),
+    engine: EngineConfig = EngineConfig(),
     hibernation: HibernationConfig = HibernationConfig(),
     branching: BranchingConfig = BranchingConfig(),
     fleet: FleetConfig = FleetConfig(),
@@ -1223,6 +1255,133 @@ final case class AutoscaleConfig(
   def sweepInterval: scala.concurrent.duration.FiniteDuration =
     scala.concurrent.duration.DurationInt(math.max(30, sweepSeconds)).seconds
 
+/** Manager-wide tuning of distributed queries (spec: QoD distributed queries, "Configuration and
+  * metrics"). Inert until a pool turns `split` on; `enabled = false` runs every statement on one
+  * node whatever the pools say, and every replica must agree.
+  */
+final case class SplitConfig(
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_ENABLED",
+      description = "Kill switch: false runs every statement on one node whatever the pools say."
+    )
+    enabled: Boolean = true,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_MIN_BYTES",
+      description = "Minimum size of a statement's largest table; under it, one node."
+    )
+    minBytes: Long = 2147483648L,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_MIN_SECONDS",
+      description = "Predicted single-node time from which a query splits."
+    )
+    minSeconds: Double = 5.0,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_DEFAULT_SEC_PER_GIB",
+      description = "Rate of a pool none of whose shapes has a rate yet, in seconds per GiB."
+    )
+    defaultSecPerGib: Double = 2.5,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_MAX_OVERLAP",
+      description = "How many times the files one node would open the fragments may open together."
+    )
+    maxOverlap: Double = 1.5,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_MIN_GAIN",
+      description = "Speedup a distributed run must reach over its shape's baseline."
+    )
+    minGain: Double = 1.5,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_COOLDOWN_MIN",
+      description = "Minutes a shape runs on one node after a failed or unprofitable run."
+    )
+    cooldownMin: Int = 60,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_SMALL_TABLE_BYTES",
+      description = "Largest table, after filtering, that every fragment may read whole."
+    )
+    smallTableBytes: Long = 1073741824L,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_PLAN_TIMEOUT_MS",
+      description =
+        "Time allowed for the facts call and the planner together, 1 to 60000 ms, for a " +
+          "statement past the gate only; past it, the statement runs on one node."
+    )
+    planTimeoutMs: Int = 500,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_GATE_TIMEOUT_MS",
+      description =
+        "Time allowed for the gate's read of table sizes not read in the last 10 s, 1 to 60000 " +
+          "ms; past it, the statement runs on one node. Every lone SELECT of a split pool may " +
+          "wait it, those that never distribute included, so it stays small."
+    )
+    gateTimeoutMs: Int = 50,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_LEARN",
+      description =
+        "Whether decisions learn from measured runs and statement history: false keeps every " +
+          "rate at QOD_SPLIT_DEFAULT_SEC_PER_GIB and every exchange at the default throughput."
+    )
+    learn: Boolean = true
+):
+  require(minBytes >= 0, "split: minBytes must be >= 0")
+  require(minSeconds >= 0, "split: minSeconds must be >= 0")
+  require(defaultSecPerGib > 0, "split: defaultSecPerGib must be > 0")
+  require(maxOverlap >= 1, "split: maxOverlap must be >= 1")
+  require(minGain >= 1, "split: minGain must be >= 1")
+  require(cooldownMin >= 0, "split: cooldownMin must be >= 0")
+  require(smallTableBytes >= 1, "split: smallTableBytes must be >= 1")
+  require(planTimeoutMs >= 1 && planTimeoutMs <= 60000, "split: planTimeoutMs must be in 1..60000")
+  require(gateTimeoutMs >= 1 && gateTimeoutMs <= 60000, "split: gateTimeoutMs must be in 1..60000")
+
+/** Tuning of the distributed SELECT engine (design: distributed SELECT engine, "Planner" and
+  * "Run"): the planner's bounds and the run's time limit.
+  */
+final case class EngineConfig(
+    @field @ConfigField(
+      envVar = "QOD_ENGINE_MAX_STAGES",
+      description = "Most stages in one distributed plan; a query needing more runs on one node."
+    )
+    maxStages: Int = 32,
+    @field @ConfigField(
+      envVar = "QOD_ENGINE_MAX_WORKERS",
+      description = "Most nodes one distributed plan runs on, at most 256."
+    )
+    maxWorkers: Int = 256,
+    @field @ConfigField(
+      envVar = "QOD_ENGINE_BROADCAST_MAX_BYTES",
+      description = "Largest estimated input the planner sends whole to every task of a stage."
+    )
+    broadcastMaxBytes: Long = 1073741824L,
+    @field @ConfigField(
+      envVar = "QOD_ENGINE_TARGET_PARTITION_BYTES",
+      description = "Bytes a hash exchange aims to put in each partition."
+    )
+    targetPartitionBytes: Long = 536870912L,
+    @field @ConfigField(
+      envVar = "QOD_ENGINE_RUN_TIMEOUT_SEC",
+      description =
+        "Longest a distributed run may take, 1 to 86400 seconds: past it before its answer's " +
+          "first byte the statement runs on one node, after it the statement fails. Every " +
+          "exchange text the run signs expires then."
+    )
+    runTimeoutSec: Int = 3600
+):
+  require(maxStages >= 2, "engine: maxStages must be >= 2")
+  require(maxWorkers >= 2 && maxWorkers <= 256, "engine: maxWorkers must be in 2..256")
+  require(broadcastMaxBytes >= 0, "engine: broadcastMaxBytes must be >= 0")
+  require(targetPartitionBytes >= 1, "engine: targetPartitionBytes must be >= 1")
+  require(
+    runTimeoutSec >= 1 && runTimeoutSec <= EngineConfig.MaxRunTimeoutSec,
+    s"engine: runTimeoutSec must be in 1..${EngineConfig.MaxRunTimeoutSec}"
+  )
+
+object EngineConfig:
+
+  /** The longest run timeout: a run's exchange texts expire at its start plus the timeout, and a
+    * node refuses one that expires more than 24 hours ahead (the exchange texts' format 1).
+    */
+  val MaxRunTimeoutSec: Int = 24 * 3600
+
 /** Idle-pool hibernation: the leader suspends a running pool once it has served no statements for
   * its idle window; the FlightSQL edge wakes it on the next statement. Participation is per-pool
   * opt-in via `Pool.idleTimeoutSec` unless `defaultIdleMinutes > 0` sets a manager-wide default
@@ -1562,9 +1721,28 @@ final case class ManagedObjectStoreConfig(
       envVar = "QOD_MANAGED_STORE_PURGE_SWEEP_SEC",
       description = "Purge worker sweep interval in seconds; clamped to a 60s floor."
     )
-    purgeSweepSec: Int = 300
+    purgeSweepSec: Int = 300,
+    @field @ConfigField(
+      envVar = "QOD_MANAGED_STORE_DISPLAY_BUCKET",
+      description = "Bucket name shown to every caller who is not a superuser in place of the " +
+        "real bucket and endpoint: s3://<displayBucket>/<prefix>/. Must be an S3 bucket name " +
+        "(3 to 63 lowercase letters, digits, dots and hyphens) other than bucket; the manager " +
+        "refuses to start otherwise. It hides where the data is, it does not keep a guess " +
+        "secret: choose a bucket name and endpoint host with a random part when that matters."
+    )
+    displayBucket: String = "managed-storage"
 ):
   require(retainDays >= 0, "managedObjectStore: retainDays must be >= 0")
+  // Shown in place of the real bucket inside JSON, SQL and error text, and read as a bucket name:
+  // anything else is refused at boot.
+  ai.starlake.quack.ondemand.storage.ManagedBucketMask
+    .displayBucketError(displayBucket)
+    .foreach(why => throw new IllegalArgumentException(s"managedObjectStore: $why"))
+  // The display name is what a tenant reads in place of the bucket: the bucket itself hides nothing.
+  require(
+    bucket.trim.isEmpty || !bucket.trim.equalsIgnoreCase(displayBucket.trim),
+    "managedObjectStore: displayBucket must differ from bucket, the name it is shown in place of"
+  )
   require(
     urlStyle == "path" || urlStyle == "vhost",
     "managedObjectStore: urlStyle must be path or vhost"

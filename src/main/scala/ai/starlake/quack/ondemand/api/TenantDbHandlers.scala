@@ -7,6 +7,7 @@ import ai.starlake.quack.ondemand.initsql.{InitSqlChecker, InitSqlTrust}
 import ai.starlake.quack.ondemand.state.FederatedSourceStore
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditActor, AuditRecorder}
 import cats.effect.IO
+import cats.syntax.traverse.*
 import com.typesafe.scalalogging.LazyLogging
 import sttp.model.StatusCode
 
@@ -106,7 +107,7 @@ final class TenantDbHandlers(
     * lives inside the node, so it is `-1` (unknown, still browsable): counting would cost a node
     * query per database on every list, and wake its pool when suspended.
     */
-  private def tableCountFor(tenantName: String, td: TenantDb): Option[Int] =
+  def tableCountFor(tenantName: String, td: TenantDb): Option[Int] =
     if td.kind != TenantDbKind.DuckLake then catalog.map(_ => TenantDbHandlers.UnknownTableCount)
     else
       catalog.flatMap { c =>
@@ -115,23 +116,43 @@ final class TenantDbHandlers(
         scala.util.Try(c.listSchemasUnscoped(tenantName, td.name).map(_.tableCount).sum).toOption
       }
 
+  /** `td` as `viewer` reads it. A caller who is not a superuser never reads the managed bucket: its
+    * paths, metastore values and an initSql a superuser or the manager wrote name the display
+    * bucket (the strict [[PoolSupervisor.managedBucketMask]]: only the managed bucket itself, so a
+    * tenant's own store reads as it is) and a managed row's objectStore, the operator's endpoint
+    * and key, is left out (a tenant cannot edit it anyway). An initSql a tenant wrote reads as
+    * written: masking it would confirm a guess it holds. What comes back from such a caller is
+    * restored by [[shownWrittenBack]].
+    */
   private def toResponse(tenantName: String, td: TenantDb, viewer: SessionScope): TenantDbResponse =
+    val shown: String => String =
+      if viewer.superuser then identity else sup.managedBucketMask.mask(_)
+    val objectStore =
+      if viewer.superuser || !sup.isManagedRow(td) then redact(td.objectStore)
+      else Map.empty[String, String]
     TenantDbResponse(
       id = td.id,
       tenant = tenantName,
       name = td.name,
       kind = td.kind.wireValue,
-      metastore =
-        HandlerResolvers.metastoreFor(viewer, td.metastore, td.metastore, sup.metastoreDefaults),
-      dataPath = td.dataPath,
-      objectStore = redact(td.objectStore),
+      metastore = HandlerResolvers.metastoreFor(
+        viewer,
+        td.metastore,
+        td.metastore,
+        sup.metastoreDefaults,
+        sup.managedBucketMask
+      ),
+      dataPath = shown(td.dataPath),
+      objectStore = objectStore,
       defaultDatabase = td.defaultDatabase,
       defaultSchema = td.defaultSchema,
       disabled = td.disabled,
       federatedSourceCount = federatedCount(td.id),
-      initSql = td.initSql,
-      effectiveDataPath = sup.effectiveMetastoreFor(tenantName, td.name).getOrElse("dataPath", ""),
+      initSql = if td.initSqlTrusted then shown(td.initSql) else td.initSql,
+      effectiveDataPath =
+        shown(sup.effectiveMetastoreFor(tenantName, td.name).getOrElse("dataPath", "")),
       tableCount = tableCountFor(tenantName, td),
+      branchOf = td.branchOf,
       encrypted = td.encrypted,
       initSqlTrusted = td.initSqlTrusted
     )
@@ -184,7 +205,15 @@ final class TenantDbHandlers(
     if req.tenant.isEmpty || req.name.isEmpty then
       Some((StatusCode.BadRequest, ErrorResponse("invalid", "tenant and name must be non-empty")))
     else
-      metastoreKeyRefusal(TenantDb.metastoreKeyError(req.metastore))
+      displayRefusal(req, writerTrusted)
+        .orElse(metastoreKeyRefusal(TenantDb.metastoreKeyError(req.metastore)))
+        // The supervisor refuses it too (decision 15), for whoever calls it directly: here it comes
+        // before initSql's check, which starts a process.
+        .orElse(
+          TenantDb
+            .reservedAliasError(req.metastore)
+            .flatMap(msg => SupervisorErrorHttp.special(SupervisorError.ReservedName(msg)))
+        )
         .orElse(InitSqlTrust.markerRefusal(req.initSql).map(initSqlRefused))
         .orElse(InitSqlTrust.sizeRefusal(req.initSql, writerTrusted).map(initSqlRefused))
         .orElse(
@@ -399,11 +428,24 @@ final class TenantDbHandlers(
             Left((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
         }
 
-  def update(req: UpdateTenantDbRequest, apiKey: Option[String])(
+  def update(req0: UpdateTenantDbRequest, apiKey: Option[String])(
       scopeOf: SessionScope.Resolver
   ): Out[UpdateTenantDbResponse] =
     // A tenant admin's changed initSql is judged once the cheap checks pass (see createTenantDbAs).
     val writerTrusted = SuperuserCheck.forScope(scopeOf(apiKey)).isEmpty
+    TenantScopeCheck.reject(apiKey, req0.tenant)(scopeOf) match
+      case Some(_) => updateChecked(req0, apiKey)(scopeOf)
+      case None    =>
+        shownWrittenBack(req0, writerTrusted) match
+          case Left(err)  => IO.pure(Left(err))
+          case Right(req) => updateShown(req, writerTrusted, apiKey)(scopeOf)
+
+  /** [[update]] of a request whose shown values are restored ([[shownWrittenBack]]). */
+  private def updateShown(
+      req: UpdateTenantDbRequest,
+      writerTrusted: Boolean,
+      apiKey: Option[String]
+  )(scopeOf: SessionScope.Resolver): Out[UpdateTenantDbResponse] =
     (req.initSql, TenantScopeCheck.reject(apiKey, req.tenant)(scopeOf)) match
       case (Some(sql), None) if updateRefusal(req, writerTrusted).isEmpty =>
         InitSqlChecker
@@ -422,6 +464,62 @@ final class TenantDbHandlers(
           }
       case _ => updateChecked(req, apiKey)(scopeOf)
 
+  /** What a writer who is not a superuser sends back of a row, as the row holds it: each metastore
+    * and objectStore value and the initSql that equals how the stored one is shown (the display
+    * bucket in place of the managed one, [[toResponse]]) is the stored value. `400 masked_location`
+    * when a value newly names the display bucket: it would store a location that is no bucket of
+    * the tenant's. A superuser's request, and any request when managed storage is off, is taken as
+    * it is.
+    */
+  private def shownWrittenBack(
+      req: UpdateTenantDbRequest,
+      writerTrusted: Boolean
+  ): Either[(StatusCode, ErrorResponse), UpdateTenantDbRequest] =
+    val mask = sup.managedBucketMask
+    if writerTrusted || mask.isNoop then Right(req)
+    else
+      val stored = sup.findTenantDb(req.tenant, req.name)
+      def values(field: String, sent: Option[Map[String, String]], was: Map[String, String]) =
+        sent.traverse(
+          _.toList
+            .traverse((k, v) => mask.writtenBack(s"$field.$k", v, was.get(k)).map(k -> _))
+            .map(_.toMap)
+        )
+      (for
+        metastore <- values(
+          "metastore",
+          req.metastore,
+          stored.fold(Map.empty[String, String])(_.metastore)
+        )
+        objectStore <- values(
+          "objectStore",
+          req.objectStore,
+          stored.fold(Map.empty[String, String])(_.objectStore)
+        )
+        initSql <- req.initSql.traverse(mask.writtenBack("initSql", _, stored.map(_.initSql)))
+      yield req.copy(metastore = metastore, objectStore = objectStore, initSql = initSql)).left
+        .map(maskedLocation)
+
+  /** A create from a writer who is not a superuser naming the display bucket: `400 masked_location`
+    * (see [[shownWrittenBack]]).
+    */
+  private def displayRefusal(
+      req: TenantDbRequest,
+      writerTrusted: Boolean
+  ): Option[(StatusCode, ErrorResponse)] =
+    val mask = sup.managedBucketMask
+    if writerTrusted || mask.isNoop then None
+    else
+      val sent = List("dataPath" -> req.dataPath, "initSql" -> req.initSql) ++
+        req.metastore.toList.map((k, v) => s"metastore.$k" -> v) ++
+        req.objectStore.toList.map((k, v) => s"objectStore.$k" -> v)
+      sent.iterator.map((field, v) => mask.writtenBack(field, v, None)).collectFirst {
+        case Left(msg) => maskedLocation(msg)
+      }
+
+  private def maskedLocation(message: String): (StatusCode, ErrorResponse) =
+    (StatusCode.BadRequest, ErrorResponse("masked_location", message))
+
   /** The checks of a database update that need no I/O, in the order the update applies them. */
   private def updateRefusal(
       req: UpdateTenantDbRequest,
@@ -429,6 +527,18 @@ final class TenantDbHandlers(
   ): Option[(StatusCode, ErrorResponse)] =
     req.metastore
       .flatMap(m => metastoreKeyRefusal(TenantDb.metastoreUpdateKeyError(m)))
+      // The supervisor refuses it too: here it comes before initSql's check, which starts a
+      // process. A stored reserved alias the update leaves as it is passes.
+      .orElse(
+        for
+          m      <- req.metastore
+          stored <- sup.findTenantDb(req.tenant, req.name)
+          msg    <- TenantDb.reservedAliasError(stored.metastore ++ m)
+          if ai.starlake.sql.IdentifierFold.fold(TenantDb.catalogAlias(stored.metastore ++ m)) !=
+            ai.starlake.sql.IdentifierFold.fold(TenantDb.catalogAlias(stored.metastore))
+          refusal <- SupervisorErrorHttp.special(SupervisorError.ReservedName(msg))
+        yield refusal
+      )
       .orElse(req.initSql.flatMap(InitSqlTrust.markerRefusal).map(initSqlRefused))
       .orElse(
         req.initSql.flatMap(InitSqlTrust.sizeRefusal(_, writerTrusted)).map(initSqlRefused)

@@ -1,0 +1,323 @@
+package ai.starlake.quack.split.engine
+
+import scala.util.Random
+
+/** A generated query of the differential test: its name (`d0001`...), its SQL on one line, whether
+  * it orders every column it answers (its rows are then compared in order) and its family.
+  */
+final case class DiffQuery(name: String, sql: String, ordered: Boolean, family: String)
+
+/** Queries over TPC-H's tables generated from a seed, for [[EngineDifferentialSpec]]: each family a
+  * shape the planner may cut (grouped and global aggregates, DISTINCT, top-N, plain rows, semi and
+  * anti joins, windows, UNION and UNION ALL, a materialized CTE read twice, a scalar subquery) over
+  * one table or a join of two or three, with filters, keys and aggregates drawn from the source's
+  * columns. Every query answers deterministically: an ORDER BY orders every column it answers
+  * (`ORDER BY ALL`) and a window orders by a key unique in its source, so the composed answer and
+  * the query's own can be compared exactly.
+  */
+object DifferentialQueries:
+
+  val Families: List[String] =
+    List("group", "global", "distinct", "topn", "rows", "semi", "window", "union", "cte", "scalar")
+
+  /** A source: a FROM clause and its columns by use. `ints` are integer-valued expressions,
+    * `unique` columns whose values together are unique in the source, `rare` a predicate that keeps
+    * few rows.
+    */
+  private final case class Source(
+      from: String,
+      ints: List[String],
+      texts: List[String],
+      decs: List[String],
+      dates: List[String],
+      preds: List[String],
+      unique: List[String],
+      rare: String
+  ):
+    def keys: List[String] =
+      ints ++ texts ++ dates.flatMap(d => List(s"year($d)", s"date_trunc('month', $d)"))
+    def any: List[String] = ints ++ texts ++ decs ++ dates
+
+  private val Lineitem = Source(
+    "lineitem",
+    List("l_orderkey", "l_suppkey", "l_partkey", "l_linenumber", "l_orderkey % 7"),
+    List("l_returnflag", "l_linestatus", "l_shipmode", "l_shipinstruct"),
+    List("l_quantity", "l_extendedprice", "l_discount", "l_tax"),
+    List("l_shipdate", "l_receiptdate"),
+    List(
+      "l_shipdate >= DATE '1995-01-01'",
+      "l_quantity < 24",
+      "l_returnflag = 'R'",
+      "l_discount BETWEEN 0.05 AND 0.07",
+      "l_shipmode IN ('MAIL', 'SHIP')",
+      "l_orderkey % 3 = 0"
+    ),
+    List("l_orderkey", "l_linenumber"),
+    "l_quantity = 50 AND l_discount = 0.10"
+  )
+
+  private val Orders = Source(
+    "orders",
+    List("o_orderkey", "o_custkey", "o_shippriority", "o_custkey % 10"),
+    List("o_orderstatus", "o_orderpriority", "o_clerk"),
+    List("o_totalprice"),
+    List("o_orderdate"),
+    List(
+      "o_orderdate < DATE '1996-01-01'",
+      "o_orderstatus = 'F'",
+      "o_totalprice > 100000",
+      "o_orderpriority LIKE '1%'"
+    ),
+    List("o_orderkey"),
+    "o_totalprice > 400000"
+  )
+
+  private val Customer = Source(
+    "customer",
+    List("c_custkey", "c_nationkey"),
+    List("c_mktsegment"),
+    List("c_acctbal"),
+    Nil,
+    List("c_acctbal > 0", "c_mktsegment = 'BUILDING'", "c_nationkey < 10"),
+    List("c_custkey"),
+    "c_acctbal > 9900"
+  )
+
+  private val Partsupp = Source(
+    "partsupp",
+    List("ps_partkey", "ps_suppkey", "ps_availqty"),
+    Nil,
+    List("ps_supplycost"),
+    Nil,
+    List("ps_availqty < 5000", "ps_supplycost > 500"),
+    List("ps_partkey", "ps_suppkey"),
+    "ps_availqty < 20"
+  )
+
+  private val Part = Source(
+    "part",
+    List("p_partkey", "p_size"),
+    List("p_brand", "p_container", "p_mfgr"),
+    List("p_retailprice"),
+    Nil,
+    List("p_size < 20", "p_brand <> 'Brand#45'", "p_container LIKE 'SM%'"),
+    List("p_partkey"),
+    "p_size = 1 AND p_retailprice > 1500"
+  )
+
+  private val LineitemOrders = Source(
+    "lineitem JOIN orders ON l_orderkey = o_orderkey",
+    List("o_custkey", "l_suppkey", "l_orderkey % 5"),
+    List("o_orderpriority", "l_shipmode", "o_orderstatus"),
+    List("l_extendedprice", "o_totalprice", "l_quantity"),
+    List("o_orderdate", "l_shipdate"),
+    List("o_orderdate >= DATE '1995-01-01'", "l_commitdate < l_receiptdate", "l_quantity > 30"),
+    List("l_orderkey", "l_linenumber"),
+    "l_quantity = 50 AND o_orderstatus = 'O'"
+  )
+
+  private val OrdersCustomer = Source(
+    "orders JOIN customer ON o_custkey = c_custkey",
+    List("c_nationkey", "o_shippriority", "c_custkey"),
+    List("c_mktsegment", "o_orderstatus"),
+    List("o_totalprice", "c_acctbal"),
+    List("o_orderdate"),
+    List("c_mktsegment = 'AUTOMOBILE'", "o_orderdate < DATE '1995-03-15'", "c_acctbal > 5000"),
+    List("o_orderkey"),
+    "o_totalprice > 400000"
+  )
+
+  private val LineitemPart = Source(
+    "lineitem JOIN part ON l_partkey = p_partkey",
+    List("p_size", "l_suppkey"),
+    List("p_brand", "p_container", "l_shipmode"),
+    List("l_extendedprice", "p_retailprice", "l_discount"),
+    List("l_shipdate"),
+    List("p_container LIKE 'SM%'", "p_size BETWEEN 5 AND 25", "l_discount > 0.04"),
+    List("l_orderkey", "l_linenumber"),
+    "p_size = 1 AND l_quantity = 50"
+  )
+
+  private val PartsuppSupplier = Source(
+    "partsupp JOIN supplier ON ps_suppkey = s_suppkey",
+    List("s_nationkey", "ps_partkey", "s_suppkey"),
+    List("s_name"),
+    List("ps_supplycost", "s_acctbal"),
+    Nil,
+    List("s_acctbal > 1000", "ps_availqty > 1000"),
+    List("ps_partkey", "ps_suppkey"),
+    "ps_availqty < 20"
+  )
+
+  private val CustomerRegion = Source(
+    "customer JOIN nation ON c_nationkey = n_nationkey JOIN region ON n_regionkey = r_regionkey",
+    List("n_regionkey", "c_nationkey"),
+    List("n_name", "r_name", "c_mktsegment"),
+    List("c_acctbal"),
+    Nil,
+    List("r_name <> 'ASIA'", "c_acctbal < 5000"),
+    List("c_custkey"),
+    "c_acctbal > 9900"
+  )
+
+  private val ThreeWay = Source(
+    "lineitem JOIN orders ON l_orderkey = o_orderkey JOIN customer ON o_custkey = c_custkey",
+    List("c_nationkey", "l_suppkey"),
+    List("c_mktsegment", "l_returnflag"),
+    List("l_extendedprice", "l_discount"),
+    List("o_orderdate"),
+    List("o_orderdate < DATE '1994-01-01'", "c_mktsegment <> 'HOUSEHOLD'"),
+    List("l_orderkey", "l_linenumber"),
+    "l_quantity = 50 AND c_nationkey = 1"
+  )
+
+  private val OrdersLeftLineitem = Source(
+    "orders LEFT JOIN lineitem ON o_orderkey = l_orderkey AND l_quantity > 48",
+    List("o_custkey", "o_orderkey % 11"),
+    List("o_orderstatus", "o_orderpriority"),
+    List("o_totalprice", "l_quantity"),
+    List("o_orderdate"),
+    List("o_orderdate >= DATE '1997-01-01'", "o_orderstatus <> 'P'"),
+    List("o_orderkey", "l_linenumber"),
+    "o_totalprice > 400000"
+  )
+
+  private val Sources: List[Source] = List(
+    Lineitem,
+    Orders,
+    Customer,
+    Partsupp,
+    Part,
+    LineitemOrders,
+    OrdersCustomer,
+    LineitemPart,
+    PartsuppSupplier,
+    CustomerRegion,
+    ThreeWay,
+    OrdersLeftLineitem
+  )
+
+  /** `count` queries from `seed`: the families in turn, every draw from one generator. */
+  def generate(seed: Long, count: Int): List[DiffQuery] =
+    val rnd = new Random(seed)
+    (1 to count).toList.map { i =>
+      val family         = Families((i - 1) % Families.size)
+      val (sql, ordered) = query(family, rnd)
+      DiffQuery(f"d$i%04d", sql, ordered, family)
+    }
+
+  /** The queries file `stage_sql_diff_test` reads: `<name>\t<ordered>\t<sql>` per line. */
+  def tsv(queries: List[DiffQuery]): String =
+    queries.map(q => s"${q.name}\t${if q.ordered then 1 else 0}\t${q.sql}\n").mkString
+
+  private def pick[A](rnd: Random, xs: List[A]): A = xs(rnd.nextInt(xs.size))
+
+  /** `n` distinct elements of `xs`, at most all of them, in `xs`'s order. */
+  private def some[A](rnd: Random, xs: List[A], n: Int): List[A] =
+    val chosen = rnd.shuffle(xs.indices.toList).take(math.min(n, xs.size)).toSet
+    xs.zipWithIndex.collect { case (x, i) if chosen(i) => x }
+
+  private def where(rnd: Random, s: Source): String =
+    if rnd.nextInt(3) == 0 then ""
+    else " WHERE " + some(rnd, s.preds, 1 + rnd.nextInt(2)).mkString(" AND ")
+
+  /** An aggregate over `s`'s columns, as DuckDB's binder accepts it. */
+  private def aggregate(rnd: Random, s: Source): String =
+    val forms: List[() => String] = List(
+      () => "count(*)",
+      () => s"count(${pick(rnd, s.any)})",
+      () => s"sum(${pick(rnd, s.decs)})",
+      () => s"min(${pick(rnd, s.any)})",
+      () => s"max(${pick(rnd, s.any)})",
+      () => s"avg(${pick(rnd, s.decs)})",
+      () => s"bool_or(${pick(rnd, s.preds)})",
+      () => s"bool_and(${pick(rnd, s.preds)})",
+      () => s"count(DISTINCT ${pick(rnd, s.ints)})",
+      () => s"sum(CASE WHEN ${pick(rnd, s.preds)} THEN ${pick(rnd, s.decs)} ELSE 0 END)",
+      () => s"median(${pick(rnd, s.decs)})"
+    )
+    pick(rnd, forms)()
+
+  private def aggregates(rnd: Random, s: Source): List[String] =
+    (1 to 1 + rnd.nextInt(3)).toList.map(i => s"${aggregate(rnd, s)} AS a$i")
+
+  private def keyed(keys: List[String]): List[String] =
+    keys.zipWithIndex.map((k, i) => s"$k AS k${i + 1}")
+
+  private def query(family: String, rnd: Random): (String, Boolean) =
+    val s = pick(rnd, Sources)
+    family match
+      case "group" =>
+        val keys    = some(rnd, s.keys, 1 + rnd.nextInt(2))
+        val having  = if rnd.nextInt(3) == 0 then " HAVING count(*) > 1" else ""
+        val ordered = rnd.nextInt(4) == 0
+        val tail    = if ordered then s" ORDER BY ALL LIMIT ${10 + rnd.nextInt(90)}" else ""
+        val select  = (keyed(keys) ++ aggregates(rnd, s)).mkString(", ")
+        (s"SELECT $select FROM ${s.from}${where(rnd, s)} GROUP BY ${keys.mkString(", ")}$having$tail", ordered)
+      case "global" =>
+        (s"SELECT ${aggregates(rnd, s).mkString(", ")} FROM ${s.from}${where(rnd, s)}", true)
+      case "distinct" =>
+        val keys = some(rnd, s.keys, 1 + rnd.nextInt(2))
+        (s"SELECT DISTINCT ${keyed(keys).mkString(", ")} FROM ${s.from}${where(rnd, s)}", false)
+      case "topn" =>
+        val cols = s.unique ++ some(rnd, s.any.filterNot(s.unique.contains), 2)
+        (
+          s"SELECT ${cols.mkString(", ")} FROM ${s.from}${where(rnd, s)} ORDER BY ALL LIMIT ${1 + rnd.nextInt(200)}",
+          true
+        )
+      case "rows" =>
+        val cols = s.unique ++ some(rnd, s.any.filterNot(s.unique.contains), 2)
+        (s"SELECT ${cols.mkString(", ")} FROM ${s.from} WHERE ${s.rare}", false)
+      case "semi" =>
+        val key  = pick(rnd, Orders.keys)
+        val not  = if rnd.nextBoolean() then "NOT " else ""
+        val cond = rnd.nextInt(3) match
+          case 0 =>
+            s"${not}EXISTS (SELECT 1 FROM lineitem WHERE l_orderkey = o_orderkey AND ${pick(rnd, Lineitem.preds)})"
+          case 1 =>
+            s"o_custkey ${not}IN (SELECT c_custkey FROM customer WHERE ${pick(rnd, Customer.preds)})"
+          case _ =>
+            s"${not}EXISTS (SELECT 1 FROM customer WHERE c_custkey = o_custkey AND ${pick(rnd, Customer.preds)})"
+        val aggs = aggregates(rnd, Orders).mkString(", ")
+        (s"SELECT $key AS k1, $aggs FROM orders WHERE $cond GROUP BY $key", false)
+      case "window" =>
+        val key   = pick(rnd, s.keys)
+        val value = pick(rnd, s.decs)
+        val rank  = s.unique.mkString(", ")
+        val inner =
+          s"SELECT $key AS k1, ${s.unique.mkString(", ")}, row_number() OVER (PARTITION BY $key ORDER BY $rank) AS rn, " +
+            s"sum($value) OVER (PARTITION BY $key) AS total FROM ${s.from}${where(rnd, s)}"
+        (s"SELECT * FROM ($inner) w WHERE rn <= ${1 + rnd.nextInt(3)}", false)
+      case "union" =>
+        val all = rnd.nextBoolean()
+        if all then
+          val inner =
+            s"SELECT l_suppkey AS k, l_quantity AS v FROM lineitem WHERE ${pick(rnd, Lineitem.preds)} UNION ALL " +
+              s"SELECT ps_suppkey, CAST(ps_availqty AS DECIMAL(15, 2)) FROM partsupp WHERE ${pick(rnd, Partsupp.preds)}"
+          (s"SELECT k, count(*) AS a1, sum(v) AS a2 FROM ($inner) u GROUP BY k", false)
+        else
+          val inner =
+            s"SELECT o_custkey AS k FROM orders WHERE ${pick(rnd, Orders.preds)} UNION " +
+              s"SELECT c_custkey FROM customer WHERE ${pick(rnd, Customer.preds)}"
+          (s"SELECT k FROM ($inner) u", false)
+      case "cte" =>
+        val key   = pick(rnd, s.keys)
+        val value = pick(rnd, s.decs)
+        val cte   =
+          s"WITH t AS MATERIALIZED (SELECT $key AS g, sum($value) AS s, count(*) AS n FROM ${s.from} GROUP BY $key)"
+        if rnd.nextBoolean() then
+          (
+            s"$cte SELECT count(*) AS a1, sum(s) AS a2, max(n) AS a3 FROM t WHERE s > (SELECT avg(s) FROM t)",
+            true
+          )
+        else (s"$cte SELECT a.g, a.s, b.n FROM t a JOIN t b ON a.g = b.g WHERE a.n > 1", false)
+      case _ =>
+        val key   = pick(rnd, s.keys)
+        val value = pick(rnd, s.decs)
+        val other = pick(rnd, Sources.filter(_.decs.nonEmpty))
+        val scale = 2 + rnd.nextInt(50)
+        (
+          s"SELECT $key AS k1, sum($value) AS a1 FROM ${s.from} GROUP BY $key " +
+            s"HAVING sum($value) > (SELECT avg(${pick(rnd, other.decs)}) * $scale FROM ${other.from})",
+          false
+        )

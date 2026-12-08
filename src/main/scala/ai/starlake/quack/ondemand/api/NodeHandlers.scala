@@ -2,7 +2,7 @@ package ai.starlake.quack.ondemand.api
 
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.model.PoolKey
-import ai.starlake.quack.ondemand.PoolSupervisor
+import ai.starlake.quack.ondemand.{PoolSupervisor, SupervisorError}
 import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.ha.StateChangePublisher
 import ai.starlake.quack.ondemand.state.ControlPlaneStore
@@ -55,16 +55,12 @@ final class NodeHandlers(
             sup
               .setMaxConcurrent(PoolKey(req.tenant, req.tenantDb, req.pool), req.nodeId, req.max)
               .map {
-                case Some(_) => Right(())
-                case None    =>
+                case Right(_)  => Right(())
+                case Left(err) =>
                   Left(
-                    (
-                      StatusCode.NotFound,
-                      ErrorResponse(
-                        "not_found",
-                        s"node ${req.nodeId} not found in ${req.tenant}/${req.tenantDb}/${req.pool}"
-                      )
-                    )
+                    SupervisorErrorHttp
+                      .special(err)
+                      .getOrElse((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
                   )
               }
           }
@@ -135,6 +131,19 @@ final class NodeHandlers(
               )
               Right(())
             case Left(err) =>
+              // The node was stopped before its replacement lost its claim: that changed
+              // something, so it is audited like a raised failure.
+              err match
+                case _: SupervisorError.ClaimLost =>
+                  audit.rest(
+                    apiKey,
+                    "control-plane",
+                    AuditActions.NodeRestart,
+                    "error",
+                    target = Some(req.nodeId),
+                    detail = Map("reason" -> SupervisorErrorHttp.ClaimLostCode)
+                  )
+                case _ => ()
               Left(
                 SupervisorErrorHttp
                   .special(err)

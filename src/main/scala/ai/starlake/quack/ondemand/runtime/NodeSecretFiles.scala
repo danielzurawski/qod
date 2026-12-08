@@ -105,7 +105,11 @@ object NodeSecretFiles extends LazyLogging:
     "QOD_S3_ENDPOINT",
     "QOD_S3_REGION",
     "QOD_S3_URL_STYLE",
-    "QOD_S3_USE_SSL"
+    "QOD_S3_USE_SSL",
+    // Without QOD_AZURE_CONNECTION_STRING, an Azure data path signs with the instance's identity
+    // (AzureCredentialChain): which account, and which chain.
+    "QOD_AZURE_ACCOUNT_NAME",
+    "QOD_AZURE_CREDENTIAL_CHAIN"
   )
 
   /** The manager's default store for one node: `secrets` are its non-empty [[CloudCredKeys]] values
@@ -187,7 +191,9 @@ object NodeSecretFiles extends LazyLogging:
     * are kept: an operator may rely on DuckDB's credential chain reading them.
     */
   def isInheritedSecret(name: String): Boolean =
-    !SdkPrefixes.exists(p => name.toUpperCase(java.util.Locale.ROOT).startsWith(p)) &&
+    // A store setting is no secret (QOD_AZURE_CREDENTIAL_CHAIN names a chain, not a credential).
+    !CloudSettingKeys.contains(name) &&
+      !SdkPrefixes.exists(p => name.toUpperCase(java.util.Locale.ROOT).startsWith(p)) &&
       (SecretNamePattern.matches(name) || KeySegmentPattern.matches(name))
 
   /** The values to deliver by file, keyed by canonical name. The metastore (tenant-admin input)

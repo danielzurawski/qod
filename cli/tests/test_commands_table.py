@@ -172,6 +172,22 @@ CASES = [
         },
     ),
     (
+        [
+            "pool", "create", "--tenant", "acme", "--db", "tpch1", "--pool", "bi",
+            "--size", "2", "--split",
+        ],
+        "POST",
+        "/api/pool/create",
+        {},
+        {
+            "tenant": "acme", "tenantDb": "tpch1", "pool": "bi", "size": 2,
+            "roleDistribution": {"writeonly": 0, "readonly": 0, "dual": 0},
+            "idleTimeoutSec": -1, "maxConcurrentPerNode": 0, "disabled": False,
+            "cpu": "", "memory": "", "podTemplateYaml": "", "startSuspended": False,
+            "split": True,
+        },
+    ),
+    (
         ["pool", "suspend", "--tenant", "acme", "--db", "tpch1", "--pool", "bi"],
         "POST", "/api/pool/suspend", {},
         {"tenant": "acme", "tenantDb": "tpch1", "pool": "bi"},
@@ -229,6 +245,21 @@ CASES = [
         ["pool", "set-autoscale", "--tenant", "acme", "--db", "tpch1", "--pool", "bi", "--min-nodes", "0", "--max-nodes", "4"],
         "POST", "/api/pool/setAutoscale", {},
         {"tenant": "acme", "tenantDb": "tpch1", "pool": "bi", "minNodes": 0, "maxNodes": 4},
+    ),
+    (
+        ["pool", "set-split", "--tenant", "acme", "--db", "tpch1", "--pool", "bi", "--split"],
+        "POST", "/api/pool/setSplit", {},
+        {"tenant": "acme", "tenantDb": "tpch1", "pool": "bi", "split": True},
+    ),
+    (
+        ["pool", "set-split", "--tenant", "acme", "--db", "tpch1", "--pool", "bi", "--no-split"],
+        "POST", "/api/pool/setSplit", {},
+        {"tenant": "acme", "tenantDb": "tpch1", "pool": "bi", "split": False},
+    ),
+    (
+        ["pool", "set-split", "--tenant", "acme", "--db", "tpch1", "--pool", "bi", "--no-split"],
+        "POST", "/api/pool/setSplit", {},
+        {"tenant": "acme", "tenantDb": "tpch1", "pool": "bi", "split": False},
     ),
     (
         ["pool", "permission", "list", "--tenant", "acme"],
@@ -350,13 +381,31 @@ CASES = [
         "GET", "/api/role/row-policy/list", {"roleId": "r1"}, None,
     ),
     (
-        ["role", "row-policy", "create", "--role-id", "r1", "--catalog", "c", "--schema", "s", "--table", "t", "--predicate-sql", "region = 'EU'"],
+        ["role", "row-policy", "create", "--role-id", "r1", "--name", "eu", "--catalog", "c", "--schema", "s", "--table", "t", "--predicate-sql", "region = 'EU'"],
         "POST", "/api/role/row-policy/create", {},
-        {"roleId": "r1", "catalogName": "c", "schemaName": "s", "tableName": "t", "predicateSql": "region = 'EU'"},
+        {"roleId": "r1", "name": "eu", "catalogName": "c", "schemaName": "s", "tableName": "t", "predicateSql": "region = 'EU'", "command": "ALL"},
+    ),
+    (
+        ["role", "row-policy", "create", "--role-id", "r1", "--name", "eu", "--catalog", "c", "--schema", "s", "--table", "t", "--predicate-sql", "1=1", "--command", "select"],
+        "POST", "/api/role/row-policy/create", {},
+        {"roleId": "r1", "name": "eu", "catalogName": "c", "schemaName": "s", "tableName": "t", "predicateSql": "1=1", "command": "SELECT"},
+    ),
+    (
+        ["role", "row-policy", "create", "--role-id", "r1", "--name", "eu", "--catalog", "c", "--schema", "s", "--table", "t", "--predicate-sql", "1=1", "--with-check-sql", "x > 0"],
+        "POST", "/api/role/row-policy/create", {},
+        {"roleId": "r1", "name": "eu", "catalogName": "c", "schemaName": "s", "tableName": "t", "predicateSql": "1=1", "command": "ALL", "withCheckSql": "x > 0"},
     ),
     (
         ["role", "row-policy", "update", "rw1", "--predicate-sql", "1=1"],
         "POST", "/api/role/row-policy/update", {}, {"id": "rw1", "predicateSql": "1=1"},
+    ),
+    (
+        ["role", "row-policy", "update", "rw1", "--name", "n2"],
+        "POST", "/api/role/row-policy/update", {}, {"id": "rw1", "name": "n2"},
+    ),
+    (
+        ["role", "row-policy", "update", "rw1", "--role-id", "r2"],
+        "POST", "/api/role/row-policy/update", {}, {"id": "rw1", "roleId": "r2"},
     ),
     (["role", "row-policy", "delete", "rw1"], "POST", "/api/role/row-policy/delete", {}, {"id": "rw1"}),
     (
@@ -641,8 +690,20 @@ CASES = [
         "GET", "/api/profile/statements", {"limit": "10"}, None,
     ),
     (
+        ["profile", "statement-run", "42"],
+        "GET", "/api/profile/statements/42/run", {}, None,
+    ),
+    (
+        ["history", "run", "42"],
+        "GET", "/api/history/statements/42/run", {}, None,
+    ),
+    (
         ["profile", "pools"],
         "GET", "/api/profile/pools", {}, None,
+    ),
+    (
+        ["profile", "databases"],
+        "GET", "/api/profile/databases", {}, None,
     ),
     (
         ["tenant", "set-acl", "acme", "--mode", "opa", "--opa-url", "http://opa:8181", "--opa-token", "tok"],

@@ -45,7 +45,9 @@ final case class Pool(
     // Owner-declared demand scale-out band. Both None = fixed-size pool
     // (exact pre-0025 behavior). Set together or not at all; REST validates.
     minNodes: Option[Int] = None,
-    maxNodes: Option[Int] = None
+    maxNodes: Option[Int] = None,
+    // Distributed-query settings; off by default.
+    split: SplitSettings = SplitSettings.Default
 ):
   /** Effective scheduling plan: either the explicit cohorts, or one synthesized placement-less
     * cohort carrying the flat distribution.

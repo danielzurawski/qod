@@ -1,3 +1,5 @@
+import errno
+import os
 import sys
 from dataclasses import dataclass
 
@@ -24,8 +26,13 @@ class AppCtx:
 
 def _version_callback(value: bool) -> None:
     if value:
-        typer.echo(f"qod {__version__}")
+        hint = "  --.- --- -.." if _stdout_is_tty() else ""
+        typer.echo(f"qod {__version__}{hint}")
         raise typer.Exit()
+
+
+def _stdout_is_tty() -> bool:
+    return sys.stdout.isatty()
 
 
 def _stderr_is_tty() -> bool:
@@ -178,7 +185,35 @@ app.command("setup")(setup_cmd.setup)
 app.command("status")(status_cmd.status)
 
 
+def _reader_left(e: OSError) -> bool:
+    """Whether a write failed because the reader of stdout closed its end of the pipe.
+
+    POSIX says so with EPIPE (BrokenPipeError); Windows answers EINVAL to a
+    write into a pipe whose reader is gone.
+    """
+    if isinstance(e, BrokenPipeError):
+        return True
+    return sys.platform == "win32" and e.errno == errno.EINVAL
+
+
 def main() -> None:
+    from . import morse
+
+    signal = morse.parse_signal(sys.argv[1:])
+    if signal is not None:
+        # The signal runs before Click, so it lacks Click's guard against a
+        # closed pipe: do the same here (silent, exit code 1).
+        try:
+            code = morse.run(signal)
+            sys.stdout.flush()
+        except OSError as e:
+            if not _reader_left(e):
+                raise
+            # Python's "Note on SIGPIPE": point stdout at devnull so the
+            # interpreter's final flush does not report the error again.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            raise SystemExit(1) from None
+        raise SystemExit(code)
     app()
 
 

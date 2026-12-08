@@ -2,18 +2,595 @@
 
 ## Unreleased
 
+### Upgrading
+
+- **Restart every node after upgrading: this release speaks node protocol 13** (session handle
+  version 11). A node an earlier release started refuses this manager's handles, the health probe's
+  included, so it is never routed to until it restarts; on Kubernetes pull this release's node
+  image, and fleet servers need this release's `qod fleet join`. Only a node of this protocol reads
+  the task a handle now carries, which is why an older one may not serve.
+- **Liquibase 0062 names every stored row policy and is one way.** Each policy becomes `<role>_all`
+  (the role name lowercased, cut to 50 characters; `_2`, `_3` on a clash within a table). Rolling
+  back needs a restore, so back up the control-plane database first.
+- **Scripts and clients must change.** Admin SQL using `FOR ROLE` in a policy statement or
+  `CREATE OR REPLACE ROW POLICY` is refused with a hint and must be rewritten. REST
+  (`/api/role/row-policy/create`) and MCP (`create_row_policy`) callers must send a `name`.
+  `SHOW ROW POLICIES` now lists the name first and adds the command, so a script reading its
+  columns by position must change.
+- **Finish the rollout before creating, altering or dropping row policies:** an older replica's
+  `CREATE OR REPLACE ROW POLICY ... FOR ROLE` replaces one of the role's policies on the table and
+  deletes the others, its `DROP ROW POLICY ON <table> FOR ROLE <role>` deletes every policy of that
+  role on the table, named ones included, and its creates fail.
+- **Upgrade the `qod` CLI:** `qod role row-policy create` needs `--name`.
+- **Fleet: upgrade `qod fleet join` on every server with the managers.** A join process of this
+  release reports the SHA-256 of its assignment's token, which the manager needs to tell a report
+  about a new claim from a late one about the server's previous claim. Until a server runs it, a
+  start on that server is confirmed by time as before, and a new leader's discovery judges that
+  server's reports by their state alone, so a late report about its previous claim can still
+  release a maintenance or merge node running there. The claim fencing (see Fixed) holds once no
+  manager of an earlier release, and none of its writes, remains. The order is free: both releases
+  read each other's heartbeats.
+
+### Breaking
+
+- **Git no longer holds the qod-node binaries.** CI builds them for every release, snapshot and
+  image, so released jars, wheels and images still bundle them. A jar, qod wheel or image built from
+  a checkout bundles them only after `scripts/dev/fetch-qod-node-binaries.sh` (which downloads the
+  ones CI built for that commit) or, for the host's platform alone, `QOD_VERSION=BUILD
+  ./scripts/run-jar.sh`; without either, its manager boots only with `QOD_NODE_BIN` and says so.
+  `scripts/release/refresh-qod-node-binaries.sh` is gone.
+- **Intel Macs (osx-x86_64) are no longer supported.** No libquackwire, qod-node or embedded
+  Postgres is built for them any more. On an Intel Mac, `qod start`, `qod serve`, `qod fleet join`,
+  `scripts/run-jar.sh` and the manager jar refuse at once, before any download, and point to the
+  Docker image, which keeps working there; every `qod` command that talks to a manager elsewhere
+  keeps working. An x86_64 Python or JVM under Rosetta on Apple Silicon reads as an Intel Mac and is
+  told to use an arm64 one.
+- **Row policies take PostgreSQL's syntax and are named.** `CREATE ROW POLICY <name> ON
+  <table> [FOR ALL | SELECT] TO <role> USING (...)` creates one; `ALTER ROW POLICY <name> ON <table>`
+  changes its role or predicate or (`RENAME TO`) its name; `DROP ROW POLICY <name> ON <table>` drops
+  it. A name is unique per tenant and table; several policies of one role on one table combine with
+  OR. `FOR ROLE` (row and column policies) and `CREATE OR REPLACE ROW POLICY` are refused with a hint;
+  column policies take `TO <role>`. Every stored row policy is named `<role>_all` (`_2`, ... on a
+  clash). REST, MCP, the manifest and `qod role row-policy` carry `name` and `command`; a manifest
+  entry without a name gets one the same way, so older backups import. `FOR INSERT`, `FOR UPDATE`,
+  `FOR DELETE` and `WITH CHECK` are parsed and refused until governed writes ship. Liquibase 0062 is
+  one way: back up the control-plane database first.
+
 ### Added
+
+- **Distributed queries.** A lone `SELECT` over a pool's DuckLake tables can run on several idle
+  nodes of the pool at once. The manager asks one node for DuckDB's optimized plan of the statement,
+  plans it into stages whose tasks each read a range of a table's files and send each other rows
+  node to node over Arrow Flight, and runs it so only when it predicts a gain
+  (`QOD_SPLIT_MIN_SECONDS`, `QOD_SPLIT_MIN_GAIN`, learned rates). Every task runs as the caller,
+  under the caller's grants and column and row policies, and reads the same DuckLake snapshot; a
+  run that fails before its answer's first byte reruns the statement on one node. Off by default,
+  per pool: `qod pool set-split --split`, `POST /api/pool/setSplit`, MCP `set_pool_split`, or
+  `split` on `pool/create`; `QOD_SPLIT_ENABLED=false` turns it off on every pool. Settings in the
+  `split` (`QOD_SPLIT_*`) and `engine` (`QOD_ENGINE_*`) blocks, metrics `qod_split_*` and
+  `qod_engine_*`. Nodes exchange rows on their node port plus one: on a fleet, open it between the
+  servers (a worker container publishes both ports); the chart's NetworkPolicies open it between
+  node pods; the local runtime leases node ports in pairs. Linux and macOS nodes only: a pool with a
+  Windows reader never distributes.
+- **How a statement ran, in the console.** A click on a statement in Audit > Statements or Profile >
+  Recent statements opens a detail drawer: who ran it, its timings and error, its SQL as sent (a
+  "show as sent" box, checked by default, lays it out on several lines when cleared; a copy button)
+  and, for a distributed run, its stage graph (each stage's operators, cuts and tasks, the exchanges
+  between stages with the bytes they moved) above a node timeline of every task, the two linked by
+  selection. Up and Down move through the list, Esc closes. The list keeps each statement on one
+  line, with a pill for a distributed run.
+  Statement history records the profile of each distributed run (a new `run_profile` column), except
+  for a principal holding column or row policies, whose run shape stays withheld, as do the bytes the
+  split decision measured (`bytesRead`, one-node rows included): both follow rows the policies hide.
+  New routes `GET /api/history/statements/{id}/run` (admins, tenant-scoped) and `GET
+  /api/profile/statements/{id}/run` (the caller's own statements), and the commands `qod history run
+  <id>` and `qod profile statement-run <id>`.
+- **Profile > Recent statements reads statement history**, like the admin list, so every replica answers
+  the same list and each row opens its detail; a statement shows there a few seconds after it ran, and
+  the list is empty with `QOD_TELEMETRY_STORE=none`. `GET /api/profile/statements` (and MCP `my_usage`)
+  now answer the admin list's rows (`username`, `id`, the run fields) instead of the ring's.
+- **Row policy names in the console, MCP and CLI.** The role's row-policy section shows name and
+  command, and the edit form renames a policy, moves it to another role and changes its predicate.
+  `update_row_policy` (MCP) and `qod role row-policy update` take `name` and `role_id` beside the
+  predicate.
+- **Two HA gauges for the leader duties.** Each replica exports `qod_ha_reconcile_waiting` (1 while
+  it leads and the prerequisites of its current term's leader duties, which periodic reconcile
+  waits for, have not completed) and `qod_ha_leader_term` (how many times it has won the leader
+  lock since it started, 0 while it follows, 1 on a single manager; not comparable across
+  replicas), so a reconcile held back after a leader change shows without INFO or WARN logging.
+- Signal received.
+
+### Changed
+
+- **HA refuses to boot with `QOD_LEADER_RETRY_SEC` outside 1 to 60 seconds.** The HA lock
+  sessions' timeouts are multiples of it (see Fixed), and 0 left them without one.
+- **HA needs PostgreSQL 14 or later for the control plane.** The coordinator's heartbeat deadline
+  is `idle_session_timeout`, which older servers lack: there the coordinator never connects, no
+  replica leads, and one ERROR says so.
+- **Quick Connect: pick one of your tokens, or name the new one.** A Token select offers New token
+  and your live tokens open to the chosen database and pool (newest first, a read-only one marked
+  so). Picking one shows every tool setup with `<YOUR_TOKEN>` in place of its secret, which was
+  shown only once, when it was created. A new token is no longer named `<db> · <date>` for you:
+  Create token needs a name, and refuses one that any of your listed tokens already holds (ignoring
+  case and surrounding spaces, a revoked or expired one included until it is deleted).
+
+### Fixed
+
+- **HA: a lost leader no longer keeps the leader lock for hours, and a stuck one stops leading
+  (#407).** The coordinator's connection and the pool locks' had no socket timeout and no
+  keepalive. After a leader's host or network was lost, Postgres kept its session, with the leader
+  and pool locks, until its own TCP keepalive gave up: over two hours with Linux's defaults, or about
+  15 minutes once a NOTIFY was in flight, and no replica led meanwhile. A tick whose answer was lost
+  waited for ever with the leadership still claimed, so two replicas could both lead. Each lock
+  session now sets its own TCP keepalive and `tcp_user_timeout`, so Postgres ends a lost replica's
+  session, freeing its locks, 8 HA ticks (`QOD_LEADER_RETRY_SEC`, 3 s by default: 24 s) after it last
+  heard from it; every statement on these sessions waits at most 3 ticks for an answer, after which
+  the coordinator demotes; and the coordinator's session carries a heartbeat deadline the server
+  enforces (`idle_session_timeout`, 8 ticks), so a leader whose connection a proxy holds open
+  without forwarding, or whose tick its NOTIFY handlers hold, hands the lead to a standby after 8
+  ticks too. A leader stops claiming its term 6 ticks after it sent the last round trip that found
+  its lock held, whatever its tick is blocked on, before the server can free the lock. A wait for a
+  pool lock is a series of one-tick waits, so another replica's long mutation never times it out. A replica that is up but
+  cut off from Postgres now loses its pool locks after 8 ticks too, while a mutation it started may
+  still run.
+- **A node whose row cannot be written is stopped, so a Kubernetes slot no longer stays empty
+  (#409).** When the control plane failed to write a node's row (a brief Postgres outage) after a
+  pool create, a scale-up, a resume or a reconcile pass had started its nodes, those nodes kept
+  running with no row, and a respawn's or a restart's replacement kept running behind a row that
+  still named the node it replaced. Local and fleet nodes healed at their next start, but on
+  Kubernetes every later start of the same id conflicted with the leftover pod, so that pool's
+  reconcile failed on every pass, holding its lock for the stop timeout (60 s by default) each time,
+  until someone deleted the pods by hand. A node is now stopped when its row, or a scale's new
+  target, cannot be written, or when its caller is cancelled (a request timeout, a shutdown) while
+  nodes start; a row already written stays, and the next reconcile pass starts the missing slots. A
+  started node enters the pool cache only once its row is written, and a cancellation that arrives
+  once the nodes have started waits for their rows and the cache.
+- **A fleet release no longer clears a claim made after it was read.** A node start, the orphan
+  release of a leader's discovery and a drain identified a claim by its node id (with the epoch,
+  which restarts when a server is removed and joins again), so a release could clear a newer claim
+  of the same node, made by another manager or after a re-join, and a start could take a newer
+  claim's node for its own. A claim is now its server, its node id and its assignment's random
+  token: a start whose claim was replaced fails as a lost claim, and its cleanup releases only its
+  own claim. The orphan release judges again at the write whether the claim is still unconfirmed,
+  not reported running and not tracked by a node row, so a maintenance or merge node that reports
+  `running` meanwhile is kept, and so is a node whose start returned meanwhile: a start writes its
+  node row only while its claim holds, under the same server row lock the release takes, and a
+  change of a node's max concurrency never inserts a row. A drain marks its server unschedulable
+  and releases what it holds in one transaction, so it never releases a claim made after an
+  undrain or a node moved to another server. These guarantees hold once every manager runs this
+  release and no write of an older one is still in flight: an older manager releases by node id.
+  This fix needs no schema change.
+- **A fleet start confirms only on a report of its own claim.** A heartbeat checks its node state
+  against the server row without a lock, and the store stamps it with its transaction's start, so a
+  report about the previous claim of a server could carry a later stamp than a replacement claim and
+  confirm it (or fail it) before the server ran the new assignment; the start then returned a node
+  that did not accept its token. `qod fleet join` now reports the SHA-256 of its assignment's token
+  (`node.tokenSha256`), the manager stores it with the node state and the time of that heartbeat
+  (Liquibase `0063`, two new nullable columns of `qodstate_fleet_heartbeat`), and a start waits for
+  a report that names its own token, also after a server was removed and joined again with its
+  epoch restarted. A report without a digest is judged by time, as before: one from a join process
+  of an earlier release, and one that a manager of an earlier release recorded during a rolling
+  upgrade (the digest of an earlier report is not read once a later heartbeat replaced its state).
+  Upgrade `qod fleet join` with the managers (see Upgrading).
+- **A fleet orphan release judges only a report about its own claim.** A new leader's discovery
+  released a claim with no node row whenever its server's latest report was not `running`, so a
+  late `stopped` about the server's previous claim, or a `none` recorded before the claim, could
+  release a maintenance or merge node just claimed there and end its run. A report now counts only
+  as one about that claim: a report naming another claim's token keeps the claim, and `none`
+  counts only when recorded after the claim. A claim with no node row on a server silent longer
+  than the fleet calls a server dead (the larger of `QOD_FLEET_HEARTBEAT_TIMEOUT_SEC` and
+  `QOD_FLEET_REASSIGN_AFTER_SEC`, the threshold at which reconcile moves a dead server's nodes;
+  never with `QOD_FLEET_REASSIGN_AFTER_SEC=-1`) is released whatever its last report, a running
+  maintenance or merge node's included, so a server silent since before the claim no longer holds
+  it for good. A server whose `qod fleet join` predates this release sends no token digest, so its
+  reports are still judged by their state alone.
+- **An HA manager that becomes leader after its boot now reconciles and runs the leader duties.** A
+  manager that booted as a follower never ran a reconcile pass or the leader duties after it won the
+  advisory lock (`ha: acquired leadership`), so after a rolling manager restart a node whose fleet
+  server then stopped stayed on that server, with `pending` 0, until `POST /api/node/restart`. A
+  manager that won the lock during its own boot logged `ha: booting as follower` and ran the leader
+  duties on every HA refresh tick. Every HA replica now serves before it runs the leader duties, and
+  the leader runs them once each time it wins the lock (also when it wins it back after a demotion),
+  at once: winning the lock wakes the HA refresh loop, so a promotion no longer waits for the next
+  refresh tick (`QOD_TOPOLOGY_REFRESH_SEC`), which retries what the term has not completed: a failed
+  tick resumes at the first of bootstrap, restore, provisioning and the plan of the DuckLake inits
+  that has not completed, so it no longer runs the demo bootstrap again; once those completed, a
+  failed later step makes the next tick run every later step again. A replica whose boot tick wins
+  the lock logs `ha: leading at boot; leader duties run once REST is up` and runs them as soon as
+  REST is up. Periodic reconcile waits for bootstrap, a complete restore, provisioning and the plan
+  of the term's DuckLake inits; with `QOD_RECONCILE_INTERVAL_SEC=0` a term's only reconcile is the
+  leader duty's, which runs after the DuckLake inits and discovery and so waits for them. While
+  those steps fail, the first failed tick of a term logs an ERROR naming the step and the term (`ha:
+  reconcile waits in term N: ...`), each later one the same line as a WARN, every 10 consecutive
+  failures (about 5 minutes) an ERROR (`ha: reconcile stalled in term N: ...`), and the tick that
+  completes them an INFO (`ha: reconcile open in term N after K failed ticks of the leader duties`).
+  A manager that loses the lock stops reconciling and starts no further leader duty, with an INFO
+  (`ha: term N ended while its leader duties ran; ...`): a duty already running, a reconcile pass
+  included, finishes, and the DuckLake init pass stops before its next database, or before an init
+  it was about to start (that database stays planned for the next term), with an INFO of its own.
+  The demo bootstrap (`QOD_BOOTSTRAP_YAML`), one of the leader duties, skips a store that holds
+  a tenant without waiting for any lock, and imports into an empty one in a transaction that keeps
+  other tenants from being created, so a leader that runs it on promotion never imports over tenants
+  another replica creates meanwhile. It waits at most 5 seconds for tenant writes in progress; past
+  that the duty fails and is retried on the next tick, with the logs above.
+- **A slow catalog no longer holds back every pool after a leader change.** A new leader ran the
+  DuckLake init of every database, one after the other, before its first reconcile, and again at
+  every new term, so one slow or unreachable catalog kept the dead nodes of every database from
+  being respawned. The inits now run after the term's reconcile opens, one database at a time, and
+  reconcile holds back only the pools of the databases whose init the term has not attempted yet
+  (INFO `reconcile: holding N pool(s) of tenant-db '<db>' until its DuckLake init has run`),
+  releasing each database's pools once its init ran, failed or timed out. The inits still run one at
+  a time, so a slow catalog holds back its own pools and those of the databases planned after it
+  until its init ends. An init that ends after its database's row changed (a new data path, say)
+  records nothing, neither success nor failure: the database's pools stay held and the same pass
+  attempts an init of the current configuration. A retry of an init that timed out or failed, run
+  before each reconcile pass, holds its database's pools while it runs, and one that ends after the
+  row changed runs again at once with the current configuration, so the pools are released only once
+  an init of it has run; a database deleted, or blocked for a local data path, is no longer retried.
+  The retry checks before each attempt, again once no other init of the database runs and again
+  right before its init, that the replica still leads; otherwise it runs nothing and leaves the
+  database owed for the next tick it leads: any hold already placed stays, one this round placed just
+  before that last check included, its pools held, and so does its pending mark or failure. A term's pass that finds a retry an earlier term started running for a
+  database does not wait for it: it leaves the database to that retry and holds its pools until a
+  retry has initialized its current configuration, so a planned init never ends a running retry's
+  hold. This hold orders an init of a database's
+  current configuration before the heal of its pools. It does not cover a row edited while a
+  reconcile pass has already chosen the pools it starts, nor a row edited while no init of it runs:
+  such a row (`database/update` runs no init) is still initialized only at the next term, unless it
+  holds a pending mark, a failure whose delay has passed or an outstanding retry hold: the next
+  retry, before a reconcile pass, runs it with its current configuration. A catalog this manager process
+  already initialized, whose row has not changed and whose last init succeeded, is not initialized
+  again at each new term; a new or changed row, or one whose init failed, timed out or was refused,
+  is. A catalog changed outside QoD while its row stays the same is initialized again only once the
+  manager restarts.
+- **The DuckLake init no longer waits without bound on a held init lock or an unreachable catalog
+  server.** The init lock (`qod-ducklake-init:<db>`) had no lock timeout, so a node spawning against
+  the catalog or another manager's init held the init as long as it ran. The init now waits at most
+  5 seconds for that lock, as for the catalog's table locks, and is retried later. Every connection
+  it opens to the catalog's server has a 10 second connect timeout and TCP keepalive, and its JDBC
+  connections a 20 second login and a 60 second answer timeout, so an unreachable server, or one
+  that stops answering those connections, fails the init, which is retried, instead of holding it.
+  The ATTACH's own connection has no answer timeout: a server that stays reachable but never answers
+  one of its statements still holds the init, and with it the leader's later duties; during a
+  `database/create` it also holds every restore on that replica, which keeps the leader's reconcile
+  closed.
+- **A new leader's reconcile is no longer held back by local writes.** A restore of the caches was
+  skipped whenever local writes held the lock it needs for 5 seconds, and the term's reconcile
+  waited for a complete restore, so a steady stream of overlapping writes on the leader kept
+  reconcile closed for every database. A restore waiting for the lock now holds new local writes on
+  that replica back until it has run: it waits at most 5 seconds for the lock, and once it holds it,
+  those writes also wait while it reads the store and refreshes the caches. Once a restore times out
+  behind a long write (a slow database create), that hold is lifted until the writes admitted before
+  that first timeout have ended, so other writes go on; a restore that times out again meanwhile
+  keeps that first point, so a chain of long writes cannot keep the hold lifted. A restore that read
+  the store after the term's bootstrap step now counts for the term, whatever ran it (a NOTIFY, a
+  snapshot refresh). A restore owed after a timeout runs at a write's end only when no other write
+  holds the lock, so it no longer makes an unrelated request wait up to 5 seconds.
+- **A fleet node whose row write is refused leaves the pool at once.** When a node's claim was
+  released between its start and its row write (a drain, an orphan release), the node got no row
+  but stayed in a single manager's pool cache, and the create, scale-up or resume that started it
+  listed it, until a later pass replaced it. Such a node now leaves the pool cache and the health
+  tracker at once, a create, scale-up or resume answers only the nodes it recorded, and the next
+  reconcile pass starts the slot again.
+- **A fleet node restart whose replacement loses its claim answers `503 claim_lost`.** `qod node
+  restart` (`POST /api/node/restart`, MCP `restart_node`) reported success when the replacement's
+  server was drained, or its claim released, between its start and its row write: the restart
+  cleared the node's quarantine and the pool listed a node no server ran. It now answers `503
+  claim_lost` (retryable, audited as an error): the node is stopped, its row and any quarantine are
+  kept for now, and reconcile starts it again; retry the restart.
+- **A node's max concurrency set during a restart, a respawn or a scale is no longer lost.** `qod
+  node set-max-concurrent` (`POST /api/node/setMaxConcurrent`, MCP `set_node_max_concurrent`) could
+  land while a restart or a respawn started the node's replacement and be overwritten, or leave the
+  node row and the cap routing uses disagreeing, and it answered success for a node with no row. It
+  now takes the pool's lock, so it waits for whatever holds that lock (a create, scale, restart,
+  reconcile pass, suspend or delete in progress; a node start alone takes up to the node startup
+  timeout) and applies to the node the pool then holds, and it answers `404
+  not_found`, changing nothing, for a node with no row yet. A restart's replacement takes the max
+  concurrency of the node's row, and a scale or a pool delete acts on the pool as it finds it once
+  it holds the lock.
+- **A pool delete or scale on an HA replica whose cache is behind no longer misses a peer's nodes.**
+  Both acted on the nodes in the serving replica's cache. After another replica scaled the pool up,
+  and before its change reached this one, a delete or a scale to zero there stopped only the nodes
+  it knew of. A delete then removed the other node's row but left the node running (on a fleet,
+  holding its server assignment), with nothing left to find it; a scale to zero left it running with
+  its row, and reconcile does not stop a node over the target. A scale-up there numbered its new
+  nodes from its own count and started a node over one already running, on a fleet taking over its
+  server claim.
+  Both now act on the pool's node rows read under the pool's lock: a delete stops every node a row
+  names before it deletes the rows, and a scale counts and numbers the nodes by those rows. A
+  scale-down selects the nodes with the highest numbers for removal (it selected the last name in
+  text order, so a pool of ten nodes scaled to nine lost `-9` and kept `-10`).
+- **A scale on an HA replica whose cache is behind keeps the target it is asked for and the flags
+  another replica wrote.** A scale compared the target asked for with the serving replica's cached
+  one and wrote the target over its cached pool row. After another replica scaled a fleet pool up to
+  slots still waiting for a server, a scale back to the old target there answered success and wrote
+  nothing, so the extra node started once a server joined; a scale there also wrote back a pool
+  disable it had not seen, and started nodes for a pool another replica had suspended. A scale now
+  reads the pool's stored row under the pool's lock, compares and persists the target against it
+  (also when no node moves) and keeps every other field of it except its cohorts, which a scale
+  clears when it writes the target, and refuses a pool stored as
+  suspended (`409 pool_suspended`, as for a pool the replica already knows is suspended); a stop of
+  such a pool stops it as a suspended pool.
+- **A statement routed to a dead server's address fails over within 5 s.** A connect to a node had no
+  bound, so a statement sent to the address of a server that died waited for the kernel's connect
+  retries (about 75 to 140 s) before it failed as not sent and the router retried it on another
+  node. A connect now fails after 5 s (`QuackProtocol.NodeConnectTimeout`), on the manager's node
+  client and on the native front door's. The manager's node client now speaks HTTP/1.1 only, as the
+  front door's already did.
+- **A follower routes to a node a peer moved once it has checked the new process** (#429). After the
+  leader restarted the nodes of a dead fleet server on other servers, a follower kept their old
+  health and probed them one after the other, each ping to a dead address waiting for the kernel's
+  connect retries, so the nodes stayed unhealthy there for minutes. Each replica now keeps the
+  health it measured with the node process it measured it on. A node a peer restarted under the
+  same id (another host, port or process) reads as `not_checked`, out of routing, until this
+  replica's probe asks the new process, within a fraction of a second. A late answer from the old
+  address is dropped, a statement's outcome on one process never changes another's health, and an
+  operator quarantine and the node's load counters are kept. Each request of the health loop (the
+  probe, its canary, its `enable_external_access` read and the reads after a healthy probe) is
+  bounded by the node lease (`QOD_QUACK_NODE_LEASE_SEC`, 30 s by default), and a tick that fails no
+  longer ends the loop.
+- **A node takes statements only once its manager has checked it, and a slow node no longer delays
+  the other nodes' checks.** A node just started, adopted at boot or restarted by a peer was
+  routable from its start, before any health check, so until the next tick of the health loop a
+  statement could reach a node whose process did not listen yet, or one that runs without
+  enforcement. Each replica now keeps a node out of routing (`not_checked`) until its own probe has
+  answered for the node's process, and checks such a node within a quarter of a second rather than
+  at the next tick. A statement sent meanwhile to a pool with no other node for it waits for that
+  check, up to `PROXY_RESUME_HOLD_TIMEOUT_SEC`, rather than fail. The health loop checks nodes in
+  parallel, at most 32 at once and one check per node process at a time, so a node that answers
+  slowly no longer holds the others' checks back; every request of a check, the federated catalog
+  attach check included, is bounded by the node lease over its whole answer (a node that sent the
+  start of an answer and then stalled held its check for as long as the connection stayed up), and a
+  probe loop that stops is started again. An answer about a node's old process that arrives after its
+  new process was checked is dropped, so it can no longer take the node out of routing again, and it
+  publishes no engine or authorization counters under the node's id. A node process now enters
+  routing only once its manager has seen it refuse a statement that carries no session handle: an
+  inconclusive check of that (a timeout, a 5xx) used to admit a new process, and now keeps it out
+  and checks it again; once seen, such a check no longer takes the node out. A node seen running such
+  a statement stays out of routing until a check sees it refuse one again: a statement it served
+  successfully meanwhile used to put it back. A statement also waits for a node's first check when
+  every checked node is at capacity, rather than be refused, except one its transaction pins to a
+  node, which goes there at once.
+- **The control plane runs at READ COMMITTED whatever the server's default** (#416). Its pools
+  and the connections it opens for rows took the server's `default_transaction_isolation`, so on a
+  Postgres set to REPEATABLE READ or SERIALIZABLE, concurrent writes the code expects to wait for
+  each other (fleet claims, upserts two replicas race, the lockout counter) could fail with a
+  serialization error, failing the request or the reconcile pass. Every control-plane pool and
+  every connection it opens to read or write rows now pins READ COMMITTED.
+- **A kill no longer commits the write it stops.** A client's write (stamped by default,
+  `QOD_STAMP_WRITES`), a table restore and an undrop commit when their result is read. A kill that
+  landed after the node had answered, while that result was still open (`POST
+  /api/statement/kill`, or the kill that revoking a personal access token runs), closed the result,
+  and the close sent the COMMIT: the statement was reported killed while the write landed. The
+  kill now drops the COMMIT, so the write rolls back with its connection.
+- **A stopping manager waits for its running statements again** (#413). The drain's deadline was
+  set when the manager booted, so a manager up longer than `QOD_DRAIN_TIMEOUT_SEC` (60 s), the
+  usual case at a rolling update, cut its running FlightSQL statements off at once on SIGTERM. It
+  now waits up to `QOD_DRAIN_TIMEOUT_SEC` from the signal.
+- **An HA leader that is stopping hands over leadership before it drains** (#414). It held the
+  leader lock until its whole shutdown ended, so no replica ran reconcile or the other leader
+  duties meanwhile. It now releases the lock as soon as its duties stop, and another replica takes
+  over within one HA tick (`QOD_LEADER_RETRY_SEC`, 3 s) while it finishes its own statements.
+- **A manager whose FlightSQL edge or Quack front door cannot start exits** (#406). It logged one
+  ERROR and stayed up with REST answering, `/health` and `/ready` at 200, so no probe restarted it;
+  under HA it also kept the leader lock its boot had won, and no replica ran reconcile,
+  maintenance, autoscale, hibernation or the sweeps until it was killed. It now releases the leader
+  lock, stops the nodes it started on the local runtime and exits non-zero, so another replica
+  leads within one HA tick and Kubernetes restarts the pod.
+- **The Helm chart's NetworkPolicies let the manager reach its node pods** (#419). With
+  `networkPolicy.enabled`, both policies opened TCP 21900-22500, the local backend's node ports,
+  while node pods listen on 8080, so no pool became ready. They now open `quackNode.port` (new,
+  default 8080), which the chart also passes to the manager as `QOD_K8S_QUACK_PORT`.
+  `networkPolicy.nodePortRange` is removed and refused at render, as is `env.QOD_K8S_QUACK_PORT`:
+  drop the range from your values, and set `quackNode.port` instead of the env.
+  `scripts/ci/chart-checks.sh` (workflow `helm chart`) checks the rendered ports.
+- **FlightSQL answers ENUM columns** (#420). DuckDB exports an ENUM as a dictionary-encoded Arrow
+  column, and the edge started its stream without the dictionaries, so any FlightSQL query
+  returning one failed with an internal error (a `NullPointerException` in the manager log). The
+  edge now sends ENUM values as text, at any depth (inside a LIST or a STRUCT too), and announces
+  them as `VARCHAR` in the statement's schema, since the Arrow Flight SQL JDBC driver reads no
+  dictionary and would show the indexes (`2` for `'happy'`). Such a column carries the Flight SQL
+  type name `ENUM`, which the JDBC driver shows as `TYPE_NAME` in `DatabaseMetaData.getColumns`
+  (its result-set metadata says `VARCHAR`, from the Arrow type alone). The readers that wrap a
+  node's result also answer dictionary lookups now, which the REST data edge's encoder of an ENUM
+  needed too.
+- **The macOS natives run on macOS 11.0 and later.** qod-node and libquackwire took the macOS of
+  the machine that built them: on Apple Silicon 0.15.0 to 0.16.1 required macOS 26 (most earlier
+  releases 15 or 26), on Intel macOS 15, so on an earlier macOS libquackwire could not load and the
+  manager refused to boot. Both natives now build for macOS 11.0, the minimum of the libduckdb they
+  load and of the Temurin 25 runtime the CLI provisions (`native/cmake/macos-deployment-target.cmake`),
+  and the release gate refuses a macOS binary that needs a newer one
+  (`scripts/release/macos-floor.sh`). `qod serve --demo --s3` on Apple Silicon needs macOS 13, the
+  minimum of the SeaweedFS it runs.
+
+## 0.16.1
+
+### Upgrading
+
+- **Restart every node after upgrading: this release speaks node protocol 11** (session handle
+  version 9). A node an earlier release started refuses this manager's handles, the health probe's
+  included, so it is never routed to until it restarts; on Kubernetes pull this release's node
+  image, and fleet servers need this release's `qod fleet join`. Only a protocol 11 node refuses a
+  tenant's read of a table's `filename` column and keeps file names out of EXPLAIN ANALYZE (see
+  Security), which is why an older one may not serve.
+
+### Added
+
+- **Quick Connect in the admin console.** A tenant admin or a tenant user finds Quick Connect
+  (`/ui/connect`) at the top of the sidebar and lands there after signing in: pick a database (each
+  shown with its table count) and one of its pools, choose Read only or Read and write, create one
+  personal access token scoped to that database (90 days, never with the creator's admin
+  standing), and copy the finished setup of any tool
+  (the MCP clients, Python, DBeaver/JDBC, dbt, the qod CLI) for the chosen pool. A "Manage access
+  tokens" link opens Profile > Access tokens. Superusers and staff do not see it and keep their
+  landing. Branch databases are not offered.
+- **Copy icons on tokens and tool setups.** Quick Connect's new token has a copy icon on the right
+  of its field, and every tool setup, there and on Profile > Access tokens, has one in its top-right
+  corner; it turns to a check mark once copied. Quick Connect's "Copy your token now" warning is no
+  longer shown as a green success notice.
+- **`GET /api/profile/databases`** (`qod profile databases`): the databases a caller may connect
+  to, those of the pools `/api/profile/pools` lists, each with its table count, on the profile
+  allowlist so a tenant user can read it. `/api/database/list` entries carry `branchOf` (the
+  parent's id) on a branch.
+- **Module console links can sit under the Audit group.** `ConsoleLink` takes a `group`
+  (`ConsoleLinkGroup.Top`, the default: the top of the sidebar as before; or
+  `ConsoleLinkGroup.Audit`: inside the Audit group, after its own entries, for the audiences that
+  see Audit). `GET /api/config/client` carries it on each `consoleLinks` entry (`group`: `top` or
+  `audit`), and the link panel opens a grouped link like a top one. A hosted product can list its
+  Billing page beside Statements and Usage.
+
+### Changed
+
+- **Under a column or a row policy, MCP shows a member the author and message of their own commits only**
+  (#314). In `table_history` and `list_snapshots`, a member holding either policy now gets
+  `author` and `commitMessage` as null on every commit but their own, one stamped exactly
+  `tenant:<tenant id>/user:<user name>` (case included); a commit with no author counts as not
+  their own. The snapshot id, date and kind of change stay. `list_snapshots` still nulls the
+  message of their own commit when the snapshot also touched a table they cannot read or has a
+  change that names no table. `list_snapshots` also leaves out of `tags`, for such a member, every
+  tag whose `createdBy` is set and is not exactly their user name: only a branch merge sets it, and
+  the tag's `merge-<branch>-<id>` name with its creator would give back the message and author. The
+  snapshot stays listed. Tags with no `createdBy`, such as those created by hand, stay, name
+  included. Members holding no policy, admins and superusers see what they saw, and counts and
+  table filtering are unchanged. The REST catalog endpoints and the `iceberg` arguments are
+  unchanged.
+
+### Security
+
+- **The operator's managed bucket is no longer shown to tenants.** With managed storage on, a caller
+  who is not a superuser (a tenant admin, a tenant user, their tokens, MCP) reads
+  `s3://<display bucket>/<tenant>_<name>-<id8>/` where the real bucket or endpoint would appear:
+  database, pool and catalog answers, and error texts (statement history, maintenance runs, branch
+  merges, restarts, SQL errors on FlightSQL, the native Quack front door, REST and MCP). A managed
+  database's `objectStore` comes back empty (it carried the operator's endpoint and access key id).
+  What a tenant wrote is not rewritten: query results (`run_sql`, previews), the SQL text in
+  statement history, an initSql a tenant wrote, and the part of an error that echoes the caller's
+  own statement or request read as written, so the answer to a correct guess of the bucket or
+  endpoint is the same as to a wrong one. A tenant's own bucket, endpoint or URL on the same
+  provider reads as written. A tenant admin who sends a shown value back keeps the stored one, and
+  a value that newly names the display bucket is refused with `400 masked_location`. qod-node now
+  refuses a tenant's statement that uses a table's `filename` virtual column (each row's data file
+  URL) anywhere in its plan, correlated subqueries, LATERAL and `unnest` included; an UPDATE,
+  DELETE or MERGE that uses it only as DuckLake's row id runs. EXPLAIN ANALYZE still runs for a
+  tenant, without the scans' file names (`Filename(s)`). DuckLake's metadata tables,
+  `ducklake_list_files`, `duckdb_secrets()`, `duckdb_databases()` and `current_setting()` were
+  already superuser-only. The display name is the new `managedObjectStore.displayBucket`
+  (`QOD_MANAGED_STORE_DISPLAY_BUCKET`, default `managed-storage`), which must be an S3 bucket name
+  other than the managed bucket: the manager refuses to start otherwise. The mask hides where the
+  data is; it does not keep a guessable name secret from a tenant whose statements reach that
+  bucket, since the object store's own answer differs. Use a bucket name and endpoint host with a
+  random part when that matters. Superusers see the real values.
+
+## 0.16.0
+
+### Upgrading
+
+- **A credential that starts with `qod_pat_` is always read as a personal access token** on
+  FlightSQL and the Quack front door, as the bearer or as the Basic password: it is never tried as
+  a password or handed to the bearer chain. A user whose password starts with `qod_pat_` must
+  change it to connect there. The Quack front door accepts no token, so it refuses such a
+  credential.
+
+- **Restart every node after upgrading.** The nested-schema refusals and the remote path rule below
+  apply only to a node started by this release.
+
+### Added
+
+- **Azure Blob / ADLS Gen2 through the instance's identity.** An `az://`, `azure://` or `abfss://`
+  data path can sign with no account key: set `QOD_AZURE_CREDENTIAL_CHAIN` (the azure extension's
+  chain, `;`-separated `cli`, `managed_identity`, `workload_identity`, `env`, `default`;
+  `workload_identity` when it is empty and `QOD_AZURE_ACCOUNT_NAME` is set) or
+  `QOD_AZURE_ACCOUNT_NAME`, and every node whose database has no keys of its own signs the data
+  path with `PROVIDER credential_chain`, scoped to that path and its branches. The manager signs
+  nothing: its DuckLake init reads no data file. On AKS, `QOD_K8S_AZURE_WORKLOAD_IDENTITY=true`
+  (chart: `azure.workloadIdentity.enabled`) labels the node pods that sign through the chain for the
+  workload identity webhook; the chart's README walks through the identity, the federated credential
+  and the known limits. Opt-in: with neither variable set, nothing changes. A
+  `QOD_AZURE_CONNECTION_STRING` still wins, and a database with its own keys signs with those. Boot
+  refuses a chain outside those tokens, an account name that is not 3 to 24 lowercase letters or
+  digits, and a default data path that names no storage account (`az://<container>/`) while the
+  chain has no account; such a database is refused at create (`400 azure_account_required`) and
+  blocked at boot, as the azure extension would otherwise invalidate a node's DuckDB at its first
+  read. The manager and node images now ship the azure extension, which a node pod's read-only
+  root filesystem could not download at start.
 
 - **Modules can link the admin console to their own pages.** `ManagerModule.consoleLinks` (empty
   by default) lists `ConsoleLink(id, label, href, audience)`: the console shows each link at the
   top of its sidebar to its audience (`Tenant`, a tenant's admins and users; `Staff`, platform
-  staff and superusers; or `Everyone`) and opens it in the same tab. Boot refuses a link whose id
+  staff and superusers; or `Everyone`) and shows its page in a panel inside the console (the sidebar
+  kept). Boot refuses a link whose id
   is not `[a-z0-9-]+` or is declared twice by its module, whose label is blank, or whose `href` is
   not an origin-relative path under one of the module's own static mounts (the root mount
   included). The links reach the console through `GET /api/config/client` (`consoleLinks`, each
   `{module, id, label, href, audience}`), which needs no credential: they are navigation only, and
   the page behind each one checks its own access. A hosted portal can now be reached from the
   console it opens.
+
+- **Personal access tokens work on FlightSQL.** JDBC (`token=<pat>`), ADBC and dbt-qod
+  (`username: token`, `password: <pat>`) and `qod sql` (`QOD_TOKEN`) can connect with a tenant user's
+  token. The token's databases, pools, roles, read-only ceiling, branch-only rule and expiry apply;
+  revoking it ends its open FlightSQL sessions. As on REST and MCP, a token session never uses the
+  admin SQL dialect (`CREATE USER`, `GRANT`, `UNDROP TABLE`, ...), so a token, a tenant admin's
+  included, cannot manage users, roles or grants over FlightSQL. A token restricted to MCP tools, a
+  row cap or a statement timeout is refused on FlightSQL, and so is a superuser's or staff member's
+  token.
+
+### Changed
+
+- **The console sidebar is simpler.** The Catalog entry is gone (the catalog stays inside
+  Databases, and its links still work), and so is the Starlake Workbench link. "Settings" is now
+  "Profile", with one entry per Profile section (Account, Change password, Access tokens, S3
+  credentials, Recover tables, Usage, Recent statements), each at `/ui/settings/profile/<section>`
+  and shown on its own; staff see Account, Change password and Access tokens, superusers no Recover
+  tables. `/ui/settings/profile` opens Account. Config, Security audit and Staff stay in the group
+  for superusers. Under Tenant, "Auth Provider" is now "Authentication" and "Access Control" is
+  "Authorization" (their addresses are unchanged).
+
+### Fixed
+
+- **Iceberg and MySQL sources work on the Kubernetes node image and the one image.** Neither image
+  pre-installed `iceberg` or `mysql`, nor the node image `avro`, so a node downloaded them at start,
+  which fails on a read-only root filesystem (every Kubernetes node pod has one) or with no outbound
+  network: every such node logged a failed `INSTALL avro`, and an `iceberg_rest` or `mysql` source
+  did not attach. Both images now pre-install all three, and the build fails when one is missing.
+
+- **A Kubernetes node pod deleted on its own comes back.** A `kubectl delete pod`, an eviction or a
+  node drain leaves the pod's Service, and the respawn rewrote that Service with an update the
+  chart's Role does not grant (it grants `patch`), so every respawn failed and rolled its new pod
+  back: the pool stayed without that node until `POST /api/node/restart`. The respawn now patches
+  the Service. A pool whose respawn fails no longer stops reconcile for the other pools, and at boot
+  no longer stops the manager, which crash-looped once such a pod was gone; the failure is logged at
+  ERROR, once while it repeats, and retried every pass.
+
+- **qod-node refuses history reads and drops that reach a nested schema.** QoD does not support
+  nested schemas (DuckDB 2.0 and DuckLake 1.1), and the node already refused every statement on an
+  entry of one. It now also refuses a read of a nested schema's table at a snapshot before the table
+  was dropped or replaced (an `AT` read, or DuckLake's change feed), and, for every principal, a
+  `DROP SCHEMA` of a schema that holds nested schemas, whose `CASCADE` would drop them too. No
+  statement sent through QoD creates a nested schema; one can still exist in a catalog that another
+  DuckDB client writes to, or that a superuser's init SQL changed, and only such a client can remove
+  it.
+
+- **`qod serve` of a private bucket or container shows its tables.** A `memory` database's init SQL
+  now runs after its storage secrets (the database's own keys, the manager's store keys or the
+  instance's credential chain), on Unix and Windows nodes alike. It ran before them, so the views
+  `qod serve` creates over a remote prefix listed it unsigned, a private store refused, and the
+  database came up with no table while provisioning reported success. A DuckLake or duckdb-file
+  database's init SQL still runs before its storage secrets and catalog ATTACH. Existing databases
+  are fixed at their nodes' next start.
+
+- **qod-node refuses a remote path that holds a `.` or `..` segment.** A node now refuses, for every
+  principal, any read, write, listing or glob of an `az://`, `azure://`, `abfs://`, `abfss://`,
+  `s3://`, `s3a://`, `s3n://`, `r2://`, `gs://`, `gcs://`, `http://` or `https://` URL whose path
+  holds such a segment (`/` and `\` both separate segments; `%2e` reads as `.`), whether a statement
+  names it or a catalog lists it: `QoD: a remote path may not hold a '.' or '..' segment`. Write
+  such paths without those segments.
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@sinacek](https://github.com/sinacek) (#366)
 
 ## 0.15.3
 
@@ -199,6 +776,12 @@
   (a mask whose type no longer matches its column refuses every read of it). Restart every node
   after upgrading: a node started before it describes none of these changes, so it keeps allowing
   them.
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@Shindora](https://github.com/Shindora) (#263)
 
 ## 0.15.2
 
@@ -1288,6 +1871,13 @@
   `FROM (SELECT * FROM information_schema.tables) USING SAMPLE 10%`.
 - Tables without a row policy for the user, and users without row policies, are not affected.
 
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@tacchinia](https://github.com/tacchinia) (#194)
+- [@Shindora](https://github.com/Shindora) (#227)
+
 ## 0.13.1
 
 ### Upgrading
@@ -1367,6 +1957,12 @@
   database's `defaultDatabase` differed from its catalog alias. The policy rewriters now qualify
   unqualified names with the catalog and schema the node resolves them in, whatever
   `defaultDatabase` says.
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@Shindora](https://github.com/Shindora) (#218)
 
 ## 0.13.0
 
@@ -2967,6 +3563,13 @@ In-engine authorization, Phase D: the node decides every statement alone.
   still advertise `Count`, so ADBC is unchanged; only the Prepare answer has zero fields. ODBC reads
   the same two, but this was not tested against the ODBC driver or Power BI.
 
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@ItsM0rty](https://github.com/ItsM0rty) (#162)
+- [@Shindora](https://github.com/Shindora) (#156)
+
 ## 0.10.1
 
 - **Fleet errors state the facts and suggest the fix.** A refused heartbeat or fleet admin call now
@@ -3876,6 +4479,12 @@ In-engine authorization, Phase D: the node decides every statement alone.
   `killFailed` and `broadcastFailed` (`true` / `false`) so `killedStatements: 0` is
   distinguishable from nothing-to-kill. Refs #86 (items 2 and 4).
 
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@Shindora](https://github.com/Shindora) (#150)
+
 ## 0.9.10
 
 - **BREAKING: the user account field `role` is now `kind` on every surface.** The
@@ -4380,6 +4989,12 @@ In-engine authorization, Phase D: the node decides every statement alone.
 - **On Windows, an interrupted `qod serve`/`qod start` runs the stop sweep**
   before exiting, instead of leaving the shared console's Ctrl-C delivery to the
   child process as the only cleanup. (#100)
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release (#105 and #109 shipped first in 0.9.3, which has no section of its own):
+
+- [@Shindora](https://github.com/Shindora) (#105, #109)
 
 ## 0.9.2
 

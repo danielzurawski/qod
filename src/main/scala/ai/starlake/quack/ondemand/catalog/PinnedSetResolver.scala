@@ -1,7 +1,7 @@
 package ai.starlake.quack.ondemand.catalog
 
 import ai.starlake.quack.model.BranchStatus
-import ai.starlake.quack.ondemand.state.ControlPlaneStore
+import ai.starlake.quack.ondemand.state.{ControlPlaneStore, SplitPinStore}
 
 /** EPIC P2 shared primitive: the snapshots any maintenance/expiry run MUST NOT expire. Nothing is
   * materialized: pins are a control-plane read.
@@ -11,7 +11,8 @@ import ai.starlake.quack.ondemand.state.ControlPlaneStore
   * snapshot must outlive the branch). Spec 08 sharing is the remaining planned source.
   *
   * Beyond the pins, [[expiryFloor]] bounds a range: nothing at or after the oldest live branch's
-  * fork may expire, since a merge reads the parent's changes over `(fork, head]`.
+  * fork, or the oldest live split pin (plan E), may expire, since a merge reads the parent's
+  * changes over `(fork, head]` and a split scan's fragments read the snapshot it pinned.
   *
   * There are no file pins. A per-file pin set derived from the parent cannot protect a branch:
   * merge_adjacent_files deletes the rows of the files it merges away, so the files visible at the
@@ -19,7 +20,7 @@ import ai.starlake.quack.ondemand.state.ControlPlaneStore
   * merge and cleanup while [[hasLiveBranch]] holds; a protected tag needs nothing more, since time
   * travel at the tag reads the merged file.
   */
-final class PinnedSetResolver(store: ControlPlaneStore):
+final class PinnedSetResolver(store: ControlPlaneStore, splitPins: SplitPinStore):
 
   /** Snapshot ids pinned by protected tags in (tenant, tenantDb), unioned with the fork snapshots
     * of its live branches. `tenant` is the tenant id and `tenantDb` the tenant-db name, as
@@ -38,15 +39,16 @@ final class PinnedSetResolver(store: ControlPlaneStore):
   def hasLiveBranch(tenant: String, tenantDb: String): Boolean =
     liveBranches(tenant, tenantDb).nonEmpty
 
-  /** Every snapshot at or after this must outlive the live branches: a three-way merge reads main's
-    * changes over `(fork, head]` and the tables at the fork, and a snapshot gone from
-    * `[fork, head]` hides its table touches from the merge, which refuses `history_gap` (design
-    * section 9.1). None without a live branch. Cheap: merge and cleanup are already skipped while a
-    * branch is live, so this keeps catalog rows, and a branch's TTL, when it has one, bounds how
-    * long: with no TTL, expiry above that fork stops until a merge or a discard.
+  /** Every snapshot at or after this must outlive the live branches and the running distributed
+    * queries. A three-way merge reads main's changes over `(fork, head]` and the tables at the
+    * fork, and a snapshot gone from `[fork, head]` hides its table touches from the merge, which
+    * refuses `history_gap` (design section 9.1); a split scan's fragments read the snapshot it
+    * pinned ([[SplitPinStore]], plan E). None with neither. A pin store that cannot be read fails
+    * the call, so no expiry runs on a guess.
     */
   def expiryFloor(tenant: String, tenantDb: String): Option[Long] =
-    liveBranches(tenant, tenantDb).map(_.forkSnapshot).minOption
+    (liveBranches(tenant, tenantDb)
+      .map(_.forkSnapshot) ++ splitPins.floor(tenant, tenantDb)).minOption
 
   private def liveBranches(tenant: String, tenantDb: String): List[ai.starlake.quack.model.Branch] =
     store

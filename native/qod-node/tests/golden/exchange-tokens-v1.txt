@@ -1,0 +1,18 @@
+# The exchange's two signed texts (exchange_tokens.hpp) minted from fixed inputs: the open directive a
+# receiving node takes in qod_exchange_open and the sender credential a stage directive's
+# `sends[].to[].credential` carries. exchange_tokens_test.cpp signs the same inputs and must produce these
+# bytes; the manager's mint (plan 5) replays this file, so the two sides agree byte for byte. `key` is the
+# receiving node's key (hex), `node` its id, `now` the verifying clock (ms). The open directive: run
+# 00112233445566778899aabbccddeeff, expires now + 300000, exchange 3 (partitions 0 and 2, senders
+# quack--acme--db--bi--1 and quack--acme--db--bi--2) and exchange 5 (partition 0, sender
+# quack--acme--db--bi--3). The credential: the same run, sender quack--acme--db--bi--2, exchange 3,
+# partitions 0 and 2, expires now + 300000. MAC = HMAC-SHA256(key, domain + payload), the domain
+# "qod-exchange-open/v1\n" or "qod-exchange-credential/v1\n". Regenerate both sides together if either
+# format changes.
+key=bafdaeb38095c6be835ce8d4b771938bc7fe634c2f4a6e5ca0ea80a617340c70
+node=quack--acme--db--bi--1
+now=1761200000000
+open.payload={"exchanges":[{"exchange":3,"partitions":[0,2],"senders":["quack--acme--db--bi--1","quack--acme--db--bi--2"]},{"exchange":5,"partitions":[0],"senders":["quack--acme--db--bi--3"]}],"expires":1761200300000,"node":"quack--acme--db--bi--1","run":"00112233445566778899aabbccddeeff","v":1}
+open=eyJleGNoYW5nZXMiOlt7ImV4Y2hhbmdlIjozLCJwYXJ0aXRpb25zIjpbMCwyXSwic2VuZGVycyI6WyJxdWFjay0tYWNtZS0tZGItLWJpLS0xIiwicXVhY2stLWFjbWUtLWRiLS1iaS0tMiJdfSx7ImV4Y2hhbmdlIjo1LCJwYXJ0aXRpb25zIjpbMF0sInNlbmRlcnMiOlsicXVhY2stLWFjbWUtLWRiLS1iaS0tMyJdfV0sImV4cGlyZXMiOjE3NjEyMDAzMDAwMDAsIm5vZGUiOiJxdWFjay0tYWNtZS0tZGItLWJpLS0xIiwicnVuIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJ2IjoxfQ.4f7bd5764bb0324ef39d691ae116f3785a42a20c369063a14c22efcd93eea012
+credential.payload={"exchange":3,"expires":1761200300000,"node":"quack--acme--db--bi--1","partitions":[0,2],"run":"00112233445566778899aabbccddeeff","sender":"quack--acme--db--bi--2","v":1}
+credential=eyJleGNoYW5nZSI6MywiZXhwaXJlcyI6MTc2MTIwMDMwMDAwMCwibm9kZSI6InF1YWNrLS1hY21lLS1kYi0tYmktLTEiLCJwYXJ0aXRpb25zIjpbMCwyXSwicnVuIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJzZW5kZXIiOiJxdWFjay0tYWNtZS0tZGItLWJpLS0yIiwidiI6MX0.5bd51f4afb0cad5451aef1b9193bb6a142d2aea3c591d6cbf269a69b926999e8

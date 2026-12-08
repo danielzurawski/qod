@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.branch
 
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import ai.starlake.quack.ondemand.runtime.NodePaths
 import com.typesafe.scalalogging.LazyLogging
 import org.postgresql.PGConnection
@@ -37,13 +38,14 @@ final class BranchCloner(
     pgHost: String,
     pgPort: String,
     pgUser: String,
-    pgPassword: String
+    pgPassword: String,
+    tls: PgTls = PgTls.fromEnv()
 ) extends LazyLogging:
 
   Class.forName("org.postgresql.Driver")
 
   private def connect(db: String): Connection =
-    DriverManager.getConnection(s"jdbc:postgresql://$pgHost:$pgPort/$db", pgUser, pgPassword)
+    DriverManager.getConnection(PgJdbcUrl.build(pgHost, pgPort, db, tls), pgUser, pgPassword)
 
   private def q(ident: String): String = "\"" + ident.replace("\"", "\"\"") + "\""
 
@@ -285,10 +287,11 @@ final class BranchCloner(
 
 object BranchCloner:
   /** Build from a resolved DuckLake metastore map (`pgHost`, `pgPort`, `pgUser`, `pgPassword`). */
-  def apply(meta: Map[String, String]): BranchCloner =
+  def apply(meta: Map[String, String], tls: PgTls = PgTls.fromEnv()): BranchCloner =
     new BranchCloner(
       pgHost = meta.getOrElse("pgHost", "localhost"),
       pgPort = meta.getOrElse("pgPort", "5432"),
       pgUser = meta.getOrElse("pgUser", "postgres"),
-      pgPassword = meta.getOrElse("pgPassword", "")
+      pgPassword = meta.getOrElse("pgPassword", ""),
+      tls = tls
     )

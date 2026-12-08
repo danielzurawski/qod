@@ -15,11 +15,11 @@ describe('visibleNav', () => {
   it('shows the full tree to a superuser with every feature on, in order', () => {
     expect(ids(superCtx)).toEqual([
       'dashboard', 'servers',
-      'workbench',
-      'tenant', 'databases', 'catalog', 'pools', 'maintenance', 'branches', 'auth-provider', 'access-control',
+      'tenant', 'databases', 'pools', 'maintenance', 'branches', 'auth-provider', 'access-control',
       'access', 'users', 'groups', 'roles',
       'audit', 'control-plane', 'statements', 'usage',
-      'settings', 'config', 'security-audit', 'staff', 'profile',
+      'profile', 'profile-account', 'profile-password', 'profile-tokens', 'profile-s3', 'profile-usage',
+      'profile-statements', 'config', 'security-audit', 'staff',
     ]);
   });
   it('shows the security audit to a superuser at its path', () => {
@@ -30,7 +30,12 @@ describe('visibleNav', () => {
     expect(byId(superCtx, 'statements')?.to).toBe('/t/acme/audit/statements');
     expect(byId(superCtx, 'servers')?.to).toBe('/servers');
     expect(byId(superCtx, 'tenant')?.to).toBeNull();
-    expect(byId(superCtx, 'workbench')).toMatchObject({ to: null, external: 'workbench' });
+  });
+  it('has no Catalog or Workbench entry (the catalog is shown inside Databases)', () => {
+    for (const ctx of [superCtx, { ...superCtx, superuser: false }]) {
+      expect(ids(ctx)).not.toContain('catalog');
+      expect(ids(ctx)).not.toContain('workbench');
+    }
   });
   it('hides superuser-only entries from a tenant admin', () => {
     const got = ids({ ...superCtx, superuser: false });
@@ -38,14 +43,31 @@ describe('visibleNav', () => {
     expect(got).not.toContain('config');
     expect(got).not.toContain('security-audit');
     expect(got).not.toContain('staff');
-    expect(got).toContain('profile');
+    expect(got).toContain('profile-account');
   });
-  it('hides fleet servers outside fleet mode, audit without telemetry, workbench without starlake', () => {
+  it('lists each Profile section under Profile, at its own path', () => {
+    const profile = visibleNav(NAV, { ...superCtx, superuser: false }).find(i => i.id === 'profile');
+    expect(profile?.label).toBe('Profile');
+    expect(profile?.children.map(c => [c.label, c.to])).toEqual([
+      ['Account', '/settings/profile/account'],
+      ['Change password', '/settings/profile/password'],
+      ['Access tokens', '/settings/profile/tokens'],
+      ['S3 credentials', '/settings/profile/s3'],
+      ['Recover tables', '/settings/profile/recover'],
+      ['Usage', '/settings/profile/usage'],
+      ['Recent statements', '/settings/profile/statements'],
+    ]);
+  });
+  it('hides Recover tables from a superuser and every data-plane section from staff', () => {
+    expect(ids(superCtx)).not.toContain('profile-recover');
+    const staff = ids({ ...superCtx, superuser: false, admin: false, staff: true });
+    expect(staff.filter(i => i.startsWith('profile-'))).toEqual(['profile-account', 'profile-password', 'profile-tokens']);
+  });
+  it('hides fleet servers outside fleet mode, audit without telemetry', () => {
     expect(ids({ ...superCtx, fleet: false })).not.toContain('servers');
     const noTel = ids({ ...superCtx, telemetry: false });
     expect(noTel).not.toContain('audit');
     expect(noTel).not.toContain('statements');
-    expect(ids({ ...superCtx, starlake: false })).not.toContain('workbench');
   });
   it('disables, not hides, tenant-only entries under All tenants', () => {
     const ctx = { ...superCtx, scope: ALL };
@@ -54,15 +76,18 @@ describe('visibleNav', () => {
     expect(byId(ctx, 'users')?.disabled).toBe(false);
     expect(byId(ctx, 'dashboard')?.disabled).toBe(false);
   });
-  it('disables, not hides, the workbench for a superuser', () => {
-    expect(byId(superCtx, 'workbench')).toMatchObject({
-      disabled: true, disabledReason: 'Not available to superusers', external: 'workbench',
-    });
-    expect(byId({ ...superCtx, superuser: false }, 'workbench')).toMatchObject({ disabled: false, disabledReason: null });
+  it('names the tenant sign-in and permission pages Authentication and Authorization', () => {
+    expect(byId(superCtx, 'auth-provider')?.label).toBe('Authentication');
+    expect(byId(superCtx, 'access-control')?.label).toBe('Authorization');
+  });
+  it('says why a tenant-only entry is disabled under All tenants', () => {
     expect(byId({ ...superCtx, scope: ALL }, 'pools')?.disabledReason).toBe('Pick a tenant first');
   });
-  it('reduces a profile-only session to workbench and profile', () => {
+  it('reduces a profile-only session to its Profile sections', () => {
     const ctx: NavCtx = { superuser: false, admin: false, telemetry: true, fleet: true, starlake: true, scope: acme };
-    expect(ids(ctx)).toEqual(['workbench', 'settings', 'profile']);
+    expect(ids(ctx)).toEqual([
+      'profile', 'profile-account', 'profile-password', 'profile-tokens', 'profile-s3', 'profile-recover',
+      'profile-usage', 'profile-statements',
+    ]);
   });
 });

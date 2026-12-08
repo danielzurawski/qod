@@ -15,7 +15,10 @@ import java.nio.charset.StandardCharsets
   * REPLACE), described under the name of the table that replaced it. Each on the wire only when
   * true. `rename`: on an `alter` that renames the object or one of its columns, what it renames;
   * `change`: on an `alter` that drops or retypes a column or a nested field, what it changes. Each
-  * on the wire only then.
+  * on the wire only then. `virtualColumns` (`virtual` on the wire, only when non-empty): the
+  * virtual columns of a table scan that name where its data lives (`filename`, each row's data
+  * file), on an object of their own with `columns` empty, when the statement uses their value; a
+  * write's own use of `filename` as a DuckLake row id is not one.
   */
 final case class DescribedObject(
     kind: String,
@@ -30,7 +33,8 @@ final case class DescribedObject(
     dropped: Boolean = false,
     replaced: Boolean = false,
     rename: Option[DescribedRename] = None,
-    change: Option[DescribedChange] = None
+    change: Option[DescribedChange] = None,
+    virtualColumns: List[String] = Nil
 ):
   def qualified: String =
     if kind == "schema" then s"$catalog.$schema" else s"$catalog.$schema.$name"
@@ -118,6 +122,7 @@ object Description:
       replaced    <- c.getOrElse[Boolean]("replaced")(false)
       rename      <- c.get[Option[DescribedRename]]("rename")
       change      <- c.get[Option[DescribedChange]]("change")
+      virtual     <- c.getOrElse[List[String]]("virtual")(Nil)
     yield DescribedObject(
       kind,
       access,
@@ -131,7 +136,8 @@ object Description:
       dropped,
       replaced,
       rename,
-      change
+      change,
+      virtual
     )
   }
 

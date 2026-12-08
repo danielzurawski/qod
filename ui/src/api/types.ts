@@ -54,7 +54,7 @@ export interface NodeInfo {
   serverState?: string | null;
   // Why the node is unhealthy, while it is: a fixed code (unreachable, probe_lost, probe_refused,
   // handle_refused, unenforced, local_files_on, probe_error, statement_failed, fleet_leftover,
-  // foreign_row), the manager's
+  // foreign_row, not_checked), the manager's
   // one-line explanation and when the failures began (ISO-8601). lastProbeAt: the health probe's
   // last answer for the node.
   unhealthyReason?: string | null;
@@ -286,6 +286,8 @@ export interface ConsoleLinkView {
   label: string;
   href: string;
   audience: 'tenant' | 'staff' | 'everyone';
+  /** Where the console places it: the top of the sidebar or its Audit group (absent before the groups, meaning top). */
+  group?: 'top' | 'audit';
 }
 
 /** One row of the Config page. `value` is masked ("(set)" / "(unset)")
@@ -525,6 +527,8 @@ export interface TenantDbResponse {
     * (catalog lives inside the node: not counted, but browsable); null when
     * the catalog is unreachable. */
   tableCount: number | null;
+  /** The parent database's id, on a branch; absent or null otherwise. */
+  branchOf?: string | null;
   encrypted: boolean;
   /** Whether initSql was written by a superuser or the manager (nodes run it as written) rather
     * than a tenant admin (nodes run only its allowlisted statements). Read-only. */
@@ -789,19 +793,27 @@ export interface RowPolicyDto {
   schemaName:   string;
   tableName:    string;
   predicateSql: string;
+  command:      string;
+  name:         string;
 }
 
 export interface CreateRowPolicyRequest {
   roleId:       string;
+  name:         string;
   catalogName:  string;
   schemaName:   string;
   tableName:    string;
   predicateSql: string;
+  command?:     string;
+  withCheckSql?: string;
 }
 
 export interface UpdateRowPolicyRequest {
-  id:           string;
-  predicateSql: string;
+  id:            string;
+  predicateSql?: string;
+  name?:         string;
+  roleId?:       string;
+  withCheckSql?: string;
 }
 
 export interface DeleteRowPolicyRequest { id: string; }
@@ -1170,6 +1182,21 @@ export interface ProfilePoolsResponse {
   pools: ProfilePool[];
 }
 
+/** One database of the caller's tenant it may connect to (`GET /api/profile/databases`): a database
+  * with a pool the caller may connect to, as `/api/profile/pools` decides. `tableCount` reads as on
+  * `TenantDbResponse`. */
+export interface ProfileDatabase {
+  tenant: string;
+  tenantDb: string;
+  tableCount?: number | null;
+  /** The parent database's id, on a branch. */
+  branchOf?: string | null;
+}
+
+export interface ProfileDatabasesResponse {
+  databases: ProfileDatabase[];
+}
+
 /** Self-service undrop (`POST /api/profile/undrop`): the caller's own tenant, never named. */
 export interface ProfileUndropRequest {
   tenantDb: string;
@@ -1481,6 +1508,21 @@ export interface StatementHistoryRowEntry {
   prepareMs: number | null;
   status: string;
   error: string | null;
+  patId?: string | null;
+  shape?: string | null;
+  runMode?: string;
+  fragments?: number | null;
+  bytesRead?: number | null;
+  splitReason?: string | null;
+  tasks?: StatementTaskEntry[];
+  computeMs?: number | null;
+}
+
+export interface StatementTaskEntry {
+  node: string;
+  mode: string;
+  durationMs: number;
+  status: string;
 }
 
 export interface StatementSearchResponse {
@@ -1495,6 +1537,7 @@ export interface UsageDayEntry {
   statements: number;
   errors: number;
   engineMs: number;
+  computeMs?: number; // the admin usage's alone: a distributed run's compute time
 }
 
 export interface UsageGroupEntry {
@@ -1505,6 +1548,7 @@ export interface UsageGroupEntry {
   errors: number;
   denied: number;
   engineMs: number;
+  computeMs?: number; // the admin usage's alone: a distributed run's compute time
   days: UsageDayEntry[];
 }
 

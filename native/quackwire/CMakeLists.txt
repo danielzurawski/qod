@@ -1,4 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
+# The minimum macOS of the binary, before project(): see the file.
+include(${CMAKE_CURRENT_LIST_DIR}/../cmake/macos-deployment-target.cmake)
 project(quackwire CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

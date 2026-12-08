@@ -30,7 +30,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     * can call `createPool` directly.
     */
   private def freshHandlers =
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -40,7 +40,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
 
   /** Variant without any tenant/tenant-db -- for the missing-tenant test. */
   private def handlersWithoutTenant =
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     new PoolHandlers(sup, tracker)
 
@@ -121,7 +121,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("tenant_not_found")
 
   it should "return 404 when the tenant-db is not registered" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     // No createTenantDb -> the handler should refuse.
@@ -131,7 +131,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("tenant_db_not_found")
 
   "listPools" should "say why a node is unhealthy, since when, and drop it once healthy" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -143,11 +143,22 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
       h.listPools(None)(_ => SessionScope.Superuser).unsafeRunSync().toOption.get.pools.head.nodes
     val id = nodes.head.nodeId
     nodes.head.unhealthyReason shouldBe None
-    tracker.setProbedAt(id, 1_700_000_100_000L)
-    tracker.setUnhealthy(
-      id,
-      ai.starlake.quack.route.NodeUnhealthy.unreachable("127.0.0.1", 23901),
-      1_700_000_000_000L
+    val node        = sup.list().flatMap(_.nodes).find(_.nodeId == id).get
+    val unreachable = ai.starlake.quack.route.NodeUnhealthy.unreachable("127.0.0.1", 23901)
+    // Two failed probes: the run of failures starts at the first, the last answer is the second.
+    tracker.probed(
+      node,
+      1_700_000_000_000L,
+      Some(unreachable),
+      listedAt = tracker.mark(),
+      enforcing = None
+    )
+    tracker.probed(
+      node,
+      1_700_000_100_000L,
+      Some(unreachable),
+      listedAt = tracker.mark(),
+      enforcing = None
     )
     val sick = nodes.find(_.nodeId == id).get
     sick.healthy shouldBe false
@@ -155,12 +166,18 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     sick.unhealthyDetail.get should include("127.0.0.1:23901")
     sick.unhealthySince shouldBe Some("2023-11-14T22:13:20Z")
     sick.lastProbeAt shouldBe Some("2023-11-14T22:15:00Z")
-    tracker.setHealthy(id, true)
+    tracker.probed(
+      node,
+      1_700_000_200_000L,
+      None,
+      listedAt = tracker.mark(),
+      enforcing = Some(true)
+    )
     val well = nodes.find(_.nodeId == id).get
     well.unhealthyReason shouldBe None
     well.unhealthyDetail shouldBe None
     well.unhealthySince shouldBe None
-    well.lastProbeAt shouldBe Some("2023-11-14T22:15:00Z")
+    well.lastProbeAt shouldBe Some("2023-11-14T22:16:40Z")
 
   "scalePool" should "fail when pool doesn't exist" in:
     val h   = freshHandlers
@@ -202,6 +219,30 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._1) shouldBe Some(StatusCode.Conflict)
     out.left.toOption.map(_._2.error) shouldBe Some("pool_suspended")
 
+  it should "return 409 pool_suspended on a pool whose stored row a peer suspended" in:
+    // The cache still shows the pool running, as on a replica that has not restored a peer's
+    // suspend: the handler's pre-check passes, and the supervisor's refusal is the same 409.
+    val tracker = new NodeLoadTracker
+    val store   = new InMemoryControlPlaneStore()
+    val sup     = new PoolSupervisor(stubBackend, tracker, store)
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    sup
+      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+      .unsafeRunSync()
+    val h = new PoolHandlers(sup, tracker)
+    h.createPool(req(), None)(_ => SessionScope.Superuser).unsafeRunSync().isRight shouldBe true
+    val row = store.snapshot().pools.find(_.name == "sales").get
+    store.upsertPool(row.copy(suspended = true))
+    sup.get(PoolKey("acme", "acme_default", "sales")).get.suspended shouldBe false
+    val out = h
+      .scalePool(scaleReq(targetSize = 3, dist = RoleDistribution(0, 2, 1)), None)(_ =>
+        SessionScope.Superuser
+      )
+      .unsafeRunSync()
+    out.left.toOption.map(_._1) shouldBe Some(StatusCode.Conflict)
+    out.left.toOption.map(_._2.error) shouldBe Some("pool_suspended")
+    store.snapshot().pools.find(_.name == "sales").get.distribution.total shouldBe 2
+
   "stopPool" should "stop a known pool but keep it (scaled to 0)" in:
     val h = freshHandlers
     h.createPool(req(size = 1, dist = RoleDistribution(0, 0, 1)), None)(_ => SessionScope.Superuser)
@@ -240,7 +281,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.toOption.get.pools.size shouldBe 2
 
   it should "report a pool of a blocked database as blocked, with why and the fix" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     val td = sup
@@ -315,7 +356,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("feature_disabled")
 
   it should "succeed for superuser when podTemplateEnabled is true" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -351,7 +392,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._1) shouldBe Some(StatusCode.Forbidden)
 
   it should "return 400 feature_disabled for a superuser when podTemplateEnabled is false" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -370,7 +411,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("feature_disabled")
 
   it should "allow a superuser to clear the template with an empty string when podTemplateEnabled is true" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -422,7 +463,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("invalid")
 
   it should "map a gate refusal on setResources to 429 quota_exceeded" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -450,7 +491,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("quota_exceeded")
 
   it should "let a superuser (apiKey = None) bypass the gate on setResources" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -476,7 +517,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
   // CRITICAL 1: createPool must guard podTemplateYaml
 
   "createPool with podTemplateYaml" should "return 403 for a tenant-admin session (gate on)" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -494,7 +535,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("superuser_required")
 
   it should "return 400 feature_disabled for a superuser when gate is off" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -511,7 +552,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_._2.error) shouldBe Some("feature_disabled")
 
   it should "succeed for a superuser when gate is on and template is valid" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
@@ -759,10 +800,58 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
     out.left.toOption.map(_._1) shouldBe Some(StatusCode.Forbidden)
 
+  "setPoolSplit" should "turn distributed queries on and off" in:
+    val h = freshHandlers
+    h.createPool(req(size = 1, dist = RoleDistribution(0, 1, 0)), None)(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    val on = h
+      .setPoolSplit(SetPoolSplitRequest("acme", "acme_default", "sales", split = true), None)(_ =>
+        SessionScope.Superuser
+      )
+      .unsafeRunSync()
+    on.toOption.map(_.split) shouldBe Some(true)
+    val off = h
+      .setPoolSplit(SetPoolSplitRequest("acme", "acme_default", "sales", split = false), None)(_ =>
+        SessionScope.Superuser
+      )
+      .unsafeRunSync()
+    off.toOption.map(_.split) shouldBe Some(false)
+
+  it should "answer 404 for an unknown pool" in:
+    val h   = freshHandlers
+    val out = h
+      .setPoolSplit(
+        SetPoolSplitRequest("acme", "acme_default", "nope", split = true),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    out.left.toOption.map(_._1) shouldBe Some(StatusCode.NotFound)
+
+  it should "refuse an admin of another tenant" in:
+    val h = freshHandlers
+    h.createPool(req(size = 1, dist = RoleDistribution(0, 1, 0)), None)(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    val out = h
+      .setPoolSplit(
+        SetPoolSplitRequest("acme", "acme_default", "sales", split = true),
+        None
+      )(_ => SessionScope(superuser = false, manageableTenants = Set("other")))
+      .unsafeRunSync()
+    out.left.toOption.map(_._2.error) shouldBe Some("tenant_forbidden")
+
+  "createPool" should "take the split setting and show it" in:
+    val h   = freshHandlers
+    val out = h
+      .createPool(req(size = 1, dist = RoleDistribution(0, 1, 0)).copy(split = true), None)(_ =>
+        SessionScope.Superuser
+      )
+      .unsafeRunSync()
+    out.toOption.map(_.split) shouldBe Some(true)
+
   // --- Task 8: catalog attach failures on NodeInfo ---------------------------
 
   "the node response" should "carry the attach failures looked up for the node's OWN incarnation" in:
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     // A DISTINCTIVE startedAt, not the testkit's default Instant.EPOCH: against EPOCH the
     // assertion below cannot tell the node's own incarnation key from any constant-zero
     // expression (`Instant.EPOCH`, `Instant.ofEpochMilli(0)`, a dropped argument defaulting to
@@ -818,7 +907,7 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
   // --- Fleet: server name + liveness on NodeInfo ------------------------------
 
   private def fleetPool(): (PoolSupervisor, PoolHandlers) =
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(
       new StubQuackBackend(serverName = Some("srv-1")),
       tracker,
@@ -885,3 +974,122 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
       .map(_.nodes.size) shouldBe
       Right(2)
+
+  // ---------- Managed storage: the real bucket is a superuser's to see ----------
+
+  private val TenantAdmin = SessionScope(superuser = false, manageableTenants = Set("acme"))
+
+  /** A pool on a managed database, and the database's id. */
+  private def managedPool(): (PoolHandlers, PoolSupervisor, String) =
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
+    val sup     = new PoolSupervisor(
+      stubBackend,
+      tracker,
+      new InMemoryControlPlaneStore(),
+      dbAdmin = ai.starlake.quack.ondemand.state.NoopDbAdmin,
+      managedStore = Some(
+        ai.starlake.quack.ManagedObjectStoreConfig(
+          enabled = true,
+          endpoint = "http://127.0.0.1:19000",
+          bucket = "qod-managed",
+          accessKeyId = "AKOPERATOR"
+        )
+      )
+    )
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    val td = sup
+      .createTenantDb(
+        "acme",
+        "sales",
+        TenantDbKind.DuckLake,
+        Map(
+          "pgHost"     -> "h",
+          "pgPort"     -> "0",
+          "pgUser"     -> "u",
+          "pgPassword" -> "s",
+          "schemaName" -> "main"
+        ),
+        "",
+        managedStorage = true,
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+      .fold(e => fail(e.message), identity)
+    sup
+      .createPool(
+        PoolKey("acme", "acme_sales", "p"),
+        RoleDistribution(0, 0, 1),
+        startSuspended = true
+      )
+      .unsafeRunSync()
+    (new PoolHandlers(sup, tracker), sup, td.id)
+
+  "listPools and poolStatus (managed storage)" should "show a tenant admin the display bucket" in:
+    val (h, sup, tdId) = managedPool()
+    sup.blockDataPathForTest(
+      tdId,
+      "its dataPath s3://qod-managed/acme_sales-0/ is not the path its DuckLake catalog " +
+        "recorded, http://127.0.0.1:19000/qod-managed/elsewhere/"
+    )
+    val listed = h.listPools(None)(_ => TenantAdmin).unsafeRunSync().toOption.get.pools
+    val status =
+      h.poolStatus("acme", "acme_sales", "p", None)(_ => TenantAdmin).unsafeRunSync().toOption.get
+    for p <- status :: listed do
+      p.metastore("dataPath") should startWith("s3://managed-storage/acme_sales-")
+      p.statusDetail.getOrElse("") should include("s3://managed-storage/acme_sales-0/")
+      p.toString should not include "qod-managed"
+      p.toString should not include "127.0.0.1:19000"
+
+  it should "show a superuser the real values" in:
+    val (h, sup, tdId) = managedPool()
+    sup.blockDataPathForTest(tdId, "its dataPath s3://qod-managed/acme_sales-0/ moved")
+    val status = h
+      .poolStatus("acme", "acme_sales", "p", None)(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+      .toOption
+      .get
+    status.metastore("dataPath") should startWith("s3://qod-managed/acme_sales-")
+    status.statusDetail.getOrElse("") should include("s3://qod-managed/acme_sales-0/")
+
+  "setInitSql (managed storage)" should "keep a pool's real initSql when a tenant admin sends the shown one back" in:
+    val (h, sup, _) = managedPool()
+    val key         = PoolKey("acme", "acme_sales", "p")
+    val real        = "SELECT count(*) FROM 's3://qod-managed/acme_sales-0123abcd/x.parquet'"
+    h.setInitSql(SetPoolInitSqlRequest("acme", "acme_sales", "p", real), None)(_ =>
+      SessionScope.Superuser
+    ).unsafeRunSync()
+      .isRight shouldBe true
+    val shown =
+      h.poolStatus("acme", "acme_sales", "p", None)(_ => TenantAdmin).unsafeRunSync().toOption.get
+    shown.initSql shouldBe
+      "SELECT count(*) FROM 's3://managed-storage/acme_sales-0123abcd/x.parquet'"
+    val back = h
+      .setInitSql(SetPoolInitSqlRequest("acme", "acme_sales", "p", shown.initSql), None)(_ =>
+        TenantAdmin
+      )
+      .unsafeRunSync()
+    withClue(back)(back.isRight shouldBe true)
+    sup.poolId(key).flatMap(sup.poolEntity).map(_.initSql) shouldBe Some(real)
+
+  it should "show a tenant admin the pool initSql a tenant wrote as written, a correct guess like a wrong one" in:
+    val (h, sup, _) = managedPool()
+    val key         = PoolKey("acme", "acme_sales", "p")
+    for guess <- List("s3://qod-managed/x", "s3://not-it-at/x") do
+      val own = s"SELECT count(*) FROM '$guess'"
+      sup.setPoolInitSql(key, own, writerTrusted = false).unsafeRunSync().isRight shouldBe true
+      val shown =
+        h.poolStatus("acme", "acme_sales", "p", None)(_ => TenantAdmin).unsafeRunSync().toOption.get
+      withClue(guess)(shown.initSql shouldBe own)
+
+  it should "refuse a tenant admin's pool initSql that newly names the display bucket" in:
+    val (h, sup, _) = managedPool()
+    val key         = PoolKey("acme", "acme_sales", "p")
+    val out         = h
+      .setInitSql(
+        SetPoolInitSqlRequest("acme", "acme_sales", "p", "SELECT 's3://managed-storage/x/'"),
+        None
+      )(_ => TenantAdmin)
+      .unsafeRunSync()
+    out.left.toOption.map(_._1) shouldBe Some(StatusCode.BadRequest)
+    out.left.toOption.get._2.error shouldBe "masked_location"
+    sup.poolId(key).flatMap(sup.poolEntity).map(_.initSql) shouldBe Some("")

@@ -136,7 +136,6 @@ lazy val root = (project in file("."))
       val mandatory = Seq(
         "linux-x86_64"  -> "libquackwire.so",
         "linux-aarch64" -> "libquackwire.so",
-        "osx-x86_64"    -> "libquackwire.dylib",
         "osx-aarch64"   -> "libquackwire.dylib"
       )
       val optional = Seq("windows-x86_64" -> "quackwire.dll", "windows-aarch64" -> "quackwire.dll")
@@ -158,26 +157,24 @@ lazy val root = (project in file("."))
       IO.copyFile(srcRoot / "VERSION", stamp)
       natives :+ stamp
     }.taskValue,
-    // Vendored qod-node binaries (native/qod-node, the process every local node runs): copy
-    // native/qod-node/binaries/<p>/qod-node into resourceManaged as qod-node/<p>/qod-node, with the
-    // VERSION stamp. QodNodeBinary installs the running platform's at boot. Linux and macOS only:
-    // the static Windows qod-node.exe is too large to bundle, and the launchers download it.
-    // refresh-qod-node-binaries.sh vendors them; a platform without one boots only with
-    // QOD_NODE_BIN set.
+    // qod-node binaries (native/qod-node, the process every local node runs): copy
+    // native/qod-node/binaries/<p>/qod-node into resourceManaged as qod-node/<p>/qod-node.
+    // QodNodeBinary installs the running platform's at boot. Linux and macOS only: the static
+    // Windows qod-node.exe is too large to bundle, and the launchers download it. Git tracks none:
+    // the workflows stage CI's (scripts/release/stage-qod-node-binaries.sh), a checkout fetches them
+    // (scripts/dev/fetch-qod-node-binaries.sh) or builds the host's (run-jar.sh BUILD). A platform
+    // without one boots only with QOD_NODE_BIN set. outRoot is emptied first, so a binary removed
+    // from the source tree leaves the jar too.
     Compile / resourceGenerators += Def.task {
       val srcRoot   = baseDirectory.value / "native" / "qod-node" / "binaries"
       val outRoot   = (Compile / resourceManaged).value / "qod-node"
-      val platforms = Seq("linux-x86_64", "linux-aarch64", "osx-x86_64", "osx-aarch64")
-      val binaries  = platforms.filter(p => (srcRoot / p / "qod-node").exists).map { p =>
+      val platforms = Seq("linux-x86_64", "linux-aarch64", "osx-aarch64")
+      IO.delete(outRoot)
+      platforms.filter(p => (srcRoot / p / "qod-node").exists).map { p =>
         val out = outRoot / p / "qod-node"
         IO.copyFile(srcRoot / p / "qod-node", out)
         out
       }
-      val stamp = srcRoot / "VERSION"
-      if (stamp.exists) {
-        IO.copyFile(stamp, outRoot / "VERSION")
-        binaries :+ (outRoot / "VERSION")
-      } else binaries
     }.taskValue,
     // The pinned DuckDB release at runtime, from project/Versions.scala: QodNodeBinary checks the
     // node's engine against it, so a pin bump needs no source edit.

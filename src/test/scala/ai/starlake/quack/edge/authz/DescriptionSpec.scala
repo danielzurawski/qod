@@ -132,3 +132,14 @@ class DescriptionSpec extends AnyFlatSpec with Matchers:
     ScreenDescription.decode(bytes(screen.replace("\"v\":1", "\"v\":0"))).isLeft shouldBe true
     ScreenDescription.decode(bytes("""{"v":1}""")).isLeft shouldBe true
   }
+
+  "Description.decode" should "read a scan's virtual columns, none when the member is absent" in {
+    val withVirtual = Example.replace(
+      "\"name\":\"t\",\"schema\":\"main\",\"via\":null}",
+      "\"name\":\"t\",\"schema\":\"main\",\"via\":null},{\"access\":\"read\",\"catalog\":\"lake\"," +
+        "\"catalogType\":\"ducklake\",\"columns\":[],\"kind\":\"table\",\"name\":\"t\"," +
+        "\"schema\":\"main\",\"via\":null,\"virtual\":[\"filename\"]}"
+    )
+    val objects = Description.decode(bytes(withVirtual)).toOption.get.objects
+    objects.map(_.virtualColumns) shouldBe List(Nil, List("filename"))
+  }

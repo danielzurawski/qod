@@ -6,18 +6,18 @@ import ai.starlake.quack.model.{
   Role,
   RoleDistribution,
   RunningNode,
+  SplitSettings,
   Tenant,
   TenantDb,
   TenantDbKind
 }
+import ai.starlake.quack.ondemand.state.testkit.StallProxy
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-import java.io.IOException
-import java.net.{InetAddress, ServerSocket, Socket}
 import java.sql.{Connection, DriverManager}
 import java.time.Instant
-import java.util.concurrent.{ConcurrentHashMap, FutureTask, TimeUnit, TimeoutException}
+import java.util.concurrent.{FutureTask, TimeUnit, TimeoutException}
 import scala.sys.process._
 import scala.util.Try
 
@@ -224,6 +224,25 @@ class PostgresControlPlaneStoreSpec extends AnyFlatSpec with Matchers:
     store.listPools(banded.tenantDbId).find(_.id == banded.id).get.minNodes shouldBe None
     store.listPools(banded.tenantDbId).find(_.id == banded.id).get.maxNodes shouldBe None
   }
+
+  it should "round-trip the pool split setting, written only by an insert and setPoolSplit" in
+    withStore { store =>
+      store.upsertTenant(tenant)
+      store.upsertTenantDb(tenantDb)
+      val chosen = SplitSettings(enabled = true)
+      store.upsertPool(pool.copy(split = chosen))
+      def stored = store.listPools(pool.tenantDbId).find(_.id == pool.id).get.split
+      stored shouldBe chosen
+      store.snapshot().pools.find(_.id == pool.id).get.split shouldBe chosen
+      // an upsert of the same id leaves the split column alone
+      store.upsertPool(pool.copy(split = SplitSettings.Default, size = 3))
+      stored shouldBe chosen
+      store.setPoolSplit(pool.id, SplitSettings.Default) shouldBe true
+      stored shouldBe SplitSettings.Default
+      store.setPoolSplit(pool.id, chosen) shouldBe true
+      stored shouldBe chosen
+      store.setPoolSplit("no-such-pool", chosen) shouldBe false
+    }
 
   it should "upsert-add pool load buckets so concurrent replicas sum" in withStore { store =>
     store.upsertTenant(tenant)
@@ -733,58 +752,6 @@ class PostgresControlPlaneStoreSpec extends AnyFlatSpec with Matchers:
     store.ping() shouldBe true
   }
 
-  /** A TCP proxy in front of the local Postgres that can stop forwarding while it keeps its sockets
-    * open: a frozen database, or a network that drops packets, as the client sees it.
-    */
-  private final class StallProxy(targetHost: String, targetPort: Int) extends AutoCloseable:
-    private val server            = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-    private val open              = ConcurrentHashMap.newKeySet[Socket]()
-    @volatile private var stalled = false
-    val port: Int                 = server.getLocalPort
-
-    def stall(): Unit = stalled = true
-
-    private def daemon(name: String)(body: => Unit): Unit =
-      val t = new Thread(() => body, name)
-      t.setDaemon(true)
-      t.start()
-
-    private def closeQuietly(s: Socket): Unit =
-      try s.close()
-      catch case _: IOException => ()
-
-    // Copies `from` to `to`; once stalled it holds what it has read, and reads no more.
-    private def pump(from: Socket, to: Socket): Unit =
-      daemon("stall-proxy-pump") {
-        val buf = new Array[Byte](8192)
-        try
-          var n = from.getInputStream.read(buf)
-          while n >= 0 do
-            while stalled && !server.isClosed do Thread.sleep(5)
-            to.getOutputStream.write(buf, 0, n)
-            n = from.getInputStream.read(buf)
-        catch case _: IOException => ()
-        finally
-          closeQuietly(from)
-          closeQuietly(to)
-      }
-
-    daemon("stall-proxy-accept") {
-      try
-        while true do
-          val client   = server.accept()
-          val upstream = new Socket(targetHost, targetPort)
-          open.add(client)
-          open.add(upstream)
-          pump(client, upstream)
-          pump(upstream, client)
-      catch case _: IOException => ()
-    }
-
-    override def close(): Unit =
-      server.close()
-      open.forEach(s => closeQuietly(s))
-
   it should "answer ping=false within seconds when the database stops answering" in {
     if !pgReachable then
       cancel(s"local Postgres not reachable at $pgHost:$pgPort (SL_TEST_PG_* envs); skipping")
@@ -913,21 +880,25 @@ class PostgresControlPlaneStoreSpec extends AnyFlatSpec with Matchers:
     }
 
   // A policy scope compares as DuckDB binds names (ASCII letters folded, nothing else), so the
-  // check and the insert run in one transaction under the role's lock, not through a unique index
-  // (Postgres' lower() folds the non-ASCII letters DuckDB keeps apart).
+  // check and the insert run in one transaction under a lock, not through a unique index
+  // (Postgres' lower() folds the non-ASCII letters DuckDB keeps apart). A row policy's scope is
+  // its table and its name, per tenant.
   "RBAC: policy scopes" should "refuse a row policy whose names fold to a stored one's" in
     withStore { store =>
       store.upsertTenant(tenant)
       store.upsertRole(role)
-      val first = RoleRowPolicy("rp-1", "r-1", "Lake", "Sales", "Orders", "true")
-      store.insertRowPolicyIfScopeFree(first) shouldBe Right(first)
-      store.insertRowPolicyIfScopeFree(
-        RoleRowPolicy("rp-2", "r-1", "lake", "sales", "orders", "region = 'EU'")
+      def named(p: RoleRowPolicy) = p.copy(name = "p")
+      val first = named(RoleRowPolicy("rp-1", "r-1", "Lake", "Sales", "Orders", "true"))
+      store.insertRowPolicyIfNameFree(first, tenant.id) shouldBe Right(first)
+      store.insertRowPolicyIfNameFree(
+        named(RoleRowPolicy("rp-2", "r-1", "lake", "sales", "orders", "region = 'EU'")),
+        tenant.id
       ) shouldBe Left(first)
-      val accented = RoleRowPolicy("rp-3", "r-1", "lake", "sales", "ORDERSÉ", "true")
-      store.insertRowPolicyIfScopeFree(accented) shouldBe Right(accented)
-      store.insertRowPolicyIfScopeFree(
-        RoleRowPolicy("rp-4", "r-1", "lake", "sales", "ordersé", "true")
+      val accented = named(RoleRowPolicy("rp-3", "r-1", "lake", "sales", "ORDERSÉ", "true"))
+      store.insertRowPolicyIfNameFree(accented, tenant.id) shouldBe Right(accented)
+      store.insertRowPolicyIfNameFree(
+        named(RoleRowPolicy("rp-4", "r-1", "lake", "sales", "ordersé", "true")),
+        tenant.id
       ) shouldBe a[Right[?, ?]]
       store.listRowPolicies("r-1").map(_.id) shouldBe List("rp-1", "rp-3", "rp-4")
     }
@@ -955,7 +926,10 @@ class PostgresControlPlaneStoreSpec extends AnyFlatSpec with Matchers:
     val tasks     = spellings.zipWithIndex.map { (t, i) =>
       val task = new FutureTask[Either[RoleRowPolicy, RoleRowPolicy]](() =>
         start.await()
-        store.insertRowPolicyIfScopeFree(RoleRowPolicy(s"rp-$i", "r-1", "*", "s", t, "true"))
+        store.insertRowPolicyIfNameFree(
+          RoleRowPolicy(s"rp-$i", "r-1", "*", "s", t, "true", name = "p"),
+          tenant.id
+        )
       )
       new Thread(task).start()
       task
@@ -966,13 +940,9 @@ class PostgresControlPlaneStoreSpec extends AnyFlatSpec with Matchers:
     store.listRowPolicies("r-1") should have size 1
   }
 
-  it should "rewrite a policy's names and definition in place" in withStore { store =>
+  it should "rewrite a column policy's names and definition in place" in withStore { store =>
     store.upsertTenant(tenant)
     store.upsertRole(role)
-    store.insertRowPolicy(RoleRowPolicy("rp-1", "r-1", "*", "S", "T", "true"))
-    store.replaceRowPolicy(RoleRowPolicy("rp-1", "r-1", "*", "s", "t", "x = 1")) shouldBe true
-    store.listRowPolicies("r-1") shouldBe List(RoleRowPolicy("rp-1", "r-1", "*", "s", "t", "x = 1"))
-    store.replaceRowPolicy(RoleRowPolicy("rp-9", "r-1", "*", "s", "t", "x = 1")) shouldBe false
     store.insertColumnPolicy(RoleColumnPolicy("cp-1", "r-1", "*", "S", "T", "C", "deny", None))
     val respelled = RoleColumnPolicy("cp-1", "r-1", "*", "s", "t", "c", "mask", Some("'x'"))
     store.replaceColumnPolicy(respelled) shouldBe true

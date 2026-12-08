@@ -1,5 +1,6 @@
 package ai.starlake.quack
 
+import ai.starlake.quack.ondemand.PgTls
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -14,7 +15,25 @@ class BannerSpec extends AnyFlatSpec with Matchers:
   )
 
   "jdbcControlPlaneUrl" should "render host, port, and database" in {
-    Banner.jdbcControlPlaneUrl(meta) shouldBe "jdbc:postgresql://localhost:5432/qod"
+    Banner.jdbcControlPlaneUrl(meta, PgTls.empty) shouldBe "jdbc:postgresql://localhost:5432/qod"
+  }
+
+  it should "show the TLS policy the control-plane connections use" in {
+    val tls   = PgTls(Some("verify-full"), Some("/certs/root CA.pem"))
+    val url   = Banner.jdbcControlPlaneUrl(meta, tls)
+    val props = org.postgresql.Driver.parseURL(url, new java.util.Properties())
+    props.getProperty("sslmode") shouldBe "verify-full"
+    props.getProperty("sslrootcert") shouldBe tls.rootCertPath.get
+    val banner = Banner.startup(
+      meta,
+      "localhost",
+      20900,
+      "localhost",
+      31338,
+      tlsEnabled = true,
+      pgTls = tls
+    )
+    banner should include(url)
   }
 
   "postgresPreflight" should "refuse clearly when nothing listens on the port" in {

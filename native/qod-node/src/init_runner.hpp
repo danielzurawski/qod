@@ -9,11 +9,14 @@ namespace qod {
 
 //! Runs every statement of sql on con, one at a time. A failing statement is reported on stderr with
 //! its position and DuckDB's error (ErrorWithoutStatement), and the next one runs: the node has always
-//! carried on past an unreachable federated source or an offline INSTALL. Returns the number of
-//! statements that failed. `before`, when set, is called with each statement's text before it runs;
-//! what it throws stops the run.
+//! carried on past an unreachable federated source or an offline INSTALL. `skip`, when set, is asked
+//! first with each statement's text: a reason it answers skips the statement, reported on stderr with
+//! its position and that reason. Returns the number of statements that failed or were skipped.
+//! `before`, when set, is called with each statement's text before it runs; what it throws stops the
+//! run.
 size_t RunBestEffort(duckdb::Connection &con, const std::string &sql, const std::string &label,
-                     const std::function<void(const std::string &)> &before = nullptr);
+                     const std::function<void(const std::string &)> &before = nullptr,
+                     const std::function<std::string(const std::string &)> &skip = nullptr);
 
 //! Whether `statement` is a SET of a setting that restricts what the node may read or reach
 //! (disabled_filesystems, enable_external_access, lock_configuration, allowed_directories,

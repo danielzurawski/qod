@@ -164,7 +164,7 @@ class PoolSupervisorSuspendSpec extends AnyFlatSpec with Matchers:
   "scale" should "be rejected on a suspended pool" in {
     val (sup, _, _) = setup()
     sup.suspendPool(key, "rest").unsafeRunSync().isRight shouldBe true
-    val boom = intercept[IllegalStateException] {
+    val boom = intercept[PoolSupervisor.PoolSuspended] {
       sup.scale(key, 3, RoleDistribution(0, 2, 1), force = false).unsafeRunSync()
     }
     boom.getMessage should include("suspended")

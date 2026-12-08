@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, errorMessage } from '../api/client';
-import type { RowPolicyDto } from '../api/types';
+import type { RoleResponse, RowPolicyDto } from '../api/types';
+import { rowPolicyUpdate } from './rowPolicyEdit';
 import { DeleteIcon, EditIcon } from './Icons';
 
 /** Row-level policy tab body inside the Role edit modal.
@@ -11,11 +12,11 @@ import { DeleteIcon, EditIcon } from './Icons';
   * query time. Row-level security is enabled by default; QOD_RLS_ENABLED=false
   * on the manager disables it. `onCount` hears the policy count after every load,
   * so the tab title can show it. */
-export default function RoleRowPoliciesSection({ roleId, onCount }: { roleId: string; onCount?: (n: number) => void }) {
+export default function RoleRowPoliciesSection({ roleId, tenant, onCount }: { roleId: string; tenant?: string | null; onCount?: (n: number) => void }) {
   const [policies, setPolicies] = useState<RowPolicyDto[]>([]);
   const [error,    setError]    = useState<string | null>(null);
   const [adding,   setAdding]   = useState(false);
-  // The policy the form edits in place (its predicate only: the update endpoint keeps what it
+  // The policy the form edits in place (its name and predicate: the update endpoint keeps what it
   // covers), or null when the form creates one.
   const [editing,  setEditing]  = useState<RowPolicyDto | null>(null);
 
@@ -24,6 +25,12 @@ export default function RoleRowPoliciesSection({ roleId, onCount }: { roleId: st
   const [fSchema,    setFSchema]    = useState('');
   const [fTable,     setFTable]     = useState('');
   const [fPredicate, setFPredicate] = useState('');
+  const [fName,      setFName]      = useState('');
+  const [fCommand,   setFCommand]   = useState('ALL');
+  const [fRole,      setFRole]      = useState(roleId);
+  // The tenant's roles a policy can move to (built-ins refuse policies), loaded when an edit starts.
+  const [roles,       setRoles]      = useState<RoleResponse[]>([]);
+  const [rolesError,  setRolesError] = useState<string | null>(null);
 
   function reload() {
     setError(null);
@@ -42,6 +49,9 @@ export default function RoleRowPoliciesSection({ roleId, onCount }: { roleId: st
     setFSchema('');
     setFTable('');
     setFPredicate('');
+    setFName('');
+    setFCommand('ALL');
+    setFRole(roleId);
     setError(null);
     setEditing(null);
   }
@@ -51,6 +61,13 @@ export default function RoleRowPoliciesSection({ roleId, onCount }: { roleId: st
     setFSchema(p.schemaName);
     setFTable(p.tableName);
     setFPredicate(p.predicateSql);
+    setFName(p.name);
+    setFCommand(p.command);
+    setFRole(p.roleId);
+    setRolesError(null);
+    if (tenant) {
+      api.listRoles(tenant).then(r => setRoles(r.roles.filter(x => !x.builtin))).catch(() => setRolesError('Could not load the roles; the role cannot be changed now.'));
+    }
     setError(null);
     setEditing(p);
     setAdding(true);
@@ -62,7 +79,14 @@ export default function RoleRowPoliciesSection({ roleId, onCount }: { roleId: st
     if (editing) {
       // One update, so the role never sees every row as it would between a delete and a create.
       try {
-        await api.updateRowPolicy({ id: editing.id, predicateSql: fPredicate.trim() });
+        // Only what changed: an update naming none of its fields is refused.
+        const req = rowPolicyUpdate(editing, { predicate: fPredicate, name: fName, roleId: fRole });
+        if (req === null) {
+          setAdding(false);
+          resetForm();
+          return;
+        }
+        await api.updateRowPolicy(req);
         setAdding(false);
         resetForm();
         reload();
@@ -79,6 +103,8 @@ export default function RoleRowPoliciesSection({ roleId, onCount }: { roleId: st
     try {
       await api.createRowPolicy({
         roleId,
+        name:         fName.trim(),
+        command:      fCommand,
         catalogName:  fCatalog.trim() || '*',
         schemaName:   fSchema.trim(),
         tableName:    fTable.trim(),
@@ -113,9 +139,11 @@ export default function RoleRowPoliciesSection({ roleId, onCount }: { roleId: st
         <table>
           <thead>
             <tr>
+              <th>Name</th>
               <th>Catalog</th>
               <th>Schema</th>
               <th>Table</th>
+              <th>Command</th>
               <th>Predicate SQL</th>
               <th className="actions"></th>
             </tr>
@@ -123,9 +151,11 @@ export default function RoleRowPoliciesSection({ roleId, onCount }: { roleId: st
           <tbody>
             {policies.map(p => (
               <tr key={p.id}>
+                <td><code>{p.name}</code></td>
                 <td><code>{p.catalogName}</code></td>
                 <td><code>{p.schemaName}</code></td>
                 <td><code>{p.tableName}</code></td>
+                <td><code>{p.command}</code></td>
                 <td>
                   <code style={{ fontFamily: 'var(--mono)', fontSize: '0.85em', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{p.predicateSql}</code>
                 </td>
@@ -174,7 +204,44 @@ export default function RoleRowPoliciesSection({ roleId, onCount }: { roleId: st
         >
           {editing && (
             <div className="subtle" style={{ marginBottom: 8 }}>
-              Editing the policy on <code>{editing.tableName}</code>: what it covers is fixed; delete and re-create it to change that.
+              Editing the policy on <code>{editing.tableName}</code>: what it covers and its command are fixed; delete and re-create it to change that.
+            </div>
+          )}
+          <div className="row" style={{ gap: 8, marginBottom: 8, flexWrap: 'wrap', alignItems: 'flex-start' }}>
+            <div style={{ flex: '2 1 12rem', minWidth: 120 }}>
+              <label style={{ margin: 0 }}>
+                Name
+                <input
+                  value={fName}
+                  onChange={ev => setFName(ev.target.value)}
+                  placeholder="policy name, unique per table"
+                  required
+                />
+              </label>
+            </div>
+            <div style={{ flex: '1 1 8rem', minWidth: 80 }}>
+              <label style={{ margin: 0 }}>
+                Command
+                <select
+                  value={fCommand}
+                  disabled={editing != null}
+                  onChange={ev => setFCommand(ev.target.value)}
+                >
+                  <option value="ALL">ALL</option>
+                  <option value="SELECT">SELECT</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          {editing && rolesError && <div className="login-err">{rolesError}</div>}
+          {editing && roles.length > 0 && (
+            <div style={{ marginBottom: 8 }}>
+              <label style={{ margin: 0 }}>
+                Role
+                <select value={fRole} onChange={ev => setFRole(ev.target.value)}>
+                  {roles.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+                </select>
+              </label>
             </div>
           )}
           <div className="row" style={{ gap: 8, marginBottom: 8, flexWrap: 'wrap', alignItems: 'flex-start' }}>

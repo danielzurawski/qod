@@ -1,11 +1,21 @@
 #include "init_policy.hpp"
 
+#include "authz.hpp"
+#include "describer.hpp"
+
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/database_path_and_type.hpp"
 #include "duckdb/main/extension_helper.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/parsed_data/attach_info.hpp"
+#include "duckdb/parser/parsed_data/detach_info.hpp"
 #include "duckdb/parser/parsed_data/load_info.hpp"
 #include "duckdb/parser/parsed_data/pragma_info.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/statement/attach_statement.hpp"
+#include "duckdb/parser/statement/detach_statement.hpp"
 #include "duckdb/parser/statement/load_statement.hpp"
 #include "duckdb/parser/statement/pragma_statement.hpp"
 #include "duckdb/parser/statement/set_statement.hpp"
@@ -306,13 +316,66 @@ size_t RunUntrusted(Connection &con, const std::string &sql, const std::string &
 	return skipped;
 }
 
+std::string ReservedInitStatement(ClientContext &context, const std::string &statement) {
+	auto reserved = [](const std::string &name) {
+		return "it names the catalog " + name + ", which QoD keeps for itself";
+	};
+	auto qualifier = ReservedCatalogNamed(statement);
+	if (!qualifier.empty()) {
+		return reserved(qualifier);
+	}
+	Parser parser(context);
+	try {
+		parser.ParseQuery(statement);
+	} catch (std::exception &) {
+		return "";
+	}
+	for (auto &parsed : parser.statements) {
+		std::vector<std::string> names;
+		if (parsed->type == StatementType::DETACH_STATEMENT) {
+			names.push_back(parsed->Cast<DetachStatement>().info->name.GetIdentifierName());
+		} else if (parsed->type == StatementType::ATTACH_STATEMENT) {
+			auto &info = *parsed->Cast<AttachStatement>().info;
+			if (!info.name.empty()) {
+				names.push_back(info.name.GetIdentifierName());
+			} else {
+				auto path = info.path;
+				if (info.parsed_path) {
+					auto &expression = *info.parsed_path;
+					if (expression.GetExpressionClass() != ExpressionClass::CONSTANT ||
+					    expression.Cast<ConstantExpression>().GetLiteral().kind != LiteralKind::STRING) {
+						return "an ATTACH with neither an alias nor a literal path: the catalog name it takes is "
+						       "known only once it runs";
+					}
+					path = expression.Cast<ConstantExpression>().GetLiteral().text;
+				}
+				auto &fs = FileSystem::GetFileSystem(context);
+				names.push_back(AttachedDatabase::ExtractDatabaseName(path, fs).GetIdentifierName());
+				std::string db_type;
+				DBPathAndType::ExtractExtensionPrefix(path, db_type);
+				names.push_back(AttachedDatabase::ExtractDatabaseName(path, fs).GetIdentifierName());
+			}
+		}
+		for (auto &name : names) {
+			if (IsReservedCatalog(name)) {
+				return reserved(StringUtil::Lower(name));
+			}
+		}
+	}
+	return "";
+}
+
 size_t RunInit(Connection &con, const std::string &sql, const std::string &nonce,
                const std::function<void(const std::string &)> &before_trusted,
                const std::function<void()> &before_untrusted) {
 	size_t skipped = 0;
+	auto &context = *con.context;
+	auto skip = [&context](const std::string &statement) {
+		return ReservedInitStatement(context, statement);
+	};
 	for (auto &section : SplitInitSections(sql, nonce)) {
 		if (section.trusted) {
-			skipped += RunBestEffort(con, section.sql, "init", before_trusted);
+			skipped += RunBestEffort(con, section.sql, "init", before_trusted, skip);
 		} else {
 			skipped += RunUntrusted(con, section.sql,
 			                        "tenant " + (section.label.empty() ? std::string("") : section.label + " ") +

@@ -15,7 +15,8 @@ import { useTenantPoolOptions } from '../hooks/useTenantPoolOptions';
 import type { TrendBucketEntry, StatementHistoryRowEntry } from '../api/types';
 import { useAuth } from '../auth/AuthContext';
 import { useTenantScope } from '../nav/TenantScope';
-import SqlHighlight from '../components/SqlHighlight';
+import { StatementTable } from '../components/StatementTable';
+import { StatementDrawer } from '../components/StatementDrawer';
 
 // Granularity thresholds: ranges <= 48 h use per-hour buckets, else per-day.
 type Range = '1h' | '24h' | '7d' | '30d';
@@ -188,22 +189,6 @@ const STATUS_OPTIONS = [
   { label: 'pin-lost',     value: 'pin-lost' },
 ];
 
-function shortTs(iso: string): string {
-  try {
-    const d = new Date(iso);
-    return d.toLocaleDateString() + ' ' + d.toLocaleTimeString();
-  } catch { return iso; }
-}
-
-function StmtStatusBadge({ status }: { status: string }) {
-  const cls = status === 'ok'        ? 'good'
-    : status === 'denied'            ? 'warn'
-    : status === 'transient'         ? 'warn'
-    : status === 'killed'            ? 'warn'
-    : 'bad';
-  return <span className={`badge ${cls}`}>{status}</span>;
-}
-
 export default function History() {
   const { telemetryEnabled } = useAuth();
   const { scopedTenant } = useTenantScope();
@@ -226,7 +211,9 @@ export default function History() {
   const [nextBefore,  setNextBefore]  = useState<string | null>(null);
   const [stmtLoading, setStmtLoading] = useState(false);
   const [stmtErr,     setStmtErr]     = useState('');
-  const [expanded,    setExpanded]    = useState<string | null>(null);
+  const [selected,    setSelected]    = useState<string | null>(null);
+  const selectedIndex = selected === null ? -1 : stmts.findIndex(h => h.id === selected);
+  const selectedRow = selectedIndex >= 0 ? stmts[selectedIndex] : null;
 
   // Ref guard for load-more: prevents double-fire even if the button
   // becomes briefly enabled before React processes the loading state.
@@ -472,73 +459,24 @@ export default function History() {
       {stmtErr && <p className="login-err">{stmtErr}</p>}
 
       <div className="card" style={{ padding: 0, marginBottom: 8 }}>
-        <table>
-          <thead>
-            <tr>
-              <th>Time</th>
-              <th>User</th>
-              <th>Tenant</th>
-              <th>Pool</th>
-              <th>Node</th>
-              <th style={{ textAlign: 'right' }}>Duration</th>
-              <th>Status</th>
-              <th>SQL</th>
-            </tr>
-          </thead>
-          <tbody>
-            {stmts.length === 0 && !stmtLoading ? (
-              <tr>
-                <td colSpan={8} className="empty">No statements found. Press Refresh to load.</td>
-              </tr>
-            ) : stmts.map(h => {
-              const isOpen = expanded === h.id;
-              return (
-                <tr
-                  key={h.id}
-                  onClick={() => setExpanded(isOpen ? null : h.id)}
-                  style={{ cursor: 'pointer' }}
-                >
-                  <td className="subtle">
-                    <code title={h.ts}>{shortTs(h.ts)}</code>
-                  </td>
-                  <td>{h.username}</td>
-                  <td>{h.tenant}</td>
-                  <td>{h.pool}</td>
-                  <td><code>{h.nodeId}</code></td>
-                  <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                    <div>{h.durationMs} ms</div>
-                    {h.prepareMs != null && (
-                      <div
-                        style={{ fontSize: '.78em', opacity: 0.6 }}
-                        title="FlightSQL Prepare-time LIMIT-0 probe duration"
-                      >
-                        prep {h.prepareMs} ms
-                      </div>
-                    )}
-                  </td>
-                  <td><StmtStatusBadge status={h.status} /></td>
-                  <td>
-                    <div className="sql-cell">
-                      <pre style={{
-                        margin: 0, fontSize: '.85em',
-                        whiteSpace: isOpen ? 'pre-wrap' : 'nowrap',
-                        overflow: isOpen ? 'visible' : 'hidden',
-                        textOverflow: 'ellipsis',
-                        maxWidth: isOpen ? 'none' : '500px',
-                      }}>
-                        <SqlHighlight sql={h.sql.trim()} />
-                      </pre>
-                    </div>
-                    {h.error && isOpen && (
-                      <p className="login-err" style={{ marginTop: 4 }}>{h.error}</p>
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+        <StatementTable
+          rows={stmts}
+          columns={{ user: true, tenant: true, node: true }}
+          selectedId={selected}
+          onSelect={setSelected}
+          emptyText={stmtLoading ? 'Loading...' : 'No statements found. Press Refresh to load.'}
+        />
       </div>
+
+      {selectedRow && (
+        <StatementDrawer
+          row={selectedRow}
+          fetchRun={api.historyStatementRun}
+          onClose={() => setSelected(null)}
+          onPrev={selectedIndex > 0 ? () => setSelected(stmts[selectedIndex - 1].id) : undefined}
+          onNext={selectedIndex < stmts.length - 1 ? () => setSelected(stmts[selectedIndex + 1].id) : undefined}
+        />
+      )}
 
       {nextBefore !== null && (
         <div style={{ textAlign: 'center', marginBottom: 16 }}>
@@ -554,7 +492,7 @@ export default function History() {
       )}
 
       <p className="subtle" style={{ textAlign: 'right' }}>
-        Newest first, 50 per page · click a row to expand SQL
+        Newest first, 50 per page · click a row for its detail, Up and Down to move, Esc to close
       </p>
     </>
   );

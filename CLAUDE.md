@@ -63,7 +63,7 @@ A dataPath mismatch's fix is built from where the path came from (`dataPathBlock
 from `QOD_DUCKLAKE_DATA_PATH` (the row names none, as a manifest import's rows can), the row's
 metastore, or its create-time `dataPath`. Replica-local: an HA follower runs no DuckLake init.
 
-**DuckLake migration.** Only the manager's DuckLake initializer attaches with `AUTOMATIC_MIGRATION`, and only when the catalog needs it (`DuckLakeInitializer.migrationPlan`, decided under its advisory lock): a catalog older than the latest DuckLake, or one at the latest dev version last migrated by another engine build (recorded in `qod_meta.ducklake_migration` in the catalog's database; `LatestDuckLakeVersion` is pinned by a spec). A current catalog attaches with no DDL. The initializer's catalog connection carries `lock_timeout=5000`; a timeout is retry-later (`CatalogLockTimeoutException`, `PoolSupervisor.duckLakeInitPending`, retried by the leader's reconcile loop), never a blocking mismatch. Nodes, loaders and the demo seed attach as-is (DuckDB 2.0 attaches any catalog >= 1.0 without migrating). Migration is one-way: back up catalog databases before upgrading.
+**DuckLake migration.** Only the manager's DuckLake initializer attaches with `AUTOMATIC_MIGRATION`, and only when the catalog needs it (`DuckLakeInitializer.migrationPlan`, decided under its advisory lock): a catalog older than the latest DuckLake, or one at the latest dev version last migrated by another engine build (recorded in `qod_meta.ducklake_migration` in the catalog's database; `LatestDuckLakeVersion` is pinned by a spec). A current catalog attaches with no DDL. The initializer's catalog connections, the ATTACH's and the side connection that takes the init lock (`pg_advisory_lock` on `qod-ducklake-init:<db>`), carry `lock_timeout=5000`, so a held init lock (a node mid-spawn, another manager's init) times out too; a timeout is retry-later (`CatalogLockTimeoutException`, `PoolSupervisor.duckLakeInitPending`, retried by the leader's reconcile loop), never a blocking mismatch. Every connection the initializer opens to the catalog's Postgres has a 10 s connect timeout and keepalive (libpq 30/10/3 on the ATTACH's), and the JDBC ones a 20 s login and a 60 s socket timeout (`DuckLakeInitializer.catalogJdbcProperties`), so an unreachable server fails the init; the ATTACH's own statements have no answer bound beyond keepalive and their lock waits, so a catalog server that stays reachable but stops answering one holds the leader's init pass and, during a `database/create` (whose init runs inside a mutation), every restore on that replica, which keeps the leader's reconcile closed. Nodes, loaders and the demo seed attach as-is (DuckDB 2.0 attaches any catalog >= 1.0 without migrating). Migration is one-way: back up catalog databases before upgrading.
 
 UI dev loop (proxies `/api/*` to `localhost:20900`):
 
@@ -90,7 +90,7 @@ after them):
 
 4. **Native Quack protocol front door** on `:9494` ([QuackFrontDoorServer.scala](src/main/scala/ai/starlake/quack/edge/quack/QuackFrontDoorServer.scala) → [QuackFrontDoor.scala](src/main/scala/ai/starlake/quack/edge/quack/QuackFrontDoor.scala)): what a DuckDB client `ATTACH 'quack:host:9494' AS qod (TYPE quack, TOKEN 'tenant=..&pool=..&user=..&password=..')`es to. The token is the FlightSQL JDBC query string; the handshake is the Flight edge's ([EdgeHandshake.scala](src/main/scala/ai/starlake/quack/edge/EdgeHandshake.scala)); each statement runs through `FlightSqlRouter.executeWith` (the pipeline generalized over the node call) and is relayed to one raw node connection per statement ([QuackNodeLink.scala](src/main/scala/ai/starlake/quack/edge/quack/QuackNodeLink.scala)), the node's result bytes going back to the client untouched. Every PREPARE a link sends follows a fresh session handle (see "qod-node" below); any failure on a client transaction's link (a handle that fails, a statement lost in transport) ends that transaction like an admin kill (the link is disconnected, the pin dropped, the statement and every later one answered with an aborted-transaction error until the client's ROLLBACK, which is served on a fresh link; a client COMMIT lost after it was sent is answered as of unknown outcome instead), because the transaction cannot go on there: DuckDB 2.0 refuses every statement but ROLLBACK and COMMIT in an aborted transaction, the handle's CALL included, and a statement lost in transport may have run; anywhere else a refused handle is a retryable failure. Statements calling a `duckdb_*()` catalog function are soft-pinned to the node that served the session's previous one (`QuackSession.catalogNode`): the client joins its ATTACH-time schema and table listings on per-process oids, so split across nodes they yield a catalog with no tables. The manager never encodes DuckDB chunks; [QuackWire.scala](src/main/scala/ai/starlake/quack/edge/quack/QuackWire.scala) parses only headers and the small request messages and speaks Quack protocol 3 only (DuckDB 2.0 clients; a 1.x client gets `requires a DuckDB 2.0 client`). It admits a 2.0 client's `BEGIN TRANSACTION` and its INSERT data path (`scan_data_from_quack_client`, scoped to that client's own connection). Config block `quack-native` (`QOD_QUACK_*`), TLS off by default because the DuckDB client only speaks plain HTTP to loopback hosts. `QuackCompatibilitySpec` drives the real `duckdb` CLI and Python client end to end (cancelled without `duckdb` on PATH). Design: docs/superpowers/specs/2026-09-20-native-quack-front-door-design.md.
 
-   The manager-to-node native client (libquackwire, on by default) holds a heartbeat lease on each node connection: `QOD_QUACK_NODE_LEASE_SEC` (default 30, floor 1; a heartbeat goes out every third of it). Node connections are released on error and on cancel. It is the only manager-to-node client: there is no embedded fallback.
+   The manager-to-node native client (libquackwire, on by default) holds a heartbeat lease on each node connection: `QOD_QUACK_NODE_LEASE_SEC` (default 30, floor 1; a heartbeat goes out every third of it). Node connections are released on error and on cancel. It is the only manager-to-node client: there is no embedded fallback. The same lease bounds each request of the health loop (`QuackHttpAdapter.probe`, its canary and its `enable_external_access` read, and `systemRead`, the engine stats, the federated attach check (`IcebergAttachVerifier`'s `runOnNode`) and authorization counters read after a healthy probe): a node that has not answered within it is not serving, so one that accepts and never answers fails the probe, and every check ends by itself. The bound covers the whole answer, its body included (`QuackProtocol.JdkHttpTransport`: `sendAsync`, a bounded wait, the exchange cancelled past it, which closes its connection), since the JDK's own request timeout stops once the headers arrive (JDK 25) and a node that sent them and stalled held the check. `HealthProbe` runs each check on a fiber of its own, at most `HealthProbe.MaxConcurrentChecks` (32) at once and one at a time per node process, so a slow node delays no other node's check; the tick launches its checks without waiting for them, and a loop that stops other than by cancel is started again. A statement's requests are never bounded. A connect to a node is bounded by `QuackProtocol.NodeConnectTimeout` (5 s), on this client and on the front door's (both HTTP/1.1 only), so a statement routed to the address of a dead server fails as not sent, and the router retries it elsewhere, within that bound.
 
 5. **Node verdict listener** on the REST port + 1 (`QOD_INTERNAL_PORT`, `quack-on-demand.nodeAuthz.internalPort`; the chart's 20901; [NodeInternalServer.scala](src/main/scala/ai/starlake/quack/edge/authz/NodeInternalServer.scala)): the only place serving `POST /api/internal/authz/decide` and `/credentials`, in plain HTTP, so clients filling the REST port's slots cannot stop authorization. It binds loopback for a loopback decide URL, the URL's own address when that is a literal address of this host, else the REST bind address (`BootPreflight.internalBindHost`; no name is looked up). A call's body, up to 1 MiB, is read before its signature can be checked, as the signature covers it, so a client that reaches this port can hold a slot and about 1.4 MiB of heap per connection: at most 256 slots (`QOD_INTERNAL_MAX_CONNECTIONS`), a 5 s body deadline, a 10 s idle timeout. Keep clients off this port with the network: filling it stops authorization, and on Kubernetes with no NetworkPolicy any pod reaches it. `BootPreflight.checkInternalPort` refuses a port equal to another listener's or in the node port range.
 
@@ -108,7 +108,7 @@ A tenant admin picks an issuer, and anyone can then call the routes that talk to
 
 Known and accepted (spec section 12): a connection flood can still fill the slots of :20900 and :9494 (4 to 17 requests or, on a TLS :9494, handshake packets per second), which in fleet mode also stops the servers' heartbeats (they stay on REST; their nodes are unroutable after `heartbeatTimeoutSec`, 30 s); a tenant admin rotating several hanging issuers and an anonymous flood can make another tenant's SSO login fail while they last; a YAML manifest nested about 1000 levels overflows its parser and halts the manager, but `manifest/import` is superuser-only. On :31338: about 1.3 silent connections a second (60 s each) keep new connections out at a 2 GiB heap with TLS; a flood of wrong passwords holds Flight threads in bcrypt (password checks have no gate), and bearer tokens naming a tenant whose identity provider hangs park them on one JWKS lock (Nimbus' `CachingJWKSetSource`, up to 15 s each, the lock held 10 s in every 30), so either stalls FlightSQL for every tenant while it lasts, `maxBacklog` keeping it off the heap; `DatabaseAuthenticator.verifyPassword` holds one of its 5 connections through bcrypt and gives up after 5 s, so clients retrying a wrong password keep a correct login from being checked (it reads `AuthFailure.Unavailable`: Flight `UNAVAILABLE`, REST `503 auth_unavailable`, never a failed login, as a `SQLException` says nothing about the password), and those 5 connections are also all that limits bcrypt today, so removing the hold needs a gate on the checks; a client with a valid login is held to none of these limits and can still fill the heap; behind an HTTP/2 proxy probation applies per upstream connection, so once that one has shown a credential only `AnonymousCallGuard` binds calls with no credentials, and what waits for a thread has no limit there; no refusal here is logged or counted.
 
-A FlightSQL request flows: `client → FlightProducerImpl → AuthenticationService → FlightSqlRouter.execute (policy holders' guard, metadata filter; column and row policies are signed into the handle and applied by the node) → StatementClassifier (READ/WRITE/DDL) → Router.pick(snapshot, kind) → QuackHttpAdapter (session handle, then the statement) → child node's /quack HTTP endpoint → qod-node's parse screen and plan decision (verdict from the replica's DecideRoute / AuthzDecider) → Arrow stream back through Flight`. The node's verdict is the only table, function, setting and file check: the gateway has none of its own (in-engine authorization Phase D). Every FlightSQL request (and every REST / MCP statement through `FlightSqlRouter.execute`) runs on a node connection of its own, so a transaction lives within one request: `execute` refuses a request that leaves a transaction open or commits / rolls back one it did not open (`FlightSqlRouter.transactionControl`, `400`-class `BadRequest` naming the native front door), and `BEGIN; ...; COMMIT` sent as one request runs and leaves the session with no transaction state. Interactive transactions are the native front door's (it holds the link). A transport failure outside a client transaction is retried once on another node only when the statement never left (`notSent` on `QuackError.Transient` / `NodeOutcome.Transient`: no connection, a refused or unanswered session handle, a draining node) or is a lone read (`FlightSqlRouter.repeatable`); any other statement (a write, DDL, a batch, `BEGIN; ...; COMMIT`) may have committed before its answer was lost and is answered INTERNAL "outcome is unknown" (`FlightSqlRouter.outcomeUnknown`), never sent twice. Prepare never runs an `EXPLAIN ANALYZE` or a write answering with rows (`RETURNING`, a WITH-headed write): their schema is advertised absent (`PrepareStrategy.Unprobed`). A metadata call's stream carries the schema its FlightInfo announced (`FlightProducerImpl.underAnnounced`), as ADBC refuses a difference; `getStreamCatalogs` lists no `memory` catalog, so a client that starts from the catalog list, as Power BI does, shows nothing of a memory database. Tests for the routing core ([RouterSpec.scala](src/test/scala/ai/starlake/quack/route/RouterSpec.scala), [StatementClassifierSpec.scala](src/test/scala/ai/starlake/quack/route/StatementClassifierSpec.scala), [FlightSqlRouterSpec.scala](src/test/scala/ai/starlake/quack/edge/FlightSqlRouterSpec.scala)) exercise this without the Flight wire.
+A FlightSQL request flows: `client → FlightProducerImpl → AuthenticationService → FlightSqlRouter.execute (policy holders' guard, metadata filter; column and row policies are signed into the handle and applied by the node) → StatementClassifier (READ/WRITE/DDL) → Router.pick(snapshot, kind) → QuackHttpAdapter (session handle, then the statement) → child node's /quack HTTP endpoint → qod-node's parse screen and plan decision (verdict from the replica's DecideRoute / AuthzDecider) → Arrow stream back through Flight`. The node's verdict is the only table, function, setting and file check: the gateway has none of its own (in-engine authorization Phase D). Every FlightSQL request (and every REST / MCP statement through `FlightSqlRouter.execute`) runs on a node connection of its own, so a transaction lives within one request: `execute` refuses a request that leaves a transaction open or commits / rolls back one it did not open (`FlightSqlRouter.transactionControl`, `400`-class `BadRequest` naming the native front door), and `BEGIN; ...; COMMIT` sent as one request runs and leaves the session with no transaction state. Interactive transactions are the native front door's (it holds the link). A transport failure outside a client transaction is retried once on another node only when the statement never left (`notSent` on `QuackError.Transient` / `NodeOutcome.Transient`: no connection, a refused or unanswered session handle, a draining node) or is a lone read (`FlightSqlRouter.repeatable`); any other statement (a write, DDL, a batch, `BEGIN; ...; COMMIT`) may have committed before its answer was lost and is answered INTERNAL "outcome is unknown" (`FlightSqlRouter.outcomeUnknown`), never sent twice. Prepare never runs an `EXPLAIN ANALYZE` or a write answering with rows (`RETURNING`, a WITH-headed write): their schema is advertised absent (`PrepareStrategy.Unprobed`). A dictionary-encoded column (DuckDB exports every ENUM so, at any depth) is streamed and announced as its values (`DictionaryDecoding`, `FlightProducerImpl.shownSchema`), as the Flight SQL JDBC driver reads indexes as values (#420), with the Flight SQL type name `ENUM` (only the driver's `getColumns` reads it); a reader that wraps a node's result must forward `lookup` and `getDictionaryIds`, which Arrow's base class answers only once it initialized itself. A metadata call's stream carries the schema its FlightInfo announced (`FlightProducerImpl.underAnnounced`), as ADBC refuses a difference; `getStreamCatalogs` lists no `memory` catalog, so a client that starts from the catalog list, as Power BI does, shows nothing of a memory database. Tests for the routing core ([RouterSpec.scala](src/test/scala/ai/starlake/quack/route/RouterSpec.scala), [StatementClassifierSpec.scala](src/test/scala/ai/starlake/quack/route/StatementClassifierSpec.scala), [FlightSqlRouterSpec.scala](src/test/scala/ai/starlake/quack/edge/FlightSqlRouterSpec.scala)) exercise this without the Flight wire.
 
 ### qod-node (the node process)
 
@@ -183,10 +183,63 @@ qod-node checks the handle in its parse screen (`qod_screen`, installed as
 and in `qod_session`'s bind (nonce, one principal per connection), and a `post_bind` hook refuses
 every statement on a quack connection without one. A refused handle drops the connection unsent
 (retryable). The health probe's canary runs a handle-less `SELECT 1`: a node that answers it is
-unhealthy and never routed to. A node started before session handles does not know `qod_session` and
-is never routed to either. Nor is a node of an earlier node protocol, on any backend: the handle's
-`v` is 8 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 10), and such a node
-refuses every handle of another version, the probe's included (and a protocol 10 node refuses theirs).
+unhealthy and never routed to. A node process enters routing only once this replica's probe has seen
+its canary refused for want of a handle, which the probe records on the tracker entry of that very
+process (`NodeLoadTracker.probed`'s `enforcing`, read from the verdict by `ProbeVerdict.enforcing`):
+until then the process reads `not_checked`, whatever else says it is healthy, and the first-check
+loop asks it again. A canary that ran (`Unenforced`) withdraws it, and only another refusal admits it
+again: a statement's success (`served`) clears a probe's failure but never admits a process. An
+inconclusive canary (a timeout, a 5xx: `ProbeVerdict.Unverified`, healthy) admits nothing and
+withdraws nothing, so a serving node does not flap. A node started before session handles does not
+know `qod_session` and is never routed to either. Nor is a node of an earlier node protocol, on any backend: the handle's
+`v` is 11 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 13), and such a node
+refuses every handle of another version, the probe's included (and a protocol 13 node refuses theirs).
+The handle carries a required `task` (`NodeTask`): `""` for an ordinary statement, and `"facts"` for
+the facts call of the distributed engine ("Distributed queries" below), which qod-node answers with the
+statement's plan facts v2 (`plan_facts.hpp`: the statement planned again without the node's policy insertion,
+DuckDB's optimizer restricted to `FactsOptimizerHandling`'s allowlist) once it was decided like any
+statement, one row under the column `plan_facts`; a facts call does not run the statement. A handle
+naming `"plan"`, the earlier splitter's planning call, is refused: that call went with its `split_*`
+code and the `__qod_split` catalog every node attached at start (node protocol 13).
+`split.engine.PlanFacts` reads a facts answer and `split.engine.EnginePlanner` plans it into a
+`StageGraph` (format version 1: stages, the gets each reads whole or by range, hash, broadcast and
+gather exchanges) or a reason to stay on one node, reading the `engine` block (`QOD_ENGINE_*`) plus
+`QOD_SPLIT_SMALL_TABLE_BYTES` and `QOD_SPLIT_MAX_OVERLAP` ("Distributed queries" below).
+`"stage"` runs one task of a distributed run under the handle's `stage` directive (`StageDirective`: the
+run, the exchanges it sends with their partitions, the partitions it reads with the rows each holds, and
+the facts call's `clock`), every statement of the task under that clock (`ClockPin`) and with the
+bind-time settings that could change its rows held at DuckDB's defaults (`SettingsPin`,
+`default_collation` included; a facts call made while another of them differs is refused
+`session_setting`, and one that reads a string under a `default_collation` is refused `collated_column`):
+only such a session binds `qod_input` and `qod_exchange_send` (`stage_functions.hpp`, over the node's
+in-process `ExchangeStore`), and `qod_plan_write(spec)`, the system principal's, renders every task's
+statement from a stage graph (`stage_sql.hpp`). Each pin sets a setting only where it differs from what
+the session reads: a task on its node's own clock, on a node reading every pinned setting at its default,
+binds the principal's row and column policies, which refuse every session setting but `schema` /
+`search_path`, and any other task is refused for a policy holder, as one node refuses a session's own
+`SET`. On each node a
+run belongs to the principal of its first task there that binds either relation (`ExchangeStore::Claim`).
+A send may name its receivers (`to`: each node's id, exchange address and partitions, and a credential
+minted under that node's key, `exchange_tokens.hpp`); rows for another node go as Flight streams
+(`exchange_flight.hpp`, one DoPut per sender and partition, its row count last, admitted from the
+credential in its call headers before any message is read, each message at most 64 MiB) to that node's
+exchange port (`--exchange-port`), which takes them only for a run the manager opened there with
+`qod_exchange_open('<directive>')` (signed under that node's key) and drops them at
+`qod_exchange_close('<run>')` or the directive's expiry, after which the run takes nothing more there for
+an hour or its expiry, whichever is later (every attempt runs under a run id of its own); a stream cut
+short appends nothing, so its reader gets `exchange_incomplete` (`exchange_node.hpp`). Only Linux and
+macOS builds serve the exchange (`QOD_NODE_EXCHANGE`, Arrow C++ with Flight from
+`native/qod-node/cmake/build-arrow-flight.sh`; marker `exchange=true`); Windows builds say
+`exchange=false`. Windows nodes carry no distributed engine at all (`QOD_NODE_ENGINE`, off and refused on
+Windows): no exchange store or expiry, none of its functions, and a handle naming a task is refused.
+The exchange port is the node port plus one on every runtime (`ExchangePort`), so a node port is at
+most 65534: the chart refuses a larger `quackNode.port` and a Kubernetes manager a larger
+`QOD_K8S_QUACK_PORT` at boot (`BootPreflight.checkKubernetesNodePort`; `qod fleet join --node-port`
+does not check it yet). The local
+`PortAllocator` leases pairs when the binary serves the exchange, Kubernetes pods and Services name the
+two ports `quack` and `exchange`, `qod fleet join` refuses a qod-node without it and passes the port on
+(fleet servers must reach each other on both ports; the single-host deploy spaces its workers two ports
+apart), and the chart opens `networkPolicy.nodeExchangePort` between node pods.
 Restart every node after upgrading. What a principal may do is decided on
 the node (below).
 
@@ -224,7 +277,7 @@ lost answer a COMMIT still in flight can land; it says `retryable` and "nothing 
 node itself refused the COMMIT because DuckLake gave up on its retries. A restore answers that refusal `409
 concurrent_write`, like the fence's (`MergeDecision.retriesExhausted`).
 
-**Node-side authorization (node protocol 10).** A non-superuser statement is decided on what
+**Node-side authorization (node protocol 13).** A non-superuser statement is decided on what
 DuckDB resolved for it, on the node, before it runs, and nowhere else. The parse screen re-parses every PREPARE with
 DuckDB's own parser and refuses what binding would already do outside the node (IMPORT, CONNECT,
 DESCRIBE / SHOW / SUMMARIZE of a table or query (the listing forms such as SHOW TABLES stay), PRAGMAs
@@ -241,12 +294,27 @@ reaches it): `FROM 'x.csv'` is "table not found". Every node opens with `remote_
 A DuckLake read at any snapshot (current, `AT (...)`, the change feed) is described as the table its
 stable id names now (DuckLake keeps one oid per table id), under its current names, columns matched
 by field id, `renamed: true` when the statement wrote an old name (the decider then refuses it to a
-principal with column or row policies); a table dropped since is refused to non-superusers.
+principal with column or row policies); a table dropped since is judged, for a non-superuser, under its
+last live name (`dropped: true`; a replace is followed to its successor, `replaced: true`) while no live
+table or view holds that name, and refused once one does. Nested schemas (DuckDB 2.0, DuckLake 1.1) are
+not supported: every statement on an entry of one, a read of one's table at any snapshot and a `DROP
+SCHEMA` of a schema holding one are refused to every principal (`Unsupported("a nested schema")`).
 Every principal, superusers and the manager included, is refused SET / RESET of
 `disabled_optimizers`, `enable_optimizer`, `debug_disable_optimizer`,
 `quack_authentication_function` and `quack_authorization_function` on a quack connection (`QoD:
 <name> cannot be changed`, the describer's `IsLockedSetting`); only a trusted init statement can
 touch them, and qod-node puts `remote_pushdown` back after the init SQL.
+Every principal but the system one is refused a statement naming a catalog whose name starts with
+`__qod_` (`DuckDbCatalogs.ReservedPrefix`, qod-node's `kReservedCatalogPrefix`, ASCII case folded):
+the parse screen refuses an identifier a `.` follows (`ReservedCatalogNamed`; a table alias so named
+too, an accepted over-refusal), and post_bind a plan that reads, writes, creates, drops, attaches or
+detaches in one (`ReservedCatalogRefusal`: `QoD: catalog <name> is reserved`), before any verdict.
+A trusted init statement naming one is skipped and logged by position (`ReservedInitStatement`), as
+is an ATTACH with neither an alias nor a literal path. A stored database whose catalog alias starts
+with it is blocked (`PoolSupervisor.reservedAliasBlock`: reconcile starts none of its pools, the boot
+banner and `/api/pool/list` report it); a stored federated source so aliased stays, every node
+skips its ATTACH, and the boot banner reports it under PROBLEMS (`PoolSupervisor.startupProblems`,
+its database not blocked).
 `post_bind` describes the bound plan (objects with access and read columns, functions, settings with
 the scope DuckDB applies, control operations; canonical JSON, fingerprint = SHA-256) and walks the call
 names as written, in the client text and transitively in every view, secure view, macro, table macro
@@ -460,9 +528,21 @@ bytes another user's keys fetched). Nodes hold no unscoped `quack_s3` any more (
 embedded DuckDB in `DuckLakeInitializer` does): the data path signs with `qod_data_s3` (the manager's
 `QOD_S3_*` keys, or `PROVIDER credential_chain` after `INSTALL aws` / `LOAD aws` when there are none)
 or the database's own `qod_db_store`, scoped to the data path and its branches' `<path>__br_` prefix
-(a branch node: the parent's and its own), every key named; `quack_azure`, the manager's
-`QOD_AZURE_CONNECTION_STRING`, exists under the same two rules: only on a row with no `objectStore`, and
-scoped to those data scopes. When httpfs loads, qod-node resets the
+(a branch node: the parent's and its own), every key named; `quack_azure` exists under the same two
+rules (only on a row with no `objectStore`, scoped to those data scopes), from the manager's
+`QOD_AZURE_CONNECTION_STRING` or, without one, `PROVIDER credential_chain` when either of
+`QOD_AZURE_CREDENTIAL_CHAIN` (default `workload_identity`) and `QOD_AZURE_ACCOUNT_NAME` is set.
+Both are `CloudSettingKeys`, so never an inherited secret, checked raw by `AzureCredentialChain` at
+boot and again by the spawn scripts. A path whose authority holds no '.' (`az://<container>/`,
+`abfss://<container>@<account>/`) names no account: with the chain and no `QOD_AZURE_ACCOUNT_NAME`
+the azure extension throws an internal error at the first data read that invalidates the node's
+DuckDB, so boot refuses such a default data path, a create such a row (`400
+azure_account_required`), boot blocks a stored one (`PoolSupervisor.azureAccountBlock`) and the
+spawn scripts exit 1. The manager's DuckLake initializer creates no chain secret (its init reads no
+data file). Fleet nodes get no `AZURE_*` of the server's, so only an Azure VM's managed identity or
+`cli` works there. AKS Workload Identity: `QOD_K8S_AZURE_WORKLOAD_IDENTITY` labels
+`azure.workload.identity/use` only the node pods that sign through the chain
+(`KubernetesQuackBackend.signsThroughChain`). When httpfs loads, qod-node resets the
 GLOBAL settings httpfs copied from `AWS_*` / `DUCKDB_S3_*` to their defaults
 (`ResetS3EnvironmentDefaults`), and when aws loads it sets `aws_default_credentials` false (its default
 storage would sign any URL no secret matches with the instance's credential chain). Non-superusers may
@@ -470,7 +550,13 @@ not CREATE or DROP a SECRET (any storage, `connection` included), SET or RESET a
 `external_file_cache_*` setting nor any of `kReservedSettings` in `screen_rules.cpp` (secret
 defaults, certificate verification, proxies, `extra_http_headers`, the HTTP client and connection
 caching, credential refresh, `gcs_user_project`, etag checks, the caches), nor ATTACH (an attached
-database keeps the keys it was opened with and serves every connection).
+database keeps the keys it was opened with and serves every connection). For every principal, a remote
+path (`az`, `azure`, `abfs`, `abfss`, `s3`, `s3a`, `s3n`, `r2`, `gs`, `gcs`, `http`, `https`) holding a
+`.` or `..` segment is refused whatever reads it, a catalog's file list included: `remote_path_guard.cpp`
+registers, right after the database opens, a file system DuckDB's virtual file system picks first for
+such a path (`IsManuallySet`), whose every operation refuses it; secret scopes are string prefixes and a
+store may resolve the segment after a secret was chosen. Disabling it by name (`disabled_filesystems`)
+makes DuckDB refuse the path instead.
 
 `allow_community_extensions`, `allow_unsigned_extensions` and `autoinstall_known_extensions` are
 false on every node unless the operator sets `quack-on-demand.nodeExtensions.{allowCommunity,
@@ -540,9 +626,8 @@ reads them, and writes them as far as the node's OS user may, and a deletion sch
 removes it when the node's OS user may (root; the node images run as uid 1000). A local file a superuser's
 init SQL attached before the switch stays reachable (DuckDB adds attached paths to `allowed_paths`). A
 superuser's `enable_logging` with file storage at a local path aborts the node (DuckDB's log writer throws
-past the switch), and reconcile starts it again. A node is routable from its start until the probe's first
-read of it, about `healthCheckIntervalSec`, as with the canary, a statement that wakes a pool included, and
-no probe visits a maintenance or merge node. Windows has not run it: `.ps1` is pinned by its dry run only.
+past the switch), and reconcile starts it again. A node is out of routing until this replica's probe has
+read it (`not_checked`), so no statement reaches it first, but no probe visits a maintenance or merge node. Windows has not run it: `.ps1` is pinned by its dry run only.
 
 **Tenant initSql runs under an allowlist.** `initSqlTrusted` on `qodstate_tenant_db` and
 `qodstate_pool` (Liquibase `0053`, read-only on responses) records who wrote the text: a superuser,
@@ -606,21 +691,30 @@ Micrometer's Caffeine meters (`cache_size`, `cache_gets_total{result=hit|miss}`,
 (`CacheMetrics`); these are per replica, so sum them across replicas. Each node answers
 `system.main.qod_authz_stats()` (one row of BIGINT columns since node start: `plan_cache_hits`,
 `plan_cache_misses`, `decide_calls`, `decide_unavailable`, `decide_refused`, `local_refusals`,
-`screen_calls`, `verdict_cache_size`, `verdict_cache_evictions`, `credential_sets_size`; system
+`screen_calls`, `verdict_cache_size`, `verdict_cache_evictions`, `credential_sets_size`,
+`row_policy_refusals`, then `exchange_runs` and `exchange_partitions`, the distributed runs and
+exchange partitions the node's exchange store holds as of the read, 0 once every run it took part in
+is closed or expired (`ExchangeStore::Holding`); system
 principal only, a superuser gets `QoD: function qod_authz_stats is superuser-only` and a tenant user
 the parse screen's `QoD: table function qod_authz_stats is not available to non-superusers`). Every
 replica's health probe reads it after the canary (`NodeAuthzStats`; a failed read keeps the node
 healthy and logs at DEBUG), but only the HA leader exports `qod_node_authz_<counter>_total{tenant,
 pool, node}` (the seven counters plus `verdict_cache_evictions`, from deltas, a lower value counting
-as a node restart) and the gauges `qod_node_authz_verdict_cache_size` /
-`qod_node_authz_credential_sets_size` (`MetricsBindings`, `isLeader`; a single manager always
+as a node restart) and the gauges `qod_node_authz_verdict_cache_size`,
+`qod_node_authz_credential_sets_size`, `qod_node_exchange_runs` and `qod_node_exchange_partitions`
+(`NodeAuthzStats.SizeGauges`, `MetricsBindings`, `isLeader`; a single manager always
 leads), on Prometheus scrapes only, after a node's first healthy probe tick. `screen_calls` includes
 the manager's own statements (preludes, the probe's reads). `QOD_AUTHZ_HANDLE_CONTEXTS_MAX`
 (`quack-on-demand.nodeAuthz.handleContextsMax`, default 200000, boot refuses below 1000) bounds the
 session handle contexts and nonces a replica keeps, each for 360 s (`MintedHandles`,
 `IssuedHandles`): about `QOD_AUTHZ_HANDLE_CONTEXTS_MAX / 360` tenant statements per second per
 replica (about 555 at the default); past it statements fail with `QoD: authorization unavailable,
-retry: authorization context expired; retry` (retryable), signalled by `cache_evictions_total{cache="qod_minted_handles"}`. A rising
+retry: authorization context expired; retry` (retryable), signalled by `cache_evictions_total{cache="qod_minted_handles"}`.
+A distributed run ("Distributed queries" below) mints `4 + R + C + T` handles, R its receiving nodes,
+C its claimed nodes and T its tasks, the final stage included: the caller's facts call (2, the pool's
+USE prelude and the call) and its T tasks keep a context each, while the writer (2), the R opens and
+the C closes are the system principal's, which keeps none. So one run counts as `2 + T` statements
+against that rate (two producer stages on 3 nodes each, then the final stage: 2 + 7). A rising
 `qod_node_authz_verdict_cache_evictions_total` means `QOD_AUTHZ_CACHE_ENTRIES` is too small.
 
 **Open sessions follow the policy version.** A FlightSQL or native front door session resolves its
@@ -668,21 +762,24 @@ through a raw passthrough (`postgres_execute`, `postgres_query`, `mysql_*`, whos
 node does not read), a maintenance function taking a catalog name, an ATTACH of the same source under
 another alias, or CHECKPOINT / VACUUM; each is superuser-only, so no other principal reaches them. A
 superuser's `SET GLOBAL` of a parser setting can make the gateway's policy screens read a policy
-holder's statement differently from the node. A principal holding
-create on a schema may create a plain view over a DuckLake metadata catalog (`__ducklake_metadata_*`):
-nothing is read at creation, and every non-superuser read through it is refused ("... is DuckLake
-catalog metadata, which only superusers reach"), because a plain view runs with its reader's rights
-(spec decision 4; owner ruling C16). In an OPA dry run the plan never executes, but what happens while
-binding still does (the parse screen's checks, a user's S3 credential fetch). A restore that cannot
-take every permit of the versions lock within 5 s (`PoolSupervisor.RestoreLockWaitMs`) is skipped with
-a WARN and owed to the next local mutation, NOTIFY or snapshot refresh; a slow `createTenantDb`
-(database creation and DuckLake init run inside the mutation) skips restores that way, and the owed
-restore's latency lands on the next request thread. A multi-statement submission binds each statement
-as it reaches it, under the one handle sent before its PREPARE, so a statement that binds more than
-60 s after the send is refused `qod-node: this connection has no verified principal`, COMMIT included,
-for superusers too (a single statement may run longer). The merge is not affected: it sends one PREPARE
-per statement. A statement a tenant user writes can still be answered as a retryable outage, and so stay out of
-the denial audit, in four ways: a decision slower than `QOD_AUTHZ_DECIDE_TIMEOUT_MS` (no node can tell
+holder's statement differently from the node. A principal holding create on a schema may create a
+plain view over a DuckLake metadata catalog (`__ducklake_metadata_*`): nothing is read at creation,
+and every non-superuser read through it is refused ("... is DuckLake catalog metadata, which only
+superusers reach"), because a plain view runs with its reader's rights (spec decision 4; owner
+ruling C16). In an OPA dry run the plan never executes, but what happens while binding still does
+(the parse screen's checks, a user's S3 credential fetch). A restore that cannot take every permit
+of the versions lock within 5 s (`PoolSupervisor.RestoreLockWaitMs`) is skipped with a WARN and owed
+to a later local mutation's end (see "HA mode"), NOTIFY or snapshot refresh, and each such wait
+holds new local mutations on that replica back for up to 5 s (and, once the restore holds every
+permit, until its snapshot and hooks finish); a slow `createTenantDb` (database creation and
+DuckLake init run inside the mutation) still makes restores time out, the first timeout lifting that
+hold until the writes admitted before it have ended (a restore timing out meanwhile keeps that
+cutoff). A multi-statement submission binds each statement as it reaches it, under the one handle
+sent before its PREPARE, so a statement that binds more than 60 s after the send is refused
+`qod-node: this connection has no verified principal`, COMMIT included, for superusers too (a single
+statement may run longer). The merge is not affected: it sends one PREPARE per statement. A
+statement a tenant user writes can still be answered as a retryable outage, and so stay out of the
+denial audit, in four ways: a decision slower than `QOD_AUTHZ_DECIDE_TIMEOUT_MS` (no node can tell
 it from a slow replica); an OPA tenant's OPA failing or timing out on a large or slow input the
 statement makes (`OpaAuthorizer.UnavailableMessage`); more tenant statements per second than
 `QOD_AUTHZ_HANDLE_CONTEXTS_MAX / 360`, which evicts handle contexts so refusals read `authorization
@@ -693,10 +790,10 @@ conversion) admits no row through that policy rather than answering an error tha
 
 Which binary: `QodNodeBinary` (`ondemand/runtime/`) resolves it once at boot for every manager that
 starts nodes on its host (runtime local, or fleet with `QOD_FLEET_EPHEMERAL=local`) and refuses to
-boot without one. `QOD_NODE_BIN` wins (a local build; the Windows launchers' download), else the
-binary the jar bundles for its platform, installed as `<root>/<sha12>/bin/qod-node` beside a
-`<root>/<sha12>/lib` link to the libduckdb the manager loaded (a vendored build's only rpath is
-`../lib`). Either way it must answer `--build-info` with this build's node protocol
+boot without one, naming both ways to one (`QOD_NODE_BIN`, or a jar bundling CI's binaries).
+`QOD_NODE_BIN` wins (a local build; the Windows launchers' download), else the binary the jar bundles
+for its platform, installed as `<root>/<sha12>/bin/qod-node` beside a `<root>/<sha12>/lib` link to the
+libduckdb the manager loaded (the shipped build's only rpath is `../lib`). Either way it must answer `--build-info` with this build's node protocol
 (`QOD_NODE_PROTOCOL` in native/qod-node/CMakeLists.txt = `QodNodeBinary.Protocol`) and DuckDB
 release; `--build-info` also checks the libduckdb it loaded. `LocalQuackBackend` hands it to every
 spawn as `QOD_NODE_BIN`. Where no manager starts the node, the same protocol check runs elsewhere:
@@ -704,18 +801,43 @@ spawn as `QOD_NODE_BIN`. Where no manager starts the node, the same protocol che
 `qod_node.NODE_PROTOCOL`, and the node image build fails on one other than its `ARG
 QOD_NODE_PROTOCOL` (both pinned to `QOD_NODE_PROTOCOL`).
 
-Vendoring follows libquackwire: `native/qod-node/binaries/<platform>/qod-node` for linux-x86_64,
-linux-aarch64, osx-x86_64 and osx-aarch64, with `.sha256` companions and a `VERSION` stamp,
-refreshed by `scripts/release/refresh-qod-node-binaries.sh` (the host's cmake build plus the
-artifacts of a green `qod-node` CI run of HEAD; `FETCH_CI=0` for the host alone; a Linux host takes its
-own platform from CI, whose manylinux_2_28 build holds both natives to the glibc floor of
-`scripts/release/glibc-floor.sh`, also checked by the release gate), which also
-refreshes the copies the qod wheel bundles for `qod fleet join` (`cli/src/qod_cli/qod-node/`, gated
-by `cli/tests/test_qod_node_bundle.py`). `verify_qod_node_binaries` gates releases and snapshots.
+CI builds the binaries and git tracks none (libquackwire stays vendored): every workflow that builds
+the jar, the qod wheel or an image (release.yml, snapshot.yml, quack-node-snapshot.yml, nightly.yml,
+one-image.yml) calls qod-node.yml in its own run (`workflow_call`) and stages that run's Linux and
+macOS artifacts with `scripts/release/stage-qod-node-binaries.sh`. It checks all three first
+(`verify_qod_node_binaries`: this checkout's node protocol and DuckDB release, `exchange=true`, one
+DuckDB source id, and for Linux the glibc floor of `scripts/release/glibc-floor.sh`, which CI's
+manylinux_2_28 build holds) and places nothing when one is missing or fails; otherwise it installs
+them, executable, at `native/qod-node/binaries/<platform>/qod-node` (linux-x86_64, linux-aarch64,
+osx-aarch64: the jar, through build.sbt, and the node image; Intel Macs are not supported: `qod start`
+/ `serve` / `fleet join`, `run-jar.sh` and `QuackNativeSupport.hostRefusal` refuse them, and an x86_64
+Python or JVM under Rosetta, pointing to Docker or an arm64 runtime; `Main.onSupportedHost` asks it
+before the demo's or the embedded control plane's Postgres starts, none being shipped for an Intel Mac,
+and `bootCheck` asks it first) and
+`cli/src/qod_cli/qod-node/<platform>/qod-node` (the qod wheel and sdist, through
+`cli/pyproject.toml`'s `artifacts`, for `qod fleet join`; release.yml checks both carry all three),
+both gitignored (`cli/tests/test_qod_node_bundle.py` checks git tracks none). A push to main runs
+qod-node.yml only through snapshot.yml, the one caller whose run uploads the Windows binaries to the
+snapshot pre-release. In a checkout, `scripts/dev/fetch-qod-node-binaries.sh` downloads with `gh` the
+artifacts of a successful run of HEAD by qod-node.yml or a workflow calling it, else of the newest such
+run whose commit has HEAD's qod-node inputs (qod-node.yml's `paths`, which `ReleaseGateScriptsSpec` pins equal
+to the script's list), or of `QOD_NODE_CI_RUN`, and stages them the same way. It takes only push,
+workflow_dispatch and schedule runs, and release.yml's only on a tag push (a dispatched release builds the tag
+it is given, not the commit its run names); a `QOD_NODE_CI_RUN` naming another is refused. A branch that changes
+those inputs has binaries once qod-node.yml ran on it. `QOD_VERSION=BUILD ./scripts/run-jar.sh`
+builds and stages the host's binary alone with cmake (Arrow included). A jar built with nothing
+staged bundles no qod-node, and its manager boots only with `QOD_NODE_BIN`.
+Both natives build for macOS 11.0 (libduckdb's own minimum), set once in
+`native/cmake/macos-deployment-target.cmake`, which qod-node's CMakeLists.txt includes. The qod-node gate
+checks a macOS binary against it on any host (`qod_node_macos_floor_check`, which reads the load
+commands itself), and `scripts/release/macos-floor.sh` holds libquackwire to it in its refresh script,
+the macOS CI legs and the release gate (skipped off macOS).
 Windows' static `qod-node.exe` is too large to bundle: release.yml publishes
-`qod-node-windows-<arch>.exe` with each release (qod-node.yml refreshes the snapshot's), and
+`qod-node-windows-<arch>.exe` with each release (snapshot.yml's `qod-node-windows-assets` job refreshes the
+snapshot's), and
 `qod start` / `qod serve` / `run-jar.ps1` download the one of the jar's release. The Kubernetes node
-image ships the vendored binary and libduckdb in `/opt/qod-node`, and no DuckDB CLI. Build and test
+image ships the staged Linux binary and libduckdb in `/opt/qod-node`, and no DuckDB CLI; the root
+image installs the wheel's at `/opt/qod-node` and drops the jar's. Build and test
 locally: `cmake -S native/qod-node -B native/qod-node/build -DQOD_NODE_TESTS=ON
 -DDUCKDB_HOME=<.duckdb/2.0.0, with include/>`, then `DUCKDB_CLI=<release duckdb> ctest --test-dir
 native/qod-node/build`; forked Scala tests use that build (build.sbt sets `QOD_NODE_BIN`).
@@ -737,6 +859,8 @@ The legacy `file` mode (single JSON blob) was dropped 2026-06-12 along with the 
 ### Managed object storage (QoD-provisioned data paths)
 
 A DuckLake database can be created with `managedStorage: true` (REST `database/create`, CLI `qod database create --managed-storage`, admin UI storage mode "Managed (QoD-provisioned)") instead of a caller-supplied `dataPath`/`objectStore`. The manager then resolves `dataPath = s3://<bucket>/<tenant>_<dbname>-<id8>/` (`ManagedPrefix` in `ondemand/storage/`, `id8` = first 8 chars of the tenant-db surrogate id, so recreating a deleted name lands on a fresh empty prefix) and fills the database's `objectStore` map from the `quack-on-demand.managedObjectStore` config block (`QOD_MANAGED_STORE_ENABLED / _ENDPOINT / _REGION / _BUCKET / _ACCESS_KEY_ID / _SECRET_ACCESS_KEY / _URL_STYLE / _RETAIN_DAYS / _PURGE_SWEEP_SEC`, disabled by default), so every downstream mechanism (node `CREATE SECRET`, `SecretKeys` redaction, spawn env, manifest export) applies unchanged. `managedStorage` is exclusive with `dataPath`/`objectStore`, requires `kind=ducklake`, and 400s naming the env when the block is off; `database/update` has no `managedStorage` field, so there is no BYO-to-managed migration.
+
+**A caller who is not a superuser never reads the managed bucket.** `ManagedBucketMask` (`ondemand/storage/`, `PoolSupervisor.managedBucketMask`, a no-op with managed storage off) has two forms. `mask` (strict) rewrites only the managed bucket with its own endpoint: `s3://`, `s3a://`, `s3n://`, `r2://`, `gcs://`, `gs://<bucket>`, path style `<endpoint>/<bucket>` (scheme optional), virtual-hosted `<bucket>.<endpoint host>`, the AWS hosts counting as the endpoint only when the store is on AWS; it never rewrites a bare host or a path-style URL on another host, so a tenant's own store on the same provider reads as written. `maskError` (broad, error text only, which nobody re-saves) adds path style on any host, the endpoint alone (`host[:port]`, and the bare host of a `host:port` endpoint unless loopback; never `*.amazonaws.com` / `*.googleapis.com`), `arn:aws:s3:::<bucket>`, S3 XML `<BucketName>` / `<Resource>`, a quoted bucket, `/<bucket>/<managed prefix>`, URL-encoded URLs and `X-Amz-Credential`. Both check with a plain `contains` before any regex. Neither confirms a guess: both take `said`, what the caller wrote (its statement at `FlightSqlRouter.shownTo`, the PREPARE text at the front door, an MCP call's arguments, a REST request's target and body, `ManagerServer.requestText`), and leave a match whose whole token appears there, so the echo of a correct guess reads like a wrong one; the system's own text around it (a data file URL, the endpoint) is still masked. `maskBody` masks a JSON body's error fields (`ManagedBucketMask.ErrorKeys`: `error`, `message`, `statusDetail`, `reason`, `detail`, ...) broadly and every other value strictly, and leaves `CallerTextKeys` (`sql`, `initSql`: also `said` for the error fields beside them) and `ResultKeys` holding no object (`rows`, `values`: query results) as they are. The bucket matches whole, so `s3://<bucket>-x/` stays. `displayBucket` is `quack-on-demand.managedObjectStore.displayBucket` (`QOD_MANAGED_STORE_DISPLAY_BUCKET`, default `managed-storage`), an S3 bucket name other than `bucket` or the manager refuses to start. The mask hides the location; it does not keep a guessable bucket name secret from a tenant whose statements reach that bucket (the store's own answer differs), so operators who need that use a name and host with a random part. Superusers read the real values; everyone else (tenant admins, tenant users, staff, their PATs and MCP tokens) reads the display bucket: strict in `TenantDbHandlers.toResponse` (`dataPath`, `effectiveDataPath`, metastore values, an `initSql` a superuser or the manager wrote, `initSqlTrusted`; a tenant's reads as written; a managed row's `objectStore` comes back empty, `PoolSupervisor.isManagedRow`), `PoolHandlers.respond` (`metastore`, a trusted `initSql`; `statusDetail` broad) and `CatalogHandlers` (`folder`, `dataFiles[].path`); `ManagerServer.withManagedBucketMasked` on every guarded answer (`maskBody`, a 4xx/5xx broad throughout; HEAD, no or a non-textual Content-Type and `text/event-stream` left byte for byte; the charset kept); every MCP tool result (`maskBody`) and error (`maskError`) in `McpRoutes`; a SQL failure at `FlightSqlRouter.executeWith` and the admin dialect (`shownTo`, broad), and a node ERROR_RESPONSE the native Quack front door relays (`QuackFrontDoor.shownToSession`, broad). Writes: a tenant admin's `database/update` metastore, objectStore and initSql values and `pool/set-init-sql` text that equal how the stored value is shown keep the stored value (`TenantDbHandlers.shownWrittenBack`, `ManagedBucketMask.writtenBack`), and a value that newly names `s3://<displayBucket>` (on update or create) is refused `400 masked_location`. Query results are not masked; the node keeps the location out of them: qod-node (protocol 11) refuses to anyone but a superuser or the system principal a statement that uses a table scan's `filename` virtual column (each row's data file URL), decided after the whole plan is walked (`Walker::LocationReads`), so a reference from a correlated subquery, a LATERAL or an `unnest` counts; an UPDATE, DELETE or MERGE references it once as a DuckLake row id (`Walker::RowIds`: a DELETE's expressions, the projection under an UPDATE past the columns it writes, a MERGE's from `row_id_start`), which is allowed; any other reference is a read. A superuser's description carries it as `"virtual":["filename"]`, which `AuthzDecider.alwaysOnObject` also refuses. For anyone but a superuser every scan's profiling metrics lose the entries that name files (`Filename(s)`, any URL: `node_hooks.cpp` `HideScanLocations`, at post_bind and after the optimizers), so EXPLAIN ANALYZE runs without them. The other routes to a data path were superuser-only already: `__ducklake_metadata_*`, `ducklake_list_files`, `duckdb_secrets()`, `duckdb_databases()` (its tags carry `data_path`), `current_setting()`, `duckdb_settings()`.
 
 Every managed create writes a tombstone row in `qodstate_managed_prefix` (Liquibase `0027`); `database/delete` stamps `deleted_at` + `purge_eligible_at` (`+retainDays`, or now with `purgeManagedData: true` / `--purge-managed-data`). `ManagedStoreWiring` (in `boot/`) sweeps due rows every `purgeSweepSec` (60s floor), HA-leader-gated inside `IO.defer`, listing and batch-deleting objects in bounded batches per prefix per tick and stamping `purged_at` when a listing comes back empty; the retained window doubles as the undrop window. The root bucket is created if missing by a boot probe that only ever WARNs. **The managed bucket must have versioning OFF**: on a versioned bucket deletes write delete markers, listings go empty, and the worker stamps a prefix purged while non-current versions keep billing.
 
@@ -829,7 +953,9 @@ Apply is marked on the row before it goes, `error` with the timeout prefix, so a
 timed-out send: the proposal stays open and the fence row stays. A stage that writes is a list of single
 statements on one connection, `QuackHttpAdapter.sendAll`, each after a session handle of its own, because
 a handle lives 60 s and the node checks it at each bind: a PREPARE holding several statements is refused
-past 60 s, COMMIT included. A timed-out list sends nothing more and closes, rolling back; a dead
+past 60 s, COMMIT included. A timed-out list sends nothing more and closes, rolling back: the timeout
+marks it abandoned before it answers (`sendAll`'s `abandoned`), since `timeoutAndForget` answers before
+its cancel reaches the list; a dead
 manager's node runs the statement in flight and stops, so only a COMMIT already in flight can land, and
 its connection keeps its transaction open on the parent's catalog until the node goes. Known residual,
 not a hole to report: once a retry arms, a COMMIT still in flight is held to the retry's snapshot, so a
@@ -938,23 +1064,342 @@ sweep is that sink's sole drainer. Manual scale outside the band is refused
 (`outside_band`).
 See docs/superpowers/specs/2026-08-11-demand-scale-out-policy-design.md.
 
+### Distributed queries (the engine)
+
+A lone SELECT over a pool's DuckLake catalog may run on several idle nodes of the pool as a stage
+graph, on a pool whose split is on (`POST /api/pool/setSplit`, off by default) while `QOD_SPLIT_ENABLED`
+holds (default true; every replica must agree). Every node of the pool that may read must serve the
+exchange (`exchange=true`, Linux and macOS builds), else every statement runs on one node with
+`no_exchange`: a Windows pool never distributes. Config: the `split` block (`QOD_SPLIT_*`: the gate,
+the rule and the cooldown) and the `engine` block (`QOD_ENGINE_*`: the planner's stages, workers,
+broadcast and partition sizes, and `QOD_ENGINE_RUN_TIMEOUT_SEC`). Design:
+docs/superpowers/specs/2026-12-03-distributed-select-engine-design.md.
+
+**The decision** (`split.SplitDecider`, before any node is claimed). The gate: a lone SELECT outside a
+transaction, at least 2 idle nodes that may read, the caller running no other distributed query
+(`SplitCallers`, else `caller_busy`), tables of the pool's catalog sized from `ducklake_table_stats`,
+the largest over `QOD_SPLIT_MIN_BYTES`, and the rate times their size reaching `QOD_SPLIT_MIN_SECONDS`.
+Then the facts call on the router's pick (the coordinator) as the caller (`QuackHttpAdapter.factsCall`),
+read by `split.engine.PlanFacts`: text past 16 MiB (`MaxTextBytes`, the FlightSQL edge's default
+message limit) is `facts_too_large`, never parsed; an answer it cannot read, text nesting past 64
+levels included, is `facts_unreadable` (quiet: types compare as text, so an alias can
+over-refuse), and facts deeper than 128 operators read as `plan_too_deep`. Then
+`split.engine.EnginePlanner.plan` at the catalog's current snapshot inside `TooDeep.orElse`
+(`plan_too_deep`), on the idle nodes, with the pool's cost model; facts holding a join past 256
+conditions are `facts_too_large`, and a catalog read that throws
+(`Leaves.measure`) is `plan_failed`. Then the rule, in order: cooling down; a refusal of the
+planner's (`invalid_graph` is a manager bug, logged at ERROR by code); a column a producer stage would
+send that the exchange cannot carry (`exchange_type`: an ENUM, `split.engine.ExchangeTypes`, refused
+before the run since an ENUM reads back as VARCHAR; a named ENUM type prints its name, so the node's
+`qod_exchange_send` refusal at the task's bind is the backstop and reruns the statement on one node);
+a predicted one-node time under `QOD_SPLIT_MIN_SECONDS`, or under the predicted distributed time
+times `QOD_SPLIT_MIN_GAIN` (`not_worth_it`); then split. Two bounds, in ms (1 to 60000, refused at
+boot otherwise): `QOD_SPLIT_GATE_TIMEOUT_MS` (`split.gateTimeoutMs`, default 50) bounds the gate's
+read of table sizes not read in the last 10 s (`SplitCatalog.SizeSeconds`), which every lone SELECT
+of a split pool may wait, those that never distribute included, so it stays small;
+`QOD_SPLIT_PLAN_TIMEOUT_MS` (`split.planTimeoutMs`, default 500) bounds the facts call and the
+planner together, for statements past the gate only. Past either the statement runs on one node
+(`timeout`) and its shape does not cool (owner ruling): its next statement is decided again, so a
+shape whose decisions always time out pays up to the bounds on every statement.
+`qod_split_decide_duration_ms{tenant, pool, outcome}` (`split` or `one_node`, buckets 1 ms to 60 s)
+times the facts call and the planner together, for statements past the gate only (nothing for one the
+gate decided), so the bound can be set from what statements take. A DuckLake cut
+column's type travels to the writer as DuckDB prints it (`SplitType`: `TIMESTAMP WITH TIME ZONE` for
+DuckLake's `timestamptz`, the spelling the stage writer renders; it reads `TIMESTAMPTZ` too).
+
+**The cost model** (`split.engine.CostModel`, `ExchangeRates`). A stage costs the bytes its busiest
+node reads at the shape's rate (`secPerGib`) plus a fixed 0.25 s; an exchange moves each node's bytes
+at the pool's learned rate: the median of the last 32 rates of producer tasks that sent at least
+64 MiB, each its bytes over its duration, and 256 MiB/s until a pool has one. Rates are kept per
+replica and per pool, in memory: a restart, or another replica, starts from 256 MiB/s. A shape's rate
+is the median of its last 20 measured runs that read at least 64 MiB, a measured run being a one-node
+run whose first answer waits for every row the node reads (`SplitDecider.pipelineBreaker`, which walks
+the path the first answer comes up: an ORDER BY, a top-n, an aggregate, a DISTINCT, a window with a
+partitioned or ordered call, a set operation other than UNION ALL; under a LIMIT, a DISTINCT or a
+grouping with no aggregate call streams) (`ShapeStats`, per replica, loaded
+from statement history at boot), else its pool's, else `QOD_SPLIT_DEFAULT_SEC_PER_GIB`.
+`QOD_SPLIT_LEARN=false` (`quack-on-demand.split.learn`, default true) learns neither rate, from runs or
+from history: every decision then reads the configured rate and 256 MiB/s. Groups DuckDB
+does not know (owner ruling): DuckDB counts a key's distinct values only on its own tables, so over a
+DuckLake table it estimates a GROUP BY at half its input rows (an expression) or all of them (a
+column), and over any table when the key is an aggregate's result. An estimate of at least half the
+input, the half rounded down, reads as unknown (`CostModel.groupsUnknown`): each task's partial is
+then priced at no more than its rows and `CostModel.AssumedGroups` (100,000), and the exchange and
+the final stage from that; a lower estimate is used as it is. No setting changes it. The risk: a
+GROUP BY on a nearly unique key, an id over a large table, is distributed and shuffles every row,
+which may take longer than one node would. A cut whose every file holds NULLs saves nothing, so such
+a statement stays on one node (`one_node_cheaper`).
+
+**The run** (`split.engine.EngineRunner`, its node calls `edge.quack.QuackEngineNodes`). In order:
+the coordinator and idle nodes that exchange are claimed (`held`, which routing ignores; fewer than 2
+is `nodes_busy`); the writer, `qod_plan_write(spec)` on the coordinator as the system principal after
+the pool's USE, renders every task's statement (`split.engine.PlanWrite`; a refusal is `plan_drift`
+or `plan_refused`, counted by code, and `bad_spec` / `bad_stage_graph`, the manager's bugs, are logged
+at ERROR by code only); the snapshot is pinned (`SplitPinStore`, a 120 s lease renewed every 40 s),
+until the run ends without an answer or its answer is closed, so the final stage and the rows it
+streams read the run's snapshot;
+every receiving node is opened as the system principal with `qod_exchange_open('<directive>')`
+(`exchange_open_failed` when one refuses or fails, else `timeout` when one outlasts its bound); each
+claimed node runs one producer task at a time as the
+caller holding the task's stage directive (`NodePrincipal.forStage`, `NodeHandles` `stage`), a stage
+starting once every producer of each exchange it reads answered, its directive counting each
+partition it reads by sending node (`StageSender`, the sum of that node's tasks' answers, which the
+node's `qod_input` holds each sender's rows to); each task runs once in a run, so no node sends a
+partition the same rows twice; the final stage runs on the
+coordinator through the door's own node call, so its bytes reach the client as the node wrote them;
+every node is closed with `qod_exchange_close('<run>')` as the system principal on every end. Each
+receiver's credential is minted under that node's key (`ExchangeTokens`, the format qod-node's
+`exchange_tokens.hpp` reads). A run that ends before the answer's first byte reruns the statement on
+one node (`engine_rerun`) under its reason (`task_failed`, `task_refused`, `exchange_incomplete`,
+`exchange_send_failed`, `exchange_open_failed`, `plan_drift`, `timeout`, `run_timeout`, ...); the
+failures among them cool the shape down for `QOD_SPLIT_COOLDOWN_MIN` (`SplitFeedback.CoolingReasons`,
+the one place cooling is decided). A refused task does not: it says something about the caller. Nor
+does `timeout`, a call past its own bound (the writer's or an open's, `max(planTimeoutMs, 10 s)`; an
+open that a node refused or failed reads `exchange_open_failed`, which cools): owner ruling, load is
+not the shape's fault. `run_timeout` does. A kill during the writer, the opens or the stages ends the run there. A kill or the
+run's limit while the final stage runs has its node interrupt it: the door's call sends a
+CANCEL_REQUEST on its own connection, again every 200 ms until the call ends (`NodeInterrupt`, the
+`interrupt` of `FlightSqlRouter.NodeSend`, `EngineRunning.FinalStage`), and the run ends through the
+node's answer, killed or `run_timeout`, an answer that arrived meanwhile closed; one stopped before
+its send sends nothing. A task or final stage its node answers with DuckDB's
+interrupt (`EngineReasons.interrupted`: its statement cancelled there, a send blocked on a peer
+included, which plan 4 keeps an interrupt) ends the run as a kill does: never a failed task, never
+run again, cooling nothing. A task's error is read on its prefix after DuckDB's `<type> Error: `
+(`EngineReasons.ofTask`; plan 4's texts are plain, never DuckDB's JSON): every failed send reads
+`QoD: exchange_send_failed: <node>: <reason>`, a receiver's refusal (`QoD: exchange stream refused:
+...`, matched on that prefix only), a credential that expired and a peer that does not answer
+alike. A node's exchange port is derived (its node port plus one), never proved, so a port that
+serves nothing fails the sends to it (`exchange_send_failed`, a rerun on one node). A node that
+stops gives its open streams 3 s, then they fail, so a restart mid-run reads as a failed task or
+send within seconds; a peer that vanished fails them within about 50 s (gRPC keepalive); neither
+waits for the run's expiry. Nothing of the writer's answer, a task's SQL or a node's error is logged or recorded.
+
+**The time limit.** `QOD_ENGINE_RUN_TIMEOUT_SEC` (`quack-on-demand.engine.runTimeoutSec`, default
+3600, refused at boot outside 1 to 86400) bounds a run from its start (before the writer), and every
+directive and exchange credential it signs expires then. Past it before the answer's first byte
+reaches the client (a final stage still running is interrupted on its node): `run_timeout`, then a
+rerun on one node, and the shape cools, since its next run
+would spend the same time before its rerun. After the first byte: the answer still open
+is cut and the statement fails, never run again. Nodes check expiry against their own clocks, so at
+86400 a node whose clock trails the manager's refuses the open (`exchange_open_failed`) and the
+statement reruns on one node. Every credential's `expires` is the run's: it is also its send's
+deadline on the node (plan 4: the time left before it, at least 5 s), so a credential minted to
+expire sooner would cut streams short. A send blocked on a peer therefore fails when the run's limit
+falls: a task's failed send within `EngineRunner.ExpiryMargin` (1 s) of the limit, and any task's or
+the final stage's end past it, reads `run_timeout`.
+
+**History and metrics.** A run's history row reads `run_mode` `engine` (answered, or killed) or
+`engine_rerun`, its stage count (`fragments`, a column older than the engine), its tasks (node, mode
+`stage` or `final`, duration, outcome `ok` / `failed` / `refused` / `cancelled`, never SQL) and its
+compute time (`computeMs`, every task's duration, a rerun's included), which metering counts, and its
+profile (`run_profile` JSONB, Liquibase `0067`, `split.engine.RunProfile`, format `v` 1): each stage's
+operators labelled from the facts (projections left out) with DuckDB's estimates, its cuts, each
+exchange's kind, keys and the bytes its producers sent, and every task's node, start offset, duration,
+rows and bytes sent, outcome and cut range; no SQL and no row value but the cut bounds; at most 256 KiB
+(ranges dropped first, then the tasks, counted in `tasksDropped`); left out of the audit sink's lines.
+`GET /api/history/statements/{id}/run` (an admin, under the history list's tenant scope) and `GET
+/api/profile/statements/{id}/run` (the caller's own rows, a profile route matched as a template on
+whole segments, `ManagerServer.ProfileApiRoutes`) answer `{runMode, shapeShown, profile}`, the same 404
+for a missing, another's or a one-node row (`HistoryHandlers.runOf`); `qod history run <id>` and `qod
+profile statement-run <id>` print it. `GET /api/profile/statements` reads statement history (the
+caller's user name within the tenants it sees, the admin list's rows), not the replica's ring. The
+console's statement list (`StatementTable`, a pill from `ui/src/history/runPill.ts`) opens
+`StatementDrawer`: the SQL as sent, or laid out by `sql-formatter` (DuckDB dialect) once its "show as
+sent" box, checked by default, is cleared, and, for a run with a profile, the stage graph
+(`RunGraph`, `graphLayout.ts`) and node timeline (`RunTimeline`, `timelineLayout.ts`), linked by
+selection. Meters, per tenant and pool:
+`qod_engine_runs_total{outcome=completed|rerun|failed}`, `qod_engine_stages`,
+`qod_engine_tasks_total{outcome}`, `qod_engine_exchange_bytes`,
+`qod_engine_stream_bytes_per_sec` (each producer task's stream to one partition that carried at least
+one 4 MiB flow-control window: its bytes over the task's time, a lower bound of the stream's rate),
+`qod_engine_writer_refusals_total{code}` (`EngineInstruments`), beside `qod_split_decisions_total`,
+`qod_split_fallback_total{reason}` (the decider's reasons, `timeout` for either decision bound among
+them, and the run's, `run_timeout` included), `qod_split_gain` and `qod_split_decide_duration_ms`
+(`SplitInstruments`). **For a principal
+holding column or row policies** (neither a superuser nor the system principal,
+
+`EngineRun.shapeShown`): no stage count and no tasks in history, no `qod_engine_stages`, no
+`qod_engine_tasks_total` and no `qod_engine_stream_bytes_per_sec`, because the planner measures
+tables before any row predicate applies, so the stages, the tasks and their streams follow rows the
+policies hide, and `/metrics` answers anyone; the run mode and the
+compute time stay, for metering, and the console's line names the mode alone.
+
+**Tests.** `EngineTpchE2ESpec` (workflow `engine e2e`, Linux; `QOD_ENGINE_TPCH_E2E=1` runs it
+elsewhere) loads TPC-H at SF1 into DuckLake (`QOD_ENGINE_TPCH_SF` changes the scale), splits each of
+the 22 queries on four nodes under forcing settings (`EngineTpchWorld.forced`, `learn = false`) and
+compares it with one node's answer, for a user under a row policy and a mask too, then cuts every
+stream (a relay in front of each node's exchange port, `ExchangeRelays`), freezes a worker past the
+run's time and kills one mid-stage: each ends in `engine_rerun` with the right answer, and the
+nodes' `exchange_runs` and `exchange_partitions` return to 0. `EngineDifferentialSpec` (qod-node.yml's
+Linux leg) is the differential test, a gate before `distributed` is released.
+`TpchLakePlanSpec` plans recorded DuckLake TPC-H facts and catalogs without nodes, on idle pools,
+under the product's settings and the forcing ones, and pins each answer with the planner's predicted
+times (`one_node_sec`, `split_sec`, `gain`): `TpchLake`'s layout at SF1 on four nodes
+(`src/test/resources/engine/tpch-lake`, checked against a fresh recording by `TpchLakeRecordingSpec`)
+and a user's SF1000 catalog in two schemas, `by_key` and `by_date` (`lineitem` and `orders` sorted by
+their key or by their date), on the benchmark's eight nodes (`TpchLakePlans.BenchmarkNodes`) and on
+four for comparison (`src/test/resources/engine/tpch-sf1000`, checked by `TpchSf1000RecordingSpec`
+against the `pg_dump` file `QOD_SF1000_DUMP` names, restored into a fresh database whose data path is
+moved to a missing folder, so no byte of data is read; the recording holds no path). On eight nodes
+at SF1000 the product's settings distribute every TPC-H query but q14 in `by_date`
+(`one_node_cheaper`: its month lies in 12 date-sorted files, so one node reads little, and a cut by
+date leaves `part` to exchange whole; `TpchLakePlans.OneNodeAtSf1000`); on four they also keep q05,
+q08, q09 and q11 on one node (`not_worth_it`). `scripts/dev/engine-benchmark.sh` runs the benchmark
+(`EngineBenchmark`, opt-in), one CSV line per measured run: both times (one node's empty when not
+compared), run mode and reason, stages, tasks, bytes read, and over the statement's runs the decision
+time and the streams between nodes with their mean rate, read from `/metrics` before and after
+(`qod_split_decide_duration_ms` and `qod_engine_stream_bytes_per_sec`, `_sum` and `_count`); it prints
+each table's data files, each stream rate beside what one 4 MiB window allows per round trip, the
+`plan_drift` count and the decisions' bases. Local mode (`EngineBenchmarkSpec`, `QOD_BENCH_ENGINE=1`):
+a manager in-process over TPC-H in `TpchLake`'s layout at `QOD_BENCH_SF`, a split pool against a
+one-node pool at emulated round trips; under the forcing settings it fails a TPC-H query not
+distributed, under the product's a statement one node answers under `QOD_SPLIT_MIN_SECONDS` whose
+split median exceeds one node's by more than 10 % and 25 ms. Remote mode (`EngineBenchmarkRemoteSpec`,
+`engine-benchmark.sh remote`; `QOD_BENCH_URL`, one manager's REST address, and `QOD_BENCH_TOKEN`, a
+tenant admin's personal access token): one pool of a running manager, each statement distributed, then
+on one node with the pool's split off (`pool/setSplit`, turned back on whatever happens), each one-node
+run held to `QOD_BENCH_ONE_NODE_BOUND_SEC` and killed past it, its statement then `not compared`, never
+a pass; every compared answer must equal one node's, and `QOD_BENCH_EXPECT` judges the decisions
+(`pinned`: the SF1000 pins of `QOD_BENCH_SCHEMA` on eight nodes, on a pool of eight, and no learned
+rate; `distribute`; `report`: none).
+`EngineBenchmarkFleetSpec` (`QOD_BENCH_FLEET=1`) runs the remote mode on one machine: an SF 0.1 catalog
+in both schemas on a local S3-compatible store (`weed`), dumped, restored and registered by a
+superuser, served by a fleet pool of two `qod fleet join` nodes. The SF1000 runbook on cloud machines
+is `scripts/dev/engine-benchmark.md`. Times depend on the host's load: the script records the machine
+and its load average beside the CSV.
+
 ### HA mode (opt-in, Kubernetes or fleet)
 
 `QOD_HA_ENABLED=true` (helm: `replicaCount > 1`) runs N active-active managers.
 All replicas serve REST + FlightSQL; one holds a Postgres session advisory lock
 (`HaCoordinator`) and runs the singleton duties (reconcile respawns, bootstrap,
-`qod serve` provisioning, DuckLake init, revoked-jti purge). Pool mutations serialize across replicas via
-per-pool advisory locks (`PoolLocker`; a single non-HA manager serializes them in-process
-through `PoolLocker.inProcess()`, so pool mutations are per-pool serialized on every runtime); caches propagate via LISTEN/NOTIFY on
-`qod_topology` / `qod_rbac` / `qod_revocation` with a periodic snapshot-refresh
-fallback (a federated source write sends `qod_topology` too, and a tenant's SSO settings rebuild its
-`TenantOidcRegistry` authenticator on every replica whose tenant mirror changed). A `restore()` waits
-up to 5 s for this replica's own running mutations (the versions lock, `PoolSupervisor.RestoreLockWaitMs`)
-and is otherwise skipped with a WARN and run later, never published unlocked. JWT revocations persist in `qodstate_revoked_jti`. Every replica signs
-sessions with the same secret without any configuration: an unset
-`QOD_SESSION_JWT_SECRET` resolves to the one row in `qodstate_boot_secret` (see
-"Session model"), so HA no longer refuses an empty one. HA with the local
-backend is refused at config load. See
+`qod serve` provisioning, DuckLake init, revoked-jti purge). Each acquisition of the lock starts a
+new leadership term (`HaCoordinator.leaderTerm`, this replica's own count of its wins). The lock
+sessions (the coordinator's and each `PgPoolLocker` acquisition's) take every bound from
+`LockSession` (`ondemand/ha/`, #407), all multiples of the HA tick `QOD_LEADER_RETRY_SEC` (1 to 60;
+HA refuses to boot otherwise, as 0 left them unbounded), applied by `SET`, never the `options`
+startup parameter, which some poolers refuse: pgjdbc's `socketTimeout`, `connectTimeout` and
+`loginTimeout` of 3 ticks (a tick whose answer is lost demotes and reconnects); the session's own
+`tcp_keepalives_idle` / `_interval` / `_count` and `tcp_user_timeout`, so Postgres ends a lost
+replica's session, freeing its locks, 8 ticks after it last heard from it (Linux's defaults took
+over two hours, or 15 minutes once a NOTIFY was in flight; a server that cannot set
+`tcp_user_timeout`, off Linux, reads it as 0 and relies on the keepalives; behind a pooler they
+apply to the pooler's own connection); and, on the coordinator's session only, a heartbeat deadline
+the server enforces, `idle_session_timeout` of 8 ticks (PostgreSQL 14 or later: on an older server
+the coordinator never connects and logs one ERROR, `LockSession.UnsupportedServer`). The
+coordinator sends a statement every tick, so the server ends its session, and frees the leader lock
+for a standby, 8 ticks after the last one reached it, whatever stopped them: a lost host, a proxy
+that stalls while it keeps the connection open and answers the keepalives, a tick its NOTIFY
+handlers hold (they run on the tick). The leader's lease ends two ticks before that deadline:
+`leaderTerm` is None 6 ticks after the send of the last round trip that found the lock held,
+whatever the tick is blocked on, and a round trip on the same session within those two ticks
+resumes the same term. So a tick its handlers hold past about 5 ticks stops claiming the lead, and
+past about 7 hands it over. A lock the server frees itself (a restart, a failover, a terminated
+backend) goes to another replica at its next tick while the old leader learns of it at its own. A
+pool lock's session sends nothing while its mutation runs, so its deadline is 0 (set explicitly,
+whatever the server's default); its wait is a series of one-tick `lock_timeout` waits, so the socket
+timeout never cuts a wait for another replica's long mutation. A holder that is up and reachable
+keeps its pool lock, one cut off from Postgres loses it after 8 ticks while its mutation may still
+run, and one behind a proxy that stalls keeps it until the stall ends. Every HA
+replica serves before it runs the leader duties: it binds REST first (a fleet claim waits for a
+heartbeat that only REST receives), and one whose boot tick already won the lock logs `ha: leading
+at boot; leader duties run once REST is up`. `LeaderDutiesRunner` (`boot/`) runs the leader duties
+once per term on the HA refresh loop: at once when the loop starts, and at once when the replica
+wins the lock (`HaCoordinator`'s `onAcquired` signals a `LeaderWake` that ends the loop's wait; a
+promotion during a run gets one more run right after it); each later tick
+(`QOD_TOPOLOGY_REFRESH_SEC`) retries what the term has not completed. A run checks the term before
+each step and stops at a term change with an INFO (`ha: term N ended while its leader duties ran;
+the leader duty '<step>' and the ones after it did not start`), the DuckLake init pass likewise
+between databases and again right before each init (after waiting for `tenantDbRowLock`), leaving that
+database planned, with an INFO of its own; a step already running (a reconcile pass included) and a
+periodic reconcile pass in flight finish, and the next term runs every step again. Periodic
+reconcile waits for the prerequisites of the current term (bootstrap, a complete restore,
+provisioning, `planDuckLakeInit`: `LeaderDuties.prerequisites`); a failing later step does not stop
+it. Bootstrap and its restore mark run once per term: a retry tick resumes at the first prerequisite
+that has not completed in the term, never one that did; once they completed, a failed later step
+makes the next tick run every later step again. The restore prerequisite is met by any restore that
+read the store after the term's bootstrap step, whatever ran it (`PoolSupervisor.restoreMark` /
+`tryRestoreSince`), as bootstrap writes the store outside the versions lock, so a restore the
+snapshot refresh completed after that mark meets it. `planDuckLakeInit` only lists the databases
+whose init the term still owes; the inits run after the gate opens, one database at a time
+(`runPlannedDuckLakeInit`), and reconcile holds back only the pools of the databases the pass has
+not attempted yet (`reconcilePartition`, which reads the plan before the blocks; INFO `reconcile:
+holding N pool(s) of tenant-db '<db>' until its DuckLake init has run`), releasing each database's
+pools once an init of its row's current configuration was attempted, failed or timed out included.
+The inits run one at a time, so a slow catalog holds back its own pools and those of every database
+planned after it until its init ends. An init whose row changed while it ran records nothing (no
+success, block, pending mark or failure): the database stays planned and held, and the pass attempts
+its current row, as many times as the row changes, until an init of the current configuration has
+run. The check of the row, the record of the outcome and the id's removal from the plan (or its move
+to the end) are one step under `tenantDbRowLock`, the lock every change of a cached row takes, so no
+row change lands between them; a record that throws leaves the id planned and the pass fails, to run
+again on the next tick. The retry before each reconcile pass (`retryPendingDuckLakeInit`: lock
+timeouts, failures whose delay has passed) holds its database's pools while it runs
+(`retryingDuckLakeInit`, read by `reconcilePartition` with the plan), and a retry whose row changed
+while it ran runs again at once with the current row, so its pools are released only once an init
+of the current configuration has run; a row the init no longer serves (deleted, or blocked for a
+local path) is not retried and its pending mark and failure go. The retry reads the reconcile loop's
+gate before each attempt, again once it holds the database's attempt lock and again right before its
+init and, closed, runs nothing and leaves any hold already placed (one this round placed just before
+that last check included) and the pending mark or failure to the next tick it opens. Attempts for one database run one at a time (`initAttemptLocks`); a planned init
+never waits for one: finding a retry running (one an earlier term started), it leaves the plan and
+places a retry hold in one step under `tenantDbRowLock`, so a planned init never ends a retry's hold
+while that retry runs, and the hold ends with the next retry init of the current row. Every
+write to the plan and the holds goes through state methods that require `tenantDbRowLock`
+(`replacePlan`, `dequeuePlanned`, `requeuePlanned`, `holdRetry`, `releaseRetry`; a removed row
+drops its hold). The hold orders an init of a database's current configuration before the heal of
+its pools; it is no guarantee against a row edited while a reconcile pass has already chosen the
+pools it starts, nor against a row edited while no init of it runs. A row whose configuration changes
+when no init of it runs (`updateTenantDb` runs none) is not initialized until the next term plans
+it, unless it holds a pending mark, a failure whose delay has passed or an outstanding retry hold,
+which the next retry before a reconcile pass runs with its current row. A catalog this process already initialized with the same input (`duckLakeInitializedAs`: the
+effective metastore, the encryption flag, the server) and whose last init succeeded is not
+initialized again in a later term; a new, changed, failed, timed-out or refused row is. That memory
+is the process's: a catalog changed outside QoD while its row stays the same is initialized again
+only after a restart. Discovery is a later step: reconcile lists each pool's live nodes itself
+(`QuackBackend.liveNodeIds`, failing open) and takes node rows and their tokens from the store, so
+it neither adopts through discovery nor starts a second node without it. With
+`QOD_RECONCILE_INTERVAL_SEC=0` the term's only reconcile is the duty's, after the inits and
+discovery, so a failing discovery holds it back until a later tick. The first tick of a term whose
+prerequisites fail logs an ERROR with the cause (`ha: reconcile waits in term N: the leader duty
+'<step>' ...`), as the default level shows nothing below it, each later one that line as a WARN,
+every `LeaderDutiesRunner.StalledAfterTicks` (10, about 5 minutes at the default 30 s refresh)
+consecutive failures in one term an ERROR (`ha: reconcile stalled in term N: ...`), and the tick
+that completes them after failures an INFO (`ha: reconcile open in term N after K failed ticks
+...`); a later duty that fails logs a WARN (`ha: the leader duty '<step>' failed in term N; retried
+next tick`). Two per-replica gauges show the gate without the logs: `qod_ha_reconcile_waiting` (1
+while this replica leads and its current term's prerequisites have not completed) and
+`qod_ha_leader_term` (this replica's own term, 0 while it follows, 1 on a single manager; not
+comparable across replicas). A single manager still runs the duties before it serves, and a step
+that fails there fails its boot (its log line still reads `retried next tick`).
+The demo bootstrap (`QOD_BOOTSTRAP_YAML`) is one of the duties, so it also runs on promotion; it
+imports only inside `ControlPlaneStore.whenNoTenants`: a store that already holds a tenant is
+skipped without a lock; an empty-looking one is checked again and imported in one transaction that
+locks out tenant creation, so it never imports over tenants another replica creates meanwhile. That
+lock waits at most `DemoBootstrapHook.LockTimeout` (5 s, `lock_timeout`); past it the duty fails and
+the refresh tick logs it like any failed leader duty.
+Pool mutations serialize across replicas via per-pool advisory locks (`PoolLocker`; a single non-HA
+manager serializes them in-process through `PoolLocker.inProcess()`, so pool mutations are per-pool
+serialized on every runtime); caches propagate via LISTEN/NOTIFY on `qod_topology` / `qod_rbac` /
+`qod_revocation` with a periodic snapshot-refresh fallback (a federated source write sends
+`qod_topology` too, and a tenant's SSO settings rebuild its `TenantOidcRegistry` authenticator on
+every replica whose tenant mirror changed). A `restore()` waits up to 5 s for this replica's own
+running mutations (the versions lock, `PoolSupervisor.RestoreLockWaitMs`) and is otherwise skipped
+with a WARN and run later, never published unlocked. While it waits, new outermost local mutations
+on that replica wait for it (writer preference; a nested mutation does not), so overlapping short
+writes cannot starve it; a restore that times out suspends the preference until every outermost
+mutation admitted before the first timeout has ended (or a restore gets every permit), so one long
+mutation does not hold the other writes back. A restore that times out during the suspension keeps
+that first cutoff, so a chain of long writes cannot keep the preference off; a long write admitted
+during the suspension costs at most one more restore wait of held-back writes once the preference is
+back. The 5 s bounds the restore's wait for the lock; once it holds every permit, held-back writes
+also wait for its snapshot and hooks to finish. A skipped restore is owed: a mutation's end runs it
+only when the lock is then free, else the last mutation holding a permit runs it when it ends.
+Node health is per replica and kept with the process it was measured on (`NodeLoadTracker`'s entry holds a `RunningNode.Process`): a node reads as `not_checked`, unroutable, through `snapshot(node)` (what `PoolSupervisor.snapshot`, the pool listing and the metrics read) until this replica's probe has answered for the process it runs as: a node just started or adopted (every node while the manager starts), and one a peer restarted under the same id (another host, port or process). This is `NodeLoadTracker.Unchecked.OutOfRouting`, what `Main` builds; `Unchecked.Routed` routes a node no probe answered for and exists for specs that run no probe. `HealthProbe`'s first-check loop asks such a node every `HealthProbe.FirstCheckEvery` (250 ms) rather than at the next tick, and `FlightSqlRouter.resolveSnapshot` holds a statement while no node can take it and one that could awaits that check (`FlightSqlRouter.awaitsFirstCheck`), polling every `resumePollInterval` up to `resumeHoldTimeout`, then routes as before. The probe's write (`probed`, which carries the local-files hold too) replaces another process's health, a statement's (`served`, `lost`) never touch it, and the probe records an answer only while the pool still lists the process it asked, and only when no other process of that node was measured after that lookup (`probed`'s `listedAt`, a `NodeLoadTracker.mark()` the probe takes before it), so an answer that was out across a move cannot undo the new process's check; `probed` says whether it kept the answer, and a dropped one runs no `onHealthy` (the engine and authorization samples are also published only while the pool lists the process they came from and that process is the one the tracker measured last, `NodeLoadTracker.whileMeasured`, atomic with the probe's write of another process). A check asks whether its node is still listed once it holds its slot and sends nothing otherwise, so a backlog of moved nodes cannot spend the slots, and `pingFn` is built inside the supervised check, so one that throws is recorded and released like any failure. The hold waits whenever no checked node can take the statement under `Router.pick`'s own role and capacity rules (`Router.eligible`), every one at capacity included, and a node awaiting its check could; a statement `Router.pick` sends to a pin (a client transaction's node, which takes it at capacity too, or a usable soft pin) never waits. Load counters, holds, draining and an operator quarantine are kept across a move.
+JWT revocations persist in `qodstate_revoked_jti`. Every replica signs sessions with the same secret
+without any configuration: an unset `QOD_SESSION_JWT_SECRET` resolves to the one row in
+`qodstate_boot_secret` (see "Session model"), so HA no longer refuses an empty one. HA with the
+local backend is refused at config load. See
 docs/superpowers/specs/2026-07-02-manager-ha-zero-downtime-design.md.
 
 Managed DuckLake maintenance is split (issue #210): the leader enqueues runs and reaps dead ones
@@ -1154,6 +1599,8 @@ On the wire:
 - `ManagerServer.apiKeyGuard` admits a session or a live PAT and nothing else, on the `X-API-Key` header (CLI, scripts; the name is historical) OR the `qod_session` cookie (browser), plus `Authorization: Bearer` on `/api/scim/**`. `/mcp`, outside the guard, admits only a live PAT as `Authorization: Bearer` (sessions are refused there).
 - UI does not stash a token in localStorage; fetch's same-origin credentials policy auto-attaches the cookie.
 
+**Personal access tokens on FlightSQL.** `EdgeHandshake` takes a `qod_pat_` credential, as the Bearer (the Arrow JDBC driver's `token=`) or as the Basic password with the user `token` or the owner's name (`EdgeHandshake.patTokenOf`, `decidePat`), before the external bearer chain. It resolves through `PatAuthenticator.resolve` (unknown, revoked, expired, a disabled owner: `invalid, revoked or expired token`). Only a tenant user's token: a tenant-less owner, or the `superuser` header, is refused (`PatNotTenant`), since nothing on the node checks a superuser. The owner's tenant binds (a `tenant` header naming another is `TenantForbidden`), the `pool` header picks the pool, `databases` / `pools` are checked there, and the token's `TokenRestriction` rides `AuthzRequest.restriction`, so `roles`, `verbCeiling` and `branchOnly` attenuate the effective set and reach the node's decide step. `dropAdmin` is not enforced by the node (`DecideContext` only forwards it to OPA); it matters for the SQL admin dialect, which a token session never uses: `FlightProducerImpl` passes `adminDispatch = patId.isEmpty` on every `router.execute`, as REST and MCP pass `false` (`RoutedExecutor.viaRouter`), so a claimed admin statement (`CREATE USER`, `GRANT`, `UNDROP TABLE`, ...) goes to the node like any statement. `tools`, `maxRows` and `stmtTimeoutMs` are only the routed executor's, so a token carrying one is refused (`TokenRestriction.flightSqlRefusal`). The session records the token (`ConnectionContext.Entry.patId`), ends no later than its expiry, passes `patId` to every `router.execute` (history, audit, `killByPats`), and `ActiveStatementHandlers.killByPats`, which revocation runs here and over `qod_pat_kill`, drops it (`ConnectionContext.dropByPats`). The Quack front door builds its handshake without `patOf` and still refuses tokens. `qod sql` sends `QOD_TOKEN` as the password of `token` when no SQL password is set.
+
 Cookie attributes are configurable: `sessionCookieSecure` (env `QOD_SESSION_COOKIE_SECURE`, default `true`), `sessionCookiePath` (env `QOD_SESSION_COOKIE_PATH`, default `/api` -- override behind a path-rewriting reverse proxy). The JWT exp is absolute (8h from mint by default, env `QOD_SESSION_IDLE_TTL_SEC`); there's no sliding-window refresh. The secret is resolved by `BootPreflight.withSessionSecret` (over `SessionSecretStore`, `ondemand/state/`) right after the Liquibase apply and before anything reads it: a non-empty (after trim) `QOD_SESSION_JWT_SECRET` wins, is used as given and is never written to the database; otherwise the first boot generates one and stores it in `qodstate_boot_secret` (Liquibase `0049`, row `session_jwt`; Postgres generates the value, 96 hex digits from three `gen_random_uuid()`, at least as strong as `SessionTokenStore.randomSecret()`, so it never travels as a bind parameter that statement logging would record), and every later boot and every HA replica reads it (`INSERT ... ON CONFLICT (name) DO NOTHING` then `SELECT`, so replicas booting together converge on one value). Sessions and password-reset links therefore survive restarts. While a value is configured the stored row is left untouched, so removing the env falls back to it. Boot prints one line naming the source (`from QOD_SESSION_JWT_SECRET (quack-on-demand.auth.management.sessionJwtSecret)`, `generated and stored in the control plane`, `stored in the control plane`), never the value (println, not the logger, so the default ERROR level can't swallow it); `/api/config` shows the configured key only as `(set)` / `(unset)`, and neither manifest export nor telemetry reads the table. Every consumer takes the resolved `mgrCfg`: `SessionTokenStore`, `ResetTokenStore`, the management `OidcStateCodec` and `SqlTokenOidcService`. Rotation: change `QOD_SESSION_JWT_SECRET`, or, for the stored one, `DELETE FROM qodstate_boot_secret WHERE name = 'session_jwt'` and restart every replica; either way every session and outstanding reset link dies. Set a value only when another service verifies the sessions: Starflow (`qod start --with-starflow` generates one into the profile, Compose's `SESSION_JWT_SECRET` feeds both `QOD_SESSION_JWT_SECRET` and the `JWT_SECRET_KEY` bearer provider). **Trust boundary (read is not write):** a writer of the control-plane database (the Postgres admin, or anyone holding the control-plane login, nodes that inherit it included) gains nothing new, since it can already rewrite `qodstate_user`. A read-only holder (a `pg_dump` backup, a snapshot, a read replica, a SELECT-only role) now also gets the management plane: on an install with no `QOD_SESSION_JWT_SECRET` it can forge a superuser session. That comes on top of the credentials the same database already stores, among them: each tenant-db's catalog `pgPassword` and duckdb-file `encryptionKey` (`qodstate_tenant_db.metastore_params`), its object-store keys (`object_store_params`), inline federation secrets (`qodstate_federated_secret.value`), the node-key secret (`qodstate_node_authz`), the manager's bearer to each node's `/quack` endpoint (`qodstate_node.token`), tenant OIDC client secrets (`qodstate_tenant.auth_client_secret`), tenant OPA tokens (`qodstate_tenant.opa_token`) and each user's own S3 keys (`qodstate_user_s3_credential.secret_access_key`, `session_token`). Protect control-plane backups and replicas like the secret itself; when they are less trusted than the manager, pin `QOD_SESSION_JWT_SECRET` from an external secret store: nothing is persisted then, and backups never carry it.
 
 Forced password change: `qodstate_user.must_change_password` (set via `mustChangePassword`
@@ -1171,14 +1618,14 @@ its admins). `AuthHandlers.mintSessionFor` accepts a DB-mode `Tenant(t)` login f
 principal holding a grant on `t`, not just an admin, and mints a non-admin, profile-only
 session (`LoginResponse.admin = false`). `ManagerServer.apiKeyGuard` demotes such sessions (and
 a non-admin's PATs) to a fixed allowlist (`isProfileApi`: `/api/auth/whoami`,
-`/api/auth/logout`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`, the
-caller's own `/api/auth/pat/{create,list,revoke,delete}`, their own S3 credentials
+`/api/auth/logout`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`,
+`/api/profile/databases`, the caller's own `/api/auth/pat/{create,list,revoke,delete}`, their own S3 credentials
 `/api/profile/s3/{list,add,remove}`, and `/api/auth/sso/ticket` when the
 Starlake integration is on; `isBranchApi`: `POST /api/branch/{create,propose,discard}` and the `GET`s
 `/api/branch/tenant/<t>/database/<d>/branches[/<b>[/changes|/diff|/schema-diff]]`, matched on method and
 whole segments, never a prefix, which also skip the guard's URL-tenant check since `BranchHandlers.gate`
 decides) and answers `403 admin_required` on everything else; the UI mounts
-only the `/profile` route (own password change; own usage/statements; own S3 credentials) for them.
+only Quick Connect (`/connect`, their landing) and the Profile sections for them.
 `GET /api/profile/pools` (`qod profile pools`) answers
 `{"pools":[{"tenant":...,"tenantDb":...,"pool":...,"status":...}]}` (the field names and
 `status` values of `/api/pool/list`, `ready`, `disabled` or `blocked`, nothing else) for the pools of the
@@ -1188,6 +1635,39 @@ FlightSQL handshake's own `PoolSupervisor.authorizeHandshakeDetailed` for the re
 pool is omitted, and an unavailable decision (the tenant's OPA unreachable) answers
 `503 authz_unavailable`. Starflow lists pools through it with the user's own session (a
 starlake-api change), so it holds no QoD credential of its own.
+`GET /api/profile/databases` (`qod profile databases`) answers
+`{"databases":[{"tenant":...,"tenantDb":...,"tableCount":...,"branchOf":...}]}`: the databases of
+exactly the pools `/api/profile/pools` lists (`ProfileHandlers.connectable`, one decision for both),
+each once, so a database the caller holds no pool grant on is never named; `tableCount` is the
+database list's (`TenantDbHandlers.tableCountFor`, read only for the listed rows), `branchOf` the
+parent's id on a branch (`TenantDbResponse` carries it too). It exists for Quick Connect, since a tenant
+user cannot read `/api/database/list`.
+
+**Quick Connect** (`/ui/connect`, `ui/src/pages/QuickConnect.tsx`, `ui/src/components/ConnectCard.tsx`,
+pure helpers in `ui/src/connect/quickConnect.ts` and `ui/src/nav/quickConnectNav.ts`): the first
+sidebar entry, above the module links, of a tenant admin and a tenant user (`QUICK_CONNECT_NAV`,
+rules `notStaff` and `notSuperuser`), and their landing: the profile layout's catch-all and the
+admin layout's bare `/` (with or without `?tenant=`) and unknown paths go there (`adminCatchAll`;
+old bookmarks still map through `legacyRedirect`); a superuser keeps the dashboard and staff their
+first page. One card: a database select (always shown; `name (N tables)`, `(1 table)`, `(no tables
+yet)`, the bare name when the count is unknown or -1; branches hidden), read from
+`/api/database/list` for a tenant admin and `/api/profile/databases` for anyone else; a pool select
+of that database's pools from `/api/profile/pools` (a database change selects its first pool);
+a Token select: New token (the default) or one of the caller's own PATs (`/api/auth/pat/list`)
+that `usableTokens` keeps, neither revoked nor expired and not restricted away from the database or
+the pool, newest first, `(read only)` after a `verbCeiling: 'RO'` one. An existing token's secret was
+shown only once, so its setups carry `TOKEN_PLACEHOLDER` (`<YOUR_TOKEN>`) and a note saying to
+replace it; its own ceiling drives the dbt read-only note. For a new token: a required Name, which
+`tokenNameTaken` refuses when any listed token of the caller holds it (trimmed, case-insensitive,
+dead ones included, since the Access tokens page lists them until deleted; the check is the UI's
+alone, the server accepts duplicates), and
+Read only (default, `verbCeiling: 'RO'`) or Read and write; Create token mints one PAT scoped to
+the database under that name, expiring in 90 days, `dropAdmin: true`, then adds it to the page's
+list (`createdEntry`) without reading the list again and clears the name. Changing the database,
+the access or the token pick hides the new token; changing the pool only updates the setups
+(`ConnectTabs` with a fixed `pool`, and the dbt read-only note), and drops a pick the new pool
+does not allow. A "Manage
+access tokens" link opens Profile > Access tokens.
 
 ### Account lockout, SMTP, and self-service password reset
 
@@ -1203,7 +1683,7 @@ When the username itself is in email format, `email` is auto-set to it and immut
 
 ### K8s backend - per-pod and per-pool Secrets
 
-**No secret ever sits in a node process's environment or command line, on any backend** (a node user with SQL reads `getenv()` and `/proc/<pid>/{environ,cmdline}` of qod-node and of its wrapper script). `NodeSecretFiles` (`ondemand/runtime/`) owns the key list (`pgPassword`, `encryptionKey`, `extraSetupSql`, `objectStoreSql`, `QOD_NODE_TOKEN`, `QOD_NODE_AUTHZ_KEY`, `tenantDbInitSql`, `tenantDbInitSqlTrusted`, `tenantPoolInitSql`, `tenantPoolInitSqlTrusted`, `QOD_INIT_NONCE`, the `QOD_S3_*` / `QOD_AZURE_*` / `QOD_GCS_*` credentials, `NodeSecretFiles.CloudCredKeys`), mirrored by `SECRET_KEYS` in both spawn scripts and `_SECRET_KEYS` in `fleet_join.py` (`NodeSecretFilesSpec` pins all four). The default store's non-secret settings (`QOD_S3_ENDPOINT`, `QOD_S3_REGION`, `QOD_S3_URL_STYLE`, `QOD_S3_USE_SSL`) are `NodeSecretFiles.CloudSettingKeys`, never files: a Kubernetes pod gets them as env (`KubernetesQuackBackend.cloudCredEnvVars`, built from both lists), a fleet assignment as `storeEnv` (`_CLOUD_SETTING_KEYS` in `fleet_join.py`, pinned by the same spec). A metastore supplies only its own two (`pgPassword`, `encryptionKey`, any spelling); every other file comes from the manager. The spawn script reads them from one file per key in `$QOD_SECRETS_DIR` (all but the token and the node key, which qod-node reads itself, and the nonce, which both read) and ignores (with a WARN) any that still arrives as an env var; the token is no longer argv `$2`. Local (`LocalQuackBackend`, sh and ps1) and fleet (`qod fleet join`) write a fresh owner-only directory (0700 / files 0600, owner-only ACL on Windows) with `QOD_SECRETS_DIR_EPHEMERAL=1`, which the script deletes right after reading; the launcher also deletes it on process exit (local) or once the node is up / failed / stopped (fleet), and sweeps stale ones at boot. `LocalQuackBackend` also drops the manager's own inherited credentials (`NodeSecretFiles.isInheritedSecret`: `*PASSWORD*`, `*SECRET*`, `*TOKEN*`, `*API_KEY*`...; `AWS_*` / `AZURE_*` / `GOOGLE_*` kept for DuckDB's credential chain). The psql CREATE DATABASE fallback in the script (only on the manager's `createDatabase` stamp, a DuckLake row of QoD's own server) uses a private `PGPASSFILE`, never `PGPASSWORD`. Users' own S3 keys never reach a node as a file or an env var either: qod-node fetches them per connection from the handle's replica and holds them only as that connection's secrets (decision 23).
+**No secret ever sits in a node process's environment or command line, on any backend** (a node user with SQL reads `getenv()` and `/proc/<pid>/{environ,cmdline}` of qod-node and of its wrapper script). `NodeSecretFiles` (`ondemand/runtime/`) owns the key list (`pgPassword`, `encryptionKey`, `extraSetupSql`, `objectStoreSql`, `QOD_NODE_TOKEN`, `QOD_NODE_AUTHZ_KEY`, `tenantDbInitSql`, `tenantDbInitSqlTrusted`, `tenantPoolInitSql`, `tenantPoolInitSqlTrusted`, `QOD_INIT_NONCE`, the `QOD_S3_*` / `QOD_AZURE_*` / `QOD_GCS_*` credentials, `NodeSecretFiles.CloudCredKeys`), mirrored by `SECRET_KEYS` in both spawn scripts and `_SECRET_KEYS` in `fleet_join.py` (`NodeSecretFilesSpec` pins all four). The default store's non-secret settings (`QOD_S3_ENDPOINT`, `QOD_S3_REGION`, `QOD_S3_URL_STYLE`, `QOD_S3_USE_SSL`, `QOD_AZURE_ACCOUNT_NAME`, `QOD_AZURE_CREDENTIAL_CHAIN`) are `NodeSecretFiles.CloudSettingKeys`, never files: a Kubernetes pod gets them as env (`KubernetesQuackBackend.cloudCredEnvVars`, built from both lists), a fleet assignment as `storeEnv` (`_CLOUD_SETTING_KEYS` in `fleet_join.py`, pinned by the same spec). A metastore supplies only its own two (`pgPassword`, `encryptionKey`, any spelling); every other file comes from the manager. The spawn script reads them from one file per key in `$QOD_SECRETS_DIR` (all but the token and the node key, which qod-node reads itself, and the nonce, which both read) and ignores (with a WARN) any that still arrives as an env var; the token is no longer argv `$2`. Local (`LocalQuackBackend`, sh and ps1) and fleet (`qod fleet join`) write a fresh owner-only directory (0700 / files 0600, owner-only ACL on Windows) with `QOD_SECRETS_DIR_EPHEMERAL=1`, which the script deletes right after reading; the launcher also deletes it on process exit (local) or once the node is up / failed / stopped (fleet), and sweeps stale ones at boot. `LocalQuackBackend` also drops the manager's own inherited credentials (`NodeSecretFiles.isInheritedSecret`: `*PASSWORD*`, `*SECRET*`, `*TOKEN*`, `*API_KEY*`...; `AWS_*` / `AZURE_*` / `GOOGLE_*` kept for DuckDB's credential chain). The psql CREATE DATABASE fallback in the script (only on the manager's `createDatabase` stamp, a DuckLake row of QoD's own server) uses a private `PGPASSFILE`, never `PGPASSWORD`. Users' own S3 keys never reach a node as a file or an env var either: qod-node fetches them per connection from the handle's replica and holds them only as that connection's secrets (decision 23).
 
 `KubernetesQuackBackend` creates one Pod + one Service per node, plus up to four Secrets, all delivered as files of ONE read-only projected volume `qod-node-secrets` (mode 0400, which kubelet turns into 0440 group `fsGroup`, mounted at `/var/run/qod-secrets` = the pod's `QOD_SECRETS_DIR`), never as env vars or `secretKeyRef`s:
 - **Per-pod token Secret** `qod-token-${nodeId}`. Holds the manager-minted bearer (`QOD_NODE_TOKEN`) the manager presents on calls to that pod's `/quack` endpoint, the node's key (`authzKey`, projected as the file `QOD_NODE_AUTHZ_KEY`), derived from the node-key secret and the node id so every start writes the same one, and a fresh init nonce on every write (`initNonce`, projected as `QOD_INIT_NONCE`). The pod's plain env carries its id as `QOD_NODE_ID` (not a secret; a metastore entry of that name is dropped). `discoverExisting` reads the Secret on manager restart to repopulate the in-memory token cache, so adopted pods don't 401 after a redeploy.
@@ -1225,7 +1705,7 @@ All referenced Secrets must exist BEFORE pod create (kubelet will not start a po
 `qod fleet join` (`cli/src/qod_cli/fleet_join.py`, a long-running process), which heartbeats `POST /api/fleet/heartbeat` (header
 `X-Fleet-Token`, public at the guard only in fleet mode; the handler checks the token) and
 runs the one node the reply assigns (its token and node key `authzKey` as secret files, its id as `QOD_NODE_ID`, a fresh `QOD_INIT_NONCE` minted per start, the tenant-db's and pool's initSql as `tenantDbInitSql` / `tenantPoolInitSql` files with their trust flags; the manager's own cpu/memory SETs ride `resourceSql`, which replaced `dbInitSql`) via the bundled spawn script, bound to `QOD_NODE_BIND`. Servers must run the manager's qod release: an older join process does not know the split assignment.
-The manager's default store travels in the assignment too (issue #285), as on Kubernetes: for a node whose database has no store of its own (`objectStoreSql` empty), each heartbeat reply carries the manager's non-empty `CloudCredKeys` values as `storeSecrets` (secret files on the server) and its `CloudSettingKeys` values as `storeEnv` (laid over the node's environment), derived per reply by `NodeSecretFiles.managerStore` from the replica's own environment and never stored in the control plane, so every HA replica must hold the same `QOD_S3_*` (DuckLake init already needs them). `QOD_FLEET_NODE_S3_ENDPOINT` (`quack-on-demand.fleet.nodeS3Endpoint`) replaces `QOD_S3_ENDPOINT` there, the store as servers reach it, like `QOD_FLEET_NODE_PG_HOST`. `qod fleet join` takes only those names from the two maps (any other is dropped with a WARN once per pool and key) and never reads `QOD_S3_*`, `QOD_AZURE_*` or `QOD_GCS_*` from its own environment: one WARN at start names any it still holds. A rotated key reaches a server on its next heartbeat; a running node keeps the secret it started with until it restarts. An older manager sends neither map, so its nodes get no store keys from a current join.
+The manager's default store travels in the assignment too (issue #285), as on Kubernetes: for a node whose database has no store of its own (`objectStoreSql` empty), each heartbeat reply carries the manager's non-empty `CloudCredKeys` values as `storeSecrets` (secret files on the server) and its `CloudSettingKeys` values as `storeEnv` (laid over the node's environment), derived per reply by `NodeSecretFiles.managerStore` from the replica's own environment and never stored in the control plane, so every HA replica must hold the same `QOD_S3_*` and `QOD_AZURE_*` (DuckLake init already needs the S3 keys). `QOD_FLEET_NODE_S3_ENDPOINT` (`quack-on-demand.fleet.nodeS3Endpoint`) replaces `QOD_S3_ENDPOINT` there, the store as servers reach it, like `QOD_FLEET_NODE_PG_HOST`. `qod fleet join` takes only those names from the two maps (any other is dropped with a WARN once per pool and key) and never reads `QOD_S3_*`, `QOD_AZURE_*` or `QOD_GCS_*` from its own environment: one WARN at start names any it still holds. A rotated key reaches a server on its next heartbeat; a running node keeps the secret it started with until it restarts. An older manager sends neither map, so its nodes get no store keys from a current join.
 Two tables: `qodstate_fleet_server` (identity, assignment; locked by claims) and
 `qodstate_fleet_heartbeat` (server-reported state and capacity; rewritten every interval, never
 locked by claims). `FleetQuackBackend` (`ondemand/runtime/`) claims with one
@@ -1238,11 +1718,82 @@ through `claimReplacing` (release the dead holder and claim the replacement in O
 transaction, rolled back when no server qualifies).
 With no free server the dead server keeps its assignment and its node row, so if it returns
 first its join process still runs the node at the same epoch and reconcile adopts it with no restart; a
-drained or removed holder's node goes pending instead. A partial or cancelled spawn rolls back
-the nodes it started (`spawnAll`, `guaranteeCase`). The server holding an assignment is the
+drained or removed holder's node goes pending instead. On every runtime a started node is recorded
+or stopped (#409): a spawn that fails, is cancelled, or cannot write a node's row (or a scale's new
+target) stops every node it started that no row records (`spawnAll` for a batch, `startRecorded`
+for a respawn or a restart), so no node runs that no row tracks, which on Kubernetes made every
+later start of its id conflict with its pod. A cancellation reaches only the starts: once they
+have returned, the target, the rows and the caller's cache update are one uncancelable step, so a
+new pool is never left with rows this replica's cache does not hold. The server holding an assignment is the
 truth for a live node's address and token: reconcile adopts through `QuackBackend.located` and
 rewrites a node row that still names the previous server (a manager that died between the claim
 and the node row write).
+A claim is identified by `FleetClaim` (server, node id, the assignment's random token): the epoch
+alone repeats once a server row is deleted and the server joins again. A start waits for its own
+claim (`FleetClaimLost` once the server holds another claim, a newer one of the same node included)
+and its failure releases only that claim (`releaseClaim`). The orphan release of discovery is
+`releaseOrphanClaim`, which judges again at the write, holding the server row and then its heartbeat
+row, whether the claim is the one read, older than the startup timeout and not tracked by a node row,
+and whether the server's latest report says the claim's node does not run, read only as a report
+about that claim (`FleetServerStore.orphanReportReleases`): a report naming another claim's token
+(`node_token_sha256`) keeps it, and a `none` counts only when recorded after the claim. So a
+maintenance or merge node (no node row by design) that reports `running` meanwhile is kept, and so is
+a node whose start returned meanwhile. Once the server has been silent longer than the fleet calls a
+server dead (the larger of `QOD_FLEET_HEARTBEAT_TIMEOUT_SEC` and `QOD_FLEET_REASSIGN_AFTER_SEC`, on
+the store's clock; never with `QOD_FLEET_REASSIGN_AFTER_SEC=-1`, where only a drain frees such a
+claim), the threshold at which reconcile moves a dead server's pool nodes, any claim with no node row
+is released whatever the last report, a `running` maintenance or merge node's included. Discovery
+runs only at boot and on promotion, so nothing releases such a claim in between. A report without a
+digest (below) is judged by its state alone, so a late `stopped` of a server's previous claim can
+still release a maintenance or merge claim in flight there until its `qod fleet join` is upgraded. A started fleet node's row is
+written through `ControlPlaneStore.publishNode`, which locks the server row FOR SHARE and checks
+that the claim still holds in the same transaction: the orphan release (FOR UPDATE) and that write
+are ordered, so the release either reads the row or comes first and leaves no claim to write (the
+start's node then has no row, and reconcile starts the slot again). `publishNode` is abstract on the
+store trait, so no store or wrapper inherits an unfenced write. A started node enters the
+supervisor's pool cache only once its row is written, so a refused node never enters it: it is left
+out of a create's, scale-up's or resume's answer, and reconcile claims the slot afresh (a refused
+respawn or row rewrite drops the stale row, and with it any quarantine). A node restart whose replacement loses its claim before its row is written answers
+`503 claim_lost` (retryable, `SupervisorError.ClaimLost`, audited as an error): the row, the cache
+and any quarantine stay as they were, the stopped node reads unhealthy, and reconcile respawns it as
+for a crash, quarantine included, unless that respawn finds no free server or loses its claim too,
+when the row and the quarantine go. No other path inserts a node row: `setMaxConcurrent` changes
+only a row that exists (`setNodeMaxConcurrent`) and runs under the pool lock, which a pool's create,
+scale, reconcile pass, restart, resume, suspend and delete hold, every start through its
+publication; so a set waits for whatever holds that lock (a drain or a create of several nodes has
+no bound of its own; a node start alone takes up to the backend's startup timeout), applies to the
+node the pool then holds (a restart's replacement included), and answers `404 not_found`, nothing
+changed, for a node with no row. A publication writes the max concurrency the node was started with,
+and a restart's replacement takes its row's. `scale` and `deletePool` act on the pool's node rows
+read from the store once they hold the lock, never on this replica's cache alone, which can lag a
+peer's write: a delete stops every node a row names (on a fleet, releasing its claim) and every
+cached one before it deletes any row, and a scale counts, numbers and removes nodes by those rows
+(a scale-down selects the surplus nodes with the highest slot index) and drops a cached node no row
+names, so a replica whose cache is behind neither leaves a peer's node running past the target nor
+starts a node over a peer's claim. A scale also reads the pool's own row there
+(`PoolSupervisor.storedPool`): it compares the target asked for with the stored one, never the
+cached one, persists a changed target even when no node moves, writing over the row it just read
+(so a peer's disable written since is kept), refreshes the replica's cache with that row's target and
+the node rows, and refuses a pool the row holds suspended (`stopPool` stops such a pool as
+suspended).
+`setPoolDisabled`, `setPoolResources` and `setPoolTemplate` take no pool lock. A drain is one
+transaction under the server row's lock (`drainServer`): unschedulable, then the release of what the
+server holds, so neither a claim made after an undrain nor a node another manager moved elsewhere is
+released. `release(nodeId)` stays for a stop (a pool node's stop holds its pool lock; a maintenance
+or merge node's id is unique per run, which is what makes the maintenance reaper's and liveness
+watch's stops safe, as they hold no pool lock) and inside `claimReplacing`. A start takes a stored
+node state as the answer to its claim only when the report names the claim's token: `qod fleet join`
+sends the SHA-256 of its assignment's token (`node.tokenSha256`), kept in
+`qodstate_fleet_heartbeat.node_token_sha256` with the time of the heartbeat that wrote it
+(`node_token_sha256_at`, Liquibase `0063`). The heartbeat judges its state against an unlocked read
+of the server row and is stamped with its transaction's start, so neither the epoch nor the stamps
+can tell a report about the previous claim from one about this claim. The fleet row answers the
+digest only when `node_token_sha256_at` is the row's `last_heartbeat_at`: a heartbeat recorded by a
+manager of an earlier release writes the state and the time but neither digest column, so its report
+has no digest. A report without a digest (that one, or one from a join process of an earlier
+release) is judged by `last_heartbeat_at > claimed_at`, as before. These guarantees hold once no
+manager of an earlier release, and none of its writes in flight, remains: such a manager still
+releases by node id.
 Join approval (Liquibase `0041`): a new server row starts unapproved and the claim query skips
 it (`AND s.approved`), so a pending server never receives an assignment or its credentials. The
 heartbeat handler resolves the client address from the TCP peer (`X-Forwarded-For` only when the
@@ -1398,8 +1949,8 @@ cannot overwrite the next page. Full contract: the SPI design doc's "Console pag
 
 **Console links.** `ManagerModule.consoleLinks: List[ConsoleLink]` (defaulted, read after
 `start()`, in `spi/Platform.scala` with `ConsoleLinkAudience` `Tenant | Staff | Everyone`) adds
-entries to the console sidebar that leave the console for one of the module's own pages (a tenant
-portal). `ModuleSurfaces.validate` checks each for every module, with or without a platform
+entries to the console sidebar that show one of the module's own pages (a tenant portal) inside the
+console. `ModuleSurfaces.validate` checks each for every module, with or without a platform
 surface: id `[a-z0-9-]+` once per module, a non-blank label, and an `href` that is an origin-relative
 path of plain segments (a trailing `/` allowed) at or under one of the module's static mounts, a
 root mount covering every path. The links ride the open `GET /api/config/client` (`consoleLinks`,
@@ -1407,7 +1958,14 @@ audience on the wire `tenant` / `staff` / `everyone`), so no guard change was ne
 read them: never a secret in a link, and the target page gates itself. The console
 (`ui/src/nav/consoleLinks.ts`) puts them at the top of every layout's sidebar: a tenant admin or a
 regular user sees `tenant` links, a staff user or a superuser `staff` links, everyone `everyone`
-links; each opens in the same tab (`external: 'href'` nav entries).
+links; each opens a console panel at `/ui/link/<module>/<id>` (`ui/src/modules/LinkPanel.tsx`) that
+frames the page in the content area, the sidebar kept; a link the session
+may not see redirects to its landing page. The page is same-origin, so the session cookie rides, and
+it must not forbid framing (no `X-Frame-Options` / `frame-ancestors` on the module's mount).
+A link takes an optional `group: ConsoleLinkGroup` (`Top` by default, or `Audit`; wire `top` /
+`audit`, `group` on each `consoleLinks` entry): `Audit` puts it under the Audit group, after its own
+entries, so it shows to tenant admins on a deployment with telemetry like that group
+(`groupedLinkItems` / `withGroupLinks` in `consoleLinks.ts`); the panel route serves it all the same.
 
 **Manifest.** A top-level `platformRoles` section (`name`, `description`, `permissions`) and each
 tenant-less user's `platformRoles`. Import upserts the listed roles by name, ignoring case, and

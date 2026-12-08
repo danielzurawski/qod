@@ -179,11 +179,25 @@ def test_assignment_starts_node_with_spawn_contract_and_reports_running(tmp_path
     assert secrets == {"pgPassword": "pw", "QOD_NODE_TOKEN": "tok", "QOD_NODE_AUTHZ_KEY": "ab" * 32}
     assert env["QOD_NODE_BIND"] == "10.0.0.7" and env["QOD_SECRETS_DIR_EPHEMERAL"] == "1"
     assert env["QOD_NODE_ID"] == "quack-acme-db-bi-1"
+    assert env["QOD_EXCHANGE_PORT"] == "21901"
     assert kw["start_new_session"] is True
     assert (tmp_path / "state" / "node.pid").read_text().strip() == "4242"
     member.run_once()
     node = http.requests[1][1]["node"]
     assert node["state"] == "running" and node["assignmentEpoch"] == 3 and node["nodeId"] == "quack-acme-db-bi-1"
+    # The known answer the manager's FleetServerStoreSpec pins for FleetClaim.tokenSha256("tok").
+    assert node["tokenSha256"] == "1a7674eb4ee78df7e1ac439a93c3fa8e3c945784d4dec9fd8e3011738b2f1d62"
+
+
+def test_token_digest_is_the_lowercase_hex_sha256_of_the_utf8_token():
+    # The same vectors as the manager's FleetServerStoreSpec (FleetClaim.tokenSha256): both sides
+    # must meet these constants, or every fleet start waits for a report it never accepts.
+    assert fleet_join._token_sha256({"token": "tok"}) == (
+        "1a7674eb4ee78df7e1ac439a93c3fa8e3c945784d4dec9fd8e3011738b2f1d62"
+    )
+    assert fleet_join._token_sha256({"token": "t\u00f6k"}) == (
+        "2c0edbabf162720a9136d3705445464cb3d57b313c967ee52616084ec8a7e31d"
+    )
 
 
 def test_epoch_change_restarts_and_null_assignment_stops_and_clears_pidfile(tmp_path):
@@ -363,7 +377,8 @@ STORE_SECRETS = {"QOD_S3_ACCESS_KEY_ID": "fake-key-id", "QOD_S3_SECRET_ACCESS_KE
                  "QOD_AZURE_CONNECTION_STRING": "fake-azure", "QOD_GCS_KEY_ID": "fake-gcs-id",
                  "QOD_GCS_SECRET": "fake-gcs-secret"}
 STORE_ENV = {"QOD_S3_ENDPOINT": "fake-store:8333", "QOD_S3_REGION": "fake-region", "QOD_S3_URL_STYLE": "path",
-             "QOD_S3_USE_SSL": "false"}
+             "QOD_S3_USE_SSL": "false", "QOD_AZURE_ACCOUNT_NAME": "fakeacct",
+             "QOD_AZURE_CREDENTIAL_CHAIN": "workload_identity"}
 
 
 def _clear_store_env(monkeypatch):
@@ -474,7 +489,8 @@ def test_the_start_says_nothing_without_store_variables(tmp_path, monkeypatch, c
 
 def test_cloud_setting_keys_are_pinned_by_name():
     # NodeSecretFiles.CloudSettingKeys on the manager (NodeSecretFilesSpec pins the same list).
-    assert fleet_join._CLOUD_SETTING_KEYS == ("QOD_S3_ENDPOINT", "QOD_S3_REGION", "QOD_S3_URL_STYLE", "QOD_S3_USE_SSL")
+    assert fleet_join._CLOUD_SETTING_KEYS == ("QOD_S3_ENDPOINT", "QOD_S3_REGION", "QOD_S3_URL_STYLE", "QOD_S3_USE_SSL",
+                                           "QOD_AZURE_ACCOUNT_NAME", "QOD_AZURE_CREDENTIAL_CHAIN")
     assert not set(fleet_join._CLOUD_SETTING_KEYS) & set(fleet_join._SECRET_KEYS)
 
 

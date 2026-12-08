@@ -3,7 +3,7 @@ package ai.starlake.quack.mcp
 
 import ai.starlake.quack.{CatalogConfig, McpConfig}
 import ai.starlake.quack.edge.adapter.{NodeLoadTracker, QuackResponse, TestArrow}
-import ai.starlake.quack.edge.{RouterFailure, StatementHistoryStore}
+import ai.starlake.quack.edge.RouterFailure
 import ai.starlake.quack.edge.FlightSqlRouter
 import ai.starlake.quack.model.{
   FederatedSource,
@@ -36,7 +36,8 @@ import ai.starlake.quack.ondemand.catalog.DuckLakeCatalogReader
 import ai.starlake.quack.ondemand.catalog.iceberg.NodeMetadataQuery
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
 import ai.starlake.quack.ondemand.state.{InMemoryControlPlaneStore, RbacUser}
-import ai.starlake.quack.ondemand.telemetry.NoopTelemetryStore
+import ai.starlake.quack.ondemand.telemetry.{NoopTelemetryStore, TelemetryStore}
+import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import io.circe.{Json, JsonObject}
@@ -137,7 +138,7 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
       executor: CatalogPreviewHandlers.PreviewExecutor = NoExecutor,
       cfg: McpConfig = McpConfig(),
       sessionOf: String => Option[SessionTokenStore.Session] = _ => None,
-      stmtHistory: StatementHistoryStore = new StatementHistoryStore(),
+      telemetry: TelemetryStore = NoopTelemetryStore,
       store: InMemoryControlPlaneStore = new InMemoryControlPlaneStore(),
       executorOf: Option[PoolSupervisor => CatalogPreviewHandlers.PreviewExecutor] = None
   ): McpDataTools =
@@ -146,8 +147,10 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
       "fixture: pass either executor or executorOf, not both"
     )
     val backend = ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend.noop()
-    val tracker = new ai.starlake.quack.edge.adapter.NodeLoadTracker
-    val sup     = new PoolSupervisor(backend, tracker, store)
+    val tracker = new ai.starlake.quack.edge.adapter.NodeLoadTracker(
+      unchecked = ai.starlake.quack.edge.adapter.NodeLoadTracker.Unchecked.Routed
+    )
+    val sup = new PoolSupervisor(backend, tracker, store)
     sup.createTenant(ai.starlake.quack.model.Tenant(Tenant)).unsafeRunSync()
     sup
       .createTenantDb(Tenant, TenantDb, TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
@@ -177,8 +180,7 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
       new TenantDbHandlers(sup, federatedStore = None, catalog = None, requireEncryption = false)
     val profile = new ProfileHandlers(
       sessionOf,
-      NoopTelemetryStore,
-      stmtHistory,
+      telemetry,
       _ => None,
       sup,
       RestCaller()
@@ -337,7 +339,7 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
   ): McpDataTools =
     val store   = new InMemoryControlPlaneStore()
     val backend = StubQuackBackend.noop()
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(backend, tracker, store)
     sup.createTenant(ai.starlake.quack.model.Tenant(Tenant)).unsafeRunSync()
     sup
@@ -388,7 +390,6 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
     val profile = new ProfileHandlers(
       _ => None,
       NoopTelemetryStore,
-      new StatementHistoryStore(),
       _ => None,
       sup,
       RestCaller()
@@ -605,32 +606,33 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
       SessionScope(superuser = false, manageableTenants = Set.empty),
       java.time.Instant.now()
     )
-    val history = new StatementHistoryStore()
-    List(("alice", Tenant), ("bob", Tenant), ("alice", "globex")).foreach { (user, tenant) =>
-      history.record(
-        ai.starlake.quack.edge.StatementRecord(
-          ts = java.time.Instant.now(),
-          user = user,
-          tenant = tenant,
-          pool = "sales",
-          nodeId = "n1",
-          sql = s"SELECT '$user@$tenant'",
-          durationMs = 1L,
-          status = "ok",
-          error = None
+    val telemetry = new RecordingTelemetryStore
+    telemetry.appendStatements(
+      List(("alice", Tenant), ("bob", Tenant), ("alice", "globex")).map { (user, tenant) =>
+        ai.starlake.quack.ondemand.telemetry.StatementEvent(
+          java.time.Instant.now(),
+          user,
+          tenant,
+          "sales",
+          "n1",
+          s"SELECT '$user@$tenant'",
+          1L,
+          None,
+          "ok",
+          None
         )
-      )
-    }
+      }
+    )
     val tools = fixture(
       rangeExecutor(1),
       sessionOf = t => Option.when(t == patToken)(session),
-      stmtHistory = history
+      telemetry = telemetry
     )
     val out = call(tools, "my_usage", patFor(Some(Tenant), admin = false))
     withClue(out)(out.isRight shouldBe true)
     val statements = out.toOption.get.hcursor.downField("statements").downField("statements")
     val seen       = statements.values.toList.flatten.map { s =>
-      (s.hcursor.get[String]("user").toOption, s.hcursor.get[String]("tenant").toOption)
+      (s.hcursor.get[String]("username").toOption, s.hcursor.get[String]("tenant").toOption)
     }
     // bob's statement in the same tenant and alice's namesake in another tenant stay out.
     seen shouldBe List((Some("alice"), Some(Tenant)))

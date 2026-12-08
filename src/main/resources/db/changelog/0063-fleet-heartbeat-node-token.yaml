@@ -1,0 +1,14 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0063-fleet-heartbeat-node-token
+      author: qod
+      changes:
+        # The SHA-256 of the token of the assignment the stored node state is about, as qod fleet
+        # join reports it (null from a join process that does not send it), and the time of the
+        # heartbeat that wrote it. A manager reads the digest only when that time is the row's
+        # last_heartbeat_at: a heartbeat upsert of an earlier release writes neither column.
+        - addColumn:
+            tableName: qodstate_fleet_heartbeat
+            columns:
+              - column: { name: node_token_sha256, type: text }
+              - column: { name: node_token_sha256_at, type: timestamptz }

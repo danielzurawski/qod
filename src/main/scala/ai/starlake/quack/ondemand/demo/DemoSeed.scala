@@ -39,6 +39,7 @@ object DemoSeed extends LazyLogging:
     // Each statement on lines of its own: the CLI skips the rest of a line after a failure.
     val storageBlock = storageSql.map(_ + ";\n").mkString
     // The password rides a temporary secret, never the attach path ([[CatalogPgSecret]]).
+    // The embedded server has no TLS: override any PGSSLMODE inherited by the DuckDB child.
     val secret = CatalogPgSecret.Name
     s"""INSTALL ducklake;
        |LOAD ducklake;
@@ -47,7 +48,7 @@ object DemoSeed extends LazyLogging:
        |INSTALL tpch;
        |LOAD tpch;
        |$storageBlock${CatalogPgSecret.createSql(secret, pg.password)};
-       |ATTACH 'ducklake:postgres:host=${pg.host} port=${pg.port} dbname=$dbName user=${pg.user}' AS $dbName
+       |ATTACH 'ducklake:postgres:host=${pg.host} port=${pg.port} dbname=$dbName user=${pg.user} sslmode=disable' AS $dbName
        |  (DATA_PATH '$dataPath', ${CatalogPgSecret.metadataParameters(secret)});
        |${CatalogPgSecret.dropSql(secret)};
        |CREATE SCHEMA IF NOT EXISTS $dbName.$schema;

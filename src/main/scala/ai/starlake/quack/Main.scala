@@ -19,7 +19,7 @@ import ai.starlake.quack.boot.{
   BootPreflight,
   CatalogReaders,
   EdgeRewriters,
-  LeaderDuties,
+  HaRuntimeWiring,
   ManagementAuthWiring,
   NettyMemory
 }
@@ -49,6 +49,7 @@ import ai.starlake.quack.ondemand.telemetry.{
 import ai.starlake.quack.ondemand.ha.{
   HaCoordinator,
   HaPreconditions,
+  LockSession,
   PgPoolLocker,
   PgStateChangePublisher,
   PoolLocker,
@@ -107,6 +108,8 @@ object Main extends IOApp with LazyLogging:
   given ProductHint[CatalogConfig]             = ProductHint[CatalogConfig](camelMapping)
   given ProductHint[RoutingConfig]             = ProductHint[RoutingConfig](camelMapping)
   given ProductHint[AutoscaleConfig]           = ProductHint[AutoscaleConfig](camelMapping)
+  given ProductHint[SplitConfig]               = ProductHint[SplitConfig](camelMapping)
+  given ProductHint[EngineConfig]              = ProductHint[EngineConfig](camelMapping)
   given ProductHint[TenantFilesConfig]         = ProductHint[TenantFilesConfig](camelMapping)
   given ProductHint[UserS3Config]              = ProductHint[UserS3Config](camelMapping)
   given ProductHint[BranchingConfig]           = ProductHint[BranchingConfig](camelMapping)
@@ -149,6 +152,8 @@ object Main extends IOApp with LazyLogging:
   given ConfigReader[CatalogConfig]            = deriveReader[CatalogConfig]
   given ConfigReader[RoutingConfig]            = deriveReader[RoutingConfig]
   given ConfigReader[AutoscaleConfig]          = deriveReader[AutoscaleConfig]
+  given ConfigReader[SplitConfig]              = deriveReader[SplitConfig]
+  given ConfigReader[EngineConfig]             = deriveReader[EngineConfig]
   given ConfigReader[TenantFilesConfig]        = deriveReader[TenantFilesConfig]
   given ConfigReader[UserS3Config]             = deriveReader[UserS3Config]
   given ConfigReader[ManagedObjectStoreConfig] = deriveReader[ManagedObjectStoreConfig]
@@ -181,13 +186,19 @@ object Main extends IOApp with LazyLogging:
       case "manifest" :: "export" :: Nil =>
         IO.blocking {
           val mgrCfg = ConfigSource.default.at("quack-on-demand").loadOrThrow[ManagerConfig]
-          val store  = PostgresControlPlaneStore.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap)
+          val store  = PostgresControlPlaneStore.fromDefaultMetastore(
+            mgrCfg.defaultMetastore.asMap,
+            tls = PgTls.fromConfig(mgrCfg.defaultMetastore)
+          )
           ai.starlake.quack.cli.ManifestCli.exportTo(store, System.out)
         }.map(rc => if rc == 0 then ExitCode.Success else ExitCode.Error)
       case "manifest" :: "import" :: Nil =>
         IO.blocking {
           val mgrCfg = ConfigSource.default.at("quack-on-demand").loadOrThrow[ManagerConfig]
-          val store  = PostgresControlPlaneStore.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap)
+          val store  = PostgresControlPlaneStore.fromDefaultMetastore(
+            mgrCfg.defaultMetastore.asMap,
+            tls = PgTls.fromConfig(mgrCfg.defaultMetastore)
+          )
           ai.starlake.quack.cli.ManifestCli.importFrom(
             store,
             System.in,
@@ -200,9 +211,22 @@ object Main extends IOApp with LazyLogging:
           ai.starlake.quack.cli.AdminResetCli.run(rest, System.in, System.out, System.err)
         ).map(ExitCode(_))
       case "demo" :: rest =>
-        ai.starlake.quack.ondemand.demo.DemoRunner.runDemo(rest)
+        onSupportedHost()(ai.starlake.quack.ondemand.demo.DemoRunner.runDemo(rest))
       case _ =>
-        normalManagerRun
+        onSupportedHost()(normalManagerRun)
+
+  /** Starts the manager or the demo only on a host that can run it. An Intel Mac (or an x86_64 JVM
+    * under Rosetta) is refused here, before the demo's or the embedded control plane's Postgres
+    * starts: none is shipped for it, and zonky's "Missing embedded postgres binaries" would say
+    * nothing of why. The message goes to stderr, with no stack trace.
+    */
+  private[quack] def onSupportedHost(
+      refusal: => Option[String] = ai.starlake.quack.edge.adapter.QuackNativeSupport.hostRefusal()
+  )(start: => IO[ExitCode]): IO[ExitCode] =
+    IO.blocking(refusal).flatMap {
+      case Some(msg) => IO.blocking(System.err.println(msg)).as(ExitCode.Error)
+      case None      => start
+    }
 
   /** Runs `boot` with the control plane's Postgres coordinates resolved.
     *
@@ -322,6 +346,14 @@ object Main extends IOApp with LazyLogging:
     BootPreflight.checkRetiredSettings(env, rawConfig) match
       case Left(refusal)   => sys.error(refusal)
       case Right(warnings) => warnings.foreach(w => System.err.println(w))
+    val pgTls = PgTls.fromConfig(mgrCfg0.defaultMetastore)
+    BootPreflight.checkPgTls(pgTls).left.foreach(sys.error)
+    val resolvedAuthCfg = authCfg.copy(database =
+      authCfg.database.copy(
+        jdbcUrl =
+          PgJdbcUrl.resolveAuthUrl(authCfg.database.jdbcUrl, mgrCfg0.defaultMetastore, pgTls)
+      )
+    )
     // A JDK below 21 cannot shut an HTTP client down, which the manager relies on to close what a
     // refused answer leaves open: said on stderr, since the launcher does not refuse such a JDK.
     BootPreflight.checkHttpClientShutdown(shutdownNowAvailable).foreach(w => System.err.println(w))
@@ -330,8 +362,18 @@ object Main extends IOApp with LazyLogging:
     NettyMemory.warning().foreach(w => System.err.println(w))
     // Tenant folders with nodes that cannot read them.
     BootPreflight.checkNodeFiles(mgrCfg0.nodeFiles, mgrCfg0.tenantFiles).left.foreach(sys.error)
+    // A Kubernetes node port with no exchange port above it: every pod would be refused.
+    BootPreflight
+      .checkKubernetesNodePort(mgrCfg0.runtimeType, mgrCfg0.k8s.quackPort)
+      .left
+      .foreach(sys.error)
     // The seeded accounts are tenant-less: only kind admin makes them superusers.
     BootPreflight.checkAdminKind(mgrCfg0.admin.kind).left.foreach(sys.error)
+    // The Azure credential chain the nodes receive, and a default data path it cannot sign.
+    BootPreflight
+      .checkAzureStore(env, mgrCfg0.defaultMetastore.dataPath)
+      .left
+      .foreach(sys.error)
     // Then an empty FlightSQL auth chain: the edge and the Quack front door would refuse every
     // client.
     BootPreflight.checkEdgeAuthAvailable(authCfg).left.foreach(msg => sys.error(msg))
@@ -349,7 +391,12 @@ object Main extends IOApp with LazyLogging:
     val restCfgResolved: RestEdgeConfig =
       restCfg.getOrElse(ConfigSource.default.at("quack-data-edge").loadOrThrow[RestEdgeConfig])
     HaPreconditions
-      .validate(mgrCfg0.ha.enabled, mgrCfg0.runtimeType, mgrCfg0.embeddedPostgres.enabled)
+      .validate(
+        mgrCfg0.ha.enabled,
+        mgrCfg0.runtimeType,
+        mgrCfg0.ha.leaderRetrySec,
+        mgrCfg0.embeddedPostgres.enabled
+      )
       .left
       .foreach(msg => sys.error(msg))
 
@@ -432,7 +479,7 @@ object Main extends IOApp with LazyLogging:
 
     // Refuse to start when the control-plane Postgres is unreachable, with a clear
     // message instead of a raw JDBC stack trace from the Liquibase apply below.
-    Banner.postgresPreflight(mgrCfg0.defaultMetastore.asMap) match
+    Banner.postgresPreflight(mgrCfg0.defaultMetastore.asMap, tls = pgTls) match
       case Left(message) =>
         println(message)
         sys.exit(1)
@@ -441,13 +488,13 @@ object Main extends IOApp with LazyLogging:
     // The release gate (#221, #222): refuse a jump past this release's min_from_version, and a
     // schema a newer release changed one way, before Liquibase touches anything; record this
     // release once the schema is applied.
-    val releaseGate = ReleaseGate.fromDefaultMetastore(mgrCfg0.defaultMetastore.asMap)
+    val releaseGate = ReleaseGate.fromDefaultMetastore(mgrCfg0.defaultMetastore.asMap, tls = pgTls)
     releaseGate.check() match
       case Left(message) =>
         println(message)
         sys.exit(1)
       case Right(notes) => notes.foreach(System.err.println)
-    LiquibaseRunner.fromDefaultMetastore(mgrCfg0.defaultMetastore.asMap).run()
+    LiquibaseRunner.fromDefaultMetastore(mgrCfg0.defaultMetastore.asMap, tls = pgTls).run()
     releaseGate.record()
 
     // The session JWT secret: QOD_SESSION_JWT_SECRET when set, else the control plane's, created by
@@ -459,7 +506,7 @@ object Main extends IOApp with LazyLogging:
       mgrCfg0, {
         val dm = mgrCfg0.defaultMetastore
         val ds = new org.postgresql.ds.PGSimpleDataSource()
-        ds.setURL(ai.starlake.quack.ondemand.PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName))
+        ds.setURL(PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName, tls = pgTls))
         ds.setUser(dm.pgUser)
         ds.setPassword(dm.pgPassword)
         ds
@@ -468,7 +515,7 @@ object Main extends IOApp with LazyLogging:
     bootResolved(
       mgrCfg,
       edgeCfg,
-      authCfg,
+      resolvedAuthCfg,
       metricsCfg,
       opaCfg,
       modules,
@@ -499,7 +546,13 @@ object Main extends IOApp with LazyLogging:
       demoControlPlane: Boolean
   ): IO[ExitCode] =
 
-    ai.starlake.quack.ondemand.module.ModuleMigrations.run(modules, mgrCfg.defaultMetastore.asMap)
+    val pgTls = PgTls.fromConfig(mgrCfg.defaultMetastore)
+    ai.starlake.quack.ondemand.module.ModuleMigrations.run(
+      modules,
+      mgrCfg.defaultMetastore.asMap,
+      runnerFor =
+        (meta, path) => () => LiquibaseRunner.fromDefaultMetastore(meta, path, tls = pgTls).run()
+    )
 
     // Probe the database-auth query shape now instead of at first login. Must run AFTER the
     // Liquibase apply above.
@@ -512,7 +565,7 @@ object Main extends IOApp with LazyLogging:
     // control-plane db (where the columns actually live) for failed_attempts/locked_at/email.
     if mgrCfg.auth.lockout.enabled then
       val dm              = mgrCfg.defaultMetastore
-      val controlPlaneUrl = ai.starlake.quack.ondemand.PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName)
+      val controlPlaneUrl = PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName, tls = pgTls)
       if authCfg.database.enabled then
         BootPreflight
           .checkLockoutDbCoherence(
@@ -526,12 +579,16 @@ object Main extends IOApp with LazyLogging:
 
     // One shared Hikari pool against qodstate_user; closed in the shutdown hook.
     val userStore =
-      UserStore.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap, mgrCfg.auth.lockout)
+      UserStore.fromDefaultMetastore(
+        mgrCfg.defaultMetastore.asMap,
+        mgrCfg.auth.lockout,
+        tls = pgTls
+      )
     BootPreflight.seedAdminUsers(userStore, mgrCfg.admin)
 
     // Personal access tokens live next to the user rows they reference (qodstate_pat
     // FKs qodstate_user); its own small Hikari pool, closed in the shutdown hook.
-    val patStore = PatStore.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap)
+    val patStore = PatStore.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap, tls = pgTls)
     // Resolves a PAT bearer to its owner's principal for /api admission. Grants are
     // row-only BY CONTRACT (PatAuthenticator's scaladoc): a PAT is bound to one
     // qodstate_user row, and an identity-keyed lookup would fold in the grants of a
@@ -561,7 +618,10 @@ object Main extends IOApp with LazyLogging:
       case Some(_) => new SmtpMailSender(mgrCfg.smtp)
       case None    => new LogMailSender()
 
-    val tracker            = new NodeLoadTracker
+    // Out of routing until this replica's health probe has checked a node as the process it runs
+    // as: the probe below checks a node it has not seen within a fraction of a second.
+    val tracker =
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.OutOfRouting)
     val engineStatsTracker = new EngineStatsTracker
     // Each node's authorization counters (decision 26): the health probe reads them on healthy
     // ticks on every replica, MetricsBindings exports them as qod_node_authz_<counter>_total from
@@ -569,7 +629,10 @@ object Main extends IOApp with LazyLogging:
     val nodeAuthzStats = new NodeAuthzStatsTracker
     logger.info("state storage: postgres (normalized qodstate_* tables via Liquibase)")
     val store: PostgresControlPlaneStore =
-      PostgresControlPlaneStore.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap)
+      PostgresControlPlaneStore.fromDefaultMetastore(
+        mgrCfg.defaultMetastore.asMap,
+        tls = PgTls.fromConfig(mgrCfg.defaultMetastore)
+      )
     // After every module changelog (above) and before pool restore, which renders federated
     // sources: modules whose providers need stored state load it here (ManagerModule.prepare).
     ai.starlake.quack.ondemand.module.ModuleMigrations
@@ -653,7 +716,7 @@ object Main extends IOApp with LazyLogging:
       BootFactories.ephemeralBackend(mgrCfg, backend, qodNodeBin, nodeKeys)
     // HA leader election and cross-replica NOTIFY run against this database.
     val meta      = mgrCfg.defaultMetastore.asMap
-    val cpJdbcUrl = ai.starlake.quack.ondemand.PgJdbcUrl.build(meta("pgHost"), meta("pgPort"), meta("dbName"))
+    val cpJdbcUrl = PgJdbcUrl.build(meta("pgHost"), meta("pgPort"), meta("dbName"), tls = pgTls)
     // Built early so handlers constructed before runWithMetrics can record audit
     // events; its metrics drop-counter is wired later, drops until then are silent.
     val baseTelemetryStore: TelemetryStore = mgrCfg.telemetry.store match
@@ -686,13 +749,16 @@ object Main extends IOApp with LazyLogging:
       logger.info(s"telemetry: postgres (qodstate_audit), auditSink=${mgrCfg.telemetry.auditSink}")
     else logger.info("telemetry: none (audit log disabled; nothing is recorded)")
     val haOn = mgrCfg.ha.enabled
+    // The bounds of the HA lock sessions (the coordinator's and the pool locks'), all multiples of
+    // the HA tick: built only under HA, where HaPreconditions checked the tick.
+    lazy val haLockSession = LockSession(mgrCfg.ha.leaderRetrySec)
     // Opens against the `postgres` system DB to CREATE/DROP per-tenant-db databases.
-    val dbAdmin = PostgresDbAdmin.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap)
+    val dbAdmin = PostgresDbAdmin.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap, tls = pgTls)
 
     // Shared by federationBlobOf, TenantDbHandlers, FederatedSourceHandlers, ManifestHandlers.
     val manifestFedStore: Option[FederatedSourceStore] =
       val dm      = mgrCfg.defaultMetastore
-      val jdbcUrl = ai.starlake.quack.ondemand.PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName)
+      val jdbcUrl = PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName, tls = pgTls)
       Some(new FederatedSourceStore(jdbcUrl, dm.pgUser, dm.pgPassword))
 
     // Best-effort: reports (never fails boot on) a federated alias the naming rule now rejects,
@@ -759,7 +825,8 @@ object Main extends IOApp with LazyLogging:
     val catalogReaders: CatalogReaders = new CatalogReaders(
       metastoreOf = (t, td) => supRef.get().effectiveMetastoreFor(t, td),
       idleEvictMin = catalogReaderCfg.getInt("idleEvictMin").toLong,
-      sweepIntervalMin = catalogReaderCfg.getInt("sweepIntervalMin").toLong
+      sweepIntervalMin = catalogReaderCfg.getInt("sweepIntervalMin").toLong,
+      tls = pgTls
     )
 
     // With HA off the publisher stays a no-op (no NOTIFY, no extra connection), but pool mutations
@@ -769,7 +836,7 @@ object Main extends IOApp with LazyLogging:
     // pre-scale target (a scale to 0 undone, a leaked pod or process plus a stray node row). Same
     // contract as the HA advisory lock, without a database.
     val poolLocks =
-      if haOn then new PgPoolLocker(cpJdbcUrl, meta("pgUser"), meta("pgPassword"))
+      if haOn then new PgPoolLocker(cpJdbcUrl, meta("pgUser"), meta("pgPassword"), haLockSession)
       else PoolLocker.inProcess()
     val publisher =
       if haOn then new PgStateChangePublisher(store) else StateChangePublisher.noop
@@ -864,6 +931,12 @@ object Main extends IOApp with LazyLogging:
       dbAdmin,
       federationBlobOf,
       federatedTenantDbIds = () => manifestFedStore.map(s => s.tenantDbIdsWithSources()),
+      federatedSourceAliases = () =>
+        manifestFedStore.toList.flatMap(s =>
+          s.tenantDbIdsWithSources()
+            .toList
+            .flatMap(id => s.listEnabledSources(id).map(id -> _.alias))
+        ),
       onTenantDbDeleted = catalogReaders.evict,
       onTenantDbChanged = catalogReaders.evict,
       onPoolTeardown = key => { placementDirectory.clear(key); localityTracker.clear(key) },
@@ -873,7 +946,9 @@ object Main extends IOApp with LazyLogging:
       managedStore = Option.when(mgrCfg.managedObjectStore.enabled)(mgrCfg.managedObjectStore),
       sharedPolicyVersions = Some(policyVersions),
       sharedUserS3 = Some(userS3),
-      drainTimeout = scala.concurrent.duration.DurationInt(mgrCfg.poolDrainTimeoutSec).seconds
+      drainTimeout = scala.concurrent.duration.DurationInt(mgrCfg.poolDrainTimeoutSec).seconds,
+      duckLakeInitializer = (meta, encrypted, createMissing) =>
+        DuckLakeInitializer.initBlockingWithTls(meta, encrypted, createMissing, pgTls)
     )
     supRef.set(sup)
     supervisorRef.set(Some(sup))
@@ -1092,33 +1167,37 @@ object Main extends IOApp with LazyLogging:
 
     // Leader elector + LISTEN dispatcher, present only under HA. Topology/RBAC
     // NOTIFYs re-restore the supervisor cache and reseed the revocation denylist.
-    val coordinator = Option.when(haOn) {
-      def refreshFromStore(): Unit =
-        sup.restore()
-        sessionTokens.seedRevoked(store.listRevokedJti())
-      new HaCoordinator(
-        cpJdbcUrl,
-        meta("pgUser"),
-        meta("pgPassword"),
-        scala.concurrent.duration.DurationInt(mgrCfg.ha.leaderRetrySec).seconds,
-        handlers = Map(
-          "qod_topology"   -> (_ => refreshFromStore()),
-          "qod_rbac"       -> (_ => refreshFromStore()),
-          "qod_revocation" -> { payload =>
-            payload.split('|') match
-              case Array(jti, epoch) =>
-                sessionTokens.addRevoked(jti, java.time.Instant.ofEpochSecond(epoch.toLong))
-              case _ => refreshFromStore()
-          },
-          ai.starlake.quack.ondemand.api.KillBroadcast.Channel -> (payload =>
-            activeStmtHandlers.onKillBroadcast(payload)
+    val haWiring = HaRuntimeWiring { onAcquired =>
+      Option.when(haOn) {
+        def refreshFromStore(): Unit =
+          sup.restore()
+          sessionTokens.seedRevoked(store.listRevokedJti())
+        new HaCoordinator(
+          cpJdbcUrl,
+          meta("pgUser"),
+          meta("pgPassword"),
+          haLockSession,
+          handlers = Map(
+            "qod_topology"   -> (_ => refreshFromStore()),
+            "qod_rbac"       -> (_ => refreshFromStore()),
+            "qod_revocation" -> { payload =>
+              payload.split('|') match
+                case Array(jti, epoch) =>
+                  sessionTokens.addRevoked(jti, java.time.Instant.ofEpochSecond(epoch.toLong))
+                case _ => refreshFromStore()
+            },
+            ai.starlake.quack.ondemand.api.KillBroadcast.Channel -> (payload =>
+              activeStmtHandlers.onKillBroadcast(payload)
+            ),
+            ai.starlake.quack.ondemand.api.PatKillBroadcast.Channel -> (payload =>
+              activeStmtHandlers.onPatKillBroadcast(payload)
+            )
           ),
-          ai.starlake.quack.ondemand.api.PatKillBroadcast.Channel -> (payload =>
-            activeStmtHandlers.onPatKillBroadcast(payload)
-          )
+          onAcquired = onAcquired
         )
-      )
+      }
     }
+    val coordinator = haWiring.coordinator
     // Starlake SSO integration: SL_ENABLED alone does nothing without SL_URL to hand the
     // browser off to. Warn rather than refuse to boot -- unlike the lockout/SMTP gate, a
     // misconfigured SSO integration only disables a menu link and two endpoints, not a whole
@@ -1243,15 +1322,10 @@ object Main extends IOApp with LazyLogging:
     // Reads one node's attached catalogs. Decoding (batch draining, schema-only first batch,
     // close-on-every-path) lives in IcebergAttachVerifier.decodeCatalogNames, which is unit
     // tested; this is wiring only. Fail-soft: any surprise becomes a Left, never an exception.
+    // A read the health loop sends after a healthy probe: bounded like the probe (systemRead).
     def nodeCatalogs(n: RunningNode): IO[Either[String, Set[String]]] =
       adapter
-        .send(
-          n,
-          "SELECT database_name FROM duckdb_databases()",
-          ai.starlake.quack.edge.authz.NodePrincipal.System,
-          session = None,
-          recordLoad = false
-        )
+        .systemRead(n, "SELECT database_name FROM duckdb_databases()")
         .map {
           case QuackResponse.Failed(err, _)     => Left(err.toString)
           case QuackResponse.Ok(rows, _, close) =>
@@ -1285,15 +1359,11 @@ object Main extends IOApp with LazyLogging:
             case Some(td) => catalogAliasOfDbId(td.id)
             case None     => IO.pure(None),
         renderOne = src => builder.buildOne(src),
+        // Bounded like every request of the health loop, which runs the verifier after a healthy
+        // probe: a node that stops answering mid re-attach cannot hold the check.
         runOnNode = (n, sql) =>
           adapter
-            .send(
-              n,
-              sql,
-              ai.starlake.quack.edge.authz.NodePrincipal.System,
-              session = None,
-              recordLoad = false
-            )
+            .systemRead(n, sql)
             .map {
               case QuackResponse.Ok(_, _, close) => close(); Right(())
               case QuackResponse.Failed(err, _)  => Left(err.toString)
@@ -1307,6 +1377,10 @@ object Main extends IOApp with LazyLogging:
       )
     }
 
+    // Whether `n` is still the process its pool lists: an answer from a process a peer replaced
+    // under the same id is dropped. One pool's nodes, not every node of the manager.
+    val listedNow: RunningNode => Boolean =
+      n => sup.get(n.poolKey).exists(_.nodes.exists(_.sameProcessAs(n)))
     val healthProbe = new HealthProbe(
       tracker,
       recordsPids = backend.recordsPids,
@@ -1327,8 +1401,9 @@ object Main extends IOApp with LazyLogging:
         // tracker still holds the PREVIOUS tick's healthy flag here: HealthProbe.start only
         // records the verdict after this pingFn IO completes, so reading it
         // now is a transition check (was healthy, now failing) without restructuring HealthProbe
-        // to expose one itself.
-        val wasHealthy = tracker.snapshot(n.nodeId).healthy
+        // to expose one itself. A node never checked counts as healthy: its first probe failing is
+        // the transition (an encrypted database's key mismatch fails the node's first probe).
+        val wasHealthy = { val l = tracker.snapshot(n); l.healthy || l.awaitsCheck }
         adapter.healthProbe(n, probeSql, backend.allowsLocalFiles).map { verdict =>
           val ok = verdict.healthy
           if ok && initSql.isDefined then schemaInited.markDone(n.nodeId)
@@ -1368,11 +1443,23 @@ object Main extends IOApp with LazyLogging:
       // Piggyback the engine-stats scrape, the Iceberg attach verifier and the node's
       // authorization counters (decision 26: after the probe and its canary, on a connection of
       // their own) on each healthy tick; all are fail-soft (HealthProbe swallows onHealthy errors,
-      // so none can flip the health flag; authzStats itself never raises and logs at DEBUG).
+      // so none can flip the health flag; authzStats itself never raises and logs at DEBUG). A
+      // sample is kept under the node's id only while the pool still lists the process it came
+      // from and the tracker still describes that process as the one its probe measured last, in
+      // one step with the probe's write of a new process: a peer can restart the node elsewhere
+      // while these reads are out, and the old process's late sample must not land after the new
+      // one's (its counters would read as a restart and count again).
       onHealthy = n =>
-        adapter.engineStats(n).map(_.foreach(st => engineStatsTracker.update(n.nodeId, st))) *>
+        def publish(f: => Unit): Unit =
+          if listedNow(n) then tracker.whileMeasured(n)(f)
+          ()
+        adapter
+          .engineStats(n)
+          .map(_.foreach(st => publish(engineStatsTracker.update(n.nodeId, st)))) *>
           attachVerifier.fold(IO.unit)(_.verify(n).handleErrorWith(_ => IO.unit)) *>
-          adapter.authzStats(n).map(_.foreach(st => nodeAuthzStats.update(n.nodeId, st)))
+          adapter
+            .authzStats(n)
+            .map(_.foreach(st => publish(nodeAuthzStats.update(n.nodeId, st))))
     )
 
     def runWithMetrics(
@@ -1393,6 +1480,9 @@ object Main extends IOApp with LazyLogging:
       dryRunResults.bindMetrics(metricsReg.composite)
       sup.bindEffectiveSetCacheMetrics(metricsReg.composite)
       opaDecisions.bindMetrics(metricsReg.composite)
+      // The leader duties, once per leadership term (see haRuntime below), and their gauges:
+      // qod_ha_reconcile_waiting and qod_ha_leader_term, this replica's own.
+      haWiring.bindMetrics(metricsReg.composite)
       val opaAuthorizer = new ai.starlake.quack.edge.opa.OpaAuthorizer(
         opaCfg,
         new ai.starlake.quack.edge.opa.OpaClient(
@@ -1616,6 +1706,98 @@ object Main extends IOApp with LazyLogging:
         else ai.starlake.quack.spi.ManagerEventSink.fanout((sweepsFed :+ moduleEventBus.sink)*)
       }
 
+      // The snapshots running distributed queries read, kept from expiry.
+      val splitPins =
+        new ai.starlake.quack.ondemand.state.PostgresSplitPinStore(() =>
+          store.jdbcDataSource.getConnection
+        )
+
+      // The distributed-query decision: this replica's shape statistics, loaded from statement
+      // history while the kill switch is on and decisions learn, and the decider every door's
+      // statements ask.
+      val shapeStats = new ai.starlake.quack.split.ShapeStats(learning = mgrCfg.split.learn)
+      if mgrCfg.split.enabled && mgrCfg.split.learn && telemetryStore.enabled then
+        try
+          shapeStats.load(
+            telemetryStore.recentMeasuredRuns(
+              ai.starlake.quack.split.ShapeStats.RunsPerShape,
+              ai.starlake.quack.split.ShapeStats.BootRows
+            )
+          )
+        catch
+          case scala.util.control.NonFatal(e) =>
+            System.err.println(
+              s"WARN: split: shape statistics not loaded from statement history " +
+                s"(${e.getClass.getSimpleName}); rates start from QOD_SPLIT_DEFAULT_SEC_PER_GIB"
+            )
+      // One caller registry and one set of meters for the decision and the run: a caller's
+      // distributed query is gated once, and its decision and run count under the same labels.
+      val splitCallers     = new ai.starlake.quack.split.SplitCallers
+      val splitInstruments =
+        new ai.starlake.quack.observability.metrics.SplitInstruments(metricsReg.composite)
+      // A node's exchange address (its host and the backend's exchange port), None for a node that
+      // serves no exchange: a pool holding such a node runs every statement on one node
+      // (`no_exchange`). The exchange throughput each pool's producer tasks reached, which the
+      // decision's cost model reads and the run teaches, in this replica's memory.
+      val exchangeAddress: RunningNode => Option[String] = n =>
+        backend.exchangePort(n).map(p => ai.starlake.quack.split.engine.RunNode.address(n.host, p))
+      val exchangeRates =
+        new ai.starlake.quack.split.engine.ExchangeRates(learning = mgrCfg.split.learn)
+      val splitDecider = new ai.starlake.quack.split.SplitDecider(
+        cfg = mgrCfg.split,
+        engine = mgrCfg.engine,
+        settingsOf = sup.splitSettings,
+        catalogOf = key => Some(catalogReaders.splitCatalog(key.tenant, key.tenantDb)),
+        planning = adapter.factsCall,
+        exchangeAddress = exchangeAddress,
+        rates = exchangeRates,
+        stats = shapeStats,
+        callers = splitCallers,
+        instruments = splitInstruments
+      )
+      // The engine's run: the writer, the exchange opens and closes as the system principal, each
+      // stage task as the caller under its stage directive over the manager's own cancelable Quack
+      // links (HTTP/1.1 only, as the front door's), the final stage through the door, and the
+      // snapshot pinned in the control plane while the stages run. Every handle signs the
+      // statement's start set (decision 20), so the run makes no policy check of its own. Building
+      // it opens no connection, starts no fiber or thread and takes no slot: its HttpClient, whose
+      // selector is a thread, is built at the first request of the first run. With split off
+      // nothing here runs.
+      val splitRunner = new ai.starlake.quack.split.engine.EngineRunner(
+        split = mgrCfg.split,
+        engine = mgrCfg.engine,
+        nodes = new ai.starlake.quack.edge.quack.QuackEngineNodes(
+          tracker = tracker,
+          authorizer = (n, p) => adapter.authorizer(n, p),
+          systemRows = adapter.systemRows,
+          transport = ai.starlake.quack.edge.adapter.QuackTransport.deferred(
+            new ai.starlake.quack.edge.adapter.QuackProtocol.JdkHttpTransport(
+              java.net.http.HttpClient
+                .newBuilder()
+                .version(java.net.http.HttpClient.Version.HTTP_1_1)
+                .connectTimeout(
+                  java.time.Duration.ofNanos(
+                    ai.starlake.quack.edge.adapter.QuackProtocol.NodeConnectTimeout.toNanos
+                  )
+                )
+                .build()
+            )
+          ),
+          stillServes = n => sup.get(n.poolKey).exists(_.nodes.exists(_.sameProcessAs(n))),
+          nodeLeaseSec = mgrCfg.nodeLeaseSec,
+          allocator = arrowAllocator,
+          failureLog = ai.starlake.quack.split.SplitDecider.FailureLog.run
+        ),
+        signer = ai.starlake.quack.split.engine.ExchangeSigner.of(nodeKeys),
+        exchangeAddress = exchangeAddress,
+        callers = splitCallers,
+        pins = splitPins,
+        feedback = new ai.starlake.quack.split.SplitFeedback(shapeStats, mgrCfg.split),
+        rates = exchangeRates,
+        instruments =
+          new ai.starlake.quack.observability.metrics.EngineInstruments(metricsReg.composite),
+        splitInstruments = splitInstruments
+      )
       val fsRouter = new FlightSqlRouter(
         sup,
         sessions,
@@ -1649,7 +1831,9 @@ object Main extends IOApp with LazyLogging:
         metadataFilterRewriter =
           new ai.starlake.quack.edge.meta.MetadataFilterRewriter(enabled = true),
         protectedWriteGuard = protectedWriteGuard,
-        adminExecutor = adminExecutor
+        adminExecutor = adminExecutor,
+        splitDecisions = splitDecider,
+        splitRunner = splitRunner
       )
       // The OPA dry run reaches a node through the router (decision 25), so its handler is built
       // after it, sharing the one authorizer and the decision endpoint's dry-run results.
@@ -1731,7 +1915,8 @@ object Main extends IOApp with LazyLogging:
             // Refused handshakes, as auth.login.failure (issue #202).
             handshakeAudit,
             // Branch targeting (Epic 1): the `branch` connection header.
-            lookupBranch = (tenant, parentDb, branch) => branchLookup(tenant, parentDb, branch)
+            lookupBranch = (tenant, parentDb, branch) => branchLookup(tenant, parentDb, branch),
+            patOf = patAuthenticator.resolve
           )
           srv.start()
           srv
@@ -1765,6 +1950,11 @@ object Main extends IOApp with LazyLogging:
             java.net.http.HttpClient
               .newBuilder()
               .version(java.net.http.HttpClient.Version.HTTP_1_1)
+              .connectTimeout(
+                java.time.Duration.ofNanos(
+                  ai.starlake.quack.edge.adapter.QuackProtocol.NodeConnectTimeout.toNanos
+                )
+              )
               .build()
           )
           val door = new ai.starlake.quack.edge.quack.QuackFrontDoor(
@@ -1865,7 +2055,7 @@ object Main extends IOApp with LazyLogging:
 
       val federatedSourceHandlers: Option[ai.starlake.quack.ondemand.api.FederatedSourceHandlers] =
         val dm               = mgrCfg.defaultMetastore
-        val jdbcUrlForFed    = ai.starlake.quack.ondemand.PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName)
+        val jdbcUrlForFed    = PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName, tls = pgTls)
         val fedHandlersStore = new FederatedSourceStore(jdbcUrlForFed, dm.pgUser, dm.pgPassword)
         val resolver: (String, String) => Option[String] = (tenantName, tenantDbName) =>
           sup.listTenantDbsByTenant(tenantName).find(_.name == tenantDbName).map(_.id)
@@ -2062,10 +2252,11 @@ object Main extends IOApp with LazyLogging:
         // same self-scoped profile a login session would.
         bearerSessionOf,
         telemetryStore,
-        stmtHistory,
         id => sup.getTenantById(id),
         sup,
-        restCaller
+        restCaller,
+        // The table counts the database list shows, for the databases a member may connect to.
+        tableCountOf = tenantDbs.tableCountFor
       )
       // Users' own S3 credentials (decision 23): self-service on the profile routes, an admin's
       // list and remove on the user routes. The data-folder check reads the live deny set.
@@ -2159,6 +2350,7 @@ object Main extends IOApp with LazyLogging:
       )
       undropHandlers.foreach(h => undropStatement.set(h.undropStatement))
 
+      val postgresMergeFence = new ai.starlake.quack.ondemand.branch.PostgresMergeFence(pgTls)
       val restoreHandlers: Option[ai.starlake.quack.ondemand.api.CatalogRestoreHandlers] = Some(
         new ai.starlake.quack.ondemand.api.CatalogRestoreHandlers(
           sup,
@@ -2168,7 +2360,7 @@ object Main extends IOApp with LazyLogging:
           catalogReader,
           mgrCfg.catalog,
           restCaller,
-          fence = ai.starlake.quack.ondemand.branch.PostgresMergeFence,
+          fence = postgresMergeFence,
           catalogAlias = (t, td) => TenantDb.catalogAlias(sup.effectiveMetastoreFor(t, td), td),
           audit = auditRecorder
         )
@@ -2184,10 +2376,12 @@ object Main extends IOApp with LazyLogging:
           store = store,
           resolveReader = catalogReader,
           cloneCatalog = (meta, parentDb, branchDb, path) =>
-            ai.starlake.quack.ondemand.branch.BranchCloner(meta).clone(parentDb, branchDb, path),
+            ai.starlake.quack.ondemand.branch
+              .BranchCloner(meta, tls = pgTls)
+              .clone(parentDb, branchDb, path),
           mergeExecutor = ai.starlake.quack.boot.BranchWiring
             .mergeExecutor(mgrCfg.branching, ephemeralBackend, adapter),
-          mergeFence = ai.starlake.quack.ondemand.branch.PostgresMergeFence,
+          mergeFence = postgresMergeFence,
           counter = ai.starlake.quack.boot.BranchWiring.changeCounter(
             previewExecutor,
             b => branchService.poolKeyOf(b),
@@ -2298,7 +2492,8 @@ object Main extends IOApp with LazyLogging:
                 new ai.starlake.quack.mcp.McpProfileTools(s3CredentialHandlers).tools,
               serverVersion = "dev",
               limits = mgrCfg.restLimits,
-              textForTenant = TenantDb.textShownToTenant(_, sup.metastoreDefaults)
+              textForTenant = TenantDb.textShownToTenant(_, sup.metastoreDefaults),
+              managedBucketMask = sup.managedBucketMask
             ).routes
       if mgrCfg.mcp.enabled && mcpRoutes.isEmpty then
         logger.warn("mcp: enabled but a required handler is unwired; POST /mcp not mounted")
@@ -2416,10 +2611,9 @@ object Main extends IOApp with LazyLogging:
       // BEFORE restore() so the supervisor cache reflects imported state and reconcile() can spawn
       // those pools (inverting leaves the REST/UI on an empty cache after boot); serve
       // provisioning creates through the supervisor AFTER it, before DuckLake init and reconcile.
-      // Extracted so they run either at boot or later on promotion (haRefreshFiber
-      // tick); leaderDutiesDone guards against running twice.
-      val leaderDutiesDone       = new java.util.concurrent.atomic.AtomicBoolean(false)
-      def leaderDuties: IO[Unit] =
+      // The shared wiring builds one set of duties, selects the boot path, and starts the
+      // coordinator, refresh and gated reconcile loops once the listeners are up.
+      val haRuntime =
         val bootstrap = DemoBootstrapHook.run(
           env = k => sys.env.get(k).orElse(sys.props.get(k)),
           readFile = path =>
@@ -2445,9 +2639,10 @@ object Main extends IOApp with LazyLogging:
           fedStore = manifestFedStore,
           requireEncryption = mgrCfg.requireEncryption
         )
-        LeaderDuties(
+        haWiring.prepare(
           bootstrap = bootstrap,
-          restore = IO.delay(sup.restore()),
+          restoreMark = IO.delay(sup.restoreMark()),
+          restore = mark => IO.blocking(sup.tryRestoreSince(mark)),
           provision = ServeProvisionHook.run(
             env = k => sys.env.get(k).orElse(sys.props.get(k)),
             sup = sup,
@@ -2455,26 +2650,39 @@ object Main extends IOApp with LazyLogging:
             tenantDbs = tenantDbs,
             pools = pools
           ),
-          initDuckLake = sup.ensureDuckLakeInitialized(),
-          // Repopulate the K8s per-pod token cache from the qod-token-* Secrets
-          // before reconcile() adopts pods; no-op in local mode.
+          planDuckLakeInit = sup.planDuckLakeInit(),
+          initDuckLake = inTerm => sup.runPlannedDuckLakeInit(inTerm),
+          // Refills the K8s per-pod token cache from the qod-token-* Secrets, and on a fleet
+          // releases claims a crashed manager left; no-op in local mode. Reconcile takes node
+          // tokens from the store and does not depend on it (see LeaderDuties).
           discover = backend
             .discoverExisting()
             .flatMap(found =>
               IO.delay(logger.info(s"discovered ${found.size} pre-existing node(s)"))
             ),
           reconcile = sup.reconcile(),
-          seedRevoked = IO.delay(sessionTokens.seedRevoked(store.listRevokedJti()))
+          seedRevoked = IO.blocking(sessionTokens.seedRevoked(store.listRevokedJti())),
+          restoreReplica = IO.blocking(sup.restore()),
+          purgeExpiredRevoked = IO.blocking {
+            store.purgeExpiredRevokedJti(java.time.Instant.now())
+            ()
+          },
+          reconcileLoop = gate =>
+            if mgrCfg.reconcileIntervalSec > 0 then
+              logger.info(s"periodic reconcile every ${mgrCfg.reconcileIntervalSec}s")
+              sup.reconcileLoop(
+                scala.concurrent.duration.DurationInt(mgrCfg.reconcileIntervalSec).seconds,
+                gate
+              )
+            else
+              logger.info("periodic reconcile disabled (reconcileIntervalSec=0)")
+              IO.unit
+          ,
+          refreshPeriod =
+            scala.concurrent.duration.DurationInt(mgrCfg.ha.topologyRefreshSec).seconds
         )
 
-      IO.delay(coordinator.foreach(_.tickNow())) *>
-        (if coordinator.forall(_.isLeader) then leaderDuties *> IO.delay(leaderDutiesDone.set(true))
-         else
-           IO.delay(
-             logger.info("ha: booting as follower; leader owns bootstrap/init/reconcile")
-           ) *>
-             IO.delay(sup.restore()) *>
-             IO.delay(sessionTokens.seedRevoked(store.listRevokedJti()))) *>
+      haRuntime.beforeServe *>
         // One-shot purge at boot: single-manager mode never runs the HA leader's
         // periodic purge of expired denylist rows.
         IO.delay(store.purgeExpiredRevokedJti(java.time.Instant.now())) *>
@@ -2582,7 +2790,8 @@ object Main extends IOApp with LazyLogging:
                     aclMode = opaCfg.defaultMode,
                     opaTenants = sup.listTenants().count(_.acl.isOpa(opaCfg.defaultMode)),
                     cliConfigFile = sys.env.get("QOD_CONFIG_FILE").filter(_.nonEmpty),
-                    problems = sup.startupProblems()
+                    problems = sup.startupProblems(),
+                    pgTls = pgTls
                   )
                 )
                 val shutdownCoordinator = new ai.starlake.quack.boot.ShutdownCoordinator(
@@ -2604,22 +2813,6 @@ object Main extends IOApp with LazyLogging:
                 shutdownCoordinator.installJvmHook()
                 val gracefulShutdown: IO[Unit] = shutdownCoordinator.gracefulShutdown
 
-                // Respawn nodes that die while the manager is up; under HA only the
-                // leader reconciles (the gate is true when HA is off).
-                val reconcileGate: () => Boolean = () => coordinator.forall(_.isLeader)
-                val reconcileFiber               =
-                  if mgrCfg.reconcileIntervalSec > 0 then
-                    logger.info(s"periodic reconcile every ${mgrCfg.reconcileIntervalSec}s")
-                    sup
-                      .reconcileLoop(
-                        scala.concurrent.duration.DurationInt(mgrCfg.reconcileIntervalSec).seconds,
-                        reconcileGate
-                      )
-                      .start
-                  else
-                    logger.info("periodic reconcile disabled (reconcileIntervalSec=0)")
-                    IO.unit.start
-
                 val maintenanceWiring = new ai.starlake.quack.boot.MaintenanceWiring(
                   store = store,
                   sup = sup,
@@ -2632,7 +2825,8 @@ object Main extends IOApp with LazyLogging:
                   isLeader = () => coordinator.forall(_.isLeader),
                   haEnabled = mgrCfg.ha.enabled,
                   audit = auditRecorder,
-                  metrics = new MaintenanceMetrics.Micrometer(metricsReg.composite)
+                  metrics = new MaintenanceMetrics.Micrometer(metricsReg.composite),
+                  splitPins = splitPins
                 )
                 val maintenanceSchedulerFiber = maintenanceWiring.schedulerFiber
                 val maintenanceDrainFiber     = maintenanceWiring.drainFiber
@@ -2743,44 +2937,6 @@ object Main extends IOApp with LazyLogging:
                   () => coordinator.forall(_.isLeader)
                 )
 
-                // Leader elector + LISTEN dispatch loop. No-op fiber when HA off.
-                val coordinatorFiber = coordinator match
-                  case Some(c) => c.loop.start
-                  case None    => IO.unit.start
-
-                // Periodic re-restore + denylist reseed, a safety net beyond the
-                // NOTIFY handlers; the leader also purges expired jtis.
-                val haRefreshFiber = coordinator match
-                  case Some(c) =>
-                    val period =
-                      scala.concurrent.duration.DurationInt(mgrCfg.ha.topologyRefreshSec).seconds
-                    // On promotion, run the leader duties exactly once. A duty
-                    // failure neither sets the flag (retried next tick) nor aborts
-                    // the rest of this tick's refresh.
-                    val promoteDuties: IO[Unit] =
-                      if c.isLeader && !leaderDutiesDone.get then
-                        (leaderDuties *> IO.delay(leaderDutiesDone.set(true)))
-                          .handleErrorWith(t =>
-                            IO.delay(
-                              logger.warn(
-                                s"ha promotion: leader duties failed, will retry next tick: ${t.getMessage}"
-                              )
-                            )
-                          )
-                      else IO.unit
-                    (promoteDuties *> IO
-                      .blocking {
-                        sup.restore()
-                        sessionTokens.seedRevoked(store.listRevokedJti())
-                        if c.isLeader then store.purgeExpiredRevokedJti(java.time.Instant.now())
-                      }
-                      .handleErrorWith(t =>
-                        IO.delay(
-                          logger.warn(s"ha refresh: pass failed, continuing: ${t.getMessage}")
-                        )
-                      ) *> IO.sleep(period)).foreverM.void.start
-                  case None => IO.unit.start
-
                 val journalFiber =
                   if telemetryStore.enabled then eventJournal.start else IO.unit.start
                 val auditPurgeFiber = ai.starlake.quack.boot.TelemetryFibers.auditPurge(
@@ -2801,36 +2957,34 @@ object Main extends IOApp with LazyLogging:
                 val moduleSingletonFibers =
                   singletonTasks.loops(() => coordinator.forall(_.isLeader)).traverse(_.start)
 
-                healthProbe.start(() => sup.list().flatMap(_.nodes)).flatMap { fiber =>
-                  reconcileFiber.flatMap { rcFiber =>
-                    coordinatorFiber.flatMap { coFiber =>
-                      haRefreshFiber.flatMap { hrFiber =>
-                        journalFiber.flatMap { jFiber =>
-                          auditPurgeFiber.flatMap { pFiber =>
-                            rollupFiber.flatMap { rlFiber =>
-                              maintenanceSchedulerFiber.flatMap { msFiber =>
-                                maintenanceDrainFiber.flatMap { mdFiber =>
-                                  autoscaleFiber.flatMap { asFiber =>
-                                    hibernationFiber.flatMap { hbFiber =>
-                                      managedPurgeFiber.flatMap { mpFiber =>
-                                        branchExpiryFiber.flatMap { beFiber =>
-                                          moduleDispatcherFibers.flatMap { modDispFibers =>
-                                            moduleSingletonFibers.flatMap { modSingFibers =>
-                                              IO.never[Unit]
-                                                .guarantee(
-                                                  fiber.cancel *> rcFiber.cancel *> coFiber.cancel *>
-                                                    hrFiber.cancel *> jFiber.cancel *>
-                                                    pFiber.cancel *>
-                                                    rlFiber.cancel *> msFiber.cancel *>
-                                                    mdFiber.cancel *> asFiber.cancel *>
-                                                    hbFiber.cancel *> mpFiber.cancel *>
-                                                    beFiber.cancel *>
-                                                    modDispFibers.traverse_(_.cancel) *>
-                                                    modSingFibers.traverse_(_.cancel) *>
-                                                    gracefulShutdown
-                                                )
-                                            }
-                                          }
+                healthProbe.start(() => sup.list().flatMap(_.nodes), listedNow).flatMap { fiber =>
+                  // Allocated, not used: the HA loops start before the other fibers and stop
+                  // right after the health probe, ahead of them, so no reconcile pass starts
+                  // while a slower cancel waits on work in flight.
+                  haRuntime.background.allocated.flatMap { (_, stopHaLoops) =>
+                    journalFiber.flatMap { jFiber =>
+                      auditPurgeFiber.flatMap { pFiber =>
+                        rollupFiber.flatMap { rlFiber =>
+                          maintenanceSchedulerFiber.flatMap { msFiber =>
+                            maintenanceDrainFiber.flatMap { mdFiber =>
+                              autoscaleFiber.flatMap { asFiber =>
+                                hibernationFiber.flatMap { hbFiber =>
+                                  managedPurgeFiber.flatMap { mpFiber =>
+                                    branchExpiryFiber.flatMap { beFiber =>
+                                      moduleDispatcherFibers.flatMap { modDispFibers =>
+                                        moduleSingletonFibers.flatMap { modSingFibers =>
+                                          IO.never[Unit]
+                                            .guarantee(
+                                              fiber.cancel *> stopHaLoops *> jFiber.cancel *>
+                                                pFiber.cancel *>
+                                                rlFiber.cancel *> msFiber.cancel *>
+                                                mdFiber.cancel *> asFiber.cancel *>
+                                                hbFiber.cancel *> mpFiber.cancel *>
+                                                beFiber.cancel *>
+                                                modDispFibers.traverse_(_.cancel) *>
+                                                modSingFibers.traverse_(_.cancel) *>
+                                                gracefulShutdown
+                                            )
                                         }
                                       }
                                     }
@@ -2845,8 +2999,9 @@ object Main extends IOApp with LazyLogging:
                   }
                 }
               case Left(t) =>
-                logger.error(s"edge FlightSQL failed to start: ${t.getMessage}", t)
-                IO.never[Unit]
+                // Never parked: the boot fails, so the process exits non-zero, after releasing the
+                // HA leader lock its boot tick may have won (#406).
+                ai.starlake.quack.boot.DataPlaneStart.failed(t, coordinator, backend.cleanup())
             }
           }
         }

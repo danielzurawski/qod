@@ -115,8 +115,12 @@ class RecordingTelemetryStore extends TelemetryStore:
       stmtRows += ((id, e))
     }
 
+  override def statementById(id: Long): Option[StatementRow] =
+    stmtRows.find(_._1 == id).map((i, e) => StatementRow(i, e))
+
+  /** As the Postgres store: a listing never carries the run profile ([[statementById]] does). */
   override def searchStatements(q: StatementQuery): List[StatementRow] =
-    var filtered = stmtRows.toList
+    var filtered = stmtRows.toList.map((id, e) => (id, e.copy(runProfile = None)))
 
     // Keyset cursor: exclude rows with id >= beforeId
     q.beforeId.foreach { bid => filtered = filtered.filter(_._1 < bid) }
@@ -193,6 +197,7 @@ class RecordingTelemetryStore extends TelemetryStore:
             errorCount = evts.count(e => e.status != "ok" && e.status != "denied").toLong,
             deniedCount = evts.count(_.status == "denied").toLong,
             engineMsSum = evts.map(_.durationMs).sum,
+            computeMsSum = evts.map(e => e.computeMs.getOrElse(e.durationMs)).sum,
             p50Ms = if durations.isEmpty then None else Some(percentileCont(durations, 0.50)),
             p95Ms = if durations.isEmpty then None else Some(percentileCont(durations, 0.95)),
             p99Ms = if durations.isEmpty then None else Some(percentileCont(durations, 0.99))
@@ -220,6 +225,7 @@ class RecordingTelemetryStore extends TelemetryStore:
             errorCount = evts.count(e => e.status != "ok" && e.status != "denied").toLong,
             deniedCount = evts.count(_.status == "denied").toLong,
             engineMsSum = evts.map(_.durationMs).sum,
+            computeMsSum = evts.map(e => e.computeMs.getOrElse(e.durationMs)).sum,
             p50Ms = None,
             p95Ms = None,
             p99Ms = None
@@ -285,7 +291,8 @@ class RecordingTelemetryStore extends TelemetryStore:
           statements = bs.map(_.stmtCount).sum,
           errors = bs.map(_.errorCount).sum,
           denied = bs.map(_.deniedCount).sum,
-          engineMs = bs.map(_.engineMsSum).sum
+          engineMs = bs.map(_.engineMsSum).sum,
+          computeMs = bs.map(_.computeMsSum).sum
         )
       }
 

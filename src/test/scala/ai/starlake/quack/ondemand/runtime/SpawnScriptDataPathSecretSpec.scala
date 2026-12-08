@@ -54,15 +54,15 @@ private trait SpawnScriptDataPathSecretCases extends Matchers with SpawnScriptTe
       (Seq(NodeSecretFiles.TokenKey -> "t") ++ secret).toMap,
       Some(tempDir)
     )
+    val builder = new java.lang.ProcessBuilder(command*)
+    // Only what a case names, as runSpawn does.
+    builder.environment().keySet.removeIf(SpawnScriptTempDir.isStoreVariable)
+    (plain ++ Seq(
+      NodeSecretFiles.DirEnv       -> dir.toString,
+      NodeSecretFiles.EphemeralEnv -> "1"
+    )).foreach((k, v) => builder.environment().put(k, v))
     val err = new StringBuilder
-    val rc  = Process(
-      command,
-      None,
-      (plain ++ Seq(
-        NodeSecretFiles.DirEnv       -> dir.toString,
-        NodeSecretFiles.EphemeralEnv -> "1"
-      ))*
-    ).!(ProcessLogger(_ => (), l => err.append(l).append('\n')))
+    val rc  = Process(builder).!(ProcessLogger(_ => (), l => err.append(l).append('\n')))
     (rc, err.toString)
 
   private val NoManagerKeys =
@@ -146,14 +146,152 @@ private trait SpawnScriptDataPathSecretCases extends Matchers with SpawnScriptTe
       val sql = initSql(
         path,
         "QOD_AZURE_CONNECTION_STRING" -> "AccountName=acct;AccountKey=a2V5",
+        "QOD_AZURE_CREDENTIAL_CHAIN"  -> "workload_identity",
         "objectStoreSql"              -> own
       )
       secret(sql, "quack_azure") shouldBe None
       sql should include("INSTALL azure;")
     }
 
-    it should "create no Azure secret without the manager's connection string" in {
-      secret(initSql("az://cont/lakes/acme_lake"), "quack_azure") shouldBe None
+    it should "sign the data path with the credential chain when there is no connection string" in {
+      val sql   = initSql("az://cont/lakes/acme_lake/", "QOD_AZURE_ACCOUNT_NAME" -> "acct")
+      val azure = secret(sql, "quack_azure").getOrElse(fail(s"no quack_azure in:\n$sql"))
+      azure should include("PROVIDER credential_chain")
+      azure should include("CHAIN 'workload_identity'")
+      azure should include("ACCOUNT_NAME 'acct'")
+      azure should not include "CONNECTION_STRING"
+      scopesOf(azure) shouldBe Some(
+        List("az://cont/lakes/acme_lake/", "az://cont/lakes/acme_lake__br_")
+      )
+    }
+
+    it should "create no Azure secret when neither chain setting is set, as before" in {
+      val sql = initSql("az://cont/lakes/acme_lake", "QOD_AZURE_ACCOUNT_NAME" -> "")
+      secret(sql, "quack_azure") shouldBe None
+      sql should include("INSTALL azure;")
+    }
+
+    it should "omit ACCOUNT_NAME when none is set" in {
+      val sql = initSql(
+        "abfss://c@acct.dfs.core.windows.net/lake/",
+        "QOD_AZURE_CREDENTIAL_CHAIN" -> "workload_identity"
+      )
+      val azure = secret(sql, "quack_azure").getOrElse(fail(s"no quack_azure in:\n$sql"))
+      azure should include("PROVIDER credential_chain")
+      azure should not include "ACCOUNT_NAME"
+    }
+
+    it should "honour QOD_AZURE_CREDENTIAL_CHAIN, one token or several" in
+      List("managed_identity", "workload_identity;managed_identity", "cli;env").foreach { chain =>
+        val sql = initSql(
+          "az://cont/lake",
+          "QOD_AZURE_CREDENTIAL_CHAIN" -> chain,
+          "QOD_AZURE_ACCOUNT_NAME"     -> "acct"
+        )
+        withClue(chain)(secret(sql, "quack_azure").get should include(s"CHAIN '$chain'"))
+      }
+
+    it should "prefer the connection string over the chain" in {
+      val sql = initSql(
+        "az://cont/lake",
+        "QOD_AZURE_CONNECTION_STRING" -> "AccountName=acct;AccountKey=a2V5",
+        "QOD_AZURE_CREDENTIAL_CHAIN"  -> "managed_identity",
+        "QOD_AZURE_ACCOUNT_NAME"      -> "acct"
+      )
+      "CREATE OR REPLACE SECRET quack_azure".r.findAllIn(sql).size shouldBe 1
+      val azure = secret(sql, "quack_azure").get
+      azure should include("CONNECTION_STRING")
+      azure should not include "credential_chain"
+    }
+
+    def azureSpawn(kind: String, dataPath: String, env: (String, String)*) =
+      exitAndError(
+        (Seq(
+          "QOD_SPAWN_DRY_RUN" -> "1",
+          "schemaName"        -> "main",
+          "catalogAlias"      -> "acme_lake",
+          "dbName"            -> "acme_lake",
+          "kind"              -> kind,
+          "dataPath"          -> dataPath,
+          "pgHost"            -> "h",
+          "pgPort"            -> "5432",
+          "pgUser"            -> "u",
+          "pgPassword"        -> "p",
+          "QOD_NODE_ID"       -> "n1"
+        ) ++ env)*
+      )
+
+    it should "refuse a credential chain or an account name outside the Azure rules" in {
+      def refused(name: String, value: String) =
+        val (rc, err) = azureSpawn("ducklake", "az://cont/lake/", name -> value)
+        withClue(s"$name=[$value]: ") {
+          rc shouldBe 1
+          err should include(name)
+          err should not include value
+        }
+      refused("QOD_AZURE_CREDENTIAL_CHAIN", "workload_identity';SELECT 1;--")
+      refused("QOD_AZURE_CREDENTIAL_CHAIN", "workload_identity;bogus")
+      refused("QOD_AZURE_CREDENTIAL_CHAIN", "workload_identity\n")
+      refused("QOD_AZURE_ACCOUNT_NAME", "Bad_Name")
+      refused("QOD_AZURE_ACCOUNT_NAME", "acct01\n")
+    }
+
+    // With no ACCOUNT_NAME, the azure extension throws an internal error at the first data read of
+    // a path that names no account, which invalidates the node's whole DuckDB.
+    it should "refuse a chain with no account on a path that names no storage account" in {
+      for (kind, path) <- List(
+          "ducklake"    -> "az://cont/lake/",
+          "ducklake"    -> "azure://cont/lake/",
+          "ducklake"    -> "abfss://cont/lake/",
+          "ducklake"    -> "abfss://cont@acct/lake/",
+          "duckdb-file" -> "az://cont/db/acme.duckdb",
+          "memory"      -> "az://cont/mem/"
+        )
+      do
+        val (rc, err) = azureSpawn(kind, path, "QOD_AZURE_CREDENTIAL_CHAIN" -> "workload_identity")
+        withClue(s"$kind $path: ") {
+          rc shouldBe 1
+          err should include("QOD_AZURE_ACCOUNT_NAME")
+        }
+    }
+
+    it should "sign a fully qualified path with no account" in
+      List(
+        "az://acct.blob.core.windows.net/cont/lake/",
+        "abfss://cont@acct.dfs.core.windows.net/lake/"
+      ).foreach { path =>
+        val sql = initSql(path, "QOD_AZURE_CREDENTIAL_CHAIN" -> "workload_identity")
+        withClue(path)(secret(sql, "quack_azure").get should include("PROVIDER credential_chain"))
+      }
+
+    // A memory database's initSql reads its store while it runs (`qod serve` of a remote prefix
+    // creates views there, which list the prefix when created), so it follows the storage secrets;
+    // a DuckLake or duckdb-file database's runs before them and before its catalog ATTACH.
+    it should "run a memory database's initSql after its storage secrets, any other kind's before" in {
+      val view = "CREATE VIEW qod_marker_view AS SELECT 1"
+      def positions(kind: String, path: String, extra: (String, String)*) =
+        val sql = initSql(path, (Seq("kind" -> kind, "tenantDbInitSqlTrusted" -> view) ++ extra)*)
+        (sql.indexOf("qod_marker_view"), sql.indexOf("CREATE OR REPLACE SECRET"))
+      val ownKeys = "objectStoreSql" -> ObjectStoreSecret.sql(OwnKeys, "s3://lake/served/", "memory")
+      List(
+        positions("memory", "s3://lake/served/"),
+        positions("memory", "s3://lake/served/", ownKeys),
+        positions(
+          "memory",
+          "az://acct.blob.core.windows.net/cont/served/",
+          "QOD_AZURE_CREDENTIAL_CHAIN" -> "workload_identity"
+        )
+      ).foreach { (viewAt, secretAt) =>
+        withClue(s"view at $viewAt, secret at $secretAt: ") {
+          secretAt should be >= 0
+          viewAt should be > secretAt
+        }
+      }
+      val (lakeView, lakeSecret) = positions("ducklake", "s3://lake/acme_lake/")
+      withClue(s"view at $lakeView, secret at $lakeSecret: ") {
+        lakeView should be >= 0
+        lakeView should be < lakeSecret
+      }
     }
 
     it should "create no unscoped s3 secret, whatever signs the data path" in
@@ -384,8 +522,59 @@ class SpawnScriptDataPathSecretSpec extends AnyFlatSpec with SpawnScriptDataPath
     // A well-formed string naming no real account: which_secret reads scopes and connects to nothing.
     val conn = "DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=a2V5;" +
       "EndpointSuffix=core.windows.net"
+    // The connection string and the credential chain sign the same scopes.
+    List("QOD_AZURE_CONNECTION_STRING" -> conn, "QOD_AZURE_ACCOUNT_NAME" -> "acct").foreach { cred =>
+      withClue(s"${cred._1}: ")(azureWinners(cli, cred))
+    }
+  }
+
+  // The chain secret the scripts emit, used for a real DuckLake write: with no AZURE_* in the
+  // CLI's environment the credential fails before any request leaves the host, and the azure
+  // extension must answer that as a token error, not the internal error a missing ACCOUNT_NAME
+  // gives, which invalidates the whole database.
+  it should "fail a write through the chain secret cleanly, leaving the database usable" in {
+    val cli          = duckdbCli.getOrElse(cancel("no DuckDB CLI (DUCKDB_CLI or DUCKDB_CACHE_DIR)"))
+    val (okRc, _, _) = runCli(cli, "INSTALL azure;\nINSTALL ducklake;\nSELECT 1;\n")
+    assume(okRc == 0, "azure or ducklake cannot be installed on this host (offline, no cache)")
+    val path = "az://cont/lakes/acme_lake/"
+    val init = initSql(
+      path,
+      "QOD_AZURE_CREDENTIAL_CHAIN" -> "workload_identity",
+      "QOD_AZURE_ACCOUNT_NAME"     -> "qodtestfake0001"
+    )
+    val meta = tempDir.resolve("meta.ducklake")
+    val sql  = (List("LOAD azure;", "LOAD ducklake;") ++ secret(init, "quack_azure").toList ++ List(
+      s"ATTACH 'ducklake:$meta' AS l (DATA_PATH '$path', DATA_INLINING_ROW_LIMIT 0);",
+      "CREATE TABLE l.t AS SELECT 1 AS x;",
+      "SELECT 42 AS still_usable;"
+    )).mkString("\n")
+    val in = Files.createTempFile(tempDir, "chain", ".sql")
+    Files.writeString(in, sql + "\n")
+    val out = new StringBuilder
+    val err = new StringBuilder
+    // Only PATH and HOME (for the installed extensions): no AZURE_* identity of the runner's.
+    Process(
+      Seq(
+        "env",
+        "-i",
+        "PATH=/usr/bin:/bin",
+        s"HOME=${sys.props("user.home")}",
+        cli.toString,
+        "-csv",
+        "-noheader"
+      )
+    ) #< in.toFile ! ProcessLogger(l => out.append(l).append('\n'), l => err.append(l).append('\n'))
+    withClue(s"stderr: $err ") {
+      err.toString should include("Failed to get token")
+      err.toString should not include "INTERNAL"
+      err.toString should not include "invalidated"
+      out.toString.linesIterator.map(_.trim).toList should contain("42")
+    }
+  }
+
+  private def azureWinners(cli: Path, cred: (String, String)): Unit =
     def winners(dataPath: String, files: List[String]) =
-      val init = initSql(dataPath, "QOD_AZURE_CONNECTION_STRING" -> conn)
+      val init = initSql(dataPath, cred)
       val sql  = (List("INSTALL azure;", "LOAD azure;") ++ secret(init, "quack_azure").toList ++
         files.map(f => s"SELECT coalesce((SELECT name FROM which_secret('$f', 'azure')), 'none');"))
         .mkString("\n")
@@ -415,7 +604,6 @@ class SpawnScriptDataPathSecretSpec extends AnyFlatSpec with SpawnScriptDataPath
         "az://cont/lakes/a/part-0.parquet"
       )
     ) shouldBe List("quack_azure", "none", "none")
-  }
 
   it should "sign the data path with its own secret and a user's URL with the user's" in {
     val cli = cliOrCancel()

@@ -56,7 +56,15 @@ final class McpRoutes(
     /** A tool's error REST would answer 5xx or 409, as a caller who is not a superuser reads it
       * (`TenantDb.textShownToTenant`). A refusal of the request stays as it is.
       */
-    textForTenant: String => String
+    textForTenant: String => String,
+    /** Every tool answer as a caller who is not a superuser reads it, as to the managed bucket. A
+      * result gets `ManagedBucketMask.maskBody` (its error fields broadly, every other value
+      * strictly: only the managed bucket with its own endpoint; `run_sql` rows and SQL text as they
+      * are), an error `maskError`. What the call's own arguments wrote (a statement's literal its
+      * error echoes) stays as written, so a correct guess reads like a wrong one. `/mcp` is mounted
+      * outside the REST guard, whose answers get the same rewrite, so it is applied here.
+      */
+    managedBucketMask: ai.starlake.quack.ondemand.storage.ManagedBucketMask
 ) extends LazyLogging:
 
   import McpJsonRpc._
@@ -176,6 +184,8 @@ final class McpRoutes(
         val params = rpc.params.getOrElse(JsonObject.empty)
         val name   = params("name").flatMap(_.asString).getOrElse("")
         val args   = params("arguments").flatMap(_.asObject).getOrElse(JsonObject.empty)
+        // What the caller wrote: every string of its arguments.
+        val said = McpRoutes.stringsOf(Json.fromJsonObject(args)).mkString("\n")
         byName.get(name) match
           // adminOnly AND the token allowlist are re-checked HERE, not just at listing
           // time: the server never trusts that a client only calls the tools it was
@@ -186,13 +196,20 @@ final class McpRoutes(
             tool
               .run(principal, args)
               .map {
-                case Right(json) => toolResult(rpc.id, json.noSpaces, isError = false)
+                case Right(json) =>
+                  val text = json.noSpaces
+                  val read =
+                    if principal.superuser then text
+                    else managedBucketMask.maskBody(text, error = false, said = said)
+                  toolResult(rpc.id, read, isError = false)
                 case Left(error) =>
                   val (msg, serverFailure) = McpToolArgs.readToolError(error)
                   val read                 =
                     if serverFailure && !principal.superuser then textForTenant(msg) else msg
                   if read != msg then logger.error(s"mcp tools/call $name: $msg")
-                  toolResult(rpc.id, read, isError = true)
+                  val shown =
+                    if principal.superuser then read else managedBucketMask.maskError(read, said)
+                  toolResult(rpc.id, shown, isError = true)
               }
               .handleError { t =>
                 val correlationId = java.util.UUID.randomUUID().toString.take(8)
@@ -223,6 +240,17 @@ final class McpRoutes(
     )
 
 object McpRoutes:
+
+  /** Every string `json` holds, its keys' included. */
+  private[mcp] def stringsOf(json: Json): List[String] =
+    json.fold(
+      Nil,
+      _ => Nil,
+      _ => Nil,
+      s => List(s),
+      _.toList.flatMap(stringsOf),
+      _.toList.flatMap((k, v) => k :: stringsOf(v))
+    )
 
   /** Whether a resolved PAT may use `/mcp` (issue #274): a tenant's token, or a tenant-less one
     * only when its owner is a superuser. A staff token, and any other tenant-less owner, holds no

@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.state
 
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import com.typesafe.scalalogging.LazyLogging
 import liquibase.Liquibase
 import liquibase.database.DatabaseFactory
@@ -41,7 +42,8 @@ object LiquibaseRunner:
     */
   def fromDefaultMetastore(
       meta: Map[String, String],
-      changelogPath: String = "db/changelog/db.changelog-master.yaml"
+      changelogPath: String = "db/changelog/db.changelog-master.yaml",
+      tls: PgTls = PgTls.fromEnv()
   ): LiquibaseRunner =
     def required(k: String): String =
       meta
@@ -55,5 +57,5 @@ object LiquibaseRunner:
     val user = required("pgUser")
     val pass = required("pgPassword")
     val db   = required("dbName")
-    val url  = ai.starlake.quack.ondemand.PgJdbcUrl.build(host, port, db)
+    val url  = PgJdbcUrl.build(host, port, db, tls)
     new LiquibaseRunner(url, user, pass, changelogPath)

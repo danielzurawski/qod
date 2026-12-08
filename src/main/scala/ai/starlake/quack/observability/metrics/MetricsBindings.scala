@@ -88,28 +88,28 @@ final class MetricsBindings(
     val nodes = pools.flatMap(p => p.nodes.map(n => (p.key.tenant, p.key.pool, n)))
 
     val healthyRows = nodes.map { case (t, p, n) =>
-      val l = tracker.snapshot(n.nodeId)
+      val l = tracker.snapshot(n)
       MultiGauge.Row.of(
         Tags.of("tenant", t, "pool", p, "node_id", n.nodeId, "role", n.role.toString),
         if l.healthy then 1.0 else 0.0
       )
     }
     val drainingRows = nodes.map { case (t, p, n) =>
-      val l = tracker.snapshot(n.nodeId)
+      val l = tracker.snapshot(n)
       MultiGauge.Row.of(
         Tags.of("tenant", t, "pool", p, "node_id", n.nodeId, "role", n.role.toString),
         if l.draining then 1.0 else 0.0
       )
     }
     val inFlightRows = nodes.map { case (t, p, n) =>
-      val l = tracker.snapshot(n.nodeId)
+      val l = tracker.snapshot(n)
       MultiGauge.Row.of(
         Tags.of("tenant", t, "pool", p, "node_id", n.nodeId, "role", n.role.toString),
         l.inFlight.toDouble
       )
     }
     val ewmaRows = nodes.map { case (t, p, n) =>
-      val l = tracker.snapshot(n.nodeId)
+      val l = tracker.snapshot(n)
       MultiGauge.Row.of(
         Tags.of("tenant", t, "pool", p, "node_id", n.nodeId, "role", n.role.toString),
         l.ewmaMs / 1000.0
@@ -151,12 +151,14 @@ final class MetricsBindings(
     refreshAuthzCounters(nodes)
 
   /** `qod_node_authz_<counter>_total{tenant,pool,node}` for every listed node the probe has read,
-    * while this replica leads: counters, since the tracker's totals only grow; and the gauges
-    * `qod_node_authz_<size>{tenant,pool,node}`, the latest reading's sizes. A node no longer listed
-    * loses its series and its totals. A replica that does not lead (a follower, or a leader demoted
-    * since the last refresh) removes every series and forgets every total, so it exports none, and
-    * once it leads its first export is the node's current reading, taken whole (the tracker's first
-    * reading of a node). Synchronized: two scrapes may refresh at once.
+    * while this replica leads: counters, since the tracker's totals only grow; and the gauges of
+    * [[NodeAuthzStats.SizeGauges]] (`qod_node_authz_verdict_cache_size`, ...,
+    * `qod_node_exchange_runs`, `qod_node_exchange_partitions`) `{tenant,pool,node}`, the latest
+    * reading's sizes. A node no longer listed loses its series and its totals. A replica that does
+    * not lead (a follower, or a leader demoted since the last refresh) removes every series and
+    * forgets every total, so it exports none, and once it leads its first export is the node's
+    * current reading, taken whole (the tracker's first reading of a node). Synchronized: two
+    * scrapes may refresh at once.
     */
   private def refreshAuthzCounters(nodes: List[(String, String, RunningNode)]): Unit =
     synchronized {
@@ -180,10 +182,10 @@ final class MetricsBindings(
                 .tags("tenant", t, "pool", p, "node", id)
                 .register(registry)
             }
-            val sizes: List[Meter] = NodeAuthzStats.Sizes.zipWithIndex.map { (name, i) =>
+            val sizes: List[Meter] = NodeAuthzStats.SizeGauges.zipWithIndex.map { (name, i) =>
               Gauge
                 .builder(
-                  s"qod_node_authz_$name",
+                  name,
                   authzStats,
                   (s: NodeAuthzStatsTracker) => s.total(id).fold(0.0)(_.sizes(i).toDouble)
                 )

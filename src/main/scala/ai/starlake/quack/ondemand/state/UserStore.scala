@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.state
 
 import ai.starlake.quack.LockoutConfig
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import ai.starlake.quack.ondemand.auth.LoginRealm
 import at.favre.lib.crypto.bcrypt.BCrypt
 import com.typesafe.scalalogging.LazyLogging
@@ -87,18 +88,18 @@ final class UserStore(
     hc.setMinimumIdle(math.min(2, poolSize))
     hc.setConnectionTimeout(5000)
     hc.setPoolName("qod-user-store")
-    new HikariDataSource(hc)
+    new HikariDataSource(ReadCommitted.pin(hc))
 
   private def withConn[A](f: Connection => A): A =
     val c = dataSource.getConnection
     try f(c)
     finally c.close()
 
-  /** The database name this store is connected to, parsed from the JDBC URL's final path segment
-    * (e.g. `jdbc:postgresql://host:5432/mydb` -> `mydb`). Lets a caller (tests, PAT wiring) open a
+  /** The database name this store is connected to, decoded with pgjdbc so query parameters and
+    * encoded database names cannot become part of it. Lets a caller (tests, PAT wiring) open a
     * second connection to the same database without re-deriving the URL.
     */
-  val dbName: String = jdbcUrl.substring(jdbcUrl.lastIndexOf('/') + 1)
+  val dbName: String = UserStore.databaseName(jdbcUrl)
 
   /** Release the pool's idle connections. Idempotent. Called from Main's shutdown hook. */
   def close(): Unit = if !dataSource.isClosed then dataSource.close()
@@ -623,7 +624,8 @@ object UserStore:
     */
   def fromDefaultMetastore(
       meta: Map[String, String],
-      lockout: LockoutConfig = LockoutConfig()
+      lockout: LockoutConfig = LockoutConfig(),
+      tls: PgTls = PgTls.fromEnv()
   ): UserStore =
     def required(k: String) =
       meta
@@ -637,5 +639,10 @@ object UserStore:
     val user = required("pgUser")
     val pass = required("pgPassword")
     val db   = required("dbName")
-    val url  = s"jdbc:postgresql://$host:$port/$db"
+    val url  = PgJdbcUrl.build(host, port, db, tls)
     new UserStore(url, user, pass, lockout = lockout)
+
+  private[state] def databaseName(jdbcUrl: String): String =
+    Option(org.postgresql.Driver.parseURL(jdbcUrl, new java.util.Properties()))
+      .flatMap(p => Option(p.getProperty("PGDBNAME")))
+      .getOrElse(throw new IllegalArgumentException("Invalid PostgreSQL JDBC URL for UserStore"))

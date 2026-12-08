@@ -234,10 +234,18 @@ class DtosWireContractSpec extends AnyFlatSpec with Matchers:
     decode[UpdateColumnPolicyRequest]("""{"id":"p1","action":"mask"}""") shouldBe
       Right(UpdateColumnPolicyRequest("p1", "mask"))
 
-  "CreateRowPolicyRequest" should "default catalog/schema/table to * when absent" in:
-    val json = """{"roleId":"r1","predicateSql":"region = 'EU'"}"""
+  "CreateRowPolicyRequest" should "default catalog/schema/table to *, the command to ALL" in:
+    val json = """{"roleId":"r1","name":"p","predicateSql":"region = 'EU'"}"""
     decode[CreateRowPolicyRequest](json) shouldBe
-      Right(CreateRowPolicyRequest("r1", "*", "*", "*", "region = 'EU'"))
+      Right(CreateRowPolicyRequest("r1", "p", "*", "*", "*", "region = 'EU'", "ALL", None))
+
+  it should "require a name" in:
+    decode[CreateRowPolicyRequest]("""{"roleId":"r1","predicateSql":"true"}""").isLeft shouldBe
+      true
+
+  "UpdateRowPolicyRequest" should "default every change to None when absent" in:
+    decode[UpdateRowPolicyRequest]("""{"id":"p1"}""") shouldBe
+      Right(UpdateRowPolicyRequest("p1", None, None, None, None))
 
   // ----- Federation --------------------------------------------------------
 

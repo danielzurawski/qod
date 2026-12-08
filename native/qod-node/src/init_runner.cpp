@@ -19,10 +19,18 @@
 namespace qod {
 
 size_t RunBestEffort(duckdb::Connection &con, const std::string &sql, const std::string &label,
-                     const std::function<void(const std::string &)> &before) {
+                     const std::function<void(const std::string &)> &before,
+                     const std::function<std::string(const std::string &)> &skip) {
 	auto statements = SplitStatements(sql);
 	size_t failed = 0;
 	for (size_t i = 0; i < statements.size(); i++) {
+		auto reason = skip ? skip(statements[i]) : std::string();
+		if (!reason.empty()) {
+			failed++;
+			std::cerr << "[qod-node] " << label << ": statement " << (i + 1) << " of " << statements.size()
+			          << " skipped: " << reason << std::endl;
+			continue;
+		}
 		if (before) {
 			before(statements[i]);
 		}

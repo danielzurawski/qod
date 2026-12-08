@@ -367,9 +367,8 @@ class ManifestImporterValidationSpec extends AnyFlatSpec with Matchers:
     val role = store.listRoles("acme").find(_.name == "masked").get
     store.listColumnPolicies(role.id).head.transformSql shouldBe Some("upper(secret)")
   }
-  // The node applies every policy of a role whose names fold to a table's (ASCII letters only,
-  // as DuckDB binds names), and ORs the row policies: one role may hold one per scope.
-  it should "reject a role holding two row policies whose scopes fold alike" in {
+  // Row policies are named now: one role may hold several on a table, whatever its spelling.
+  it should "accept a role holding two row policies whose scopes fold alike" in {
     val manifest = baseManifest.copy(
       tenants = List(ManifestTenant("acme")),
       roles = List(
@@ -384,13 +383,10 @@ class ManifestImporterValidationSpec extends AnyFlatSpec with Matchers:
       )
     )
     val store = emptyStore
-    val errs  = ManifestImporter.validate(manifest, store).left.toOption.get
-    errs.exists(e =>
-      e.contains("role 'analyst'") && e.contains("row policies") && e.contains("lake.sales.orders")
-    ) shouldBe true
-    errs.mkString should not include "region = 'EU'"
-    ManifestImporter.apply(manifest, store, requireEncryption = false).isLeft shouldBe true
-    store.listTenants() shouldBe Nil
+    ManifestImporter.validate(manifest, store) shouldBe a[Right[?, ?]]
+    ManifestImporter.apply(manifest, store, requireEncryption = false) shouldBe a[Right[?, ?]]
+    val role = store.listRoles("acme").find(_.name == "analyst").get
+    store.listRowPolicies(role.id).map(_.name).sorted shouldBe List("analyst_all", "analyst_all_2")
   }
 
   it should "reject a role holding two column policies whose scopes fold alike" in {

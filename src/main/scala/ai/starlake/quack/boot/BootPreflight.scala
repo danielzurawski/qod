@@ -24,6 +24,9 @@ import javax.sql.DataSource
   */
 object BootPreflight extends LazyLogging:
 
+  /** Check before opening a pool or starting a node: all Postgres clients share this policy. */
+  def checkPgTls(tls: ai.starlake.quack.ondemand.PgTls): Either[String, Unit] = tls.validate
+
   /** Printed (stderr) when a static API key is still set: the manager ignores it. */
   val IgnoredApiKeyWarning: String =
     "WARNING: QOD_API_KEY (quack-on-demand.apiKey) was removed and is ignored: the manager no " +
@@ -404,6 +407,28 @@ object BootPreflight extends LazyLogging:
       "QOD_NODE_ALLOW_LOCAL_FILES=false (quack-on-demand.nodeFiles.allowLocal) turns local files " +
       "off on every node: no node could read a tenant's local folder. Unset one of the two."
 
+  /** The Azure credential-chain settings (`AzureCredentialChain`), read from the manager's
+    * environment: every node gets the same values, and DuckDB would accept a bad chain at CREATE
+    * and fail only at a node's first read. Also refuses a default data path (`dataPath`, which
+    * every database naming none derives its own from) that names no storage account while the chain
+    * is on with no account: the azure extension would then invalidate a node's DuckDB at its first
+    * data read. Every problem found is named, never a value.
+    */
+  def checkAzureStore(
+      readEnv: String => Option[String],
+      dataPath: String
+  ): Either[String, Unit] =
+    import ai.starlake.quack.ondemand.runtime.AzureCredentialChain as A
+    val problems =
+      A.chainError(readEnv(A.ChainEnv)).toList ++ A.accountError(readEnv(A.AccountEnv)).toList ++
+        A.accountMissing(dataPath, ownStore = false, readEnv)
+          .map(m =>
+            s"the default data path (QOD_DUCKLAKE_DATA_PATH), which databases naming none derive " +
+              s"theirs from: $m. Fix: ${A.AccountMissingFixes.mkString("; or ")}"
+          )
+          .toList
+    if problems.isEmpty then Right(()) else Left(problems.mkString("; "))
+
   /** Refuses a seeded admin kind that would not make a superuser: the seeded accounts have no
     * tenant, and a tenant-less account is a superuser only with kind `admin` (issue #274). Reads
     * the configuration alone, before any socket opens.
@@ -468,6 +493,20 @@ object BootPreflight extends LazyLogging:
     // An IPv6 address goes in brackets, as in a URL: `[fd00:0:0:0:0:0:0:7]:20901`.
     val shown = if host.contains(':') && !host.startsWith("[") then s"[$host]" else host
     s"node decide URL: $url (listening on $shown:$port)"
+
+  /** The port node pods serve on, on Kubernetes: every pod also serves the exchange on the port
+    * above it ([[ai.starlake.quack.ondemand.runtime.ExchangePort]]) and declares both, so the API
+    * server would refuse every pod of a port of 65535. Another runtime starts no pod on it.
+    */
+  def checkKubernetesNodePort(runtimeType: String, quackPort: Int): Either[String, Unit] =
+    if !RuntimeType.isKubernetes(runtimeType) || (quackPort >= 1 && quackPort <= 65534) then
+      Right(())
+    else
+      Left(
+        s"QOD_K8S_QUACK_PORT (quack-on-demand.k8s.quackPort) is $quackPort, but node pods serve " +
+          "on it and on the port above it, where the nodes of a pool exchange a distributed " +
+          "query's rows: set a port from 1 to 65534"
+      )
 
   /** The port of the node verdict listener, clear of the manager's other listeners and of the ports
     * its nodes lease.

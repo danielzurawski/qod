@@ -10,6 +10,7 @@ from .. import launcher, qod_node
 from ..fleet_labels import labels_from
 from ..fleet_join import FleetMember, default_advertise_host
 from ..registry import covers
+from ._launch import refuse_unsupported_host
 from ._run import call
 
 app = typer.Typer(help="Fleet servers (runtimeType=fleet): join, list, approve, drain, undrain, remove.")
@@ -31,10 +32,11 @@ def join(
     insecure: bool = typer.Option(False, "--insecure", help="Allow a plain http:// manager URL (it does not relax TLS checks on https://)."),
     label: list[str] = typer.Option(None, "--label", help="Server label key=value, repeatable (--label disktype=ssd); a cohort nodeSelector places nodes on matching servers. QOD_FLEET_LABELS (comma-separated) is used when no --label is given."),
 ):
-    """Join this machine to a quack-on-demand fleet and keep running (Linux, macOS).
+    """Join this machine to a quack-on-demand fleet and keep running (Linux, Apple Silicon macOS).
 
     Long-running: heartbeats the manager and runs the node it assigns until stopped
     (run it under systemd or launchd)."""
+    refuse_unsupported_host()
     if sys.platform == "win32":
         typer.echo("qod fleet join is not available on Windows yet", err=True)
         raise typer.Exit(2)
@@ -56,7 +58,7 @@ def join(
     # fleet listing is how an operator spots a stale engine. None when it cannot start here.
     try:
         version = qod_node.probe_version(exe)
-    except qod_node.WrongProtocol as e:
+    except (qod_node.WrongProtocol, qod_node.NoExchange) as e:
         typer.echo(str(e), err=True)
         raise typer.Exit(2)
     adv = advertise_host or default_advertise_host()

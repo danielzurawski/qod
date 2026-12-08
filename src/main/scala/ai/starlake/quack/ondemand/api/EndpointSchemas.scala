@@ -22,6 +22,7 @@ object EndpointSchemas:
   given Schema[SetPoolInitSqlRequest]    = Schema.derived
   given Schema[SetPoolTemplateRequest]   = Schema.derived
   given Schema[SetPoolAutoscaleRequest]  = Schema.derived
+  given Schema[SetPoolSplitRequest]      = Schema.derived
   given Schema[ActiveStatementInfo]      = Schema.derived
   given Schema[ActiveStatementsResponse] = Schema.derived
   given Schema[KillStatementRequest]     = Schema.derived
@@ -31,8 +32,10 @@ object EndpointSchemas:
   given Schema[AuditActionsResponse]     = Schema.derived
   given Schema[TrendBucketEntry]         = Schema.derived
   given Schema[TrendsResponse]           = Schema.derived
+  given Schema[StatementTaskEntry]       = Schema.derived
   given Schema[StatementHistoryRowEntry] = Schema.derived
   given Schema[StatementSearchResponse]  = Schema.derived
+  given Schema[StatementRunResponse]     = Schema.derived
   given Schema[UsageDayEntry]            = Schema.derived
   given Schema[UsageGroupEntry]          = Schema.derived
   given Schema[UsageResponse]            = Schema.derived

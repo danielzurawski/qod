@@ -429,7 +429,10 @@ object ManagerServerHarness:
       dataEdgeRoutes: Option[org.http4s.HttpRoutes[IO]] = None,
       // Turns the Starlake SSO integration on (SL_ENABLED with a URL), which mounts
       // /api/auth/sso/ticket and /api/auth/sso/redeem.
-      slIntegration: Boolean = false
+      slIntegration: Boolean = false,
+      // Managed object storage (QOD_MANAGED_STORE_*), handed to the supervisor as Main hands it.
+      // None, the default, is a boot with managed storage off.
+      managedStore: Option[ManagedObjectStoreConfig] = None
   ): Harness =
     val baseCfg = minimalManagerConfig(port = 0).copy(restLimits = restLimits)
     val mgrCfg  =
@@ -441,14 +444,15 @@ object ManagerServerHarness:
           )
         )
     val edgeCfg = minimalFlightConfig
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val backend = stubBackend
     val sup     = new PoolSupervisor(
       backend,
       tracker,
       store,
       defaultMetastore = supervisorDefaults,
-      dbAdmin = dbAdmin
+      dbAdmin = dbAdmin,
+      managedStore = managedStore.filter(_.enabled)
     )
 
     // Restore the in-memory store into the supervisor's caches.
@@ -568,7 +572,13 @@ object ManagerServerHarness:
       nodeRun = opaNodeRun
     )
     val tenantDbs =
-      new TenantDbHandlers(sup, federatedStore = None, catalog = None, requireEncryption = false)
+      new TenantDbHandlers(
+        sup,
+        federatedStore = None,
+        catalog = None,
+        managedEnabled = managedStore.exists(_.enabled),
+        requireEncryption = false
+      )
     val health = new HealthHandler(sup, () => true)
 
     val tagHandlers = new TagHandlers(
@@ -654,10 +664,10 @@ object ManagerServerHarness:
       // Mirror Main: session JWT first, then PAT.
       bearerSessionOf,
       telemetryStore,
-      statementStore,
       id => sup.getTenantById(id),
       sup,
-      restCaller
+      restCaller,
+      tableCountOf = tenantDbs.tableCountFor
     )
     // Mirror Main: users' own S3 credentials; no data folder in this harness.
     val s3CredentialHandlers = new ai.starlake.quack.ondemand.api.UserS3CredentialHandlers(
@@ -805,7 +815,8 @@ object ManagerServerHarness:
               new ai.starlake.quack.mcp.McpProfileTools(s3CredentialHandlers).tools,
             serverVersion = "test-harness",
             limits = mgrCfg.restLimits,
-            textForTenant = pools.textForTenant
+            textForTenant = pools.textForTenant,
+            managedBucketMask = pools.managedBucketMask
           ).routes
 
     val mgr = new ManagerServer(

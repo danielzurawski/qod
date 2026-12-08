@@ -81,6 +81,12 @@ int main() {
 	qod_test::RegisterCapture(db);
 	duckdb::Connection con(db);
 	if (!Load(con, "httpfs") || !Load(con, "ducklake")) {
+		// QOD_NODE_REQUIRE_DUCKLAKE=1 (the CI jobs that install ducklake) makes it a failure, not a skip.
+		auto required = std::getenv("QOD_NODE_REQUIRE_DUCKLAKE");
+		if (required && std::string(required) == "1") {
+			std::cerr << "FAIL: httpfs or ducklake does not load (QOD_NODE_REQUIRE_DUCKLAKE=1)" << std::endl;
+			return 1;
+		}
 		std::cout << "describer_extension_test: httpfs or ducklake unavailable, skipped" << std::endl;
 		return 77;
 	}
@@ -588,6 +594,257 @@ int main() {
 		if (as_root->HasError() || !described) {
 			Fail("a dropped table whose name was reused, read by a superuser: " +
 			     (as_root->HasError() ? as_root->GetError() : std::string("not described")));
+		}
+	}
+	// ---- nested schemas (DuckLake 1.1): every statement reaching an entry of one is refused, whoever the
+	// principal, the change feed and AT reads of a table of one dropped or replaced since included (no current
+	// entry is left to refuse them by). A top-level table's history never takes in a nested schema's tables,
+	// and a schema that holds nested schemas cannot be dropped (CASCADE would drop them with it).
+	{
+		std::string ngone_at;
+		std::string deep_at;
+		std::string nrep_at;
+		std::string nswap_at;
+		std::string fswap_at;
+		try {
+			qod::RunStrict(con, "CREATE SCHEMA lake.ns", "schema ns");
+			qod::RunStrict(con, "CREATE SCHEMA lake.ns.main", "nested schema ns.main");
+			qod::RunStrict(con, "CREATE TABLE lake.ns.main.ngone (id INTEGER)", "create ngone");
+			qod::RunStrict(con, "INSERT INTO lake.ns.main.ngone VALUES (1)", "insert ngone");
+			ngone_at = lake_head();
+			qod::RunStrict(con, "DROP TABLE lake.ns.main.ngone", "drop ngone");
+			qod::RunStrict(con, "CREATE SCHEMA lake.ns.main.deep", "nested schema ns.main.deep");
+			qod::RunStrict(con, "CREATE TABLE lake.ns.main.deep.d3 (id INTEGER)", "create d3");
+			qod::RunStrict(con, "INSERT INTO lake.ns.main.deep.d3 VALUES (5)", "insert d3");
+			deep_at = lake_head();
+			qod::RunStrict(con, "DROP TABLE lake.ns.main.deep.d3", "drop d3");
+			qod::RunStrict(con, "CREATE TABLE lake.ns.main.nrep (id INTEGER)", "create nrep");
+			qod::RunStrict(con, "INSERT INTO lake.ns.main.nrep VALUES (2)", "insert nrep");
+			nrep_at = lake_head();
+			qod::RunStrict(con, "CREATE OR REPLACE TABLE lake.ns.main.nrep AS SELECT * FROM lake.ns.main.nrep",
+			               "replace nrep");
+			// A nested table dropped in the transaction that creates its top-level namesake, then the reverse.
+			qod::RunStrict(con, "CREATE TABLE lake.ns.main.nswap (id INTEGER)", "create the nested nswap");
+			qod::RunStrict(con, "INSERT INTO lake.ns.main.nswap VALUES (3)", "insert the nested nswap");
+			nswap_at = lake_head();
+			qod::RunStrict(con, "BEGIN", "begin the nested drop");
+			qod::RunStrict(con, "DROP TABLE lake.ns.main.nswap", "drop the nested nswap");
+			qod::RunStrict(con, "CREATE TABLE lake.main.nswap (id INTEGER)", "create the top-level nswap");
+			qod::RunStrict(con, "COMMIT", "commit the nested drop");
+			qod::RunStrict(con, "CREATE TABLE lake.main.fswap (id INTEGER)", "create the top-level fswap");
+			qod::RunStrict(con, "INSERT INTO lake.main.fswap VALUES (4)", "insert the top-level fswap");
+			fswap_at = lake_head();
+			qod::RunStrict(con, "BEGIN", "begin the top-level drop");
+			qod::RunStrict(con, "DROP TABLE lake.main.fswap", "drop the top-level fswap");
+			qod::RunStrict(con, "CREATE TABLE lake.ns.main.fswap (id INTEGER)", "create the nested fswap");
+			qod::RunStrict(con, "COMMIT", "commit the top-level drop");
+			qod::RunStrict(con, "CREATE SCHEMA lake.plain", "schema plain");
+			qod::RunStrict(con, "CREATE TABLE lake.plain.p (id INTEGER)", "create plain.p");
+		} catch (std::exception &error) {
+			// A failure between BEGIN and COMMIT would leave every later statement in an aborted transaction.
+			con.Query("ROLLBACK");
+			Fail(std::string("nested schema setup: ") + error.what());
+		}
+		const std::string nested = "QoD: statement uses a nested schema, which QoD does not support";
+		auto refused_nested = [&](const std::string &what, const std::string &sql) {
+			for (auto superuser : {false, true}) {
+				capture.principal = superuser ? qod_test::Root() : qod_test::Alice();
+				auto from = capture.all.size();
+				capture.on = true;
+				auto result = con.Query(sql);
+				capture.on = false;
+				capture.principal = qod_test::Root();
+				auto described = false;
+				for (auto i = from; i < capture.all.size(); i++) {
+					described = described || capture.contexts[i] == con.context.get();
+				}
+				if (!result->HasError() || result->GetError().find(nested) == std::string::npos || described) {
+					Fail(what + (superuser ? ", for a superuser: " : ", for a user: ") +
+					     (result->HasError() ? result->GetError() : std::string("not refused")));
+				}
+			}
+		};
+		refused_nested("the change feed of a dropped table of a nested schema",
+		               "SELECT id FROM ducklake_table_insertions('lake', 'ns.main', 'ngone', 1, " + ngone_at + ")");
+		refused_nested("an AT read of a dropped table of a nested schema",
+		               "SELECT id FROM lake.ns.main.ngone AT (VERSION => " + ngone_at + ")");
+		refused_nested("the change feed of a dropped table three schemas deep",
+		               "SELECT id FROM ducklake_table_insertions('lake', 'ns.main.deep', 'd3', 1, " + deep_at + ")");
+		refused_nested("the change feed of a replaced table of a nested schema",
+		               "SELECT id FROM ducklake_table_changes('lake', 'ns.main', 'nrep', 1, " + nrep_at + ")");
+		refused_nested("the change feed of a nested table dropped where its top-level namesake was created",
+		               "SELECT id FROM ducklake_table_insertions('lake', 'ns.main', 'nswap', 1, " + nswap_at + ")");
+		refused_nested("a live table of a nested schema", "SELECT id FROM lake.ns.main.nrep");
+		expect_one("a top-level table dropped where its nested namesake was created",
+		           "SELECT id FROM ducklake_table_insertions('lake', 'main', 'fswap', 1, " + fswap_at + ")",
+		           dropped_read("fswap", "\"id\"", false));
+		refused_nested("a DROP of a schema that holds a nested schema", "DROP SCHEMA lake.ns CASCADE");
+		std::string error;
+		auto own = feed("DROP SCHEMA lake.plain CASCADE", error);
+		auto dropped = false;
+		for (auto &description : own) {
+			dropped = dropped || (description.find("\"access\":\"drop\"") != std::string::npos &&
+			                      description.find("\"kind\":\"schema\"") != std::string::npos &&
+			                      description.find("\"schema\":\"plain\"") != std::string::npos);
+		}
+		if (!error.empty() || !dropped) {
+			Fail("a DROP of a schema that holds no nested schema: " + error);
+		}
+	}
+	// A catalog before DuckLake 1.1 has no parent_schema_id: a dropped table's history is read without it.
+	{
+		std::string og_at;
+		try {
+			qod::RunStrict(con,
+			               "ATTACH 'ducklake:" + dir + "/old10.ducklake' AS old10 (DATA_PATH '" + dir +
+			                   "/old10_data/', DUCKLAKE_VERSION '1.0')",
+			               "attach a DuckLake 1.0 catalog");
+			qod::RunStrict(con, "CREATE TABLE old10.og (id INTEGER)", "create og");
+			qod::RunStrict(con, "INSERT INTO old10.og VALUES (1)", "insert og");
+			auto rows = con.Query("SELECT max(snapshot_id) FROM ducklake_snapshots('old10')");
+			auto chunk = rows->HasError() ? nullptr : rows->Fetch();
+			og_at = chunk && chunk->size() > 0 ? chunk->GetValue(0, 0).ToString() : std::string("0");
+			qod::RunStrict(con, "DROP TABLE old10.og", "drop og");
+		} catch (std::exception &error) {
+			Fail(std::string("DuckLake 1.0 setup: ") + error.what());
+		}
+		expect_one("a dropped table's change feed on a DuckLake 1.0 catalog",
+		           "SELECT id FROM ducklake_table_insertions('old10', 'main', 'og', 1, " + og_at + ")",
+		           "{\"control\":[],\"functions\":[],\"objects\":[{\"access\":\"read\",\"catalog\":\"old10\","
+		           "\"catalogType\":\"ducklake\",\"columns\":[\"id\"],\"dropped\":true,\"kind\":\"table\","
+		           "\"name\":\"og\",\"schema\":\"main\",\"via\":null}],\"settings\":[],"
+		           "\"statement\":\"PROJECTION\",\"v\":1}");
+		con.Query("DETACH old10");
+	}
+	// ---- DuckLake's `filename` virtual column names each row's data file, the operator's bucket for a
+	// managed database: a statement that reads it is refused to anyone but a superuser, whichever operator
+	// the reference sits in (a correlated subquery, a LATERAL or an unnest reference the scan from a
+	// sibling subtree, which a walk reaches after the scan). An UPDATE, DELETE or MERGE binds it on its
+	// target scan as one of the row ids DuckLake writes by: that one reference is the write's own.
+	{
+		try {
+			qod::RunStrict(con, "CREATE TABLE lake.fu (id INTEGER, v VARCHAR)", "create fu");
+			qod::RunStrict(con, "INSERT INTO lake.fu VALUES (1, 'a'), (2, 'b')", "insert fu");
+			qod::RunStrict(con, "CALL ducklake_flush_inlined_data('lake')", "flush");
+			qod::RunStrict(con, "CREATE TABLE memory.main.fmem (id INTEGER, v VARCHAR)", "create fmem");
+		} catch (std::exception &error) {
+			Fail(std::string("filename setup: ") + error.what());
+		}
+		const std::string reads_filename = "\"virtual\":[\"filename\"]";
+		const std::string refusal = "filename column of lake.main.";
+		auto described = [&](const std::string &sql) {
+			std::string error;
+			auto own = feed(sql, error);
+			std::string joined;
+			for (auto &d : own) {
+				joined += d;
+			}
+			return std::make_pair(joined, error);
+		};
+		// A superuser reads it: the data file's path.
+		capture.principal = qod_test::Root();
+		capture.on = true;
+		auto files = con.Query("SELECT filename FROM lake.t ORDER BY id LIMIT 1");
+		capture.on = false;
+		auto chunk = files->HasError() ? nullptr : files->Fetch();
+		auto path = chunk && chunk->size() > 0 ? chunk->GetValue(0, 0).ToString() : files->GetError();
+		auto generic_path = fs::path(path).generic_string(); // Windows spells it with backslashes
+		if (generic_path.find("/lake_data/") == std::string::npos || path.find(".parquet") == std::string::npos) {
+			Fail("a superuser reads DuckLake's filename: got " + path);
+		}
+		auto copy_to = (fs::path(dir) / "filename-out.csv").generic_string();
+		for (const std::string sql : {
+		         // read directly
+		         std::string("SELECT filename FROM lake.t"), std::string("SELECT id, upper(filename) AS f FROM lake.t ORDER BY id"),
+		         std::string("SELECT count(*) FROM lake.t WHERE filename LIKE 's3://%'"),
+		         std::string("SELECT * FROM (SELECT filename AS f FROM lake.t) s"),
+		         std::string("SELECT id FROM lake.t WHERE id IN (SELECT length(filename) FROM lake.t)"),
+		         // correlated, LATERAL, unnest: the reference is in a sibling of the scan, walked after it
+		         std::string("SELECT (SELECT t.filename) FROM lake.t"),
+		         std::string("SELECT * FROM lake.t, LATERAL (SELECT t.filename AS f) s"),
+		         std::string("SELECT array_agg(f) FROM lake.t, LATERAL (SELECT filename AS f)"),
+		         std::string("SELECT * FROM lake.t t1 JOIN LATERAL (SELECT t1.filename AS f) s ON true"),
+		         std::string("SELECT x FROM lake.t, unnest([t.filename]) AS u(x)"),
+		         std::string("SELECT id, (SELECT max(fu.v) || t.filename FROM lake.fu) FROM lake.t"),
+		         std::string("SELECT * FROM query('SELECT (SELECT t.filename) FROM lake.t')"),
+		         std::string("SELECT id FROM lake.t WHERE EXISTS (SELECT 1 WHERE starts_with(t.filename, 's3://a'))"),
+		         std::string("SELECT * FROM lake.t WHERE (SELECT t.filename) IS NOT NULL"),
+		         std::string("SELECT id, any_value(x) FROM lake.t, LATERAL (SELECT t.filename AS x) GROUP BY id"),
+		         std::string("SELECT id FROM lake.t WHERE EXISTS (SELECT 1 FROM lake.fu WHERE fu.v <> t.filename)"),
+		         std::string("SELECT * FROM lake.fu, LATERAL (SELECT filename FROM lake.t WHERE t.id = fu.id) s"),
+		         // writes that store it, or decide by it
+		         std::string("UPDATE lake.t SET v = filename WHERE id = 2"),
+		         std::string("UPDATE lake.t SET v = 'w' WHERE filename LIKE '%x%'"),
+		         std::string("UPDATE lake.t SET v = t2.filename FROM lake.t AS t2 WHERE t.id = t2.id"),
+		         std::string("UPDATE lake.t SET v = (SELECT t.filename) WHERE id = 1"),
+		         std::string("UPDATE lake.fu SET v = (SELECT t.filename FROM (SELECT 1) WHERE t.id = fu.id) FROM lake.t "
+		                     "WHERE t.id = fu.id"),
+		         std::string("UPDATE lake.t SET v = (SELECT filename FROM lake.t LIMIT 1) WHERE id = 1"),
+		         std::string("UPDATE lake.t SET v = 'z' FROM (SELECT filename AS f FROM lake.t LIMIT 1) s WHERE t.id = 1"),
+		         std::string("UPDATE lake.fu SET v = t.filename FROM lake.t WHERE t.id = fu.id"),
+		         std::string("UPDATE lake.fu SET v = 'q' FROM lake.t WHERE t.id = fu.id AND t.filename <> fu.v"),
+		         std::string("DELETE FROM lake.t WHERE filename = 'none'"),
+		         std::string("DELETE FROM lake.fu USING lake.t WHERE t.id = fu.id AND t.filename = 'x'"),
+		         std::string("DELETE FROM lake.t WHERE id IN (SELECT length(filename) FROM lake.t)"),
+		         std::string("MERGE INTO lake.t USING (SELECT 2 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = filename"),
+		         std::string("MERGE INTO lake.fu USING (SELECT id, filename AS f FROM lake.t) s ON fu.id = s.id "
+		                     "WHEN MATCHED THEN UPDATE SET v = s.f"),
+		         std::string("MERGE INTO lake.t USING lake.t AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.filename"),
+		         std::string("MERGE INTO lake.t USING (SELECT id + 100 AS id, filename AS f FROM lake.t) s ON t.id = s.id "
+		                     "WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.f)"),
+		         std::string("MERGE INTO lake.t USING (SELECT 2 AS id) s ON t.id = s.id WHEN NOT MATCHED BY SOURCE "
+		                     "THEN UPDATE SET v = filename"),
+		         std::string("INSERT INTO lake.fu SELECT id, filename FROM lake.t"),
+		         std::string("INSERT INTO memory.main.fmem SELECT id, filename FROM lake.t"),
+		         // CTEs, set operations and the other operators
+		         std::string("WITH c AS (SELECT filename AS f FROM lake.t) SELECT * FROM c"),
+		         std::string("WITH c AS MATERIALIZED (SELECT filename AS f FROM lake.t) SELECT * FROM c"),
+		         std::string("WITH c AS MATERIALIZED (SELECT *, filename AS f FROM lake.t) SELECT id FROM c"),
+		         std::string("WITH RECURSIVE r(f) AS (SELECT filename FROM lake.t UNION SELECT f FROM r) SELECT * FROM r"),
+		         std::string("COPY (SELECT filename FROM lake.t) TO '") + copy_to + "'",
+		         std::string("EXPLAIN ANALYZE SELECT filename FROM lake.t"),
+		         std::string("SELECT x.id FROM lake.t x POSITIONAL JOIN (SELECT filename FROM lake.t) y"),
+		         std::string("SELECT * FROM lake.t QUALIFY row_number() OVER (ORDER BY filename) = 1"),
+		         std::string("SELECT id FROM lake.t ORDER BY filename"),
+		         std::string("SELECT id FROM lake.t GROUP BY id, filename"),
+		         std::string("SELECT list(filename) OVER () FROM lake.t"),
+		         std::string("SELECT * FROM lake.t PIVOT (count(*) FOR filename IN ('a'))"),
+		         std::string("SELECT id FROM lake.t UNION ALL SELECT length(filename) FROM lake.t"),
+		         std::string("SELECT id FROM lake.t t1 JOIN lake.t t2 USING (id) WHERE t1.filename <> t2.filename"),
+		         std::string("SELECT * FROM query('SELECT filename FROM lake.t')"),
+		         std::string("SELECT filename FROM ducklake_table_insertions('lake', 'main', 't', 0, 100)"),
+		         std::string("SELECT filename FROM lake.t AT (VERSION => 1)")}) {
+			auto got = described(sql);
+			// Refused for the tenant user, as the reading of filename: never run, never a value. A COPY to a
+			// location of the node's may be refused for that location first.
+			auto copy = sql.rfind("COPY", 0) == 0;
+			auto refused = got.second.find("Permission Error: QoD: ") != std::string::npos &&
+			               (copy || got.second.find(refusal) != std::string::npos);
+			if (!refused) {
+				Fail("a read of DuckLake's filename is not refused to a tenant user: " + sql + "\n  got " + got.first +
+				     "\n  error " + got.second);
+			}
+		}
+		for (auto *sql : {"SELECT * FROM lake.t", "SELECT id, v FROM lake.t WHERE id = 2",
+		                  "SELECT * FROM lake.t, LATERAL (SELECT t.id + 1 AS n) s",
+		                  "SELECT (SELECT t.v) FROM lake.t",
+		                  "UPDATE lake.t SET v = 'd' WHERE id = 2", "DELETE FROM lake.t WHERE id = 99",
+		                  "UPDATE lake.t SET v = (SELECT t.v) WHERE id = 1",
+		                  "UPDATE lake.t SET v = DEFAULT WHERE id = 1", "UPDATE lake.t SET id = id + 0, v = v WHERE id = 1",
+		                  "UPDATE lake.fu SET v = t.v FROM lake.t WHERE t.id = fu.id",
+		                  "UPDATE lake.t SET v = 'q' FROM lake.t AS t2 WHERE t.id = t2.id AND t2.id = 1",
+		                  "DELETE FROM lake.fu USING lake.t WHERE t.id = fu.id AND t.v = 'none'",
+		                  "MERGE INTO lake.t USING (SELECT 2 AS id) s ON t.id = s.id "
+		                  "WHEN MATCHED THEN UPDATE SET v = 'm'",
+		                  "MERGE INTO lake.t USING (SELECT 99 AS id) s ON t.id = s.id WHEN MATCHED THEN DELETE",
+		                  "MERGE INTO lake.t USING (SELECT 98 AS id) s ON t.id = s.id "
+		                  "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'n')",
+		                  "MERGE INTO lake.fu USING lake.t AS s ON fu.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v"}) {
+			auto got = described(sql);
+			if (!got.second.empty() || got.first.empty() || got.first.find(reads_filename) != std::string::npos) {
+				Fail(std::string("a statement that does not read filename does not run for a tenant user: ") + sql +
+				     "\n  got " + got.first + "\n  error " + got.second);
+			}
 		}
 	}
 	con.Query("DETACH lake");

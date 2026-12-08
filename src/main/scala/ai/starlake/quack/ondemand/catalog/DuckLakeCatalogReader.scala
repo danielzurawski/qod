@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.catalog
 
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import ai.starlake.quack.ondemand.api.{
   CatalogColumnEntry,
   CatalogDataFileEntry,
@@ -88,6 +89,9 @@ final case class TableVersion(
 class DuckLakeCatalogReader(private val ds: HikariDataSource)
     extends LazyLogging
     with ai.starlake.quack.ondemand.branch.ChangeSource:
+
+  /** The catalog's data source, for the split planner's own metadata reads (split.SplitCatalog). */
+  def dataSource: javax.sql.DataSource = ds
 
   def listSchemas(): List[CatalogSchemaEntry] =
     val sql =
@@ -334,21 +338,16 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
 
   /** Newest committed snapshot id, or None on an empty (just-attached) catalog. */
   def maxSnapshotId(): Option[Long] =
-    query(maxSnapshotSql)(maxSnapshot).headOption.flatten
+    query(DuckLakeCatalogReader.MaxSnapshotSql)(
+      DuckLakeCatalogReader.maxSnapshot
+    ).headOption.flatten
 
   /** [[maxSnapshotId]] bounded as [[nameHistoryStable]] is: the version a name-history answer is
     * kept under (`CachedColumnCatalog.historyStable`), read on the statement path. Every commit, a
     * rename included, moves it.
     */
   def maxSnapshotIdBounded(): Option[Long] =
-    boundedQuery(DuckLakeCatalogReader.HistoryQueryTimeoutSec, maxSnapshotSql)(
-      maxSnapshot
-    ).headOption.flatten
-
-  private val maxSnapshotSql = "SELECT max(snapshot_id) AS m FROM ducklake_snapshot"
-
-  private def maxSnapshot(rs: ResultSet): Option[Long] =
-    Option(rs.getObject("m")).map(_ => rs.getLong("m"))
+    DuckLakeCatalogReader.maxSnapshotIdBounded(ds, DuckLakeCatalogReader.HistoryQueryTimeoutSec)
 
   /** Nearest snapshot committed at or before `ts` - the time-travel viewer's "as of this instant"
     * resolution. None when `ts` is before the catalog's first snapshot.
@@ -1355,16 +1354,26 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
   private def query[A](sql: String, params: Any*)(map: ResultSet => A): List[A] =
     boundedQuery(0, sql, params*)(map)
 
-  /** [[query]], cut off after `timeoutSec` seconds (0: no bound). The statement timeout has the
-    * server cancel the query; a cancel needs a server that answers, so the connection's network
-    * timeout, a little longer, gives the read up when none does. Either throws.
-    */
   private def boundedQuery[A](timeoutSec: Int, sql: String, params: Any*)(
+      map: ResultSet => A
+  ): List[A] =
+    DuckLakeCatalogReader.boundedQuery(ds, timeoutSec, sql, params*)(map)
+
+  def close(): Unit = ds.close()
+
+object DuckLakeCatalogReader:
+
+  /** A query on a catalog's data source, cut off after `timeoutSec` seconds (0: no bound). The
+    * statement timeout has the server cancel the query; a cancel needs a server that answers, so
+    * the connection's network timeout, a little longer, gives the read up when none does. Either
+    * throws. `ds` must restore a connection's network timeout when it is handed back, as Hikari
+    * does (the reader's pool, which `split.SplitCatalog` reads through too).
+    */
+  def boundedQuery[A](ds: javax.sql.DataSource, timeoutSec: Int, sql: String, params: Any*)(
       map: ResultSet => A
   ): List[A] =
     val conn = ds.getConnection
     try
-      // Hikari restores the pool's network timeout when the connection is handed back.
       if timeoutSec > 0 then conn.setNetworkTimeout(_.run(), (timeoutSec + 2) * 1000)
       val ps = conn.prepareStatement(sql)
       try
@@ -1381,9 +1390,14 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
       finally ps.close()
     finally conn.close()
 
-  def close(): Unit = ds.close()
+  /** The newest committed snapshot id read through [[boundedQuery]], None on an empty catalog. */
+  def maxSnapshotIdBounded(ds: javax.sql.DataSource, timeoutSec: Int): Option[Long] =
+    boundedQuery(ds, timeoutSec, MaxSnapshotSql)(maxSnapshot).headOption.flatten
 
-object DuckLakeCatalogReader:
+  private val MaxSnapshotSql = "SELECT max(snapshot_id) AS m FROM ducklake_snapshot"
+
+  private def maxSnapshot(rs: ResultSet): Option[Long] =
+    Option(rs.getObject("m")).map(_ => rs.getLong("m"))
 
   /** The `ducklake_snapshot_changes.changes_made` verbs `listTableHistory` classifies and uses for
     * table-membership matching (pin-bump checklist item 1). Everything the engine emits that table
@@ -1489,10 +1503,13 @@ object DuckLakeCatalogReader:
   /** Build a reader from a resolved metastore map (the same shape
     * `PoolSupervisor.metastoreFor(tenant)` produces).
     */
-  def apply(meta: Map[String, String]): DuckLakeCatalogReader =
+  def apply(
+      meta: Map[String, String],
+      tls: PgTls = PgTls.fromEnv()
+  ): DuckLakeCatalogReader =
     val cfg = new HikariConfig()
     cfg.setJdbcUrl(
-      ai.starlake.quack.ondemand.PgJdbcUrl.build(meta("pgHost"), meta("pgPort"), meta("dbName"))
+      PgJdbcUrl.build(meta("pgHost"), meta("pgPort"), meta("dbName"), tls)
     )
     // No login is a row of another server that holds none of its own: it fails to connect, and
     // browsing degrades as for a catalog that is down.

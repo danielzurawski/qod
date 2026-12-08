@@ -37,6 +37,48 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _JAVA_VERSION_RE = re.compile(r'version "(\d+)(?:\.(\d+))?')
 
 
+# Intel Macs (osx-x86_64) are not supported: no native is built for them. The commands that run QoD on
+# this machine refuse at once (unsupported_host); Docker and every command that talks to a manager
+# elsewhere keep working.
+INTEL_MAC_UNSUPPORTED = (
+    "Intel Macs are not supported: run QoD in Docker (the starlakeai/quack-on-demand image, "
+    "https://docs.starlake.ai/qod/operating/deploy-docker), or point qod at a manager running "
+    "elsewhere (qod login --url <manager URL>)."
+)
+
+# An x86_64 Python on Apple Silicon runs under Rosetta and reads as an Intel Mac.
+ROSETTA_PYTHON = (
+    "This qod runs in an x86_64 Python under Rosetta on Apple Silicon, and Intel Macs are not "
+    "supported: run qod from an arm64 Python."
+)
+
+
+def _host_is_apple_silicon() -> bool:
+    """Whether this Mac is Apple Silicon, whatever this Python's architecture: `hw.optional.arm64`
+    reads 1 there, under Rosetta too, and does not exist on an Intel Mac."""
+    try:
+        out = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "hw.optional.arm64"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.stdout.strip() == "1"
+
+
+def unsupported_host(
+    os_name: str = sys.platform, machine: str | None = None, apple_silicon=None
+) -> str | None:
+    """Why QoD cannot run on this machine, None when it can: an Intel Mac, or an x86_64 Python on
+    Apple Silicon. `apple_silicon` (a callable) is asked only on an x86_64 Mac."""
+    import platform
+
+    if os_name != "darwin" or (machine or platform.machine()).lower() not in ("x86_64", "amd64"):
+        return None
+    on_arm = (apple_silicon or _host_is_apple_silicon)()
+    return ROSETTA_PYTHON if on_arm else INTEL_MAC_UNSUPPORTED
+
+
 def jar_name(version: str) -> str:
     return f"quack-on-demand-assembly-{version}.jar"
 
@@ -505,7 +547,6 @@ DUCKDB_CLI_VERSION = "2.0.1"
 _DUCKDB_PLAT = {
     ("darwin", "arm64"): "osx-universal",
     ("darwin", "aarch64"): "osx-universal",
-    ("darwin", "x86_64"): "osx-universal",
     ("linux", "x86_64"): "linux-amd64",
     ("linux", "amd64"): "linux-amd64",
     ("linux", "aarch64"): "linux-arm64",
@@ -788,10 +829,6 @@ _WEED_ASSETS = {
     ("darwin", "arm64"): (
         "darwin_arm64.tar.gz",
         "7aed4f7db8048a8aedab47a71ea4dd3875caa5abdb925d6aa72fb65438a47910",
-    ),
-    ("darwin", "x86_64"): (
-        "darwin_amd64.tar.gz",
-        "da72538d30dd25a9f26f52edd09c42136932ec88b7c9340da3f1ed3e6d11a2f1",
     ),
     ("linux", "x86_64"): (
         "linux_amd64.tar.gz",

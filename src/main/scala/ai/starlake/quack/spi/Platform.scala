@@ -29,18 +29,33 @@ enum ConsoleLinkAudience:
   /** The audience as the client config spells it: `tenant`, `staff` or `everyone`. */
   def wire: String = toString.toLowerCase
 
+/** Where the console places a [[ConsoleLink]] in its sidebar. */
+enum ConsoleLinkGroup:
+  /** The top of the sidebar. */
+  case Top
+
+  /** The Audit group, after its own entries. Shown to tenant admins on a deployment with telemetry,
+    * like that group's own entries.
+    */
+  case Audit
+
+  /** The group as the client config spells it: `top` or `audit`. */
+  def wire: String = toString.toLowerCase
+
 /** A link a module adds to the admin console's sidebar, to one of its own pages outside the console
   * (a tenant portal at `/portal/`, say), shown to `audience`. `id` is `[a-z0-9-]+`, once per
   * module; `href` is an origin-relative path under one of the module's own `staticMounts`, the root
-  * mount included, and the console opens it in the same tab. The links reach the console through
-  * the open client config (`GET /api/config/client`), so anyone can read them: never put a secret
-  * in one, and gate the page itself.
+  * mount included, and the console shows it in a panel of its own (framed, the sidebar kept). The
+  * page must not forbid framing. The links reach the console through the open client config (`GET
+  * /api/config/client`), so anyone can read them: never put a secret in one, and gate the page
+  * itself.
   */
 final case class ConsoleLink(
     id: String,
     label: String,
     href: String,
-    audience: ConsoleLinkAudience
+    audience: ConsoleLinkAudience,
+    group: ConsoleLinkGroup = ConsoleLinkGroup.Top
 )
 
 /** A caller of the platform: a superuser (every permission) or a staff user (its platform roles'

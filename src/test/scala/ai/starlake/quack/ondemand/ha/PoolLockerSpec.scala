@@ -1,6 +1,6 @@
 package ai.starlake.quack.ondemand.ha
 
-import ai.starlake.quack.ondemand.state.testkit.TestPostgres
+import ai.starlake.quack.ondemand.state.testkit.{StallProxy, TestPostgres}
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
@@ -15,7 +15,7 @@ class PoolLockerSpec extends AnyFlatSpec with Matchers:
 
   "PgPoolLocker" should "serialize two holders of the same key" in {
     if !TestPostgres.reachable then cancel("local Postgres not reachable; skipping")
-    val locker = new PgPoolLocker(url, pgUser, pgPass)
+    val locker = new PgPoolLocker(url, pgUser, pgPass, LockSession(1))
     val key    = ai.starlake.quack.model.PoolKey("acme", "default", "bi")
     val active = new java.util.concurrent.atomic.AtomicInteger(0)
     val peak   = new java.util.concurrent.atomic.AtomicInteger(0)
@@ -33,7 +33,7 @@ class PoolLockerSpec extends AnyFlatSpec with Matchers:
 
   it should "not serialize different keys" in {
     if !TestPostgres.reachable then cancel("local Postgres not reachable; skipping")
-    val locker = new PgPoolLocker(url, pgUser, pgPass)
+    val locker = new PgPoolLocker(url, pgUser, pgPass, LockSession(1))
     val k1     = ai.starlake.quack.model.PoolKey("acme", "default", "bi")
     val k2     = ai.starlake.quack.model.PoolKey("globex", "default", "bi")
     val gate   = new java.util.concurrent.CountDownLatch(2)
@@ -160,7 +160,7 @@ class PoolLockerSpec extends AnyFlatSpec with Matchers:
 
   it should "refuse at once while another session holds the pool, and run once it is free (Postgres)" in {
     if !TestPostgres.reachable then cancel("local Postgres not reachable; skipping")
-    val locker  = new PgPoolLocker(url, pgUser, pgPass)
+    val locker  = new PgPoolLocker(url, pgUser, pgPass, LockSession(1))
     val key     = ai.starlake.quack.model.PoolKey("acme", "default", "try-lock")
     val release = holding(locker, key)
     locker.tryWithLock(key)(IO.pure(1)).timeout(5.seconds).unsafeRunSync() shouldBe None
@@ -168,4 +168,42 @@ class PoolLockerSpec extends AnyFlatSpec with Matchers:
     locker.tryWithLock(key)(IO.pure(1)).unsafeRunSync() shouldBe Some(1)
     // The try released its session lock: a blocking holder gets the pool at once.
     locker.withLock(key)(IO.pure(2)).timeout(5.seconds).unsafeRunSync() shouldBe 2
+  }
+
+  // -- #407: the lock sessions' bounds on a control plane that stops answering ------------------
+
+  "PgPoolLocker" should "keep waiting for a pool another session holds past its socket timeout" in {
+    if !TestPostgres.reachable then cancel("local Postgres not reachable; skipping")
+    // A 1 s tick: a 3 s socket timeout, which a lock wait must not be cut by.
+    val locker  = new PgPoolLocker(url, pgUser, pgPass, LockSession(1))
+    val key     = ai.starlake.quack.model.PoolKey("acme", "default", "long-wait")
+    val release = holding(locker, key)
+    val waiter  = locker.withLock(key)(IO.pure(1)).start.unsafeRunSync()
+    Thread.sleep(5000)
+    release()
+    waiter.joinWithNever.timeout(10.seconds).unsafeRunSync() shouldBe 1
+  }
+
+  it should "fail a waiter within its socket timeout when the control plane stops answering" in {
+    if !TestPostgres.reachable then cancel("local Postgres not reachable; skipping")
+    val proxy   = new StallProxy(pgHost, pgPort)
+    val holder  = new PgPoolLocker(url, pgUser, pgPass, LockSession(1))
+    val stalled = new PgPoolLocker(proxy.url("postgres"), pgUser, pgPass, LockSession(1))
+    val key     = ai.starlake.quack.model.PoolKey("acme", "default", "stalled-wait")
+    val release = holding(holder, key)
+    try
+      val waiter = stalled.withLock(key)(IO.pure(1)).attempt.start.unsafeRunSync()
+      Thread.sleep(1500) // the waiter is in its lock wait
+      proxy.stall()
+      val started = System.nanoTime()
+      val outcome = waiter.joinWithNever.timeout(15.seconds).attempt.unsafeRunSync()
+      withClue("the waiter was still waiting 15 s after the control plane stopped answering: ") {
+        outcome.isRight shouldBe true
+      }
+      outcome.toOption.get.isLeft shouldBe true
+      // A slice of the wait (1 s) plus the socket timeout (3 s), with room for a slow machine.
+      (System.nanoTime() - started).nanos should be < 8.seconds
+    finally
+      release()
+      proxy.close()
   }

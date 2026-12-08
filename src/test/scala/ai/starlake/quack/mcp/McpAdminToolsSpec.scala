@@ -3,7 +3,7 @@ package ai.starlake.quack.mcp
 
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.edge.{ActiveStatementRegistry, StatementHistoryStore}
-import ai.starlake.quack.model.{PoolKey, RoleDistribution, Tenant, TenantDbKind}
+import ai.starlake.quack.model.{PoolKey, RoleDistribution, SplitSettings, Tenant, TenantDbKind}
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.{
   ActiveStatementHandlers,
@@ -60,8 +60,10 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
       dataPath: String = "/tmp/qod-mcp-admin-test",
       defaults: Map[String, String] = Map.empty
   ):
-    val store    = new InMemoryControlPlaneStore()
-    val tracker  = new ai.starlake.quack.edge.adapter.NodeLoadTracker
+    val store   = new InMemoryControlPlaneStore()
+    val tracker = new ai.starlake.quack.edge.adapter.NodeLoadTracker(
+      unchecked = ai.starlake.quack.edge.adapter.NodeLoadTracker.Unchecked.Routed
+    )
     val sup      = new PoolSupervisor(backend, tracker, store, defaultMetastore = defaults)
     val registry = new ActiveStatementRegistry()
 
@@ -149,6 +151,26 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
       "dual"     -> Json.fromInt(5)
     )
     out.swap.toOption.get should include("outside_band")
+  }
+
+  "set_pool_split" should "turn distributed queries on and off for a pool, and require split" in {
+    val f                           = new Fixture
+    def set(split: Option[Boolean]) =
+      f.call(
+        "set_pool_split",
+        McpSuperuserPat.principal,
+        (List(
+          "tenant"   -> Json.fromString(Tenant0),
+          "database" -> Json.fromString(TenantDb),
+          "pool"     -> Json.fromString(Pool)
+        ) ++ split.map(b => "split" -> Json.fromBoolean(b)))*
+      )
+    set(Some(true)).isRight shouldBe true
+    f.sup.splitSettings(Key) shouldBe Some(SplitSettings(enabled = true))
+    set(Some(false)).isRight shouldBe true
+    f.sup.splitSettings(Key) shouldBe Some(SplitSettings(enabled = false))
+    set(None).swap.toOption.get should include("'split' argument is required")
+    f.sup.splitSettings(Key) shouldBe Some(SplitSettings(enabled = false))
   }
 
   // ------------------------------------------------------------------
@@ -360,6 +382,22 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
     f.sup.get(PoolKey(Tenant0, TenantDb, "etl")).isDefined shouldBe true
   }
 
+  it should "create a pool with the split settings it names" in {
+    val f   = new Fixture
+    val out = f.call(
+      "create_pool",
+      McpSuperuserPat.principal,
+      "tenant"   -> Json.fromString(Tenant0),
+      "database" -> Json.fromString(TenantDb),
+      "pool"     -> Json.fromString("etl"),
+      "dual"     -> Json.fromInt(1),
+      "split"    -> Json.True
+    )
+    out.isRight shouldBe true
+    f.sup.splitSettings(PoolKey(Tenant0, TenantDb, "etl")) shouldBe
+      Some(SplitSettings(enabled = true))
+  }
+
   it should "refuse a name the rule refuses, an internal one included, and a read-alike sibling" in {
     val f                    = new Fixture
     def create(pool: String) = f.call(
@@ -420,6 +458,23 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
       "max"      -> Json.fromInt(4)
     )
     out.isLeft shouldBe true
+  }
+
+  it should "surface not_found for a node the pool holds without a row" in {
+    val f      = new Fixture
+    val nodeId = f.sup.get(Key).get.nodes.head.nodeId
+    f.store.deleteNode(nodeId)
+    val out = f.call(
+      "set_node_max_concurrent",
+      McpSuperuserPat.principal,
+      "tenant"   -> Json.fromString(Tenant0),
+      "database" -> Json.fromString(TenantDb),
+      "pool"     -> Json.fromString(Pool),
+      "node_id"  -> Json.fromString(nodeId),
+      "max"      -> Json.fromInt(4)
+    )
+    out.left.toOption.get should startWith("not_found: ")
+    out.left.toOption.get should include("has no node row")
   }
 
   "create_database and list_databases_admin" should "round-trip a tenant-db" in {

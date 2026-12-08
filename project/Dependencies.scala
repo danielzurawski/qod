@@ -61,7 +61,10 @@ object Dependencies {
   val postgresql = "org.postgresql" % "postgresql" % Versions.postgresql
   // Ephemeral embedded Postgres for `qod demo` - unpacks a bundled native PG
   // binary on first run (see io.zonky.test.db.postgres.embedded.EmbeddedPostgres).
-  val embeddedPostgres = "io.zonky.test" % "embedded-postgres" % Versions.embeddedPostgres
+  // Its darwin-amd64 binaries are left out: Intel Macs are not supported, and Apple Silicon uses the
+  // arm64 ones below.
+  val embeddedPostgres = ("io.zonky.test" % "embedded-postgres" % Versions.embeddedPostgres)
+    .exclude("io.zonky.test.postgres", "embedded-postgres-binaries-darwin-amd64")
   // The artifact above pulls binaries for amd64 ONLY (linux, linux-alpine, darwin, windows), and
   // zonky resolves them strictly from the classpath: DefaultPostgresBinaryResolver falls back to
   // x86_64 only for Darwin/aarch64 (Rosetta) and Windows on ARM, never for Linux. So without these

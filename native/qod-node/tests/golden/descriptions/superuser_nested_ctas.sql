@@ -1,0 +1,1 @@
+CREATE TABLE memory.s1.s2.nt2 AS SELECT 1 AS a

@@ -4,10 +4,8 @@ import { useAuth } from '../auth/AuthContext';
 import { NavIcon } from './NavIcons';
 import type { ResolvedNavItem } from './navModel';
 import { readCollapsed, writeCollapsed } from './sidebarPrefs';
-import { goToStarlake } from './workbench';
 
 function NavTree({ items, depth }: { items: ResolvedNavItem[]; depth: number }) {
-  const { starlakeUrl } = useAuth();
   return (
     <ul className={`nav-tree depth-${depth}`}>
       {items.map(item => {
@@ -15,22 +13,6 @@ function NavTree({ items, depth }: { items: ResolvedNavItem[]; depth: number }) 
         let entry: ReactNode;
         if (item.disabled) {
           entry = <span className="nav-item disabled" aria-disabled="true" title={item.disabledReason ?? undefined}>{body}</span>;
-        } else if (item.external === 'workbench') {
-          entry = (
-            <button
-              type="button" className="nav-item" title="Opens in a new tab"
-              aria-label="Workbench (opens in a new tab)"
-              onClick={() => { if (starlakeUrl) void goToStarlake(starlakeUrl); }}
-            >
-              {body}<span className="external-arrow nav-label" aria-hidden="true">↗</span>
-            </button>
-          );
-        } else if (item.external === 'href' && item.href != null) {
-          entry = (
-            <a className="nav-item" href={item.href} title={`${item.label} (leaves the console)`}>
-              {body}<span className="external-arrow nav-label" aria-hidden="true">↗</span>
-            </a>
-          );
         } else if (item.to == null) {
           entry = <div className="nav-group" title={item.label}>{body}</div>;
         } else {

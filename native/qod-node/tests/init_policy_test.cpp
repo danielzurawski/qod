@@ -311,6 +311,40 @@ int main() {
 		       "the trusted secure view exists");
 	}
 
+	// ---- a catalog name QoD keeps for itself (node protocol 13): a trusted statement naming one is skipped,
+	// the rest runs
+	{
+		auto dir = std::filesystem::temp_directory_path() / ("qod-init-reserved-" + std::to_string(std::random_device {}()));
+		std::filesystem::create_directories(dir);
+		auto file = (dir / "__qod_file.duckdb").string();
+		auto typed = (dir / "__qod_typed.duckdb").string();
+		duckdb::DuckDB run_db(nullptr);
+		duckdb::Connection run(run_db);
+		auto reserved = qod::RunInit(run,
+		                             "ATTACH ':memory:' AS __qod_split;\n"
+		                             "ATTACH ':memory:' AS \"__QOD_Mine\";\n"
+		                             "ATTACH '" + file + "';\n"
+		                             "ATTACH 'duckdb:" + typed + "';\n"
+		                             "ATTACH ':mem' || 'ory:';\n"
+		                             "SELECT __qod_q.v FROM (SELECT 1 AS v) AS __qod_q;\n"
+		                             "CREATE TABLE __qod_x.main.t (v INTEGER);\n"
+		                             "DETACH __qod_y;\n"
+		                             "ATTACH ':mem' || 'ory:' AS computed;\n"
+		                             "ATTACH ':memory:' AS lake;\n"
+		                             "CREATE TABLE lake.main.t AS SELECT 1 AS v;\n",
+		                             "");
+		Expect(reserved == 8, "eight statements skipped, got " + std::to_string(reserved));
+		Expect(Scalar(run, "SELECT count(*) FROM duckdb_databases() WHERE lower(database_name) LIKE '\\_\\_qod\\_%' "
+		                   "ESCAPE '\\'") == "0",
+		       "no reserved catalog is attached: " +
+		           Scalar(run, "SELECT string_agg(database_name, ',' ORDER BY database_name) FROM duckdb_databases()"));
+		Expect(Scalar(run, "SELECT count(*) FROM duckdb_databases() WHERE database_name = 'computed'") == "1",
+		       "an ATTACH whose path is computed runs under its alias");
+		Expect(Scalar(run, "SELECT v FROM lake.main.t") == "1", "the other statements ran");
+		Expect(!std::filesystem::exists(file) && !std::filesystem::exists(typed), "no reserved file was made");
+		std::filesystem::remove_all(dir);
+	}
+
 	if (failures > 0) {
 		std::cerr << failures << " failure(s)" << std::endl;
 		return 1;

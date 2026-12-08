@@ -84,9 +84,17 @@ std::string InitVerdictJson(const InitVerdict &verdict);
 size_t RunUntrusted(duckdb::Connection &con, const std::string &sql, const std::string &label,
                     const std::function<void()> &before = nullptr);
 
-//! Runs an init script: its trusted sections as RunBestEffort does, its untrusted ones (marked with
-//! `nonce`, see SplitInitSections) through RunUntrusted. Returns how many statements were refused or
-//! failed. `before_trusted`, when set, is called with each trusted statement before it runs, and
+//! Why the trusted init statement `statement` may not run, or empty: it names a catalog QoD keeps for
+//! itself (IsReservedCatalog, authz.hpp), as a qualifier (ReservedCatalogNamed), as an ATTACH's alias or,
+//! with none, as the name DuckDB derives from its literal path (with and without an extension prefix),
+//! or as a DETACH's catalog; or it is an ATTACH with neither an alias nor a literal path, whose name is
+//! known only once it runs. The reason names the catalog, never the statement's text. Empty for a text
+//! that does not parse, which then fails to run.
+std::string ReservedInitStatement(duckdb::ClientContext &context, const std::string &statement);
+
+//! Runs an init script: its trusted sections as RunBestEffort does, skipping what ReservedInitStatement
+//! refuses, its untrusted ones (marked with `nonce`, see SplitInitSections) through RunUntrusted. Returns
+//! how many statements were refused, skipped or failed. `before_trusted`, when set, is called with each trusted statement before it runs, and
 //! `before_untrusted` before each admitted untrusted one.
 size_t RunInit(duckdb::Connection &con, const std::string &sql, const std::string &nonce,
                const std::function<void(const std::string &)> &before_trusted = nullptr,

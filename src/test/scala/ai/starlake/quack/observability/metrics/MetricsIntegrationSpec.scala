@@ -35,7 +35,7 @@ class MetricsIntegrationSpec extends AnyFlatSpec with Matchers:
       .resource(MetricsConfig())
       .use { reg =>
         IO {
-          val tracker  = new NodeLoadTracker
+          val tracker  = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
           val sessions = new SessionRegistry
           val bindings = new MetricsBindings(
             reg.composite,

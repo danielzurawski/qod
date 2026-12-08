@@ -73,7 +73,10 @@ esac
 unzip -Z1 /quack-on-demand.jar | grep -qx "$keep" \
   || { echo "the DuckDB JDBC in the jar has no $keep" >&2; exit 1; }
 drop="$(unzip -Z1 /quack-on-demand.jar | grep '^libduckdb_java\.so_' | grep -vx "$keep" || true)"
-if [ -n "$drop" ]; then
+# The jar's qod-node of every platform goes too: the image runs /opt/qod-node through QOD_NODE_BIN
+# (the runtime stage below), so QodNodeBinary never reads them.
+drop="$drop $(unzip -Z1 /quack-on-demand.jar | grep '^qod-node/' || true)"
+if [ -n "${drop# }" ]; then
   # shellcheck disable=SC2086  # one entry name per word
   zip -dq /quack-on-demand.jar $drop
 fi
@@ -83,12 +86,24 @@ EOF
 # =========================================================================
 #  Stage 2 - The qod wheel from this checkout (never a PyPI release that may
 #  lag it): `qod fleet join` for the worker role and `qod healthcheck`. Pure
-#  Python plus the bundled qod-node binaries, so the builder's interpreter
-#  version does not matter.
+#  Python plus the qod-node binaries staged in cli/src/qod_cli/qod-node (CI's:
+#  git tracks none), so the builder's interpreter version does not matter.
+#  A missing binary for the target fails here, before the long jar build ends.
 # =========================================================================
 FROM python:3.11-slim-bookworm AS wheel
+ARG TARGETARCH
 COPY cli/ /src/cli/
-RUN pip wheel --no-deps --wheel-dir /wheels /src/cli
+RUN <<EOF
+set -eu
+case "${TARGETARCH:-amd64}" in
+  amd64) plat=linux-x86_64 ;;
+  arm64) plat=linux-aarch64 ;;
+  *)     echo "Unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;;
+esac
+test -f "/src/cli/src/qod_cli/qod-node/$plat/qod-node" \
+  || { echo "no qod-node for $plat under cli/src/qod_cli/qod-node: stage CI's before building (scripts/release/stage-qod-node-binaries.sh in a workflow, scripts/dev/fetch-qod-node-binaries.sh in a checkout)" >&2; exit 1; }
+pip wheel --no-deps --wheel-dir /wheels /src/cli
+EOF
 
 # =========================================================================
 #  Stage 3 - Runtime: ONE image for every role (deploy/docker/qod-entrypoint.sh)
@@ -172,15 +187,15 @@ RUN if id -u 1000 >/dev/null 2>&1; then userdel -r "$(id -un 1000)" 2>/dev/null 
 # 200 MB; `qod sql` names them when they are missing). Then qod-node moves out of the wheel to
 # /opt/qod-node, installed once here so that neither `qod fleet join` nor the manager writes a
 # binary at run time (a read-only root filesystem): bin/qod-node beside a lib link to the image's
-# libduckdb, the layout its `../lib` rpath reads. The other platforms' binaries go.
-COPY --from=wheel /wheels /tmp/wheels
-RUN <<EOF
+# libduckdb, the layout its `../lib` rpath reads. The other platforms' binaries go. The wheel is
+# bind-mounted, never copied: a COPY layer would keep the whole wheel, every platform's qod-node in it,
+# in the image even after a later rm.
+RUN --mount=type=bind,from=wheel,source=/wheels,target=/tmp/wheels <<EOF
 set -eu
 python3 -m venv /opt/qod
 # --no-warn-conflicts: pip would report the missing pyarrow and ADBC driver, left out on purpose.
 /opt/qod/bin/pip install --no-cache-dir --no-warn-conflicts --no-deps /tmp/wheels/*.whl
 /opt/qod/bin/pip install --no-cache-dir --no-warn-conflicts typer rich httpx platformdirs tomli-w pg8000
-rm -rf /tmp/wheels
 case "${TARGETARCH:-amd64}" in
   amd64) plat=linux-x86_64 ;;
   arm64) plat=linux-aarch64 ;;
@@ -192,6 +207,10 @@ install -m 0755 "$bundle/$plat/qod-node" /opt/qod-node/bin/qod-node
 ln -s /usr/local/lib /opt/qod-node/lib
 rm -rf "$bundle"/*/
 /opt/qod-node/bin/qod-node --build-info
+# A fleet worker's node serves the distributed engine's exchange beside its port: qod fleet join refuses a
+# qod-node that does not.
+/opt/qod-node/bin/qod-node --build-info | grep -q ';exchange=true' \
+  || { echo "the bundled qod-node does not serve the exchange: stage CI's binaries of this commit (scripts/dev/fetch-qod-node-binaries.sh)" >&2; exit 1; }
 /opt/qod/bin/qod --help >/dev/null
 EOF
 
@@ -215,8 +234,9 @@ USER quack
 # ~/.duckdb (owned by it, no `chown -R` layer), so nothing is downloaded at run time: under a
 # read-only root filesystem or with no outbound network a download fails, and a hanging one keeps
 # every node from starting. Nodes: ducklake, postgres, quack, httpfs, aws, and avro, which the spawn
-# script INSTALLs at every node start. The manager's DuckLake initializer: ducklake,
-# postgres_scanner (the same file as postgres) and httpfs. One statement per line: the CLI skips
+# script INSTALLs at every node start, azure for an Azure data path, iceberg (with avro) for an
+# iceberg_rest source and mysql for a mysql source. The manager's DuckLake
+# initializer: ducklake, postgres_scanner (the same file as postgres), httpfs and azure. One statement per line: the CLI skips
 # the rest of a line after a failing statement. The check below fails the build on a missing one.
 RUN <<EOF
 set -eu
@@ -227,9 +247,12 @@ INSTALL quack;
 INSTALL httpfs;
 INSTALL aws;
 INSTALL avro;
+INSTALL azure;
+INSTALL iceberg;
+INSTALL mysql;
 SQL
 installed="$(duckdb -noheader -list -c "SELECT extension_name FROM duckdb_extensions() WHERE installed AND install_mode <> 'STATICALLY_LINKED' ORDER BY 1")"
-for e in avro aws ducklake httpfs postgres_scanner quack; do
+for e in avro aws azure ducklake httpfs iceberg mysql_scanner postgres_scanner quack; do
   echo "$installed" | grep -qx "$e" || { echo "extension $e is not installed" >&2; exit 1; }
 done
 EOF

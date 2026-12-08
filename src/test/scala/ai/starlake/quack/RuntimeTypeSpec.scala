@@ -32,10 +32,10 @@ class RuntimeTypeSpec extends AnyFlatSpec with Matchers:
     for rt <- List("kubernetes", "k8s", "K8S", "fleet", "FLEET") do
       withClue(rt) {
         RuntimeType.isMultiManager(rt) shouldBe true
-        HaPreconditions.validate(haEnabled = true, rt) shouldBe Right(())
+        HaPreconditions.validate(haEnabled = true, rt, leaderRetrySec = 3) shouldBe Right(())
       }
     RuntimeType.isMultiManager("local") shouldBe false
-    HaPreconditions.validate(haEnabled = true, "local").isLeft shouldBe true
+    HaPreconditions.validate(haEnabled = true, "local", leaderRetrySec = 3).isLeft shouldBe true
   }
 
   "FleetConfig.isFleet" should "be the shared predicate" in {

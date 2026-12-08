@@ -167,9 +167,10 @@ def _mode(ctx: typer.Context, csv_flag: bool) -> str:
 
 def _connect(ctx: typer.Context) -> SqlClient:
     settings = ctx.obj.settings
-    if not settings.sql_user:
+    pat = settings.token.startswith("qod_pat_") and not settings.sql_password
+    if not pat and not settings.sql_user:
         raise typer.BadParameter("no SQL user configured; run qod login or set QOD_USER")
-    if not settings.sql_password:
+    if not pat and not settings.sql_password:
         settings.sql_password = typer.prompt(f"Password for {settings.sql_user}", hide_input=True)
     return SqlClient.connect(settings)
 

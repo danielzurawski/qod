@@ -320,3 +320,70 @@ class FlightJdbcSpec extends AnyFlatSpec with Matchers:
     statement(edge.client)(_.executeUpdate("INSERT INTO orders VALUES (12, 'c@x.io')"))
     edge.single("SELECT count(*) FROM orders") shouldBe before + 1
   }
+
+  // Issue #420: DuckDB exports an ENUM as a dictionary-encoded Arrow field, and the stream started
+  // with no dictionary provider, so Arrow failed writing the schema message.
+  private val EnumRead =
+    "SELECT m FROM (VALUES ('ok'), ('happy'), (NULL), ('ok')) v(s), " +
+      "LATERAL (SELECT CAST(s AS ENUM('sad', 'ok', 'happy')) AS m) ORDER BY s NULLS LAST"
+
+  // The JDBC driver reads no dictionary (it showed the indexes 2, 1, 1), so the edge sends the
+  // values, and announces them: the prepared statement's schema says VARCHAR too.
+  "an ENUM column" should "arrive as its labels on every JDBC read path" in withEdge { edge =>
+    val want = List("happy", "ok", "ok", "null")
+    statement(edge.client)(s => rows(s.executeQuery(EnumRead))) shouldBe want
+    prepared(edge.client, EnumRead)(s => rows(s.executeQuery())) shouldBe want
+    prepared(edge.client, EnumRead)(_.getMetaData.getColumnType(1)) shouldBe java.sql.Types.VARCHAR
+    statement(edge.client)(s => rows(s.executeQuery(EnumRead + " LIMIT 0"))) shouldBe Nil
+  }
+
+  it should "arrive as its labels inside a LIST and a STRUCT" in withEdge { edge =>
+    val sql = "SELECT [m, m] AS l, {'k': m} AS st FROM " +
+      "(SELECT CAST('happy' AS ENUM('sad', 'ok', 'happy')) AS m)"
+    statement(edge.client) { s =>
+      val rs = s.executeQuery(sql)
+      rs.next() shouldBe true
+      String.valueOf(rs.getObject(1)) shouldBe """["happy","happy"]"""
+      String.valueOf(rs.getObject(2)) shouldBe """{"k":"happy"}"""
+      rs.next() shouldBe false
+    }
+  }
+
+  it should "be decoded batch by batch" in withEdge { edge =>
+    val sql = "SELECT CAST(CASE WHEN i % 3 = 0 THEN 'sad' ELSE 'ok' END AS " +
+      "ENUM('sad', 'ok', 'happy')) AS m FROM range(3000) t(i)"
+    val got = statement(edge.client)(s => rows(s.executeQuery(sql)))
+    got.groupMapReduce(identity)(_ => 1)(_ + _) shouldBe Map("sad" -> 1000, "ok" -> 2000)
+  }
+
+  it should "answer a write returning it" in withEdge { edge =>
+    statement(edge.client)(_.executeUpdate("CREATE TABLE moods (m ENUM('sad', 'ok', 'happy'))"))
+    val sql = "INSERT INTO moods VALUES ('ok') RETURNING m"
+    statement(edge.client)(_.executeUpdate(sql)) shouldBe 1
+    prepared(edge.client, sql)(_.executeUpdate()) shouldBe 1
+    edge.single("SELECT count(*) FROM moods WHERE m = 'ok'") shouldBe 2
+  }
+
+  // Flight SQL's TYPE_NAME column metadata reaches DatabaseMetaData.getColumns (a table's columns
+  // in DBeaver's tree); the driver's result-set metadata reads the Arrow type alone.
+  it should "be typed ENUM in getColumns and VARCHAR in a result's metadata" in withEdge { edge =>
+    statement(edge.client)(
+      _.executeUpdate("CREATE TABLE typed_moods (m ENUM('sad', 'ok', 'happy'), n INT)")
+    )
+    val cols = edge.client.getMetaData.getColumns(null, null, "typed_moods", null)
+    val seen = Iterator
+      .continually(cols.next())
+      .takeWhile(identity)
+      .map(_ =>
+        (cols.getString("COLUMN_NAME"), cols.getInt("DATA_TYPE"), cols.getString("TYPE_NAME"))
+      )
+      .toList
+    seen shouldBe List(
+      ("m", java.sql.Types.VARCHAR, "ENUM"),
+      ("n", java.sql.Types.INTEGER, "INTEGER")
+    )
+    prepared(edge.client, "SELECT m FROM typed_moods") { s =>
+      s.getMetaData.getColumnType(1) shouldBe java.sql.Types.VARCHAR
+      s.getMetaData.getColumnTypeName(1) shouldBe "VARCHAR"
+    }
+  }

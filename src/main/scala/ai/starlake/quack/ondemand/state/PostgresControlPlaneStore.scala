@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.state
 
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import java.util.Locale
 import ai.starlake.quack.model.{
   Branch,
@@ -19,6 +20,7 @@ import ai.starlake.quack.model.{
   RunCounters,
   RunningNode,
   SnapshotTag,
+  SplitSettings,
   Tenant,
   TenantAcl,
   TenantDb,
@@ -35,6 +37,7 @@ import io.circe.Json
 import java.sql.{Connection, PreparedStatement, ResultSet, Timestamp, Types}
 import java.time.Instant
 import scala.collection.mutable.ListBuffer
+import scala.concurrent.duration.FiniteDuration
 
 /** Postgres-backed [[ControlPlaneStore]] for the normalized schema produced by changelog
   * `0001-normalized-schema.yaml`. Assumes the schema is already in place -- the caller (typically
@@ -65,7 +68,7 @@ final class PostgresControlPlaneStore(
     hc.setMinimumIdle(math.min(2, poolSize))
     hc.setConnectionTimeout(5000)
     hc.setPoolName("qod-control-plane")
-    new HikariDataSource(hc)
+    new HikariDataSource(ReadCommitted.pin(hc))
 
   /** SPI access for module-owned qodhosted_* tables. Modules share the control-plane pool rather
     * than opening their own.
@@ -82,6 +85,23 @@ final class PostgresControlPlaneStore(
 
   def atomically[A](f: => A): A =
     ControlPlaneTx.run(jdbcUrl, () => dataSource.getConnection)(f)
+
+  // SHARE ROW EXCLUSIVE conflicts with the ROW EXCLUSIVE lock every tenant write takes, and is held
+  // until the transaction ends; reads go on. Taken only while the store looks empty, so a populated
+  // store never waits behind a tenant write, and with lock_timeout, so the wait ends in an error.
+  def whenNoTenants[A](lockTimeout: FiniteDuration)(f: => A): Option[A] =
+    if listTenants().nonEmpty then None
+    else
+      atomically {
+        withConn { c =>
+          val st = c.createStatement()
+          try
+            st.execute(s"SET LOCAL lock_timeout = ${lockTimeout.toMillis.max(1L)}")
+            st.execute("LOCK TABLE qodstate_tenant IN SHARE ROW EXCLUSIVE MODE")
+          finally st.close()
+        }
+        Option.when(listTenants().isEmpty)(f)
+      }
 
   // A session advisory lock on a connection of its own, opened outside the pool: a holder reads
   // through the pool while it holds the lock (the pins, the catalog), so waiters blocked in
@@ -598,6 +618,8 @@ final class PostgresControlPlaneStore(
 
   // ---------------- Pool ----------------
 
+  // The split columns are written only at INSERT and by `setPoolSplit`, so a setter writing back a
+  // cached row cannot revert a peer's change.
   def upsertPool(p: Pool): Unit = withConn { c =>
     val ps = c.prepareStatement(
       """INSERT INTO qodstate_pool
@@ -605,8 +627,8 @@ final class PostgresControlPlaneStore(
         |   dist_writeonly, dist_readonly, dist_dual,
         |   max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql,
         |   cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes,
-        |   init_sql_trusted)
-        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?)
+        |   init_sql_trusted, split)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         |ON CONFLICT (id) DO UPDATE SET
         |  tenant_id               = EXCLUDED.tenant_id,
         |  tenant_db_id            = EXCLUDED.tenant_db_id,
@@ -655,7 +677,19 @@ final class PostgresControlPlaneStore(
         case Some(v) => ps.setInt(19, v)
         case None    => ps.setNull(19, Types.INTEGER)
       ps.setBoolean(20, p.initSqlTrusted)
+      ps.setBoolean(21, p.split.enabled)
       ps.executeUpdate()
+    finally ps.close()
+  }
+
+  def setPoolSplit(poolId: String, split: SplitSettings): Boolean = withConn { c =>
+    val ps = c.prepareStatement(
+      "UPDATE qodstate_pool SET split = ? WHERE id = ?"
+    )
+    try
+      ps.setBoolean(1, split.enabled)
+      ps.setString(2, poolId)
+      ps.executeUpdate() > 0
     finally ps.close()
   }
 
@@ -665,7 +699,7 @@ final class PostgresControlPlaneStore(
         |       dist_writeonly, dist_readonly, dist_dual,
         |       max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql,
         |       cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes,
-        |       init_sql_trusted
+        |       init_sql_trusted, split
         |FROM qodstate_pool WHERE tenant_db_id = ? ORDER BY name""".stripMargin
     )
     try
@@ -704,7 +738,8 @@ final class PostgresControlPlaneStore(
       // Columns added in changeset 0025; NULL = fixed-size pool (no band).
       minNodes = Option(rs.getObject("min_nodes")).map(_.asInstanceOf[Number].intValue),
       maxNodes = Option(rs.getObject("max_nodes")).map(_.asInstanceOf[Number].intValue),
-      initSqlTrusted = rs.getBoolean("init_sql_trusted")
+      initSqlTrusted = rs.getBoolean("init_sql_trusted"),
+      split = SplitSettings(enabled = rs.getBoolean("split"))
     )
 
   // ---------------- Pool load (autoscale demand buckets) ----------------
@@ -795,6 +830,23 @@ final class PostgresControlPlaneStore(
 
   // ---------------- Node ----------------
 
+  // FOR SHARE conflicts with the FOR UPDATE an orphan release holds on the server row, so the
+  // release and the write of the node row it reads are ordered: a release first leaves no claim to
+  // write, and a write first is a node row the release then sees.
+  override def publishNode(n: RunningNode, poolId: String): Boolean = n.serverName match
+    case None         => upsertNode(n, poolId); true
+    case Some(server) =>
+      atomically {
+        val held = withConn { c =>
+          queryOne(
+            c,
+            s"SELECT 1 FROM qodstate_fleet_server WHERE $ClaimMatch FOR SHARE"
+          )(ps => setClaim(ps, 1, FleetClaim(server, n.nodeId, n.token)))(_ => ()).isDefined
+        }
+        if held then upsertNode(n, poolId)
+        held
+      }
+
   def upsertNode(n: RunningNode, poolId: String): Unit = withConn { c =>
     val ps = c.prepareStatement(
       """INSERT INTO qodstate_node
@@ -855,6 +907,12 @@ final class PostgresControlPlaneStore(
       val rs = ps.executeQuery()
       try drain(rs)(readNode)
       finally rs.close()
+    finally ps.close()
+  }
+
+  def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean = withConn { c =>
+    val ps = c.prepareStatement("UPDATE qodstate_node SET max_concurrent = ? WHERE node_id = ?")
+    try { ps.setInt(1, max); ps.setString(2, nodeId); ps.executeUpdate() == 1 }
     finally ps.close()
   }
 
@@ -1920,8 +1978,8 @@ final class PostgresControlPlaneStore(
   def insertRowPolicy(p: RoleRowPolicy): RoleRowPolicy = withConn { c =>
     val ps = c.prepareStatement(
       """INSERT INTO qodstate_role_row_policy
-        |  (id, role_id, catalog_name, schema_name, table_name, predicate_sql)
-        |VALUES (?, ?, ?, ?, ?, ?)""".stripMargin
+        |  (id, role_id, catalog_name, schema_name, table_name, predicate_sql, command, name)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
     )
     try
       ps.setString(1, p.id)
@@ -1930,46 +1988,125 @@ final class PostgresControlPlaneStore(
       ps.setString(4, p.schemaName)
       ps.setString(5, p.tableName)
       ps.setString(6, p.predicateSql)
+      ps.setString(7, p.command.sql)
+      ps.setString(8, p.name)
       ps.executeUpdate()
       p
     finally ps.close()
   }
 
-  def insertRowPolicyIfScopeFree(p: RoleRowPolicy): Either[RoleRowPolicy, RoleRowPolicy] =
+  // Row-policy names are unique per tenant and table, compared as DuckDB binds names
+  // (`PolicyScope.of`), which no index can express: the check and the write run in one
+  // transaction holding this tenant-wide lock.
+  private def lockTenantRowPolicyNames(c: Connection, tenantId: String): Unit =
+    val ps = c.prepareStatement(
+      "SELECT pg_advisory_xact_lock(hashtext('qod-row-policy-names'), hashtext(?))"
+    )
+    try
+      ps.setString(1, tenantId)
+      ps.executeQuery().close()
+    finally ps.close()
+
+  // In the order of the lock keys, not of the ids: two ids may hash to one key, and every taker of
+  // several of these locks still takes them in one order. The single-tenant writers above take
+  // the same key, hashtext of the id.
+  def lockRowPolicyNames(tenantIds: Seq[String]): Unit =
+    if ControlPlaneTx.joined(jdbcUrl).isEmpty then
+      throw new IllegalStateException(
+        "lockRowPolicyNames runs inside atomically: outside a transaction its locks would end " +
+          "with their own statement"
+      )
+    if tenantIds.nonEmpty then
+      withConn { c =>
+        val keys =
+          val ps = c.prepareStatement(
+            "SELECT DISTINCT hashtext(t) AS k FROM unnest(?::text[]) AS t ORDER BY k"
+          )
+          try
+            ps.setArray(1, c.createArrayOf("text", tenantIds.distinct.toArray[AnyRef]))
+            val rs = ps.executeQuery()
+            try drain(rs)(_.getInt("k"))
+            finally rs.close()
+          finally ps.close()
+        val lock =
+          c.prepareStatement("SELECT pg_advisory_xact_lock(hashtext('qod-row-policy-names'), ?)")
+        try
+          keys.foreach { k =>
+            lock.setInt(1, k)
+            lock.executeQuery().close()
+          }
+        finally lock.close()
+      }
+
+  def listTenantRowPolicies(tenantId: String): List[RoleRowPolicy] = withConn { c =>
+    val ps = c.prepareStatement(
+      """SELECT rp.id, rp.role_id, rp.catalog_name, rp.schema_name, rp.table_name,
+        |       rp.predicate_sql, rp.command, rp.name
+        |FROM qodstate_role_row_policy rp JOIN qodstate_role r ON r.id = rp.role_id
+        |WHERE r.tenant_id = ? ORDER BY rp.id""".stripMargin
+    )
+    try
+      ps.setString(1, tenantId)
+      val rs = ps.executeQuery()
+      try drain(rs)(readRowPolicy)
+      finally rs.close()
+    finally ps.close()
+  }
+
+  def insertRowPolicyIfNameFree(
+      p: RoleRowPolicy,
+      tenantId: String
+  ): Either[RoleRowPolicy, RoleRowPolicy] =
     atomically {
-      withConn(c => lockRolePolicies(c, p.roleId))
+      withConn(c => lockTenantRowPolicyNames(c, tenantId))
       val key = ai.starlake.quack.ondemand.rbac.PolicyScope.of(p)
-      listRowPolicies(p.roleId).find(ai.starlake.quack.ondemand.rbac.PolicyScope.of(_) == key) match
+      listTenantRowPolicies(tenantId).find(
+        ai.starlake.quack.ondemand.rbac.PolicyScope.of(_) == key
+      ) match
         case Some(existing) => Left(existing)
         case None           => Right(insertRowPolicy(p))
     }
 
-  def replaceRowPolicy(p: RoleRowPolicy): Boolean = withConn { c =>
-    val ps = c.prepareStatement(
-      """UPDATE qodstate_role_row_policy
-        |SET catalog_name = ?, schema_name = ?, table_name = ?, predicate_sql = ?
-        |WHERE id = ?""".stripMargin
-    )
-    try
-      ps.setString(1, p.catalogName)
-      ps.setString(2, p.schemaName)
-      ps.setString(3, p.tableName)
-      ps.setString(4, p.predicateSql)
-      ps.setString(5, p.id)
-      ps.executeUpdate() > 0
-    finally ps.close()
-  }
-
-  def updateRowPolicy(id: String, predicateSql: String): Boolean = withConn { c =>
-    val ps = c.prepareStatement(
-      "UPDATE qodstate_role_row_policy SET predicate_sql = ? WHERE id = ?"
-    )
-    try
-      ps.setString(1, predicateSql)
-      ps.setString(2, id)
-      ps.executeUpdate() > 0
-    finally ps.close()
-  }
+  /** Reads row `id` under the tenant's lock, in the transaction that writes it, and applies only
+    * the changes given: concurrent alters of one policy compose, and none reverts a field another
+    * changed. Answers the row as read there and as written.
+    */
+  def alterRowPolicyIfNameFree(
+      id: String,
+      tenantId: String,
+      name: Option[String],
+      roleId: Option[String],
+      predicateSql: Option[String]
+  ): Either[RoleRowPolicy, Option[RowPolicyAltered]] =
+    atomically {
+      withConn(c => lockTenantRowPolicyNames(c, tenantId))
+      getRowPolicy(id) match
+        case None         => Right(None)
+        case Some(stored) =>
+          val updated = stored.copy(
+            roleId = roleId.getOrElse(stored.roleId),
+            name = name.getOrElse(stored.name),
+            predicateSql = predicateSql.getOrElse(stored.predicateSql)
+          )
+          val key = ai.starlake.quack.ondemand.rbac.PolicyScope.of(updated)
+          listTenantRowPolicies(tenantId).find(o =>
+            o.id != id && ai.starlake.quack.ondemand.rbac.PolicyScope.of(o) == key
+          ) match
+            case Some(other) => Left(other)
+            case None        =>
+              withConn { c =>
+                val ps = c.prepareStatement(
+                  "UPDATE qodstate_role_row_policy SET role_id = ?, name = ?, predicate_sql = ? WHERE id = ?"
+                )
+                try
+                  ps.setString(1, updated.roleId)
+                  ps.setString(2, updated.name)
+                  ps.setString(3, updated.predicateSql)
+                  ps.setString(4, id)
+                  Right(Option.when(ps.executeUpdate() > 0)(RowPolicyAltered(stored, updated)))
+                finally ps.close()
+              }
+    }
 
   def deleteRowPolicy(id: String): Boolean = withConn { c =>
     val ps = c.prepareStatement("DELETE FROM qodstate_role_row_policy WHERE id = ?")
@@ -1981,7 +2118,7 @@ final class PostgresControlPlaneStore(
 
   def getRowPolicy(id: String): Option[RoleRowPolicy] = withConn { c =>
     val ps = c.prepareStatement(
-      """SELECT id, role_id, catalog_name, schema_name, table_name, predicate_sql
+      """SELECT id, role_id, catalog_name, schema_name, table_name, predicate_sql, command, name
         |FROM qodstate_role_row_policy WHERE id = ?""".stripMargin
     )
     try
@@ -1994,7 +2131,7 @@ final class PostgresControlPlaneStore(
 
   def listRowPolicies(roleId: String): List[RoleRowPolicy] = withConn { c =>
     val ps = c.prepareStatement(
-      """SELECT id, role_id, catalog_name, schema_name, table_name, predicate_sql
+      """SELECT id, role_id, catalog_name, schema_name, table_name, predicate_sql, command, name
         |FROM qodstate_role_row_policy WHERE role_id = ? ORDER BY id""".stripMargin
     )
     try
@@ -2012,7 +2149,11 @@ final class PostgresControlPlaneStore(
       catalogName = rs.getString("catalog_name"),
       schemaName = rs.getString("schema_name"),
       tableName = rs.getString("table_name"),
-      predicateSql = rs.getString("predicate_sql")
+      predicateSql = rs.getString("predicate_sql"),
+      command = RowPolicyCommand
+        .parse(rs.getString("command"))
+        .getOrElse(throw new IllegalStateException("row policy command outside the CHECK")),
+      name = rs.getString("name")
     )
 
   // ---------------- HA: revocation + liveness ----------------
@@ -2081,7 +2222,7 @@ final class PostgresControlPlaneStore(
       ),
       pools = selectAll(
         c,
-        "SELECT id, tenant_id, tenant_db_id, name, size, dist_writeonly, dist_readonly, dist_dual, max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql, cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes, init_sql_trusted FROM qodstate_pool ORDER BY name",
+        "SELECT id, tenant_id, tenant_db_id, name, size, dist_writeonly, dist_readonly, dist_dual, max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql, cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes, init_sql_trusted, split FROM qodstate_pool ORDER BY name",
         readPool
       ),
       nodes = selectAll(
@@ -2145,7 +2286,7 @@ final class PostgresControlPlaneStore(
       ),
       rowPolicies = selectAll(
         c,
-        "SELECT id, role_id, catalog_name, schema_name, table_name, predicate_sql FROM qodstate_role_row_policy ORDER BY id",
+        "SELECT id, role_id, catalog_name, schema_name, table_name, predicate_sql, command, name FROM qodstate_role_row_policy ORDER BY id",
         readRowPolicy
       )
     )
@@ -2254,9 +2395,10 @@ final class PostgresControlPlaneStore(
       // The isDefined half is defense in depth; Heartbeat already refuses autoApprove without a
       // source.
       val trustedBind = hb.sourceAddr.isDefined && hb.autoApprove
-      // A re-address needs a drained server that holds no assignment. Drain flips unschedulable
-      // THEN releases; a heartbeat landing in between must not move (and un-approve) a server
-      // that still holds a node. The legitimate re-home retries on the next heartbeat.
+      // A re-address needs a drained server that holds no assignment. A drain by an older manager
+      // flips unschedulable THEN releases; a heartbeat landing in between must not move (and
+      // un-approve) a server that still holds a node. The legitimate re-home retries on the next
+      // heartbeat.
       if readdress && !idleDrained then HeartbeatOutcome.AddressChangeRefused
       else if sourceMoved && !hb.autoApprove && !idleDrained then
         HeartbeatOutcome.SourceChangeRefused
@@ -2307,14 +2449,16 @@ final class PostgresControlPlaneStore(
         val up = c.prepareStatement(
           """INSERT INTO qodstate_fleet_heartbeat
             |  (name, last_heartbeat_at, qod_version, os, duckdb_version, cpus, memory_bytes,
-            |   node_state, node_error, node_pid, node_started_at, source_addr, node_action)
-            |VALUES (?, now(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            |   node_state, node_error, node_pid, node_started_at, source_addr, node_action,
+            |   node_token_sha256, node_token_sha256_at)
+            |VALUES (?, now(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now())
             |ON CONFLICT (name) DO UPDATE SET
             |  last_heartbeat_at = now(), qod_version = EXCLUDED.qod_version, os = EXCLUDED.os,
             |  duckdb_version = EXCLUDED.duckdb_version, cpus = EXCLUDED.cpus, memory_bytes = EXCLUDED.memory_bytes,
             |  node_state = EXCLUDED.node_state, node_error = EXCLUDED.node_error, node_pid = EXCLUDED.node_pid,
             |  node_started_at = EXCLUDED.node_started_at, source_addr = EXCLUDED.source_addr,
-            |  node_action = EXCLUDED.node_action""".stripMargin
+            |  node_action = EXCLUDED.node_action, node_token_sha256 = EXCLUDED.node_token_sha256,
+            |  node_token_sha256_at = now()""".stripMargin
         )
         try
           up.setString(1, hb.name)
@@ -2327,6 +2471,7 @@ final class PostgresControlPlaneStore(
           setNullableInstant(up, 10, hb.node.startedAt)
           setNullable(up, 11, hb.sourceAddr)
           setNullable(up, 12, hb.node.action)
+          setNullable(up, 13, hb.node.tokenSha256)
           up.executeUpdate()
         finally up.close()
         if joined then HeartbeatOutcome.Joined else HeartbeatOutcome.Updated
@@ -2534,6 +2679,112 @@ final class PostgresControlPlaneStore(
 
   override def release(nodeId: String): Option[String] = withConn(c => releaseIn(c, nodeId))
 
+  override def releaseClaim(claim: FleetClaim): Boolean = withConn(c => releaseClaimIn(c, claim))
+
+  override def releaseOrphanClaim(
+      claim: FleetClaim,
+      olderThanSec: Long,
+      deadAfterSec: Option[Long]
+  ): Boolean = inFleetTx { c =>
+    // The server row, then its heartbeat row: the order a heartbeat writes them, so the two never
+    // wait on each other. Holding both, no report can land between this check and the release.
+    // The node row is written under a FOR SHARE lock of the server row (publishNode), so it is
+    // either committed before this lock is granted, and read below, or written after this
+    // release, which then leaves it nothing to write.
+    val expired = queryOne(
+      c,
+      s"SELECT claimed_at < now() - make_interval(secs => ?) FROM qodstate_fleet_server " +
+        s"WHERE $ClaimMatch FOR UPDATE"
+    ) { ps =>
+      ps.setLong(1, olderThanSec); setClaim(ps, 2, claim)
+    }(_.getBoolean(1)).contains(true)
+    // The stored report, judged by FleetServerStore.orphanReportReleases: its state, its digest
+    // (valid only when written by this very report, as rowFrom reads it) and whether it was
+    // recorded after the claim, and whether the server has been silent past deadAfterSec. The
+    // join reads the server row this transaction already holds. No heartbeat row (none is ever
+    // written without its server row) keeps the claim.
+    val reportReleases = queryOne(
+      c,
+      """SELECT h.node_state,
+        |  CASE WHEN h.node_token_sha256_at = h.last_heartbeat_at THEN h.node_token_sha256 END,
+        |  COALESCE(h.last_heartbeat_at > s.claimed_at, false),
+        |  COALESCE(h.last_heartbeat_at < now() - make_interval(secs => ?), false)
+        |FROM qodstate_fleet_heartbeat h JOIN qodstate_fleet_server s ON s.name = h.name
+        |WHERE h.name = ? FOR UPDATE OF h""".stripMargin
+    ) { ps =>
+      deadAfterSec match
+        case Some(d) => ps.setLong(1, d)
+        case None    => ps.setNull(1, Types.BIGINT)
+      ps.setString(2, claim.server)
+    } { rs =>
+      FleetServerStore.orphanReportReleases(
+        claim,
+        rs.getString(1),
+        Option(rs.getString(2)),
+        rs.getBoolean(3),
+        rs.getBoolean(4)
+      )
+    }.contains(true)
+    val tracked =
+      queryOne(c, "SELECT 1 FROM qodstate_node WHERE node_id = ?")(_.setString(1, claim.nodeId))(
+        _ => ()
+      ).isDefined
+    val released = expired && reportReleases && !tracked && releaseClaimIn(c, claim)
+    c.commit()
+    released
+  }
+
+  override def drainServer(server: String): Option[String] = inFleetTx { c =>
+    // Under the server row's lock, so an undrain waits for the release and no claim can land in
+    // between.
+    val held = queryOne(
+      c,
+      "SELECT assigned_node_id FROM qodstate_fleet_server WHERE name = ? FOR UPDATE"
+    )(_.setString(1, server))(rs => Option(rs.getString(1)))
+    held.foreach { _ =>
+      val ps =
+        c.prepareStatement("UPDATE qodstate_fleet_server SET unschedulable = true WHERE name = ?")
+      try { ps.setString(1, server); ps.executeUpdate() }
+      finally ps.close()
+    }
+    held.flatten.foreach(releaseIn(c, _))
+    c.commit()
+    held.flatten
+  }
+
+  // A claim is its server, its node id and its assignment's token: the token is random per claim,
+  // while the epoch restarts when a server row is deleted and the server joins again.
+  private val ClaimMatch = "name = ? AND assigned_node_id = ? AND assignment->>'token' = ?"
+
+  private def setClaim(ps: java.sql.PreparedStatement, from: Int, claim: FleetClaim): Unit =
+    ps.setString(from, claim.server)
+    ps.setString(from + 1, claim.nodeId)
+    ps.setString(from + 2, claim.token)
+
+  private def releaseClaimIn(c: Connection, claim: FleetClaim): Boolean =
+    val ps = c.prepareStatement(
+      s"""UPDATE qodstate_fleet_server
+         |SET assigned_node_id = NULL, assignment = NULL, claimed_at = NULL,
+         |  assignment_epoch = assignment_epoch + 1
+         |WHERE $ClaimMatch""".stripMargin
+    )
+    try
+      setClaim(ps, 1, claim)
+      ps.executeUpdate() == 1
+    finally ps.close()
+
+  /** The first row's value of a one-row query, None when it returns no row. */
+  private def queryOne[A](c: Connection, sql: String)(
+      bind: java.sql.PreparedStatement => Unit
+  )(read: java.sql.ResultSet => A): Option[A] =
+    val ps = c.prepareStatement(sql)
+    try
+      bind(ps)
+      val rs = ps.executeQuery()
+      try Option.when(rs.next())(read(rs))
+      finally rs.close()
+    finally ps.close()
+
   private def releaseIn(c: Connection, nodeId: String): Option[String] =
     val ps = c.prepareStatement(
       """UPDATE qodstate_fleet_server SET assigned_node_id = NULL, assignment = NULL, claimed_at = NULL,
@@ -2614,6 +2865,8 @@ final class PostgresControlPlaneStore(
     finally ps.close()
   }
 
+  // A heartbeat upsert of an earlier release sets the state and last_heartbeat_at but leaves the
+  // digest columns alone: the digest counts only when the same write stored it.
   private val FleetSelect =
     """SELECT s.name, s.advertise_host, s.node_port, s.joined_at, s.unschedulable, s.assigned_node_id,
       |  s.assignment::text AS assignment, s.assignment_epoch, s.claimed_at,
@@ -2622,7 +2875,9 @@ final class PostgresControlPlaneStore(
       |  EXTRACT(EPOCH FROM now() - s.claimed_at)::bigint AS claim_age_seconds,
       |  h.last_heartbeat_at, EXTRACT(EPOCH FROM now() - h.last_heartbeat_at)::bigint AS silent_seconds,
       |  h.qod_version, h.os, h.duckdb_version, h.cpus, h.memory_bytes,
-      |  h.node_state, h.node_error, h.node_pid, h.node_started_at, h.node_action
+      |  h.node_state, h.node_error, h.node_pid, h.node_started_at, h.node_action,
+      |  CASE WHEN h.node_token_sha256_at = h.last_heartbeat_at THEN h.node_token_sha256 END
+      |    AS node_token_sha256
       |FROM qodstate_fleet_server s JOIN qodstate_fleet_heartbeat h USING (name)""".stripMargin
 
   private def readFleetRow(c: Connection, name: String): Option[FleetServerRow] =
@@ -2668,6 +2923,7 @@ final class PostgresControlPlaneStore(
       sourceAddr = Option(rs.getString("source_addr")),
       approvedSource = Option(rs.getString("approved_source")),
       nodeAction = Option(rs.getString("node_action")),
+      nodeTokenSha256 = Option(rs.getString("node_token_sha256")),
       labels = labelsOf(rs.getString("name"), rs.getString("labels"))
     )
 
@@ -3782,7 +4038,10 @@ object PostgresControlPlaneStore:
   /** How long a snapshot-pin lock waiter waits before its request fails. */
   val SnapshotPinLockTimeout: String = "300s"
 
-  def fromDefaultMetastore(meta: Map[String, String]): PostgresControlPlaneStore =
+  def fromDefaultMetastore(
+      meta: Map[String, String],
+      tls: PgTls = PgTls.fromEnv()
+  ): PostgresControlPlaneStore =
     def required(k: String): String =
       meta
         .get(k)
@@ -3795,7 +4054,7 @@ object PostgresControlPlaneStore:
     val user = required("pgUser")
     val pass = required("pgPassword")
     val db   = required("dbName")
-    new PostgresControlPlaneStore(s"jdbc:postgresql://$host:$port/$db", user, pass)
+    new PostgresControlPlaneStore(PgJdbcUrl.build(host, port, db, tls), user, pass)
 
   // ---------------- PoolCohort JSON ----------------
   // Stored as a JSON array in `qodstate_pool.cohorts`. We keep the on-disk

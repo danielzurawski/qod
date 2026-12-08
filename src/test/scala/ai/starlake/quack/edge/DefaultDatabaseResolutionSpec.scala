@@ -138,7 +138,11 @@ class DefaultDatabaseResolutionSpec extends AnyFlatSpec with Matchers:
     */
   private def routerWith(storedDefault: Option[String], memory: Boolean = false) =
     val store = new InMemoryControlPlaneStore()
-    val sup   = new PoolSupervisor(backend, new NodeLoadTracker, store)
+    val sup   = new PoolSupervisor(
+      backend,
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
+      store
+    )
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     val (poolKey, created) =
       if memory then
@@ -168,7 +172,7 @@ class DefaultDatabaseResolutionSpec extends AnyFlatSpec with Matchers:
     sup.findTenantDb("acme", poolKey.tenantDb).flatMap(_.defaultDatabase) shouldBe storedDefault
 
     var captured = ""
-    val tracker  = new NodeLoadTracker
+    val tracker  = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val client   = new QuackHttpClient(TestArrow.sharedAllocator):
       override def query(
           endpoint: String,
@@ -216,7 +220,7 @@ class DefaultDatabaseResolutionSpec extends AnyFlatSpec with Matchers:
 
   private def frontDoor(router: FlightSqlRouter, sql: String, eff: EffectiveSet): Unit =
     val send: FlightSqlRouter.NodeSend[org.apache.arrow.vector.ipc.ArrowReader] =
-      (node, wrappedSql, prelude, recordLoad, principal) =>
+      (node, wrappedSql, prelude, recordLoad, principal, _) =>
         router.adapter
           .send(node, wrappedSql, principal, None, recordLoad = recordLoad, stampPrelude = prelude)
           .map(NodeOutcome.fromQuackResponse)

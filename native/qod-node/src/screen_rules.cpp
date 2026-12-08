@@ -535,10 +535,10 @@ private:
 
 	//! Records a name the walk reached, when a caller collects them (ReachedNames). `named`: a query_table()
 	//! name; inside a query() literal (nesting above 0) every name comes from a string.
-	void Reach(ReachedName::Kind kind, const QualifiedName &name, bool named = false) {
+	void Reach(ReachedName::Kind kind, const QualifiedName &name, bool named = false, idx_t arguments = 0) {
 		if (reached_) {
 			reached_->push_back(ReachedName {kind, name, scope_ != nullptr, scope_ ? *scope_ : QualifiedName(),
-			                                 named || nesting_ > 0});
+			                                 named || nesting_ > 0, arguments});
 		}
 	}
 
@@ -1094,7 +1094,7 @@ private:
 		case ExpressionClass::WINDOW: {
 			auto &window = expression.Cast<WindowExpression>();
 			auto name = StringUtil::Lower(window.GetQualifiedName().Name().GetIdentifierName());
-			Reach(ReachedName::Kind::WINDOW_CALL, window.GetQualifiedName());
+			Reach(ReachedName::Kind::WINDOW_CALL, window.GetQualifiedName(), false, window.GetArguments().size());
 			SuperuserCall(name);
 			SlotCall(window.GetQualifiedName(), name, {"window", "aggregate"});
 			UnclassifiedCall(name);
@@ -1111,6 +1111,14 @@ private:
 			// The target type is no child of the cast's (util_parsed_expression.cpp:62-66): its parameters.
 			InSlot slot(*this, "a type expression");
 			Expression(expression.Cast<CastExpression>().TargetType());
+			break;
+		}
+		case ExpressionClass::COLUMN_REF: {
+			auto &column = expression.Cast<ColumnRefExpression>();
+			auto function = column.IsQualified() ? "" : SqlValueFunction(column.GetColumnName().GetIdentifierName());
+			if (!function.empty()) {
+				Reach(ReachedName::Kind::VALUE_CALL, QualifiedName(Identifier(function)));
+			}
 			break;
 		}
 		case ExpressionClass::STAR: {
@@ -1136,7 +1144,8 @@ private:
 	//! JOIN or CALL, whose own name TableFunction already checked.
 	void Call(const FunctionExpression &call, bool table_position) {
 		auto name = StringUtil::Lower(call.FunctionName().GetIdentifierName());
-		Reach(table_position ? ReachedName::Kind::TABLE_CALL : ReachedName::Kind::CALL, call.GetQualifiedName());
+		Reach(table_position ? ReachedName::Kind::TABLE_CALL : ReachedName::Kind::CALL, call.GetQualifiedName(), false,
+		      call.GetArguments().size());
 		if (IsRefusedCall(name)) {
 			Refuse(name + " is reserved to superusers: it runs SQL no screen sees");
 		}
@@ -1240,7 +1249,7 @@ private:
 		auto name = StringUtil::Lower(call.FunctionName().GetIdentifierName());
 		if (!IsJudgedCall(name) && !IsRefusedCall(name) && !Contains(kAdmittedTableFunctions, name) &&
 		    !IsLinkedAdmittedTableFunction(name)) {
-			Reach(ReachedName::Kind::TABLE_CALL, call.GetQualifiedName());
+			Reach(ReachedName::Kind::TABLE_CALL, call.GetQualifiedName(), false, call.GetArguments().size());
 			Refuse("table function " + name + " is not available to non-superusers");
 		}
 		Deeper deeper(depth_);
@@ -1610,6 +1619,30 @@ std::optional<std::vector<std::string>> QueryTableLiterals(const FunctionExpress
 		}
 	}
 	return tables;
+}
+
+std::string SqlValueFunction(const std::string &column_name) {
+	static const std::map<std::string, std::string> kValueFunctions = {
+	    {"current_catalog", "current_catalog"}, {"current_date", "current_date"},
+	    {"current_schema", "current_schema"},   {"current_role", "current_role"},
+	    {"current_time", "get_current_time"},   {"current_timestamp", "get_current_timestamp"},
+	    {"current_user", "current_user"},       {"localtime", "current_localtime"},
+	    {"localtimestamp", "current_localtimestamp"}, {"session_user", "session_user"},
+	    {"user", "user"}};
+	auto found = kValueFunctions.find(StringUtil::Lower(column_name));
+	return found == kValueFunctions.end() ? "" : found->second;
+}
+
+std::optional<std::vector<ReachedName>> AllReachedNames(ClientContext &context, SQLStatement &statement) {
+	std::vector<ReachedName> reached;
+	try {
+		Screener screener(context);
+		screener.reached_ = &reached;
+		screener.Parsed(statement);
+	} catch (ScreenRefusal &) {
+		return std::nullopt;
+	}
+	return reached;
 }
 
 std::vector<ReachedName> ReachedNames(ClientContext &context, SQLStatement &statement) {

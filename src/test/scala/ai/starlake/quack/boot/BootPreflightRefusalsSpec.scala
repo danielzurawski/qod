@@ -35,6 +35,83 @@ class BootPreflightRefusalsSpec extends AnyFlatSpec with Matchers:
   private val noEnv: String => Option[String]             = _ => None
   private def keyEnv(v: String): String => Option[String] = Map("QOD_API_KEY" -> v).get
 
+  private def azure(env: (String, String)*): Either[String, Unit] =
+    BootPreflight.checkAzureStore(env.toMap.get, "")
+
+  "checkAzureStore" should "refuse a credential chain outside the azure extension's tokens" in
+    List("workload_identity;bogus", "workload_identity';SELECT 1;--", "workload_identity;")
+      .foreach { v =>
+        val r = azure("QOD_AZURE_CREDENTIAL_CHAIN" -> v)
+        withClue(v) {
+          r.isLeft shouldBe true
+          r.left.toOption.get should include("QOD_AZURE_CREDENTIAL_CHAIN")
+          r.left.toOption.get should not include v
+        }
+      }
+
+  it should "refuse a padded, blank or line-ended value, as the spawn scripts do" in {
+    List(" workload_identity", "workload_identity ", "  ", "workload_identity\n", "cli\r").foreach {
+      v =>
+        withClue(s"[$v]")(azure("QOD_AZURE_CREDENTIAL_CHAIN" -> v).isLeft shouldBe true)
+    }
+    List(" acct", "acct01\n").foreach { v =>
+      withClue(s"[$v]")(azure("QOD_AZURE_ACCOUNT_NAME" -> v).isLeft shouldBe true)
+    }
+    azure("QOD_AZURE_CREDENTIAL_CHAIN" -> "") shouldBe Right(())
+  }
+
+  it should "refuse an account name that is no storage account name" in {
+    val r = azure("QOD_AZURE_ACCOUNT_NAME" -> "ACCT")
+    r.isLeft shouldBe true
+    r.left.toOption.get should include("QOD_AZURE_ACCOUNT_NAME")
+  }
+
+  it should "name every bad value, not only the first" in {
+    val r = azure("QOD_AZURE_CREDENTIAL_CHAIN" -> "bogus", "QOD_AZURE_ACCOUNT_NAME" -> "ACCT")
+    r.left.toOption.get should (include("QOD_AZURE_CREDENTIAL_CHAIN") and
+      include("QOD_AZURE_ACCOUNT_NAME"))
+  }
+
+  it should "pass when unset, and on any chain of allowed tokens" in {
+    BootPreflight.checkAzureStore(noEnv, "az://c/lake/") shouldBe Right(())
+    List("default", "cli;env", "workload_identity;managed_identity").foreach { v =>
+      azure("QOD_AZURE_CREDENTIAL_CHAIN" -> v, "QOD_AZURE_ACCOUNT_NAME" -> "acct01") shouldBe
+        Right(())
+    }
+  }
+
+  it should "refuse a default data path that names no account while the chain has none" in {
+    val chainOnly = Map("QOD_AZURE_CREDENTIAL_CHAIN" -> "workload_identity")
+    List("az://c/lake/", "azure://c/lake/", "abfss://c/lake/", "abfss://c@acct/lake/").foreach {
+      p =>
+        val r = BootPreflight.checkAzureStore(chainOnly.get, p)
+        withClue(p) {
+          r.isLeft shouldBe true
+          r.left.toOption.get should include("QOD_AZURE_ACCOUNT_NAME")
+        }
+    }
+  }
+
+  it should "pass a default data path the chain can sign" in {
+    val chainOnly = Map("QOD_AZURE_CREDENTIAL_CHAIN" -> "workload_identity")
+    List(
+      "az://acct.blob.core.windows.net/c/lake/",
+      "abfss://c@acct.dfs.core.windows.net/lake/",
+      "s3://b/lake/",
+      "/var/lake",
+      ""
+    ).foreach(p => withClue(p)(BootPreflight.checkAzureStore(chainOnly.get, p) shouldBe Right(())))
+    BootPreflight.checkAzureStore(
+      (chainOnly + ("QOD_AZURE_ACCOUNT_NAME" -> "acct")).get,
+      "az://c/lake/"
+    ) shouldBe Right(())
+    BootPreflight.checkAzureStore(
+      (chainOnly + ("QOD_AZURE_CONNECTION_STRING" -> "AccountName=a;AccountKey=k")).get,
+      "az://c/lake/"
+    ) shouldBe Right(())
+    BootPreflight.checkAzureStore(noEnv, "az://c/lake/") shouldBe Right(())
+  }
+
   "checkRetiredSettings" should "warn, not refuse, a non-blank QOD_API_KEY or quack-on-demand.apiKey" in {
     BootPreflight.checkRetiredSettings(keyEnv("k1"), ConfigFactory.empty()) shouldBe
       Right(List(BootPreflight.IgnoredApiKeyWarning))

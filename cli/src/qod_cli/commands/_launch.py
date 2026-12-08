@@ -182,6 +182,15 @@ def _reap(proc: subprocess.Popen, grace: int | None) -> None:
         proc.wait()
 
 
+def refuse_unsupported_host() -> None:
+    """Stops a command that runs QoD on this machine, before anything is looked up or downloaded,
+    when the machine cannot run it (an Intel Mac, `launcher.unsupported_host`)."""
+    reason = launcher.unsupported_host()
+    if reason:
+        typer.echo(reason, err=True)
+        raise typer.Exit(1)
+
+
 def resolve_java() -> str:
     """A Java >= MIN_JAVA_MAJOR: `JAVA_BIN` verbatim when set (run-jar.sh
     convention, trusted), else the system one, else a Temurin JRE

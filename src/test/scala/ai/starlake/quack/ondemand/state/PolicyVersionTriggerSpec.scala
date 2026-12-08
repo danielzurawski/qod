@@ -134,12 +134,20 @@ class PolicyVersionTriggerSpec extends AnyFlatSpec with Matchers:
     delta(c)("DELETE FROM qodstate_role_column_policy WHERE id = 'cp-1'") shouldBe AcmeOnce
     delta(c)(
       "INSERT INTO qodstate_role_row_policy (id, role_id, catalog_name, schema_name, table_name, " +
-        "predicate_sql) VALUES ('rp-1', 'r-a', 'acme_db', 'main', 't', 'region = 1')"
+        "predicate_sql, name) VALUES ('rp-1', 'r-a', 'acme_db', 'main', 't', 'region = 1', 'p')"
     ) shouldBe AcmeOnce
     delta(c)(
       "UPDATE qodstate_role_row_policy SET predicate_sql = 'region = 2' WHERE id = 'rp-1'"
     ) shouldBe
       AcmeOnce
+    // Liquibase 0062's columns ride the same UPDATE trigger.
+    delta(c)("UPDATE qodstate_role_row_policy SET name = 'q' WHERE id = 'rp-1'") shouldBe AcmeOnce
+    delta(c)(
+      "UPDATE qodstate_role_row_policy SET command = 'SELECT' WHERE id = 'rp-1'"
+    ) shouldBe AcmeOnce
+    delta(c)(
+      "UPDATE qodstate_role_row_policy SET with_check_sql = 'region = 3' WHERE id = 'rp-1'"
+    ) shouldBe AcmeOnce
     delta(c)("DELETE FROM qodstate_role_row_policy WHERE id = 'rp-1'") shouldBe AcmeOnce
   }
 
@@ -195,8 +203,7 @@ class PolicyVersionTriggerSpec extends AnyFlatSpec with Matchers:
   }
 
   "the tenant's ACL and OPA settings and its disabled flag" should
-    "each bump it, other tenant columns not" in withDb {
-    (c, _) =>
+    "each bump it, other tenant columns not" in withDb { (c, _) =>
       delta(c)("UPDATE qodstate_tenant SET acl_mode = 'opa' WHERE id = 'acme'") shouldBe AcmeOnce
       delta(c)("UPDATE qodstate_tenant SET opa_url = 'http://opa:8181' WHERE id = 'acme'") shouldBe
         AcmeOnce
@@ -215,7 +222,7 @@ class PolicyVersionTriggerSpec extends AnyFlatSpec with Matchers:
         "UPDATE qodstate_tenant SET display_name = 'Acme', disabled = true WHERE id = 'acme'",
         "UPDATE qodstate_tenant SET acl_mode = 'opa' WHERE id = 'acme'"
       ) shouldBe Nothing
-  }
+    }
 
   "deleting a tenant" should "cascade into its RBAC rows without an error" in withDb { (c, _) =>
     exec(c)(

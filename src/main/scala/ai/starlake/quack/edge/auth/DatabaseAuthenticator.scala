@@ -2,7 +2,7 @@ package ai.starlake.quack.edge.auth
 
 import ai.starlake.quack.LockoutConfig
 import ai.starlake.quack.edge.config.DatabaseAuthConfig
-import ai.starlake.quack.ondemand.state.LockoutStore
+import ai.starlake.quack.ondemand.state.{LockoutStore, ReadCommitted}
 import at.favre.lib.crypto.bcrypt.BCrypt
 import com.typesafe.scalalogging.LazyLogging
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
@@ -59,7 +59,7 @@ class DatabaseAuthenticator(
     hc.setMaximumPoolSize(5)
     hc.setMinimumIdle(1)
     hc.setConnectionTimeout(5000)
-    new HikariDataSource(hc)
+    new HikariDataSource(ReadCommitted.pin(hc))
 
   override def authenticate(
       scope: AuthScope,

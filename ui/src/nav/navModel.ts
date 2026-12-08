@@ -1,12 +1,14 @@
 import { scopePrefix, type Scope } from './scope';
+import { PROFILE_SECTIONS, profileSectionPath } from '../pages/profileSections';
 
 export type IconName =
   | 'dashboard' | 'server' | 'tenant' | 'database' | 'catalog' | 'pool' | 'maintenance'
   | 'branch' | 'key' | 'shield' | 'access' | 'user' | 'group' | 'role' | 'audit' | 'log'
-  | 'statements' | 'usage' | 'workbench' | 'settings' | 'config' | 'profile' | 'link';
+  | 'statements' | 'usage' | 'settings' | 'config' | 'profile' | 'link';
 
-/** Visibility rules; an entry shows only when every rule holds. */
-export type Rule = 'superuser' | 'admin' | 'telemetry' | 'fleet' | 'starlake';
+/** Visibility rules; an entry shows only when every rule holds. `notStaff` and `notSuperuser`
+ *  hide the Profile sections a staff or superuser session cannot load. */
+export type Rule = 'superuser' | 'admin' | 'telemetry' | 'fleet' | 'starlake' | 'notStaff' | 'notSuperuser';
 
 export interface NavItem {
   id: string;
@@ -16,11 +18,6 @@ export interface NavItem {
   section?: string;
   /** Absolute path, for entries outside the scope (`/settings/config`). */
   path?: string;
-  /** Opens the Starlake workbench in a new tab (`workbench`), or leaves the console for `href`
-   *  in the same tab (`href`, a module's link), instead of routing. */
-  external?: 'workbench' | 'href';
-  /** Origin-relative target of an `external: 'href'` entry. */
-  href?: string;
   /** Disabled (not hidden) under All tenants. */
   needsTenant?: boolean;
   /** Disabled (not hidden) for a superuser. */
@@ -37,21 +34,17 @@ export const NAV: NavItem[] = [
       { id: 'servers', label: 'Fleet servers', icon: 'server', path: '/servers', rules: ['admin', 'superuser', 'fleet'] },
     ],
   },
-  { id: 'workbench', label: 'Workbench', icon: 'workbench', external: 'workbench', notForSuperuser: true, rules: ['starlake'] },
   {
     id: 'tenant', label: 'Tenant', icon: 'tenant', rules: ['admin'],
     children: [
       {
         id: 'databases', label: 'Databases', icon: 'database', section: 'databases', needsTenant: true,
-        children: [
-          { id: 'catalog', label: 'Catalog', icon: 'catalog', section: 'catalog', needsTenant: true },
-        ],
       },
       { id: 'pools', label: 'Pools', icon: 'pool', section: 'pools', needsTenant: true },
       { id: 'maintenance', label: 'Maintenance', icon: 'maintenance', section: 'maintenance', needsTenant: true },
       { id: 'branches', label: 'Branches', icon: 'branch', section: 'branches', needsTenant: true },
-      { id: 'auth-provider', label: 'Auth Provider', icon: 'key', section: 'auth-provider', needsTenant: true },
-      { id: 'access-control', label: 'Access Control', icon: 'shield', section: 'access-control', needsTenant: true },
+      { id: 'auth-provider', label: 'Authentication', icon: 'key', section: 'auth-provider', needsTenant: true },
+      { id: 'access-control', label: 'Authorization', icon: 'shield', section: 'access-control', needsTenant: true },
     ],
   },
   {
@@ -71,12 +64,15 @@ export const NAV: NavItem[] = [
     ],
   },
   {
-    id: 'settings', label: 'Settings', icon: 'settings',
+    // One entry per section of the Profile page, then the superuser's deployment settings.
+    id: 'profile', label: 'Profile', icon: 'profile',
     children: [
+      ...PROFILE_SECTIONS.map(s => ({
+        id: `profile-${s.id}`, label: s.label, icon: s.icon, path: profileSectionPath(s.id), rules: s.rules,
+      })),
       { id: 'config', label: 'Config', icon: 'config', path: '/settings/config', rules: ['admin', 'superuser'] },
       { id: 'security-audit', label: 'Security audit', icon: 'shield', path: '/settings/security-audit', rules: ['admin', 'superuser'] },
       { id: 'staff', label: 'Staff', icon: 'profile', path: '/settings/staff', rules: ['admin', 'superuser'] },
-      { id: 'profile', label: 'Profile', icon: 'profile', path: '/settings/profile' },
     ],
   },
 ];
@@ -88,17 +84,16 @@ export interface NavCtx {
   fleet: boolean;
   starlake: boolean;
   scope: Scope;
+  /** A platform staff session (issue #274); absent means not staff. */
+  staff?: boolean;
 }
 
 export interface ResolvedNavItem {
   id: string;
   label: string;
   icon: IconName;
-  /** Router target; null for group headers and external entries. */
+  /** Router target; null for group headers. */
   to: string | null;
-  external: 'workbench' | 'href' | null;
-  /** Target of an `href` entry; null otherwise. */
-  href: string | null;
   disabled: boolean;
   /** Why the entry is disabled, shown as its tooltip; null when enabled. */
   disabledReason: string | null;
@@ -112,6 +107,8 @@ function holds(rule: Rule, ctx: NavCtx): boolean {
     case 'telemetry': return ctx.telemetry;
     case 'fleet': return ctx.fleet;
     case 'starlake': return ctx.starlake;
+    case 'notStaff': return !ctx.staff;
+    case 'notSuperuser': return !ctx.superuser;
   }
 }
 
@@ -121,7 +118,7 @@ export function visibleNav(items: NavItem[], ctx: NavCtx): ResolvedNavItem[] {
     const children = visibleNav(item.children ?? [], ctx);
     const to = item.section != null ? `${scopePrefix(ctx.scope)}/${item.section}` : item.path ?? null;
     // A group header whose every child is hidden has nothing to show.
-    if (to == null && item.external == null && children.length === 0) return [];
+    if (to == null && children.length === 0) return [];
     const disabledReason =
       item.notForSuperuser === true && ctx.superuser ? 'Not available to superusers'
       : item.needsTenant === true && ctx.scope.kind === 'all' ? 'Pick a tenant first'
@@ -131,8 +128,6 @@ export function visibleNav(items: NavItem[], ctx: NavCtx): ResolvedNavItem[] {
       label: item.label,
       icon: item.icon,
       to,
-      external: item.external ?? null,
-      href: item.external === 'href' ? item.href ?? null : null,
       disabled: disabledReason != null,
       disabledReason,
       children,

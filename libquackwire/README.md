@@ -13,7 +13,6 @@ one file per supported platform:
 |-------------------|------------------------|
 | `linux-x86_64`    | `libquackwire.so`     |
 | `linux-aarch64`   | `libquackwire.so`     |
-| `osx-x86_64`      | `libquackwire.dylib`  |
 | `osx-aarch64`     | `libquackwire.dylib`  |
 | `windows-x86_64`  | `quackwire.dll`       |
 | `windows-aarch64` | `quackwire.dll`       |

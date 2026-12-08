@@ -168,3 +168,15 @@ object PoolEndpoints:
       .in(jsonBody[SetPoolAutoscaleRequest])
       .in(authToken)
       .out(jsonBody[PoolResponse])
+
+  val setPoolSplit: PublicEndpoint[
+    (SetPoolSplitRequest, Option[String]),
+    (sttp.model.StatusCode, ErrorResponse),
+    PoolResponse,
+    Any
+  ] =
+    base.post
+      .in("pool" / "setSplit")
+      .in(jsonBody[SetPoolSplitRequest])
+      .in(authToken)
+      .out(jsonBody[PoolResponse])

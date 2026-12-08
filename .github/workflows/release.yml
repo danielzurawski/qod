@@ -4,7 +4,9 @@ name: release
 # (decided 2026-07-26): scripts/release/release.sh only stamps versions, tags, and
 # pushes; every publish channel lives here. One trigger fans out to:
 #   1. build-jar       - sbt assembly (all 5 libquackwire platforms bundled
-#                        from the vendored git binaries), sha256, artifact
+#                        from the vendored git binaries, the 4 Linux and macOS
+#                        qod-node binaries from this run's qod-node job),
+#                        sha256, artifact
 #   2. github-release  - the canonical jar channel: jar + .sha256 + notes, and
 #                        the Windows qod-node-windows-<arch>.exe the launchers
 #                        download (qod-node: the qod-node workflow, called),
@@ -93,7 +95,7 @@ jobs:
   # GitHub release is computed from THIS jar, so it always matches what users
   # download (sbt assembly is not byte-reproducible - never re-hash a rebuild).
   build-jar:
-    needs: prepare
+    needs: [prepare, qod-node]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -126,11 +128,16 @@ jobs:
           source scripts/release/release-lib.sh
           verify_quackwire_binaries
 
-      - name: Verify vendored qod-node binaries match the pin
-        run: |
-          set -euo pipefail
-          source scripts/release/release-lib.sh
-          verify_qod_node_binaries
+      # The Linux and macOS qod-node binaries this jar bundles: this run's (the qod-node job),
+      # checked against the tag's pin and placed where build.sbt reads them. Git tracks none.
+      - name: Download this run's qod-node binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: qod-node-{linux,osx}-*
+          path: ${{ runner.temp }}/qod-node
+
+      - name: Stage the qod-node binaries
+        run: scripts/release/stage-qod-node-binaries.sh "$RUNNER_TEMP/qod-node"
 
       - name: sbt assembly
         env:
@@ -160,15 +167,15 @@ jobs:
 
   # -----------------------------------------------------------------------
   # 1b. qod-node, built and tested on its six platforms from the tag. The
-  #     Linux and macOS binaries ride in the jar (vendored); the Windows
-  #     qod-node.exe is too large to bundle and becomes a release asset.
+  #     Linux and macOS binaries ride in the jar, the qod wheel and both
+  #     images (git tracks none: each job that builds one stages this run's
+  #     artifacts); the Windows qod-node.exe is too large to bundle and
+  #     becomes a release asset.
   # -----------------------------------------------------------------------
   qod-node:
     needs: prepare
-    # Its snapshot-assets job asks for contents: write (skipped here, but a called workflow may not
-    # ask for more than its caller grants).
     permissions:
-      contents: write
+      contents: read
     uses: ./.github/workflows/qod-node.yml
     with:
       ref: ${{ needs.prepare.outputs.tag }}
@@ -257,7 +264,7 @@ jobs:
   pypi:
     # build-jar in needs: so a failed verify gate (stale vendored binaries at
     # the tag) blocks EVERY publish channel, matching release.sh's phase order.
-    needs: [prepare, build-jar]
+    needs: [prepare, build-jar, qod-node]
     runs-on: ubuntu-latest
     # id-token and attestations serve actions/attest only: the publish steps pass a password,
     # which keeps gh-action-pypi-publish off Trusted Publishing whatever the token may do.
@@ -294,12 +301,45 @@ jobs:
             fi
           done
 
+      # The Linux and macOS qod-node binaries this wheel bundles: this run's (the qod-node job),
+      # checked against the tag's pin and placed where cli/pyproject.toml's artifacts read them. Git
+      # tracks none.
+      - name: Download this run's qod-node binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: qod-node-{linux,osx}-*
+          path: ${{ runner.temp }}/qod-node
+
+      - name: Stage the qod-node binaries
+        run: scripts/release/stage-qod-node-binaries.sh "$RUNNER_TEMP/qod-node"
+
       - name: Build qod + qod-cli shim sdists/wheels
         run: |
           set -euo pipefail
           python -m pip install --quiet --upgrade build
           ( cd cli && python -m build --outdir "$GITHUB_WORKSPACE/pypi-dist/qod" )
           ( cd cli/shim-qod-cli && python -m build --outdir "$GITHUB_WORKSPACE/pypi-dist/shim" )
+
+      # `qod fleet join` runs the bundled qod-node: a wheel or sdist without one of the three would
+      # publish a qod whose join fails on that platform.
+      - name: Check the qod wheel and sdist carry the three qod-node binaries
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, tarfile, zipfile
+          plats = ["linux-x86_64", "linux-aarch64", "osx-aarch64"]
+          wheels, sdists = glob.glob("pypi-dist/qod/*.whl"), glob.glob("pypi-dist/qod/*.tar.gz")
+          assert wheels and sdists, "no qod wheel or sdist was built"
+          for whl in wheels:
+              names = set(zipfile.ZipFile(whl).namelist())
+              missing = [p for p in plats if f"qod_cli/qod-node/{p}/qod-node" not in names]
+              assert not missing, f"{whl} carries no qod-node for {missing}"
+          for sdist in sdists:
+              names = tarfile.open(sdist).getnames()
+              missing = [p for p in plats if not any(n.endswith(f"/src/qod_cli/qod-node/{p}/qod-node") for n in names)]
+              assert not missing, f"{sdist} carries no qod-node for {missing}"
+          print("the qod wheel and sdist carry qod-node for " + ", ".join(plats))
+          PY
 
       # Provenance of the files built here (gh attestation verify <file> --repo
       # starlake-ai/qod). On a re-run whose upload skip-existing skips, the rebuilt
@@ -397,7 +437,7 @@ jobs:
   # version.sbt already carry the released versions - no git-checkout dance.
   docker-build:
     # build-jar in needs: for the same verify-gate reason as pypi above.
-    needs: [prepare, build-jar]
+    needs: [prepare, build-jar, qod-node]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -417,6 +457,17 @@ jobs:
         run: |
           platform=${{ matrix.platform }}
           echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
+
+      # The Linux and macOS qod-node binaries this image bundles: this run's (the qod-node job),
+      # checked against the tag's pin and placed where the Dockerfile reads them. Git tracks none.
+      - name: Download this run's qod-node binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: qod-node-{linux,osx}-*
+          path: ${{ runner.temp }}/qod-node
+
+      - name: Stage the qod-node binaries
+        run: scripts/release/stage-qod-node-binaries.sh "$RUNNER_TEMP/qod-node"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -588,7 +639,7 @@ jobs:
     # build-jar in needs: for the same no-half-release gate as the manager
     # image (the node image does not contain the jar, but a release whose jar
     # failed must not publish anything).
-    needs: [prepare, build-jar]
+    needs: [prepare, build-jar, qod-node]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -608,6 +659,17 @@ jobs:
         run: |
           platform=${{ matrix.platform }}
           echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
+
+      # The Linux and macOS qod-node binaries this image bundles: this run's (the qod-node job),
+      # checked against the tag's pin and placed where the Dockerfile reads them. Git tracks none.
+      - name: Download this run's qod-node binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: qod-node-{linux,osx}-*
+          path: ${{ runner.temp }}/qod-node
+
+      - name: Stage the qod-node binaries
+        run: scripts/release/stage-qod-node-binaries.sh "$RUNNER_TEMP/qod-node"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4

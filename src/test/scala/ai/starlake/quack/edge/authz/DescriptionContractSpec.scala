@@ -109,6 +109,9 @@ class DescriptionContractSpec extends AnyFlatSpec with Matchers:
     "ddl_drop_secure_view"    -> Refuse("drop secure view memory.main.sv is superuser-only"),
     "ddl_drop_table"          -> lacks("memory.main.n0:drop"),
     "ddl_replace_secure_view" -> Refuse("create secure view memory.main.sv is superuser-only"),
+    // a DROP SCHEMA that reaches no nested schema is judged on the schema's grant, as above
+    "ddl_drop_schema_cascade_no_nested" -> lacks("memory.s1:drop"),
+    "ddl_drop_schema_nested_namesake"   -> lacks("memory.s1:drop"),
     // renames, drops and retypes: no policy of the tenant names t or st, so the grants decide
     "ddl_drop_column"    -> lacks("memory.main.t:alter"),
     "ddl_drop_field"     -> lacks("memory.main.st:alter"),

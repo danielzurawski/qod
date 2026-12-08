@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { MemoryRouter, Route, Routes, useResolvedPath } from 'react-router-dom';
 import {
-  ALL, defaultScope, parseScope, scopePrefix, scopeRedirect, sectionNeedsTenant,
+  ALL, defaultScope, parseScope, SCOPE_CATCH_ALL, scopePrefix, scopeRedirect, sectionNeedsTenant,
   sectionRoot, switchTenantPath,
 } from './scope';
 
@@ -112,5 +115,32 @@ describe('defaultScope / scopeRedirect', () => {
   });
   it('sends a principal with no tenant at all to all', () => {
     expect(defaultScope({ superuser: false, ownTenant: null, allowedTenants: [] })).toEqual(ALL);
+  });
+});
+
+describe('SCOPE_CATCH_ALL', () => {
+  /** Where `<Navigate to={SCOPE_CATCH_ALL}>` goes from `url`, rendered in the `*` child of `parent`
+    * as App.tsx's scoped routes render it. */
+  function resolvedAt(parent: string, url: string): string {
+    let resolved = '';
+    function Probe() {
+      resolved = useResolvedPath(SCOPE_CATCH_ALL).pathname;
+      return null;
+    }
+    renderToStaticMarkup(createElement(MemoryRouter, { initialEntries: [url] },
+      createElement(Routes, null,
+        createElement(Route, { path: parent },
+          createElement(Route, { path: 'dashboard', element: null }),
+          createElement(Route, { path: '*', element: createElement(Probe) })))));
+    return resolved;
+  }
+
+  it.each([
+    ['/t/:tenant', '/t/acme/no-such-page', '/t/acme/dashboard'],
+    ['/t/:tenant', '/t/acme/a/b/c', '/t/acme/dashboard'],
+    ['/all', '/all/no-such-page', '/all/dashboard'],
+    ['/all', '/all/a/b', '/all/dashboard'],
+  ])('under %s sends %s to %s, which the catch-all does not match again', (parent, url, want) => {
+    expect(resolvedAt(parent, url)).toBe(want);
   });
 });

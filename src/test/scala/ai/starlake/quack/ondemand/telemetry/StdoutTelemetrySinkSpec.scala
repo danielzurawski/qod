@@ -100,6 +100,18 @@ class StdoutTelemetrySinkSpec extends AnyFlatSpec with Matchers:
     f.inner.searchStatements(StatementQuery()).map(_.event.sql) shouldBe List(secretSql)
   }
 
+  it should "leave a distributed run's profile out of the line but hand it to the store" in {
+    val f       = new Fixture
+    val profile = """{"v":1,"tasks":[{"range":{"lo":"7501"}}]}"""
+    f.sink.appendStatements(List(stmt(0).copy(runMode = "engine", runProfile = Some(profile))))
+
+    val line = f.flushed().head
+    line should not include "7501"
+    js(line).get[Option[String]]("runProfile") shouldBe Right(None)
+    val id = f.inner.searchStatements(StatementQuery()).head.id
+    f.inner.statementById(id).flatMap(_.event.runProfile) shouldBe Some(profile)
+  }
+
   // Review of #156, reproduced against DuckDB 1.5.5: error text echoes the secret in its own
   // quoting, on a line whose sql field is already redacted.
   it should "scrub secrets an engine error echoes, on statements and audit detail" in {
@@ -353,4 +365,53 @@ class StdoutTelemetrySinkSpec extends AnyFlatSpec with Matchers:
     TelemetryConfig.validate("postgres", 7, "Stdout").isLeft shouldBe true
     TelemetryConfig.validate("none", 7, "stdout").isLeft shouldBe true
     TelemetryConfig.validate("none", 7) shouldBe Right(())
+  }
+
+  it should "carry a statement's shape and split fields on its line" in {
+    val f = new Fixture
+    f.sink.appendStatements(
+      List(
+        stmt(1).copy(
+          tenantDb = Some("tpch"),
+          shape = Some("ab12"),
+          bytesRead = Some(4096L),
+          splitReason = Some("not_worth_it")
+        )
+      )
+    )
+    val json = js(f.flushed().head)
+    json.get[String]("tenantDb") shouldBe Right("tpch")
+    json.get[String]("shape") shouldBe Right("ab12")
+    json.get[String]("runMode") shouldBe Right("one_node")
+    json.get[Long]("bytesRead") shouldBe Right(4096L)
+    json.get[String]("splitReason") shouldBe Right("not_worth_it")
+    json.downField("fragments").succeeded shouldBe false
+  }
+
+  it should "read measured runs from the store it wraps" in {
+    val run   = MeasuredRun("acme", "tpch", "bi", "ab12", 2000L, 1L << 30)
+    val inner = new RecordingTelemetryStore {
+      override def recentMeasuredRuns(perShape: Int, limit: Int): List[MeasuredRun] = List(run)
+    }
+    val sink = new StdoutTelemetrySink(inner, out = _ => ())
+    try sink.recentMeasuredRuns(20, 100) shouldBe List(run)
+    finally sink.close()
+  }
+
+  it should "carry a distributed run's tasks and compute time on its line" in {
+    val f = new Fixture
+    f.sink.appendStatements(
+      List(
+        stmt(1).copy(
+          runMode = "engine",
+          fragments = Some(2),
+          tasks = List(StatementTask("n1", StatementTask.Stage, 12L, "ok")),
+          computeMs = Some(12L)
+        )
+      )
+    )
+    val json = js(f.flushed().head)
+    json.get[Long]("computeMs") shouldBe Right(12L)
+    json.downField("tasks").downArray.get[String]("node") shouldBe Right("n1")
+    json.downField("tasks").downArray.get[String]("mode") shouldBe Right("stage")
   }

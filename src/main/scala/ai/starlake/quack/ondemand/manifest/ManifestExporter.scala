@@ -243,6 +243,7 @@ object ManifestExporter extends LazyLogging:
           podTemplateYaml = p.podTemplateYaml,
           minNodes = p.minNodes,
           maxNodes = p.maxNodes,
+          split = p.split.enabled,
           initSqlTrusted = Some(p.initSqlTrusted)
         )
       }
@@ -280,13 +281,15 @@ object ManifestExporter extends LazyLogging:
             },
           rowPolicies = rowPoliciesByRole
             .getOrElse(r.id, Nil)
-            .sortBy(p => (p.catalogName, p.schemaName, p.tableName, p.predicateSql))
+            .sortBy(p => (p.catalogName, p.schemaName, p.tableName, p.name))
             .map { p =>
               ManifestRoleRowPolicy(
                 catalog = p.catalogName,
                 schema = p.schemaName,
                 table = p.tableName,
-                predicateSql = p.predicateSql
+                predicateSql = p.predicateSql,
+                command = p.command.sql,
+                name = Some(p.name)
               )
             }
         )

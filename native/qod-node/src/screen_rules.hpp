@@ -62,8 +62,10 @@ bool IsPlainExtensionName(const std::string &name);
 //! (UpdateQueryNode::prioritize_table_when_binding, bind_update.cpp:31-36), and that UPDATE runs as a
 //! query of its own whose text is its ToString, which no longer says so.
 struct ReachedName {
+	//! VALUE_CALL: an unqualified column name DuckDB binds as a call of no arguments when no column has it
+	//! (SqlValueFunction), under that call's name; only the facts call reads it.
 	enum class Kind { CALL, TABLE_CALL, WINDOW_CALL, RELATION, INSERT_TARGET, UPDATE_TARGET, DELETE_TARGET,
-		              MERGE_TARGET };
+		              MERGE_TARGET, VALUE_CALL };
 	Kind kind;
 	duckdb::QualifiedName name;
 	//! Whether `scope` is set: a table on whose search path DuckDB may bind this name too.
@@ -72,6 +74,8 @@ struct ReachedName {
 	//! Whether the name comes from a string rather than from the statement's own text: a query() literal
 	//! (at any depth) or a query_table() name, which the gateway's metadata filter never rewrites.
 	bool literal = false;
+	//! A call's argument count as written (the facts call's age(x) rule); 0 for a relation or a target.
+	duckdb::idx_t arguments = 0;
 };
 
 //! Every name the screen's walk reaches in `statement` and the query() literals it holds, for the
@@ -79,6 +83,15 @@ struct ReachedName {
 //! screen would refuse the statement, the names reached up to that point (in a session the screen
 //! itself refused or admitted the same text before binding).
 std::vector<ReachedName> ReachedNames(duckdb::ClientContext &context, duckdb::SQLStatement &statement);
+
+//! Every name the screen's walk reaches in `statement`, or nullopt where the screen would refuse it before the
+//! walk's end, which leaves names unreached (the facts call, which needs them all).
+std::optional<std::vector<ReachedName>> AllReachedNames(duckdb::ClientContext &context,
+                                                        duckdb::SQLStatement &statement);
+
+//! The call DuckDB 2.0.1 binds an unqualified column name to when no column has it (Binder::GetSQLValueFunction:
+//! current_date, localtimestamp, current_catalog, user, ...), or "" for any other name.
+std::string SqlValueFunction(const std::string &column_name);
 
 //! query(sql)'s literal SQL, as the screen reads it (one positional string literal), or nullopt.
 std::optional<std::string> QueryLiteral(const duckdb::FunctionExpression &call);

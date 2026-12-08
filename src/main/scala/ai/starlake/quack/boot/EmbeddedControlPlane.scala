@@ -3,6 +3,7 @@ package ai.starlake.quack.boot
 import java.util.Locale
 import ai.starlake.quack.{EmbeddedPostgresConfig, ManagerConfig}
 import ai.starlake.quack.edge.config.AuthenticationConfig
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres
 
 import java.nio.file.{Files, Path, Paths}
@@ -41,7 +42,11 @@ final class EmbeddedControlPlane private (
     */
   def ensureDatabase(name: String): Unit =
     val admin =
-      DriverManager.getConnection(s"jdbc:postgresql://$host:$port/postgres", user, password)
+      DriverManager.getConnection(
+        PgJdbcUrl.build(host, port.toString, "postgres", PgTls.empty),
+        user,
+        password
+      )
     try
       val exists =
         val ps = admin.prepareStatement("SELECT 1 FROM pg_database WHERE datname = ?")
@@ -148,10 +153,10 @@ object EmbeddedControlPlane:
               "then retry (qod admin never starts Postgres)"
           )
 
-  /** Copy the live coordinates onto the manager config. Touches ONLY the Postgres coordinate fields
-    * of `defaultMetastore` (pgHost, pgPort, pgUser, pgPassword); `dbName` deliberately stays as
-    * configured, and nothing else on the config moves. This is what keeps the persistent embedded
-    * mode outside the demo posture.
+  /** Copy the live coordinates onto the manager config and disable external Postgres TLS settings:
+    * the embedded server listens locally without TLS. An explicit mode also overrides PGSSLMODE in
+    * the manager's native libpq client. `dbName` deliberately stays as configured, and nothing else
+    * on the config moves. This keeps the persistent embedded mode outside the demo posture.
     */
   def applyCoordinates(mgrCfg: ManagerConfig, cp: EmbeddedControlPlane): ManagerConfig =
     mgrCfg.copy(defaultMetastore =
@@ -159,7 +164,9 @@ object EmbeddedControlPlane:
         pgHost = cp.host,
         pgPort = cp.port.toString,
         pgUser = cp.user,
-        pgPassword = cp.password
+        pgPassword = cp.password,
+        pgSslMode = "disable",
+        pgSslRootCert = ""
       )
     )
 
@@ -184,7 +191,7 @@ object EmbeddedControlPlane:
     authCfg.copy(database =
       db.copy(
         jdbcUrl = env("QOD_AUTH_DB_JDBC_URL")
-          .getOrElse(s"jdbc:postgresql://${cp.host}:${cp.port}/$dbName"),
+          .getOrElse(PgJdbcUrl.build(cp.host, cp.port.toString, dbName, PgTls.empty)),
         username = env("QOD_AUTH_DB_USER").getOrElse(cp.user),
         password = env("QOD_AUTH_DB_PASSWORD").getOrElse(cp.password)
       )

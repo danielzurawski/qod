@@ -33,7 +33,11 @@ class AdminSqlEndToEndSpec extends AnyFlatSpec with Matchers:
   // execute() dispatches admin SQL to the manager instead of the node stub.
   private def setup(): (PoolSupervisor, InMemoryControlPlaneStore, FlightSqlRouter) =
     val store = new InMemoryControlPlaneStore()
-    val sup   = new PoolSupervisor(TestBackends.fake(), new NodeLoadTracker, store)
+    val sup   = new PoolSupervisor(
+      TestBackends.fake(),
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
+      store
+    )
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
       .createTenantDb(
@@ -56,7 +60,7 @@ class AdminSqlEndToEndSpec extends AnyFlatSpec with Matchers:
           authorize: () => String
       ) =
         IO.pure(TestArrow.okResponse())
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val adapter =
       new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
 
@@ -109,10 +113,10 @@ class AdminSqlEndToEndSpec extends AnyFlatSpec with Matchers:
     admin("CREATE ROLE analyst").isRight shouldBe true
     admin("GRANT SELECT ON tpch.main.orders TO ROLE analyst").isRight shouldBe true
     admin(
-      "CREATE ROW POLICY ON tpch.main.orders FOR ROLE analyst USING (owner = ${user})"
+      "CREATE ROW POLICY p ON tpch.main.orders TO analyst USING (owner = ${user})"
     ).isRight shouldBe true
     admin(
-      "CREATE COLUMN POLICY ON tpch.main.orders COLUMN email FOR ROLE analyst " +
+      "CREATE COLUMN POLICY ON tpch.main.orders COLUMN email TO analyst " +
         "MASK USING (SHA256(CAST(email AS VARCHAR)))"
     ).isRight shouldBe true
     admin("GRANT ROLE analyst TO USER dave").isRight shouldBe true
@@ -126,9 +130,9 @@ class AdminSqlEndToEndSpec extends AnyFlatSpec with Matchers:
 
     // Teardown via SQL and verify it is gone (cache invalidation path).
     admin("REVOKE ALL ON tpch.main.orders FROM ROLE analyst").isRight shouldBe true
-    admin("DROP ROW POLICY ON tpch.main.orders FOR ROLE analyst").isRight shouldBe true
+    admin("DROP ROW POLICY p ON tpch.main.orders").isRight shouldBe true
     admin(
-      "DROP COLUMN POLICY ON tpch.main.orders COLUMN email FOR ROLE analyst"
+      "DROP COLUMN POLICY ON tpch.main.orders COLUMN email TO analyst"
     ).isRight shouldBe true
     val after = sup.effectiveSetForUser(daveId).get
     after.permissions shouldBe Nil

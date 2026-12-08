@@ -54,6 +54,28 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
       )
   }
 
+  // Whether a node row exists for a node id: the control plane's node table, as Postgres's orphan
+  // release reads qodstate_node. None until a store is paired (readNodeRowsFrom), which reads as an
+  // empty node table, so this store also works on its own.
+  @volatile private var nodeRows: Option[String => Boolean] = None
+
+  /** Reads node rows through `exists` from now on (an [[InMemoryControlPlaneStore]] paired with
+    * this store by [[InMemoryControlPlaneStore.fenceFleetNodesWith]], or a test's own view).
+    */
+  def readNodeRowsFrom(exists: String => Boolean): Unit = nodeRows = Some(exists)
+
+  private def nodeRowExists(nodeId: String): Boolean = nodeRows.exists(_(nodeId))
+
+  /** Runs `write` and answers true only while server `claim.server` holds `claim`, under this
+    * store's lock, which an orphan release and a drain also hold: Postgres's publishNode, which
+    * writes the node row under a FOR SHARE lock of the claim's server row.
+    */
+  def whileClaimHeld(claim: FleetClaim)(write: => Unit): Boolean = synchronized {
+    val held = rows.get(claim.server).exists(FleetClaim.of(_).contains(claim))
+    if held then write
+    held
+  }
+
   /** Test hook: clear a server's source binding (the 0042 upgrade leaves approved rows unbound). */
   def unbind(name: String): Unit = synchronized {
     rows.get(name).foreach(r => rows.put(name, r.copy(approvedSource = None)))
@@ -93,6 +115,7 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
             sourceAddr = hb.sourceAddr,
             approvedSource = if hb.autoApprove then hb.sourceAddr else None,
             nodeAction = hb.node.action,
+            nodeTokenSha256 = hb.node.tokenSha256,
             labels = hb.labels.getOrElse(Map.empty)
           )
         )
@@ -140,6 +163,7 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
             nodePid = hb.node.pid,
             nodeStartedAt = hb.node.startedAt,
             nodeAction = hb.node.action,
+            nodeTokenSha256 = hb.node.tokenSha256,
             labels = hb.labels.getOrElse(r.labels),
             approved = keepsApproval || hb.autoApprove,
             approvedAt = if keepsApproval then r.approvedAt else Option.when(hb.autoApprove)(now),
@@ -242,6 +266,41 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
       r.name
     }
   }
+
+  def releaseClaim(claim: FleetClaim): Boolean = synchronized {
+    rows.get(claim.server).filter(FleetClaim.of(_).contains(claim)).exists(_ => releaseHeld(claim))
+  }
+
+  def releaseOrphanClaim(
+      claim: FleetClaim,
+      olderThanSec: Long,
+      deadAfterSec: Option[Long]
+  ): Boolean = synchronized {
+    rows
+      .get(claim.server)
+      .map(withSilent)
+      .filter(r =>
+        FleetClaim.of(r).contains(claim) &&
+          FleetServerStore.orphanReportReleases(
+            claim,
+            r.nodeState,
+            r.nodeTokenSha256,
+            r.claimedAt.exists(c => r.lastHeartbeatAt.isAfter(c)),
+            deadAfterSec.exists(d =>
+              Duration.between(r.lastHeartbeatAt, clock()).compareTo(Duration.ofSeconds(d)) > 0
+            )
+          ) &&
+          !nodeRowExists(claim.nodeId) && r.claimAgeSeconds.exists(_ > olderThanSec)
+      )
+      .exists(_ => releaseHeld(claim))
+  }
+
+  def drainServer(server: String): Option[String] = synchronized {
+    setUnschedulable(server, true)
+    rows.get(server).flatMap(_.assignedNodeId).filter(release(_).isDefined)
+  }
+
+  private def releaseHeld(claim: FleetClaim): Boolean = release(claim.nodeId).contains(claim.server)
 
   def get(name: String): Option[FleetServerRow] = synchronized(rows.get(name).map(withSilent))
   def list(): List[FleetServerRow]              = synchronized(rows.values.toList.map(withSilent))

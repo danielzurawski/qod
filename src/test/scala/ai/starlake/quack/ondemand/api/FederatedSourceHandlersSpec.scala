@@ -2040,3 +2040,55 @@ class FederatedSourceHandlersSpec
       val moved = chainConfig.copy(awsScope = List("s3://lake/other/"))
       create(admin, iceReq("chain_ice", moved)).left.value._2.error shouldBe "superuser_required"
     }
+
+  // --- `__qod_` is reserved for QoD's own catalogs (decision 15) ---------------------------------
+
+  "a new federated source alias" should "be refused 400 reserved_name when it starts with __qod_" in
+    withHandlers { (h, _) =>
+      for alias <- List("__qod_split", "__QOD_Fed") do
+        val r = h
+          .createSource(
+            "acme",
+            "acme_prod",
+            FederatedSourceCreateRequest(alias = alias, setupSql = Some("SELECT 1")),
+            None
+          )
+          .unsafeRunSync()
+        val (status, err) = r.left.value
+        withClue(alias)(status.code shouldBe 400)
+        err.error shouldBe "reserved_name"
+        err.message should include("__qod_")
+      h.listSources("acme", "acme_prod").unsafeRunSync().toOption.value.sources shouldBe empty
+    }
+
+  it should "leave a stored one editable in place" in
+    withEnv { (fs, resolver, tdId) =>
+      val h = new FederatedSourceHandlers(
+        fs,
+        resolver,
+        scopeOf = _ => SessionScope.Superuser,
+        invalidateSources = _ => (),
+        publish = ai.starlake.quack.ondemand.ha.StateChangePublisher.noop,
+        catalogAliasOf = _ => None
+      )
+      fs.upsertSource(
+        FederatedSource(
+          id = "fs-reserved-1",
+          tenantDbId = tdId,
+          alias = "__qod_old",
+          setupSql = "SELECT 1"
+        )
+      )
+      val out = h
+        .createSource(
+          "acme",
+          "acme_prod",
+          FederatedSourceCreateRequest(alias = "__qod_old", setupSql = Some("SELECT 2")),
+          None
+        )
+        .unsafeRunSync()
+      out.isRight shouldBe true
+      val row = fs.listSources(tdId).find(_.id == "fs-reserved-1").value
+      row.alias shouldBe "__qod_old"
+      row.setupSql shouldBe "SELECT 2"
+    }

@@ -35,6 +35,24 @@ object FleetAssignment:
   private given Configuration  = Configuration.default.withDefaults
   given Codec[FleetAssignment] = ConfiguredCodec.derived
 
+/** One claim of a node on a server. The token is random per claim, so the identity never repeats:
+  * not after a release and a new claim of the same node, and not after the server row is deleted
+  * and the server joins again, when its assignment epoch restarts.
+  */
+final case class FleetClaim(server: String, nodeId: String, token: String)
+
+object FleetClaim:
+  def of(row: FleetServerRow): Option[FleetClaim] =
+    row.assignment.map(a => FleetClaim(row.name, a.nodeId, a.token))
+
+  /** What a join process reports for the claim it runs: the hex SHA-256 of its token. */
+  def tokenSha256(token: String): String =
+    java.security.MessageDigest
+      .getInstance("SHA-256")
+      .digest(token.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      .map(b => f"${b & 0xff}%02x")
+      .mkString
+
 /** The node block of a heartbeat. */
 final case class NodeReport(
     assignmentEpoch: Long,
@@ -44,7 +62,9 @@ final case class NodeReport(
     error: Option[String],
     startedAt: Option[Instant],
     // The join process's suggested fix for a failed node; None when healthy or unclassified.
-    action: Option[String] = None
+    action: Option[String] = None,
+    // The SHA-256 (hex) of the token of the assignment this report is about.
+    tokenSha256: Option[String] = None
 )
 
 /** One server, joined over its heartbeat row. `silentSeconds` is computed by the store from ITS
@@ -89,6 +109,9 @@ final case class FleetServerRow(
     approvedSource: Option[String],
     // The suggested fix for the node's failure (`node_action`, Liquibase 0046), from the report.
     nodeAction: Option[String] = None,
+    // The SHA-256 of the token of the assignment the stored node state is about
+    // (`node_token_sha256`, Liquibase 0063); None from a join process that does not send it.
+    nodeTokenSha256: Option[String] = None,
     // What the server says about itself (Liquibase 0040), matched against a cohort nodeSelector.
     labels: Map[String, String] = Map.empty
 )
@@ -217,6 +240,28 @@ trait FleetServerStore:
     */
   def release(nodeId: String): Option[String]
 
+  /** [[release]] of one claim only: nothing when its server no longer holds it (released, or
+    * replaced by a newer claim of the same node there or elsewhere). True when it was released.
+    */
+  def releaseClaim(claim: FleetClaim): Boolean
+
+  /** [[releaseClaim]] of a claim left behind by a start that never finished: only while the stored
+    * report says its node does not run, or its server has been silent longer than `deadAfterSec`
+    * (`FleetServerStore.orphanReportReleases`: a report about another claim keeps it), no node row
+    * tracks its node and the claim is older than `olderThanSec`, all on the store clock and judged
+    * at the write. `deadAfterSec` is the silence past which the fleet calls a server dead (None:
+    * never, `reassignAfterSec = -1`); required, as a default would decide liveness for the caller.
+    * True when it was released.
+    */
+  def releaseOrphanClaim(claim: FleetClaim, olderThanSec: Long, deadAfterSec: Option[Long]): Boolean
+
+  /** Mark `server` unschedulable and clear whatever assignment it holds, as [[release]] does, in
+    * one step: a claim that lands on the server after an undrain is never released by this drain,
+    * and a node that has moved to another server keeps that claim. The released node id, None when
+    * the server held none or is unknown.
+    */
+  def drainServer(server: String): Option[String]
+
   def get(name: String): Option[FleetServerRow]
   def list(): List[FleetServerRow]
   def byNodeId(nodeId: String): Option[FleetServerRow]
@@ -242,9 +287,53 @@ object FleetServerStore:
     * id: judged stale, a stop confirmation could never be seen and every manager-driven stop would
     * run out `stopTimeoutSec`. It is safe: nothing waiting on a claim accepts `stopped` (only
     * `running` and `failed` answer a claim), so a late stop confirmation can never satisfy a newer
-    * assignment.
+    * assignment, and the orphan release reads a stored `none` or `stopped` as a claim's own only
+    * when it is about that claim ([[orphanReportReleases]]).
     */
   def effectiveState(node: NodeReport, rowEpoch: Long, assignedNodeId: Option[String]): String =
     if node.state == "none" || node.state == "stopped" then node.state
     else if node.assignmentEpoch == rowEpoch && node.nodeId == assignedNodeId then node.state
     else "stale"
+
+  /** The one judgment of [[FleetServerStore.releaseOrphanClaim]] on the stored report, shared by
+    * both implementations: true when the report says that `claim`'s node does not run. Because
+    * `none` and `stopped` are stored whatever claim they are about (see [[effectiveState]]), a late
+    * report about the server's previous claim can overwrite this claim's `running`; a maintenance
+    * or merge node has no node row, so reading that report as this claim's would kill a job in
+    * flight.
+    *
+    *   - `none`: the join process has run no node since it started. It is about this claim only
+    *     when recorded after the claim (`reportedAfterClaim`: the heartbeat's stamp, the start of
+    *     its transaction, strictly after `claimed_at`, both on the store's clock). A heartbeat
+    *     whose transaction began before the claim and committed after it says nothing about the
+    *     claim. The first heartbeat after the claim still reports `none` (its server learns the
+    *     claim from that heartbeat's reply); that window is closed by the claim age the caller also
+    *     requires (older than the startup timeout, many heartbeat intervals), since the next
+    *     heartbeat names the claim's token.
+    *   - a digest (`digest`, the SHA-256 of the reported assignment's token, valid for this very
+    *     report): about this claim only when it is the claim token's, and then any state but
+    *     `running` releases. A digest of another token keeps the claim.
+    *   - no digest (a join process older than the digest, or a heartbeat written by a manager older
+    *     than it): judged by the state alone, as before the digest existed: any state but `running`
+    *     releases, a late report about the previous claim included.
+    *
+    * Whatever the report, `silentPastDead` (the server silent longer than the fleet calls a server
+    * dead, the larger of `heartbeatTimeoutSec` and `reassignAfterSec`, on the store clock)
+    * releases: a server silent since before the claim, or one whose last report is about another
+    * claim, would otherwise hold the claim until an operator drains it, and a merge node has no
+    * other releaser. Reconcile moves a dead server's pool nodes at that same threshold. A `running`
+    * report within it keeps the claim.
+    */
+  def orphanReportReleases(
+      claim: FleetClaim,
+      state: String,
+      digest: Option[String],
+      reportedAfterClaim: Boolean,
+      silentPastDead: Boolean
+  ): Boolean =
+    if silentPastDead then true
+    else if state == "none" then reportedAfterClaim
+    else
+      digest match
+        case Some(d) => d == FleetClaim.tokenSha256(claim.token) && state != "running"
+        case None    => state != "running"

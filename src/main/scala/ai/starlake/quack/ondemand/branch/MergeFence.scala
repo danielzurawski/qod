@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.branch
 
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import com.typesafe.scalalogging.LazyLogging
 
 import java.sql.{Connection, DriverManager}
@@ -103,7 +104,10 @@ object TableCommitFence:
   * every commit whose message has no fence row, unless a live hold names its tables, and
   * re-creating it on each merge would take a lock that stalls the tenant's commits.
   */
-object PostgresMergeFence extends MergeFence with TableCommitFence with LazyLogging:
+class PostgresMergeFence(tls: PgTls = PgTls.fromEnv())
+    extends MergeFence
+    with TableCommitFence
+    with LazyLogging:
 
   val FenceSchema: String = "qod_merge_fence"
 
@@ -112,8 +116,12 @@ object PostgresMergeFence extends MergeFence with TableCommitFence with LazyLogg
   private def connect(meta: Map[String, String]): Connection =
     Class.forName("org.postgresql.Driver")
     DriverManager.getConnection(
-      s"jdbc:postgresql://${meta.getOrElse("pgHost", "localhost")}:${meta
-          .getOrElse("pgPort", "5432")}/${meta.getOrElse("dbName", "")}",
+      PgJdbcUrl.build(
+        meta.getOrElse("pgHost", "localhost"),
+        meta.getOrElse("pgPort", "5432"),
+        meta.getOrElse("dbName", ""),
+        tls
+      ),
       meta.getOrElse("pgUser", "postgres"),
       meta.getOrElse("pgPassword", "")
     )
@@ -321,3 +329,8 @@ object PostgresMergeFence extends MergeFence with TableCommitFence with LazyLogg
     catch
       case NonFatal(e) =>
         logger.warn(s"merge fence: cannot remove the row for '$message': ${e.getMessage}")
+
+/** Compatibility entry point for callers that use environment TLS defaults. Manager boot creates an
+  * instance with its resolved policy so every catalog operation uses the same settings.
+  */
+object PostgresMergeFence extends PostgresMergeFence(PgTls.fromEnv())

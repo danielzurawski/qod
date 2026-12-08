@@ -2,6 +2,7 @@ package ai.starlake.quack.ondemand.runtime
 
 import java.util.Locale
 import ai.starlake.quack.model.{NodeSpec, PoolKey, RunningNode}
+import ai.starlake.quack.ondemand.PgTls
 import ai.starlake.quack.ondemand.fleet.NodeResourceSql
 import cats.effect.IO
 import com.typesafe.scalalogging.LazyLogging
@@ -31,6 +32,10 @@ import scala.jdk.CollectionConverters.*
   *   default would leave a node's local files on whatever the manager was told
   * @param nodeAuthzLimits
   *   the decide limits every spawn hands qod-node; Main passes the manager's
+  * @param exchange
+  *   whether `nodeBin` serves the distributed engine's exchange (its build marker says
+  *   `exchange=true`; Main reads it, [[QodNodeBinary.servesExchange]]): each node then leases its
+  *   port and the one above it ([[ExchangePort]]) and gets `QOD_EXCHANGE_PORT`
   */
 final class LocalQuackBackend(
     min: Int,
@@ -43,13 +48,15 @@ final class LocalQuackBackend(
       ai.starlake.quack.NodeExtensionsConfig(),
     nodeFiles: ai.starlake.quack.NodeFilesConfig,
     // Required (Main passes the manager's): a default would silently run qod-node's own limits.
-    nodeAuthzLimits: ai.starlake.quack.NodeAuthzLimitsConfig
+    nodeAuthzLimits: ai.starlake.quack.NodeAuthzLimitsConfig,
+    exchange: Boolean = false,
+    pgTls: PgTls = PgTls.fromEnv()
 ) extends QuackBackend
     with LazyLogging:
 
   override val allowsLocalFiles: Boolean = nodeFiles.allowLocal
 
-  private val ports     = new PortAllocator(min, max)
+  private val ports     = new PortAllocator(min, max, if exchange then 2 else 1)
   private val processes = TrieMap.empty[String, Process]
   private val tokens    = TrieMap.empty[String, String]
   private val nodePorts = TrieMap.empty[String, Int]
@@ -122,6 +129,11 @@ final class LocalQuackBackend(
     // the puts.
     droppedKeys.report(spec.poolKey, spec.metastore)
     NodeMetastore.env(spec.metastore).foreach { case (k, v) => env.put(k, v) }
+    // Native libpq reads PGSSL*, not QOD's aliases. Always replace inherited values with the same
+    // resolved settings JDBC uses. nodeEnv makes the certificate path absolute because the spawn
+    // script changes working directory; the manager's file remains available on this host.
+    Seq("PGSSLMODE", "PGSSLROOTCERT").foreach(env.remove)
+    pgTls.nodeEnv.foreach { case (k, v) => env.put(k, v) }
     env.put("kind", spec.kindWire)
     // The node's id, which qod-node checks every session handle against (the script passes it as
     // --node-id). No metastore key of this name reaches the environment.
@@ -138,6 +150,10 @@ final class LocalQuackBackend(
     // empty when the pool sets neither, after the overlay, so neither a variable this process
     // inherited nor a metastore entry decides them.
     env.put(NodeResourceSql.EnvVar, NodeResourceSql.render(spec.cpu, spec.memory))
+    // The exchange port, leased with the node's: always set or removed, so a variable this process
+    // inherited never decides it.
+    if exchange then env.put(ExchangePort.EnvVar, ExchangePort.of(port).toString)
+    else env.remove(ExchangePort.EnvVar)
     val secretsDir =
       try NodeSecretFiles.writePrivateDir(secrets)
       catch
@@ -205,6 +221,9 @@ final class LocalQuackBackend(
   /** The process this backend holds under `nodeId`: the one it forked, else the adopted one. */
   private def held(nodeId: String): Option[ProcessHandle] =
     processes.get(nodeId).map(_.toHandle).orElse(adoptedProcs.get(nodeId))
+
+  override def exchangePort(node: RunningNode): Option[Int] =
+    Option.when(exchange)(ExchangePort.of(node.port))
 
   /** Every node this backend starts carries its pid ([[start]]). */
   override def recordsPids: Boolean = true

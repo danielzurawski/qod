@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.state
 
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import io.circe.Decoder
 import io.circe.parser.decode
 
@@ -100,7 +101,8 @@ final class ReleaseGate(
 ):
   import ReleasePolicy.Version
 
-  private def connect(): Connection = DriverManager.getConnection(jdbcUrl, user, password)
+  private def connect(): Connection =
+    ReadCommitted.pin(DriverManager.getConnection(jdbcUrl, user, password))
 
   /** Before Liquibase: `Left` is the refusal to print; `Right` holds notes to print (stderr). */
   def check(): Either[String, List[String]] = build match
@@ -131,11 +133,14 @@ object ReleaseGate:
   final case class Stored(lastVersion: Option[Version], schemaFloor: Option[Version])
 
   /** The gate for the control plane `Main` applies Liquibase to, judging this jar's own release. */
-  def fromDefaultMetastore(meta: Map[String, String]): ReleaseGate =
+  def fromDefaultMetastore(
+      meta: Map[String, String],
+      tls: PgTls = PgTls.fromEnv()
+  ): ReleaseGate =
     def required(k: String): String =
       meta.get(k).filter(_.nonEmpty).getOrElse(sys.error(s"defaultMetastore.$k must be set"))
     new ReleaseGate(
-      s"jdbc:postgresql://${required("pgHost")}:${required("pgPort")}/${required("dbName")}",
+      PgJdbcUrl.build(required("pgHost"), required("pgPort"), required("dbName"), tls),
       required("pgUser"),
       required("pgPassword"),
       Option(classOf[ReleaseGate].getPackage.getImplementationVersion).flatMap(Version.parse),

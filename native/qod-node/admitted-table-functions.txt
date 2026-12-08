@@ -26,6 +26,8 @@ pragma_collations
 pragma_platform
 pragma_user_agent
 pragma_version
+qod_exchange_send
+qod_input
 qod_session
 query
 query_table

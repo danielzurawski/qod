@@ -51,6 +51,7 @@ def list_(ctx: typer.Context):
         "cohorts": "--cohort",
         "minNodes": "--min-nodes",
         "maxNodes": "--max-nodes",
+        "split": "--split/--no-split",
     },
 )
 def create(
@@ -79,6 +80,9 @@ def create(
     ),
     min_nodes: Optional[int] = typer.Option(None, "--min-nodes", help="Autoscale floor (set with --max-nodes)"),
     max_nodes: Optional[int] = typer.Option(None, "--max-nodes", help="Autoscale ceiling (set with --min-nodes)"),
+    split: Optional[bool] = typer.Option(
+        None, "--split/--no-split", help="Let qualifying queries run on several nodes (default off)."
+    ),
 ):
     body = {
         **_key(tenant, db, pool),
@@ -115,6 +119,8 @@ def create(
         body["minNodes"] = min_nodes
     if max_nodes is not None:
         body["maxNodes"] = max_nodes
+    if split is not None:
+        body["split"] = split
     warn_init_sql(call(ctx, "POST", "/api/pool/create", body=body))
 
 
@@ -235,6 +241,33 @@ def set_autoscale(
     if max_nodes is not None:
         body["maxNodes"] = max_nodes
     call(ctx, "POST", "/api/pool/setAutoscale", body=body)
+
+
+@app.command("set-split")
+@covers(
+    "POST",
+    "/api/pool/setSplit",
+    {
+        "tenant": "--tenant",
+        "tenantDb": "--db",
+        "pool": "--pool",
+        "split": "--split/--no-split",
+    },
+)
+def set_split(
+    ctx: typer.Context,
+    tenant: str = TENANT,
+    db: str = DB,
+    pool: str = POOL,
+    split: bool = typer.Option(
+        ..., "--split/--no-split",
+        help="Let the pool's qualifying queries run on several nodes, or run every statement on one node.",
+    ),
+):
+    """Turn a pool's distributed queries on or off."""
+    body = _key(tenant, db, pool)
+    body["split"] = split
+    call(ctx, "POST", "/api/pool/setSplit", body=body)
 
 
 @app.command("set-pod-template")

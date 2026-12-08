@@ -74,12 +74,15 @@ class DuckLakeInitializerSqlSpec extends AnyFlatSpec with Matchers:
 
   // ---------- initializerConnstr: the lock_timeout rides the initializer's connstr only ----------
 
-  "initializerConnstr" should "add a libpq lock_timeout option to the plain catalog connstr" in {
+  "initializerConnstr" should "add the lock_timeout, connect_timeout and keepalive keywords" in {
     val c = DuckLakeInitializer.initializerConnstr("h", "5432", "d", "u")
-    c shouldBe s"$connstr options='-c lock_timeout=${DuckLakeInitializer.CatalogLockTimeoutMs}'"
+    c shouldBe s"$connstr options='-c lock_timeout=${DuckLakeInitializer.CatalogLockTimeoutMs}' " +
+      "connect_timeout='10' keepalives='1' keepalives_idle='30' keepalives_interval='10' " +
+      "keepalives_count='3'"
     DuckLakeInitializer.CatalogLockTimeoutMs shouldBe 5000
     // The node path keeps the plain connstr: a node's attach runs no DDL.
     connstr should not include "lock_timeout"
+    connstr should not include "connect_timeout"
   }
 
   it should "survive the DuckDB literal the ATTACH wraps it in" in {
@@ -87,8 +90,35 @@ class DuckLakeInitializerSqlSpec extends AnyFlatSpec with Matchers:
     val sql = DuckLakeInitializer.attachSql(c, "d", "/var/lake", encrypted = false, migrate = false)
     sql should startWith(
       "ATTACH 'ducklake:postgres:host=''h'' port=''5432'' dbname=''d'' user=''u'' " +
-        "options=''-c lock_timeout=5000''' AS \"d\""
+        "sslmode=''prefer'' sslrootcert='''' " +
+        "options=''-c lock_timeout=5000'' connect_timeout=''10'' keepalives=''1'' " +
+        "keepalives_idle=''30'' keepalives_interval=''10'' keepalives_count=''3''' AS \"d\""
     )
+  }
+
+  // ---------- catalogJdbcProperties: every JDBC connection to a catalog is bounded ----------
+
+  "catalogJdbcProperties" should "carry the login, the timeouts and keepalive" in {
+    val p = DuckLakeInitializer.catalogJdbcProperties("u", "p w")
+    p.getProperty("user") shouldBe "u"
+    p.getProperty("password") shouldBe "p w"
+    p.getProperty("connectTimeout") shouldBe "10"
+    p.getProperty("loginTimeout") shouldBe "20"
+    p.getProperty("socketTimeout") shouldBe "60"
+    p.getProperty("tcpKeepAlive") shouldBe "true"
+    // pgjdbc reads each name: a misspelt key would be ignored silently and leave the bound off.
+    import org.postgresql.PGProperty
+    PGProperty.CONNECT_TIMEOUT.getInt(p) shouldBe DuckLakeInitializer.CatalogConnectTimeoutSec
+    PGProperty.LOGIN_TIMEOUT.getInt(p) shouldBe DuckLakeInitializer.CatalogLoginTimeoutSec
+    PGProperty.SOCKET_TIMEOUT.getInt(p) shouldBe DuckLakeInitializer.CatalogSocketTimeoutSec
+    PGProperty.TCP_KEEP_ALIVE.getBoolean(p) shouldBe true
+  }
+
+  it should "give a statement more time than any lock wait it may make" in {
+    DuckLakeInitializer.CatalogSocketTimeoutSec * 1000 should be >
+      DuckLakeInitializer.CatalogLockTimeoutMs
+    DuckLakeInitializer.LockWaitBoundSql shouldBe
+      s"SET lock_timeout = ${DuckLakeInitializer.CatalogLockTimeoutMs}"
   }
 
   // ---------- migrationPlan: AUTOMATIC_MIGRATION only when the catalog needs it ----------
@@ -219,6 +249,32 @@ class DuckLakeInitializerSqlSpec extends AnyFlatSpec with Matchers:
     DuckLakeInitializer.storageSqlFor("az://c/p/", none).head shouldBe
       "INSTALL azure; LOAD azure;"
     DuckLakeInitializer.storageSqlFor("/var/lake", none) shouldBe Nil
+  }
+
+  it should "create no Azure secret on the manager without a connection string, chain or not" in {
+    // The init reads and writes no data file, so the manager signs nothing with the chain.
+    val chain = Map(
+      "QOD_AZURE_ACCOUNT_NAME"     -> "acct",
+      "QOD_AZURE_CREDENTIAL_CHAIN" -> "workload_identity"
+    )
+    List[String => Option[String]](chain.get, _ => None).foreach { env =>
+      DuckLakeInitializer.storageSqlFor("az://c/p/", DuckDbExtensionSource(None), env) shouldBe
+        List("INSTALL azure; LOAD azure;")
+    }
+  }
+
+  it should "sign with the connection string when the manager holds one" in {
+    val sql = DuckLakeInitializer.storageSqlFor(
+      "az://c/p/",
+      DuckDbExtensionSource(None),
+      Map(
+        "QOD_AZURE_CONNECTION_STRING" -> "AccountName=a;AccountKey=k",
+        "QOD_AZURE_ACCOUNT_NAME"      -> "acct"
+      ).get
+    )
+    sql should have size 2
+    sql(1) should include("CONNECTION_STRING 'AccountName=a;AccountKey=k'")
+    sql(1) should not include "credential_chain"
   }
 
   it should "LOAD object-store extensions by path under an extension dir, never INSTALL" in {

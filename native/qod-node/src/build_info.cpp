@@ -22,13 +22,27 @@ namespace {
 #define QOD_NODE_EXTRA_SUFFIX ""
 #endif
 
+#ifdef QOD_NODE_EXCHANGE
+#define QOD_NODE_EXCHANGE_SUFFIX ";exchange=true"
+#else
+#define QOD_NODE_EXCHANGE_SUFFIX ";exchange=false"
+#endif
+
 const char kBuildInfo[] = "qod-node-build-info:protocol=" QOD_NODE_STRINGIFY(QOD_NODE_PROTOCOL) ";duckdb=" QOD_NODE_DUCKDB_VERSION
-                          ";duckdb_source=" QOD_NODE_DUCKDB_SOURCE_ID QOD_NODE_EXTRA_SUFFIX;
+                          ";duckdb_source=" QOD_NODE_DUCKDB_SOURCE_ID QOD_NODE_EXCHANGE_SUFFIX QOD_NODE_EXTRA_SUFFIX;
 
 } // namespace
 
 const char *BuildInfo() {
 	return kBuildInfo;
+}
+
+bool ExchangeBuilt() {
+#ifdef QOD_NODE_EXCHANGE
+	return true;
+#else
+	return false;
+#endif
 }
 
 void CheckLinkedDuckDB() {

@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge.admin
 
+import ai.starlake.quack.ondemand.state.RowPolicyCommand
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -100,11 +101,8 @@ class AdminSqlParserSpec extends AnyFlatSpec with Matchers:
       Left("OR REPLACE is not supported for ROLE")
 
   it should "reject a quoted \"OR\" keyword lookalike (not OR REPLACE)" in:
-    AdminSqlParser
-      .parse(
-        "CREATE \"OR\" REPLACE ROW POLICY ON t FOR ROLE r USING (1=1)"
-      )
-      .isLeft shouldBe true
+    AdminSqlParser.parse("CREATE \"OR\" REPLACE COLUMN POLICY ON t COLUMN c TO r DENY") shouldBe
+      Left("expected ROW POLICY or COLUMN POLICY after CREATE")
 
   it should "name only reachable options in the CREATE fallback error" in:
     AdminSqlParser.parse("CREATE FOO") shouldBe
@@ -203,58 +201,69 @@ class AdminSqlParserSpec extends AnyFlatSpec with Matchers:
 
   "parse row policies" should "extract the raw predicate between balanced parens" in:
     AdminSqlParser.parse(
-      "CREATE ROW POLICY ON tpch.main.orders FOR ROLE analyst " +
+      "CREATE ROW POLICY p ON tpch.main.orders TO analyst " +
         "USING (region = ${tenantId} OR owner = ${user})"
     ) shouldBe Right(
       AdminCommand.CreateRowPolicy(
+        "p",
         TableRef("tpch", "main", "orders"),
         "analyst",
-        "region = ${tenantId} OR owner = ${user}",
-        orReplace = false
+        RowPolicyCommand.All,
+        Some("region = ${tenantId} OR owner = ${user}"),
+        None
       )
     )
     AdminSqlParser.parse(
-      "CREATE OR REPLACE ROW POLICY ON t FOR ROLE r USING (a IN ('x)', 'y'))"
+      "CREATE ROW POLICY p ON t TO r USING (a IN ('x)', 'y'))"
     ) shouldBe Right(
-      AdminCommand.CreateRowPolicy(TableRef("*", "*", "t"), "r", "a IN ('x)', 'y')", true)
+      AdminCommand.CreateRowPolicy(
+        "p",
+        TableRef("*", "*", "t"),
+        "r",
+        RowPolicyCommand.All,
+        Some("a IN ('x)', 'y')"),
+        None
+      )
     )
-    AdminSqlParser.parse("DROP ROW POLICY IF EXISTS ON t FOR ROLE r") shouldBe
-      Right(AdminCommand.DropRowPolicy(TableRef("*", "*", "t"), "r", ifExists = true))
+    AdminSqlParser.parse("DROP ROW POLICY IF EXISTS p ON t") shouldBe
+      Right(AdminCommand.DropRowPolicy("p", TableRef("*", "*", "t"), ifExists = true))
 
   it should "reject quoted \"IF\" \"EXISTS\" keyword lookalikes in DROP ROW POLICY" in:
-    AdminSqlParser
-      .parse(
-        "DROP ROW POLICY \"IF\" \"EXISTS\" ON t FOR ROLE r"
-      )
-      .isLeft shouldBe true
+    AdminSqlParser.parse("DROP ROW POLICY \"IF\" ON t") shouldBe
+      Right(AdminCommand.DropRowPolicy("IF", TableRef("*", "*", "t"), false))
+    AdminSqlParser.parse("DROP ROW POLICY \"IF\" \"EXISTS\" ON t") shouldBe Left(
+      "expected ON, found 'EXISTS'"
+    )
+    AdminSqlParser.parse("DROP ROW POLICY for ON t") shouldBe
+      Right(AdminCommand.DropRowPolicy("for", TableRef("*", "*", "t"), false))
 
   it should "reject unbalanced or empty predicates" in:
-    AdminSqlParser.parse("CREATE ROW POLICY ON t FOR ROLE r USING (a = (1)").isLeft shouldBe true
-    AdminSqlParser.parse("CREATE ROW POLICY ON t FOR ROLE r USING ()").isLeft shouldBe true
-    AdminSqlParser.parse("CREATE ROW POLICY ON t FOR ROLE r USING (1=1) extra").isLeft shouldBe true
+    AdminSqlParser.parse("CREATE ROW POLICY p ON t TO r USING (a = (1)").isLeft shouldBe true
+    AdminSqlParser.parse("CREATE ROW POLICY p ON t TO r USING ()").isLeft shouldBe true
+    AdminSqlParser.parse("CREATE ROW POLICY p ON t TO r USING (1=1) extra").isLeft shouldBe true
 
   it should "not let a comment's ')' or ';' influence paren depth or the semicolon guard" in:
     AdminSqlParser
       .parse(
-        "CREATE ROW POLICY ON t FOR ROLE r USING (a = 1 -- )"
+        "CREATE ROW POLICY p ON t TO r USING (a = 1 -- )"
       )
       .isLeft shouldBe true
     AdminSqlParser
       .parse(
-        "CREATE ROW POLICY ON t FOR ROLE r USING (a = 1 /* ) */"
+        "CREATE ROW POLICY p ON t TO r USING (a = 1 /* ) */"
       )
       .isLeft shouldBe true
     // Deliberate reversal (comment alignment): a mid-body block comment is now rejected outright,
     // matching the create-time validators - it is no longer skipped and folded into the body.
     AdminSqlParser.parse(
-      "CREATE ROW POLICY ON t FOR ROLE r USING (a = 1 /* ) */ AND b = 2)"
+      "CREATE ROW POLICY p ON t TO r USING (a = 1 /* ) */ AND b = 2)"
     ) shouldBe Left("comments are not allowed in expressions")
-    AdminSqlParser.parse("CREATE ROW POLICY ON t FOR ROLE r USING (a=1;)").isLeft shouldBe true
+    AdminSqlParser.parse("CREATE ROW POLICY p ON t TO r USING (a=1;)").isLeft shouldBe true
 
   it should "reject a body with a trailing line comment before the closing paren" in:
     AdminSqlParser
       .parse(
-        "CREATE ROW POLICY ON t FOR ROLE r USING (\n" +
+        "CREATE ROW POLICY p ON t TO r USING (\n" +
           "  tenant = ${tenantId} -- scope to caller\n" +
           ")"
       )
@@ -262,75 +271,145 @@ class AdminSqlParserSpec extends AnyFlatSpec with Matchers:
 
   it should "keep internal newlines and reject nothing when no trailing comment is present" in:
     AdminSqlParser.parse(
-      "CREATE ROW POLICY ON t FOR ROLE r USING (\n  a = 1\n  AND b = 2\n)"
+      "CREATE ROW POLICY p ON t TO r USING (\n  a = 1\n  AND b = 2\n)"
     ) shouldBe Right(
-      AdminCommand.CreateRowPolicy(TableRef("*", "*", "t"), "r", "a = 1\n  AND b = 2", false)
+      AdminCommand.CreateRowPolicy(
+        "p",
+        TableRef("*", "*", "t"),
+        "r",
+        RowPolicyCommand.All,
+        Some("a = 1\n  AND b = 2"),
+        None
+      )
     )
 
   it should "reject a mid-body comment even when followed by more content on a later line" in:
     // Deliberate reversal (comment alignment): Task 3-era acceptance is gone - any comment
     // content anywhere in the body is now a single rejection surface.
     AdminSqlParser.parse(
-      "CREATE ROW POLICY ON t FOR ROLE r USING (a = 1 -- note\n AND b = 2)"
+      "CREATE ROW POLICY p ON t TO r USING (a = 1 -- note\n AND b = 2)"
     ) shouldBe Left("comments are not allowed in expressions")
 
   it should "reject a comment-only expression body" in:
     AdminSqlParser.parse(
-      "CREATE ROW POLICY ON t FOR ROLE r USING (-- just a comment\n)"
+      "CREATE ROW POLICY p ON t TO r USING (-- just a comment\n)"
     ) shouldBe Left("comments are not allowed in expressions")
 
   it should "not treat comment markers or ; inside string literals as comments" in:
     AdminSqlParser.parse(
-      "CREATE ROW POLICY ON t FOR ROLE r USING (a = '--' AND b = 2)"
+      "CREATE ROW POLICY p ON t TO r USING (a = '--' AND b = 2)"
     ) shouldBe Right(
-      AdminCommand.CreateRowPolicy(TableRef("*", "*", "t"), "r", "a = '--' AND b = 2", false)
+      AdminCommand.CreateRowPolicy(
+        "p",
+        TableRef("*", "*", "t"),
+        "r",
+        RowPolicyCommand.All,
+        Some("a = '--' AND b = 2"),
+        None
+      )
     )
     AdminSqlParser.parse(
-      "CREATE ROW POLICY ON t FOR ROLE r USING (a = '/*' AND b = 2)"
+      "CREATE ROW POLICY p ON t TO r USING (a = '/*' AND b = 2)"
     ) shouldBe Right(
-      AdminCommand.CreateRowPolicy(TableRef("*", "*", "t"), "r", "a = '/*' AND b = 2", false)
+      AdminCommand.CreateRowPolicy(
+        "p",
+        TableRef("*", "*", "t"),
+        "r",
+        RowPolicyCommand.All,
+        Some("a = '/*' AND b = 2"),
+        None
+      )
     )
     AdminSqlParser.parse(
-      "CREATE ROW POLICY ON t FOR ROLE r USING (a = ';' AND b = 2)"
+      "CREATE ROW POLICY p ON t TO r USING (a = ';' AND b = 2)"
     ) shouldBe Right(
-      AdminCommand.CreateRowPolicy(TableRef("*", "*", "t"), "r", "a = ';' AND b = 2", false)
+      AdminCommand.CreateRowPolicy(
+        "p",
+        TableRef("*", "*", "t"),
+        "r",
+        RowPolicyCommand.All,
+        Some("a = ';' AND b = 2"),
+        None
+      )
     )
 
   it should "treat dollar-quoted predicates as opaque string content" in:
     AdminSqlParser.parse(
-      "CREATE ROW POLICY ON t FOR ROLE r USING ($$a = 1 AND b = 2$$)"
+      "CREATE ROW POLICY p ON t TO r USING ($$a = 1 AND b = 2$$)"
     ) shouldBe Right(
-      AdminCommand.CreateRowPolicy(TableRef("*", "*", "t"), "r", "$$a = 1 AND b = 2$$", false)
+      AdminCommand.CreateRowPolicy(
+        "p",
+        TableRef("*", "*", "t"),
+        "r",
+        RowPolicyCommand.All,
+        Some("$$a = 1 AND b = 2$$"),
+        None
+      )
     )
     // A ')' and a ';' inside the dollar-quoted body must not affect paren depth or the
     // semicolon guard.
     AdminSqlParser.parse(
-      "CREATE ROW POLICY ON t FOR ROLE r USING ($$a = ')' ; fake$$)"
+      "CREATE ROW POLICY p ON t TO r USING ($$a = ')' ; fake$$)"
     ) shouldBe Right(
-      AdminCommand.CreateRowPolicy(TableRef("*", "*", "t"), "r", "$$a = ')' ; fake$$", false)
+      AdminCommand.CreateRowPolicy(
+        "p",
+        TableRef("*", "*", "t"),
+        "r",
+        RowPolicyCommand.All,
+        Some("$$a = ')' ; fake$$"),
+        None
+      )
     )
     AdminSqlParser.parse(
-      "CREATE ROW POLICY ON t FOR ROLE r USING ($tag$a = ')' ; fake$tag$)"
+      "CREATE ROW POLICY p ON t TO r USING ($tag$a = ')' ; fake$tag$)"
     ) shouldBe Right(
-      AdminCommand.CreateRowPolicy(TableRef("*", "*", "t"), "r", "$tag$a = ')' ; fake$tag$", false)
+      AdminCommand.CreateRowPolicy(
+        "p",
+        TableRef("*", "*", "t"),
+        "r",
+        RowPolicyCommand.All,
+        Some("$tag$a = ')' ; fake$tag$"),
+        None
+      )
     )
 
   it should "treat E-string predicates as opaque, backslash-escaped string content" in:
     AdminSqlParser.parse(
-      "CREATE ROW POLICY ON t FOR ROLE r USING (a = E'it\\'s a test')"
+      "CREATE ROW POLICY p ON t TO r USING (a = E'it\\'s a test')"
     ) shouldBe Right(
-      AdminCommand.CreateRowPolicy(TableRef("*", "*", "t"), "r", "a = E'it\\'s a test'", false)
+      AdminCommand.CreateRowPolicy(
+        "p",
+        TableRef("*", "*", "t"),
+        "r",
+        RowPolicyCommand.All,
+        Some("a = E'it\\'s a test'"),
+        None
+      )
     )
     // \\ is a literal backslash, not the start of an escape that swallows the closing quote.
     AdminSqlParser.parse(
-      "CREATE ROW POLICY ON t FOR ROLE r USING (a = E'a\\\\' AND b = 2)"
+      "CREATE ROW POLICY p ON t TO r USING (a = E'a\\\\' AND b = 2)"
     ) shouldBe Right(
-      AdminCommand.CreateRowPolicy(TableRef("*", "*", "t"), "r", "a = E'a\\\\' AND b = 2", false)
+      AdminCommand.CreateRowPolicy(
+        "p",
+        TableRef("*", "*", "t"),
+        "r",
+        RowPolicyCommand.All,
+        Some("a = E'a\\\\' AND b = 2"),
+        None
+      )
     )
     AdminSqlParser.parse(
-      "CREATE ROW POLICY ON t FOR ROLE r USING (a = e'lowercase e')"
+      "CREATE ROW POLICY p ON t TO r USING (a = e'lowercase e')"
     ) shouldBe Right(
-      AdminCommand.CreateRowPolicy(TableRef("*", "*", "t"), "r", "a = e'lowercase e'", false)
+      AdminCommand.CreateRowPolicy(
+        "p",
+        TableRef("*", "*", "t"),
+        "r",
+        RowPolicyCommand.All,
+        Some("a = e'lowercase e'"),
+        None
+      )
     )
 
   it should "fail closed on an unterminated dollar-quoted string" in:
@@ -343,18 +422,18 @@ class AdminSqlParserSpec extends AnyFlatSpec with Matchers:
 
   it should "not choke claims() on dollar-quoted or E-string predicates" in:
     AdminSqlParser.claims(
-      "CREATE ROW POLICY ON t FOR ROLE r USING ($$a = 1$$)"
+      "CREATE ROW POLICY p ON t TO r USING ($$a = 1$$)"
     ) shouldBe true
     AdminSqlParser.claims(
-      "CREATE ROW POLICY ON t FOR ROLE r USING ($tag$a = 1$tag$)"
+      "CREATE ROW POLICY p ON t TO r USING ($tag$a = 1$tag$)"
     ) shouldBe true
     AdminSqlParser.claims(
-      "CREATE ROW POLICY ON t FOR ROLE r USING (a = E'it''s fine')"
+      "CREATE ROW POLICY p ON t TO r USING (a = E'it''s fine')"
     ) shouldBe true
 
   "parse column policies" should "handle MASK USING and DENY" in:
     AdminSqlParser.parse(
-      "CREATE COLUMN POLICY ON tpch.main.customers COLUMN email FOR ROLE analyst " +
+      "CREATE COLUMN POLICY ON tpch.main.customers COLUMN email TO analyst " +
         "MASK USING (SHA256(CAST(email AS VARCHAR)))"
     ) shouldBe Right(
       AdminCommand.CreateColumnPolicy(
@@ -367,7 +446,7 @@ class AdminSqlParserSpec extends AnyFlatSpec with Matchers:
       )
     )
     AdminSqlParser.parse(
-      "CREATE OR REPLACE COLUMN POLICY ON customers COLUMN ssn FOR ROLE analyst DENY"
+      "CREATE OR REPLACE COLUMN POLICY ON customers COLUMN ssn TO analyst DENY"
     ) shouldBe Right(
       AdminCommand.CreateColumnPolicy(
         TableRef("*", "*", "customers"),
@@ -378,7 +457,7 @@ class AdminSqlParserSpec extends AnyFlatSpec with Matchers:
         orReplace = true
       )
     )
-    AdminSqlParser.parse("DROP COLUMN POLICY ON customers COLUMN email FOR ROLE analyst") shouldBe
+    AdminSqlParser.parse("DROP COLUMN POLICY ON customers COLUMN email TO analyst") shouldBe
       Right(
         AdminCommand.DropColumnPolicy(TableRef("*", "*", "customers"), "email", "analyst", false)
       )
@@ -630,3 +709,78 @@ class AdminSqlParserSpec extends AnyFlatSpec with Matchers:
     AdminSqlParser.quotedValues("/* don't 'hunter2xy' */ SELEC 1;") should contain("hunter2xy")
     AdminSqlParser.quotedValues("-- users' \"hunter3xy\" isn't 'pw'\nSELEC 1") should
       contain("hunter3xy")
+
+  "named row policies" should "parse CREATE with FOR, TO, USING and WITH CHECK" in {
+    AdminSqlParser.parse(
+      "CREATE ROW POLICY loader_writes ON sales.public.orders FOR insert TO emea_loader WITH CHECK (region = 'EMEA')"
+    ) shouldBe Right(
+      AdminCommand.CreateRowPolicy(
+        "loader_writes",
+        TableRef("sales", "public", "orders"),
+        "emea_loader",
+        RowPolicyCommand.Insert,
+        None,
+        Some("region = 'EMEA'")
+      )
+    )
+    AdminSqlParser.parse("CREATE ROW POLICY \"On\" ON orders TO r USING (a = 1)") shouldBe Right(
+      AdminCommand.CreateRowPolicy(
+        "On",
+        TableRef("*", "*", "orders"),
+        "r",
+        RowPolicyCommand.All,
+        Some("a = 1"),
+        None
+      )
+    )
+  }
+
+  it should "parse ALTER RENAME, ALTER of role and clauses, and DROP by name" in {
+    AdminSqlParser.parse("ALTER ROW POLICY a ON t RENAME TO b") shouldBe
+      Right(AdminCommand.AlterRowPolicy("a", TableRef("*", "*", "t"), RowPolicyChange.Rename("b")))
+    AdminSqlParser.parse("ALTER ROW POLICY a ON t TO mgr USING (x = 1)") shouldBe Right(
+      AdminCommand.AlterRowPolicy(
+        "a",
+        TableRef("*", "*", "t"),
+        RowPolicyChange.Set(Some("mgr"), Some("x = 1"), None)
+      )
+    )
+    AdminSqlParser.parse("ALTER ROW POLICY a ON t") shouldBe
+      Left("expected RENAME TO, TO, USING or WITH CHECK")
+    AdminSqlParser.parse("DROP ROW POLICY IF EXISTS a ON t") shouldBe
+      Right(AdminCommand.DropRowPolicy("a", TableRef("*", "*", "t"), ifExists = true))
+  }
+
+  it should "refuse FOR ROLE, CREATE OR REPLACE and an unnamed policy with hints" in {
+    AdminSqlParser.parse("CREATE ROW POLICY p ON t FOR ROLE r USING (1=1)") shouldBe
+      Left(AdminSqlParser.ForRoleRefusal("ROW"))
+    AdminSqlParser.parse("CREATE COLUMN POLICY ON t COLUMN c FOR ROLE r DENY") shouldBe
+      Left(AdminSqlParser.ForRoleRefusal("COLUMN"))
+    AdminSqlParser.parse("DROP COLUMN POLICY ON t COLUMN c FOR ROLE r") shouldBe
+      Left(AdminSqlParser.ForRoleRefusal("COLUMN"))
+    AdminSqlParser.parse("CREATE OR REPLACE ROW POLICY p ON t TO r USING (1=1)") shouldBe
+      Left(AdminSqlParser.OrReplaceRowRefusal)
+    AdminSqlParser.parse("CREATE ROW POLICY ON t TO r USING (1=1)") shouldBe
+      Left(AdminSqlParser.UnnamedRowRefusal)
+    AdminSqlParser.parse("DROP ROW POLICY ON t") shouldBe Left(AdminSqlParser.UnnamedRowRefusal)
+    AdminSqlParser.parse("DROP ROW POLICY p ON t FOR ROLE r") shouldBe
+      Left(AdminSqlParser.ForRoleRefusal("ROW"))
+    AdminSqlParser.parse("ALTER ROW POLICY p ON t FOR ROLE r USING (1=1)") shouldBe
+      Left(AdminSqlParser.ForRoleRefusal("ROW"))
+  }
+
+  it should "refuse an unknown command and a create with neither clause" in {
+    AdminSqlParser.parse("CREATE ROW POLICY p ON t FOR UPSERT TO r USING (1=1)") shouldBe
+      Left("expected ALL, SELECT, INSERT, UPDATE or DELETE after FOR, found 'UPSERT'")
+    AdminSqlParser.parse("CREATE ROW POLICY p ON t TO r") shouldBe
+      Left("expected USING (...) or WITH CHECK (...)")
+    AdminSqlParser.parse("CREATE ROW POLICY p ON t TO r WITH CHECK a = 1") shouldBe
+      Left("expected ( after WITH CHECK")
+  }
+
+  it should "claim ALTER ROW POLICY as an admin statement and keep SHOW ... FOR ROLE" in {
+    AdminSqlParser.claims("ALTER ROW POLICY a ON t RENAME TO b") shouldBe true
+    AdminSqlParser.parse("SHOW ROW POLICIES FOR ROLE r") shouldBe
+      Right(AdminCommand.ShowRowPolicies(PolicyFilter.ForRole("r")))
+    AdminSqlParser.parse("SHOW GRANTS FOR ROLE r") shouldBe Right(AdminCommand.ShowGrants("r"))
+  }

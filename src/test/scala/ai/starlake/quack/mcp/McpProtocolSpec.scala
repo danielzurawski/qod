@@ -103,7 +103,8 @@ class McpProtocolSpec extends AnyFlatSpec with Matchers:
       tools = List(echoTool, failTool, adminTool) ++ namingTools,
       serverVersion = "test",
       limits = RestLimitsConfig(),
-      textForTenant = t => if t.contains("names-the-server") then "withheld" else t
+      textForTenant = t => if t.contains("names-the-server") then "withheld" else t,
+      managedBucketMask = ai.starlake.quack.ondemand.storage.ManagedBucketMask.Noop
     ).routes.orNotFound
 
   private def postWith(body: String, authorization: Option[String]): Response[IO] =
@@ -299,7 +300,8 @@ class McpProtocolSpec extends AnyFlatSpec with Matchers:
       tools = List(echoTool),
       serverVersion = "test",
       limits = limits,
-      textForTenant = identity
+      textForTenant = identity,
+      managedBucketMask = ai.starlake.quack.ondemand.storage.ManagedBucketMask.Noop
     ).routes.orNotFound
 
   private def mcpRequest(bearer: String): Request[IO] =
@@ -390,8 +392,149 @@ class McpProtocolSpec extends AnyFlatSpec with Matchers:
         List(echoTool, restTool),
         "test",
         RestLimitsConfig(),
-        identity
+        identity,
+        ai.starlake.quack.ondemand.storage.ManagedBucketMask.Noop
       )
     }
     thrown.getMessage should include("rest")
+  }
+
+  // ---------- Managed storage: the real bucket is a superuser's to see ----------
+
+  private val managedMask = ai.starlake.quack.ondemand.storage
+    .ManagedBucketMask("qod-managed", "http://127.0.0.1:19000", "managed-storage")
+
+  private val locationTools = List(
+    McpToolDef(
+      name = "managed_ok",
+      description = "answers a managed location",
+      inputSchema = Json.obj("type" -> Json.fromString("object")),
+      adminOnly = false,
+      run = (_, _) =>
+        IO.pure(Right(Json.obj("dataPath" -> Json.fromString("s3://qod-managed/acme_x-1/"))))
+    ),
+    McpToolDef(
+      name = "managed_error",
+      description = "fails naming a managed location",
+      inputSchema = Json.obj("type" -> Json.fromString("object")),
+      adminOnly = false,
+      run = (_, _) =>
+        IO.pure(Left("IO Error: GET 'http://127.0.0.1:19000/qod-managed/acme_x-1/f.parquet'"))
+    ),
+    McpToolDef(
+      name = "tenant_rows",
+      description = "answers a tenant's own data",
+      inputSchema = Json.obj("type" -> Json.fromString("object")),
+      adminOnly = false,
+      run = (_, _) =>
+        IO.pure(
+          Right(
+            Json.obj(
+              "rows" -> Json.arr(
+                Json.arr(
+                  Json.fromString("https://example.com/qod-managed/x.csv"),
+                  Json.fromString("127.0.0.1:19000")
+                )
+              )
+            )
+          )
+        )
+    ),
+    McpToolDef(
+      name = "connect_error",
+      description = "fails naming the managed endpoint alone",
+      inputSchema = Json.obj("type" -> Json.fromString("object")),
+      adminOnly = false,
+      run = (_, _) =>
+        IO.pure(
+          Left(
+            "IO Error: Could not connect to server error for HTTP HEAD to " +
+              "'http://127.0.0.1:19999/qod-managed/acme_x-1/f.parquet' via 127.0.0.1:19000"
+          )
+        )
+    )
+  )
+
+  /** A `run_sql` stand-in: its `sql` argument's first literal as the result row, or DuckDB's error
+    * echoing the statement when `fail` is set.
+    */
+  private val guessTool = McpToolDef(
+    name = "run_guess",
+    description = "echoes the caller's statement",
+    inputSchema = Json.obj("type" -> Json.fromString("object")),
+    adminOnly = false,
+    run = (_, args) =>
+      val sql     = args("sql").flatMap(_.asString).getOrElse("")
+      val literal = sql.dropWhile(_ != '\'').drop(1).takeWhile(_ != '\'')
+      IO.pure(
+        if args("fail").flatMap(_.asBoolean).contains(true) then
+          Left(s"Conversion Error: Could not convert string '$literal' to INT32\n\nLINE 1: $sql")
+        else Right(Json.obj("rows" -> Json.arr(Json.arr(Json.fromString(literal)))))
+      )
+  )
+
+  private def locationText(tool: String, token: String, args: Json = Json.obj()): Option[String] =
+    val app = new McpRoutes(
+      cfg = McpConfig(),
+      resolvePat = resolvePat,
+      tools = guessTool :: locationTools,
+      serverVersion = "test",
+      limits = RestLimitsConfig(),
+      textForTenant = identity,
+      managedBucketMask = managedMask
+    ).routes.orNotFound
+    val params = Json.obj("name" -> Json.fromString(tool), "arguments" -> args)
+    val req    = Request[IO](Method.POST, Uri.unsafeFromString("/mcp"))
+      .withEntity(rpc("tools/call", params = params))
+      .putHeaders(
+        org.http4s.Header.Raw(org.typelevel.ci.CIString("Authorization"), s"Bearer $token")
+      )
+    bodyJson(app.run(req).unsafeRunSync()).hcursor
+      .downField("result")
+      .downField("content")
+      .downN(0)
+      .get[String]("text")
+      .toOption
+
+  "tools/call (managed storage)" should "show a tenant's token the display bucket" in {
+    locationText("managed_ok", UserPat) shouldBe
+      Some("""{"dataPath":"s3://managed-storage/acme_x-1/"}""")
+    locationText("managed_error", AdminPat) shouldBe
+      Some("IO Error: GET 's3://managed-storage/acme_x-1/f.parquet'")
+  }
+
+  it should "leave a tenant's own data alone in a result, the managed bucket's name included" in {
+    locationText("tenant_rows", UserPat) shouldBe
+      Some("""{"rows":[["https://example.com/qod-managed/x.csv","127.0.0.1:19000"]]}""")
+  }
+
+  it should "mask an error broadly: any host, and the endpoint alone" in {
+    locationText("connect_error", AdminPat) shouldBe
+      Some(
+        "IO Error: Could not connect to server error for HTTP HEAD to " +
+          "'s3://managed-storage/acme_x-1/f.parquet' via managed-storage"
+      )
+  }
+
+  it should "show a superuser's token the real location" in {
+    locationText("managed_ok", McpSuperuserPat.Token) shouldBe
+      Some("""{"dataPath":"s3://qod-managed/acme_x-1/"}""")
+    locationText("managed_error", McpSuperuserPat.Token) shouldBe
+      Some("IO Error: GET 'http://127.0.0.1:19000/qod-managed/acme_x-1/f.parquet'")
+  }
+
+  it should "answer a guess at the managed location exactly like a wrong one" in {
+    for guess <- List("s3://qod-managed/x", "s3://not-it-at/x", "qod-managed", "127.0.0.1:19000")
+    do
+      val sql                 = s"SELECT CAST('$guess' AS INT)"
+      def call(fail: Boolean) = locationText(
+        "run_guess",
+        UserPat,
+        Json.obj("sql" -> Json.fromString(sql), "fail" -> Json.fromBoolean(fail))
+      )
+      withClue(guess) {
+        call(fail = false) shouldBe Some(s"""{"rows":[["$guess"]]}""")
+        call(fail = true) shouldBe
+          Some(s"Conversion Error: Could not convert string '$guess' to INT32\n\nLINE 1: $sql")
+      }
   }

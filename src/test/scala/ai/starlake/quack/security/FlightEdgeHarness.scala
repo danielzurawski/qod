@@ -130,7 +130,12 @@ object FlightEdgeHarness:
         * bundles those handles name.
         */
       keys: ai.starlake.quack.edge.authz.NodeKeys =
-        ai.starlake.quack.edge.authz.NodeKeys.ephemeral()
+        ai.starlake.quack.edge.authz.NodeKeys.ephemeral(),
+      /** The SQL admin dialect over the harness's supervisor, wired as `Main` wires it; None (the
+        * default) leaves it off.
+        */
+      adminExecutor: Option[PoolSupervisor => ai.starlake.quack.edge.admin.AdminStatementExecutor] =
+        None
   )
 
   /** Boot a [[FlightEdgeServer]] on an ephemeral loopback port: the edge binds port 0 and the
@@ -166,7 +171,8 @@ object FlightEdgeHarness:
       /** Where the edge records a refused handshake; a spec that reads those rows passes its own.
         */
       audit: ai.starlake.quack.ondemand.telemetry.HandshakeAudit =
-        ai.starlake.quack.ondemand.telemetry.HandshakeAudit.noop
+        ai.starlake.quack.ondemand.telemetry.HandshakeAudit.noop,
+      patOf: String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal] = _ => None
   ): Harness =
     val host = "127.0.0.1"
 
@@ -187,7 +193,7 @@ object FlightEdgeHarness:
       )
     )
 
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val backend = stubBackend
     val sup     = new PoolSupervisor(backend, tracker, store)
     sup.restore()
@@ -208,7 +214,8 @@ object FlightEdgeHarness:
       stmtInstruments = si,
       journal = wiring.journal,
       protectedWriteGuard = wiring.protectedWriteGuard,
-      metadataFilterRewriter = wiring.metadataFilterRewriter
+      metadataFilterRewriter = wiring.metadataFilterRewriter,
+      adminExecutor = wiring.adminExecutor.map(_(sup))
     )
 
     val authSvc = authService.getOrElse(
@@ -246,7 +253,8 @@ object FlightEdgeHarness:
       authorize,
       sup.policyVersions,
       _ => ai.starlake.quack.ondemand.api.SessionTokenStore.LookupResult.Invalid,
-      audit
+      audit,
+      patOf = patOf
     )
     srv.start()
 

@@ -25,6 +25,7 @@ import io.circe.Json
 
 import java.nio.file.{Files, Path}
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.duration._
 import scala.util.control.NonFatal
 
@@ -104,19 +105,22 @@ object BranchWiring extends LazyLogging:
     /** `call` within `mergeTimeoutSec`. The bound holds even when the send is stuck: the production
       * client's send is uncancelable (a blocking POST with no request timeout of its own), so
       * waiting for it to end, as `timeoutTo` does, would hold the answer for as long as the node
-      * hangs. The send is abandoned instead, and ends when `backend.stop` kills the node. The
-      * cancel still reaches it: once the statement in flight answers, a list closes its connection
-      * and sends no other, so only a COMMIT the client had already begun to send can land after a
-      * timeout.
+      * hangs. The send is abandoned instead, and ends when `backend.stop` kills the node. `abandon`
+      * runs before the timeout is answered: `timeoutAndForget` answers once it has started the
+      * fiber that cancels `call`, which may not have run yet, so a list is told by `abandon` too.
+      * Once the statement in flight answers, the list closes its connection and sends no other, so
+      * only a COMMIT the client had already begun to send can land after a timeout.
       */
-    private def bounded[A](call: IO[Either[String, A]]): IO[Either[String, A]] =
+    private def bounded[A](abandon: IO[Unit])(call: IO[Either[String, A]]): IO[Either[String, A]] =
       call
         .timeoutAndForget(cfg.mergeTimeoutSec.seconds)
-        .recover { case _: TimeoutException =>
+        .recoverWith { case _: TimeoutException =>
           val sec = cfg.mergeTimeoutSec
-          Left(
-            s"${MergeExecutor.TimedOut}the merge node did not answer within ${sec}s; " +
-              "raise QOD_BRANCH_MERGE_TIMEOUT_SEC if the stage needs longer"
+          abandon.as(
+            Left(
+              s"${MergeExecutor.TimedOut}the merge node did not answer within ${sec}s; " +
+                "raise QOD_BRANCH_MERGE_TIMEOUT_SEC if the stage needs longer"
+            )
           )
         }
 
@@ -132,14 +136,22 @@ object BranchWiring extends LazyLogging:
     // A close is a blocking POST (the DISCONNECT), so it runs on the blocking pool.
     private def on(node: RunningNode): MergeNode = new MergeNode:
       def exec(statements: List[String]): IO[Either[String, Unit]] =
-        bounded(
-          adapter
-            .sendAll(node, statements, ai.starlake.quack.edge.authz.NodePrincipal.System)
-            .map(_.left.map(reasonOf(statements, _)))
-        )
+        IO(new AtomicBoolean(false)).flatMap { abandoned =>
+          bounded(IO(abandoned.set(true)))(
+            adapter
+              .sendAll(
+                node,
+                statements,
+                ai.starlake.quack.edge.authz.NodePrincipal.System,
+                () => abandoned.get
+              )
+              .map(_.left.map(reasonOf(statements, _)))
+          )
+        }
 
+      // One statement: nothing follows it for a timeout to stop.
       def rows(sql: String): IO[Either[String, List[List[Json]]]] =
-        bounded(send(node, sql).flatMap {
+        bounded(IO.unit)(send(node, sql).flatMap {
           case QuackResponse.Failed(err, _)       => IO.pure(Left(textOf(err)))
           case QuackResponse.Ok(reader, _, close) =>
             IO.blocking(ArrowRowsDecoder.decode(reader, MergeNodeMaxRows))

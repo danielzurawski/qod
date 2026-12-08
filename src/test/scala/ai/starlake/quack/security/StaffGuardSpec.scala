@@ -73,6 +73,7 @@ class StaffGuardSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
         "/api/tenant/list",
         "/api/profile/s3/list",
         "/api/profile/pools",
+        "/api/profile/databases",
         "/api/profile/usage",
         "/api/profile/statements",
         "/api/profile/recoverable",
@@ -177,6 +178,7 @@ class StaffGuardSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
         "/api/profile/s3/add",
         "/api/profile/s3/remove",
         "/api/profile/pools",
+        "/api/profile/databases",
         "/api/profile/usage",
         "/api/profile/statements",
         "/api/profile/recoverable",
@@ -474,7 +476,8 @@ class StaffGuardSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
     tools = Nil,
     serverVersion = "test",
     limits = RestLimitsConfig(),
-    textForTenant = identity
+    textForTenant = identity,
+    managedBucketMask = ai.starlake.quack.ondemand.storage.ManagedBucketMask.Noop
   ).routes.orNotFound
 
   private def mcpPing(token: String): Status =

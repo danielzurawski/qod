@@ -21,6 +21,7 @@ import ai.starlake.quack.ondemand.runtime.{
   FleetQuackBackend,
   KubernetesQuackBackend,
   LocalQuackBackend,
+  QodNodeBinary,
   QuackBackend
 }
 import ai.starlake.quack.ondemand.state.FleetServerStore
@@ -68,7 +69,11 @@ object BootFactories extends LazyLogging:
           nodeKeys = nodeKeys,
           nodeExtensions = mgrCfg.nodeExtensions,
           nodeFiles = mgrCfg.nodeFiles,
-          nodeAuthzLimits = mgrCfg.nodeAuthzLimits
+          nodeAuthzLimits = mgrCfg.nodeAuthzLimits,
+          // Maintenance and merge nodes (ephemeralBackend) never exchange: only pool nodes lease
+          // the exchange port.
+          exchange = nodeBin.exists(QodNodeBinary.servesExchange(_)),
+          pgTls = ai.starlake.quack.ondemand.PgTls.fromConfig(mgrCfg.defaultMetastore)
         )
       case rt if RuntimeType.isKubernetes(rt) =>
         val k8s = new io.fabric8.kubernetes.client.KubernetesClientBuilder().build()
@@ -83,11 +88,13 @@ object BootFactories extends LazyLogging:
           serviceAccount = mgrCfg.k8s.serviceAccount,
           serviceType = mgrCfg.k8s.serviceType,
           runAsUser = mgrCfg.k8s.runAsUser,
+          azureWorkloadIdentity = mgrCfg.k8s.azureWorkloadIdentity,
           stopTimeoutSec = mgrCfg.k8s.stopTimeoutSec,
           nodeKeys = nodeKeys,
           nodeExtensions = mgrCfg.nodeExtensions,
           nodeFiles = mgrCfg.nodeFiles,
-          nodeAuthzLimits = mgrCfg.nodeAuthzLimits
+          nodeAuthzLimits = mgrCfg.nodeAuthzLimits,
+          pgTls = Some(ai.starlake.quack.ondemand.PgTls.fromConfig(mgrCfg.defaultMetastore))
         )
       case rt if RuntimeType.isFleet(rt) =>
         val proxies =
@@ -137,7 +144,8 @@ object BootFactories extends LazyLogging:
         nodeKeys = nodeKeys,
         nodeExtensions = mgrCfg.nodeExtensions,
         nodeFiles = mgrCfg.nodeFiles,
-        nodeAuthzLimits = mgrCfg.nodeAuthzLimits
+        nodeAuthzLimits = mgrCfg.nodeAuthzLimits,
+        pgTls = ai.starlake.quack.ondemand.PgTls.fromConfig(mgrCfg.defaultMetastore)
       )
     else main
 

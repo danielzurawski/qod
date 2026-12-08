@@ -125,6 +125,7 @@ object McpToolCatalog:
     admin("set_pool_init_sql", "Replace a pool's init SQL."),
     admin("set_pool_pod_template", "Set a pool's Kubernetes pod template (superuser only)."),
     admin("set_pool_autoscale", "Set or clear a pool's autoscale band."),
+    admin("set_pool_split", "Turn a pool's distributed queries on or off."),
     admin("set_node_max_concurrent", "Set one node's max concurrent statements."),
     admin("create_database", "Register a database (tenant-db) in a tenant."),
     admin("list_databases_admin", "Admin view of a tenant's databases and their config."),
@@ -169,8 +170,11 @@ object McpToolCatalog:
     admin("update_column_policy", "Change a column policy."),
     admin("delete_column_policy", "Delete a column policy."),
     admin("list_column_policies", "List the column policies attached to a role."),
-    admin("create_row_policy", "Attach a row-level security predicate to a role."),
-    admin("update_row_policy", "Replace a row policy's predicate."),
+    admin("create_row_policy", "Attach a named row-level security predicate to a role."),
+    admin(
+      "update_row_policy",
+      "Rename a row policy, move it to another role, or change its predicate."
+    ),
     admin("delete_row_policy", "Delete a row policy."),
     admin("list_row_policies", "List the row policies attached to a role."),
     admin("grant_pool_permission", "Grant pool access to a user or a group."),

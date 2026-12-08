@@ -7,10 +7,10 @@ DuckDB 2.0.1 C++ planner interfaces. The gateway SQL rewrite and enforcement sel
 have been removed. `QOD_RLS_ENABLED=false` disables row policies; every manager replica
 must use the same setting.
 
-Node protocol 10 and signed handle version 8 are mandatory, the same generation as
+Node protocol 10 and signed handle version 8 or later are mandatory (this release: protocol 13, handle version 11), the same generation as
 [native column security](node-column-security.md).
-Rebuild and vendor every platform's qod-node binary, deploy the matching node image
-and fleet CLI, and restart the nodes before enabling the feature. Older handles and nodes fail closed. No policy-table or DuckLake metadata migration is required.
+Run this release's qod-node on every platform (the jar and the qod wheel bundle it), deploy the
+matching node image and fleet CLI, and restart the nodes before enabling the feature. Older handles and nodes fail closed. Enabling node row security migrates neither the policy tables nor DuckLake metadata. Upgrading QoD is a separate matter: Liquibase 0062 names every row policy and is one way (see the changelog).
 
 ## Data flow and trust
 
@@ -98,7 +98,8 @@ different signed policy vector is installed.
 - Ordinary users with an applicable policy on a target table cannot write it, INSERT
   included, even with an INSERT grant. A loader with an INSERT grant and no applicable
   row policy can insert. Superuser and internal connections bypass this RLS restriction;
-  read-only catalog rules still apply. A future write
+  read-only catalog rules still apply. `FOR SELECT` and `FOR ALL` policies behave alike on
+  the node; every policy filters reads, and its holder cannot write the table. A future write
   policy must distinguish visibility (`USING`) from validation of proposed values
   (`WITH CHECK`). The gateway's protected-write checks stay mounted too: they refuse
   the other writes to such a table before a node sees them, and pass a plain INSERT to

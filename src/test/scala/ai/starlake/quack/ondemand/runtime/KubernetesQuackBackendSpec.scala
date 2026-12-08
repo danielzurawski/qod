@@ -50,6 +50,54 @@ class KubernetesQuackBackendSpec
       .withName(node.podName.get)
       .get() should not be null
 
+  // A pod deleted on its own (`kubectl delete pod`, an eviction, a node drain) leaves its Service, so
+  // the respawn meets an existing one. The chart's Role grants `patch` on services, not `update`:
+  // a PUT was refused there and every such respawn failed. The write must be a PATCH, and must keep
+  // what the API server filled in.
+  it should "respawn over a Service a deleted pod left, with a patch and never an update" in:
+    val backend = new KubernetesQuackBackend(
+      client = server.getClient,
+      namespace = "default",
+      image = "starlakeai/quack:test",
+      quackPort = 8080,
+      podLabel = "managed-by=quack-on-demand",
+      startupTimeoutSec = 5,
+      readPodReady = _ => true,
+      nodeKeys = ai.starlake.quack.edge.authz.NodeKeys.ephemeral(),
+      nodeAuthzLimits = ai.starlake.quack.NodeAuthzLimitsConfig(),
+      nodeFiles = ai.starlake.quack.NodeFilesConfig()
+    )
+    val spec = NodeSpec(
+      PoolKey("acme", "acme_default", "sales"),
+      "quack-left1",
+      Role.Dual,
+      metastore = Map("pgHost" -> "pg"),
+      s3 = Map.empty
+    )
+    backend.start(spec).unsafeRunSync()
+    val services = server.getClient.services.inNamespace("default")
+    services
+      .withName("quack-left1")
+      .edit(((s: io.fabric8.kubernetes.api.model.Service) => {
+        s.getSpec.setClusterIP("10.96.7.7")
+        s
+      }): java.util.function.UnaryOperator[io.fabric8.kubernetes.api.model.Service])
+    server.getClient.pods.inNamespace("default").withName("quack-left1").delete()
+    val mock   = server.getKubernetesMockServer
+    val before = mock.getRequestCount
+    (1 to before).foreach(_ => mock.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS))
+    backend.start(spec).unsafeRunSync()
+    val sent = Iterator
+      .continually(mock.takeRequest(100, java.util.concurrent.TimeUnit.MILLISECONDS))
+      .takeWhile(_ != null)
+      .map(r => s"${r.getMethod} ${r.getPath}")
+      .toList
+    sent.filter(_.contains("/services/")) should not be empty
+    sent.filter(r => r.startsWith("PUT ") && r.contains("/services/")) shouldBe empty
+    sent.exists(r => r.startsWith("PATCH ") && r.contains("/services/quack-left1")) shouldBe true
+    server.getClient.pods.inNamespace("default").withName("quack-left1").get() should not be null
+    services.withName("quack-left1").get().getSpec.getClusterIP shouldBe "10.96.7.7"
+
   it should "stop() waits out the pod delete and still succeeds when everything is already gone" in:
     val backend = new KubernetesQuackBackend(
       client = server.getClient,
@@ -75,6 +123,7 @@ class KubernetesQuackBackendSpec
       "QOD_S3_REGION"            -> "us-east-1",
       "QOD_S3_URL_STYLE"         -> "path",
       "QOD_S3_USE_SSL"           -> "false",
+      "QOD_AZURE_ACCOUNT_NAME"   -> "acct",
       // Unrelated env var that must NOT be copied through.
       "PATH" -> "/usr/bin"
     )
@@ -123,6 +172,7 @@ class KubernetesQuackBackendSpec
     env.get("QOD_S3_REGION") shouldBe Some("us-east-1")
     env.get("QOD_S3_URL_STYLE") shouldBe Some("path")
     env.get("QOD_S3_USE_SSL") shouldBe Some("false")
+    env.get("QOD_AZURE_ACCOUNT_NAME") shouldBe Some("acct")
     env.contains("PATH") shouldBe false
 
   // SEC-1: the object-store settings are the manager's own. A tenant-db's metastore (tenant-admin

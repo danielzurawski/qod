@@ -33,7 +33,9 @@ object ConnectionContext:
       connectionId: String,
       user: String,
       grants: Option[SessionGrants],
-      expiresAt: Instant
+      expiresAt: Instant,
+      /** The personal access token the session was opened with, if any. */
+      patId: Option[String] = None
   ):
     def expired(now: Instant = Instant.now()): Boolean = !now.isBefore(expiresAt)
 
@@ -74,10 +76,13 @@ object ConnectionContext:
       connectionId: String,
       user: String,
       grants: Option[SessionGrants],
-      ttlSec: Long = DefaultTtlSec
+      ttlSec: Long = DefaultTtlSec,
+      patId: Option[String] = None,
+      notAfter: Option[Instant] = None
   ): Unit =
-    val exp = Instant.now().plusSeconds(ttlSec)
-    byPeer.put(peer, Entry(key, connectionId, user, grants, exp)); ()
+    val ttlEnd = Instant.now().plusSeconds(ttlSec)
+    val exp    = notAfter.filter(_.isBefore(ttlEnd)).getOrElse(ttlEnd)
+    byPeer.put(peer, Entry(key, connectionId, user, grants, exp, patId)); ()
 
   /** Return the entry if present AND not expired. Expired entries are evicted lazily on access so a
     * long-idle peerId doesn't accumulate.
@@ -94,6 +99,16 @@ object ConnectionContext:
     */
   def evictExpired(now: Instant = Instant.now()): Int =
     val gone = byPeer.iterator.collect { case (peer, e) if e.expired(now) => peer }.toList
+    gone.foreach(drop)
+    gone.size
+
+  /** Drop every session opened with one of `patIds` (a revoked token): its next call has to
+    * authenticate again, and is refused. Returns how many were dropped.
+    */
+  def dropByPats(patIds: Set[String]): Int =
+    val gone = byPeer.iterator.collect {
+      case (peer, e) if e.patId.exists(patIds.contains) => peer
+    }.toList
     gone.foreach(drop)
     gone.size
 

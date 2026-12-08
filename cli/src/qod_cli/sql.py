@@ -13,6 +13,18 @@ import sys
 
 from .config import Settings
 
+PAT_PREFIX = "qod_pat_"
+
+
+def credentials(settings) -> tuple[str, str]:
+    """The Basic pair the FlightSQL connection sends: an explicit user and password win; else a
+    personal access token in QOD_TOKEN, as the password of the user `token`."""
+    if settings.sql_password:
+        return settings.sql_user, settings.sql_password
+    if settings.token.startswith(PAT_PREFIX):
+        return "token", settings.token
+    return settings.sql_user, settings.sql_password
+
 
 class SqlClient:
     def __init__(self, conn):
@@ -36,9 +48,10 @@ class SqlClient:
         scheme = "grpc+tls" if settings.edge_tls else "grpc"
         uri = f"{scheme}://{settings.edge_host}:{settings.edge_port}"
         hdr = DatabaseOptions.RPC_CALL_HEADER_PREFIX.value
+        user, password = credentials(settings)
         db_kwargs = {
-            "username": settings.sql_user,
-            "password": settings.sql_password,
+            "username": user,
+            "password": password,
             hdr + "tenant": settings.tenant,
             hdr + "pool": settings.pool,
         }

@@ -107,6 +107,21 @@ int main() {
 	                     "{\"aliasOf\":null,\"name\":\"qod_authz_stats\",\"schema\":\"main\",\"type\":\"table\"}"}) {
 		Expect(Contains(fns, listed), std::string("functions: missing ") + listed);
 	}
+	// Plan E's fragment writer is gone with node protocol 13.
+	Expect(!Contains(fns, "{\"aliasOf\":null,\"name\":\"qod_split_write\",\"schema\":\"main\",\"type\":\"table\"}"),
+	       "functions: qod_split_write is still listed");
+	// The distributed engine's functions: every one in a build with the engine (Linux and macOS), none in a
+	// build without it (QOD_NODE_ENGINE off: Windows). The classification keeps them either way.
+#ifdef QOD_NODE_ENGINE
+	const bool engine = true;
+#else
+	const bool engine = false;
+#endif
+	for (auto *name : {"qod_exchange_close", "qod_exchange_open", "qod_exchange_send", "qod_input", "qod_plan_write"}) {
+		auto listed = std::string("{\"aliasOf\":null,\"name\":\"") + name + "\",\"schema\":\"main\",\"type\":\"table\"}";
+		Expect(Contains(fns, listed) == engine,
+		       std::string("functions: ") + name + (engine ? " is not listed" : " is listed without the engine"));
+	}
 	for (auto &e : fns) {
 		auto v = qod::ParseJson(e);
 		Expect(v.object.size() == 4 && v.object.count("aliasOf") && v.object.count("name") && v.object.count("schema") &&

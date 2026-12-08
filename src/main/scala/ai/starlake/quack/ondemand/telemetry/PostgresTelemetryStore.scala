@@ -35,7 +35,7 @@ final class PostgresTelemetryStore(
     hc.setMinimumIdle(1)
     hc.setConnectionTimeout(5000)
     hc.setPoolName("qod-telemetry")
-    new HikariDataSource(hc)
+    new HikariDataSource(ai.starlake.quack.ondemand.state.ReadCommitted.pin(hc))
 
   private def withConn[A](f: Connection => A): A =
     val c = dataSource.getConnection
@@ -230,8 +230,11 @@ final class PostgresTelemetryStore(
       serializedAppend(PostgresTelemetryStore.StatementAppendLock) { c =>
         val ps = c.prepareStatement(
           "INSERT INTO qodstate_stmt_history" +
-            " (ts, username, tenant, pool, node_id, sql, status, duration_ms, prepare_ms, error, pat_id)" +
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " (ts, username, tenant, pool, node_id, sql, status, duration_ms, prepare_ms, error, pat_id," +
+            " tenant_db, shape, run_mode, fragments, bytes_read, split_reason, pipeline_breaker, tasks, compute_ms," +
+            " run_profile)" +
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?," +
+            " CAST(? AS jsonb))"
         )
         try
           events.foreach { e =>
@@ -250,6 +253,28 @@ final class PostgresTelemetryStore(
             )
             ps.setString(10, e.error.orNull)
             ps.setString(11, e.patId.orNull)
+            ps.setString(12, e.tenantDb.orNull)
+            ps.setString(13, e.shape.orNull)
+            ps.setString(14, e.runMode)
+            ps.setObject(
+              15,
+              e.fragments.map(java.lang.Integer.valueOf).orNull,
+              java.sql.Types.INTEGER
+            )
+            ps.setObject(
+              16,
+              e.bytesRead.map(java.lang.Long.valueOf).orNull,
+              java.sql.Types.BIGINT
+            )
+            ps.setString(17, e.splitReason.orNull)
+            ps.setBoolean(18, e.pipelineBreaker)
+            ps.setString(19, StatementTask.toJson(e.tasks).orNull)
+            ps.setObject(
+              20,
+              e.computeMs.map(java.lang.Long.valueOf).orNull,
+              java.sql.Types.BIGINT
+            )
+            ps.setString(21, e.runProfile.orNull)
             ps.addBatch()
           }
           ps.executeBatch()
@@ -297,36 +322,105 @@ final class PostgresTelemetryStore(
         else builtParts.map(_._1).mkString(" WHERE ", " AND ", "")
       val limitVal = math.max(1, math.min(q.limit, 500))
       val sql      =
-        "SELECT id, ts, username, tenant, pool, node_id, sql," +
-          " status, duration_ms, prepare_ms, error, pat_id" +
+        s"SELECT $StatementColumns" +
           s" FROM qodstate_stmt_history$whereSql ORDER BY id ${orderOf(q.afterId)} LIMIT $limitVal"
       val ps = c.prepareStatement(sql)
       try
         builtParts.foldLeft(1) { case (idx, (_, setter)) => setter(ps, idx) }
         val rs  = ps.executeQuery()
         val out = ListBuffer.empty[StatementRow]
-        while rs.next() do
-          val prepMs = {
-            val v = rs.getLong("prepare_ms")
-            if rs.wasNull() then None else Some(v)
-          }
-          out += StatementRow(
-            rs.getLong("id"),
-            StatementEvent(
-              rs.getTimestamp("ts").toInstant,
-              rs.getString("username"),
-              rs.getString("tenant"),
-              rs.getString("pool"),
-              rs.getString("node_id"),
-              rs.getString("sql"),
-              rs.getLong("duration_ms"),
-              prepMs,
-              rs.getString("status"),
-              Option(rs.getString("error")),
-              Option(rs.getString("pat_id"))
-            )
-          )
+        while rs.next() do out += statementRowOf(rs, runProfile = None)
         out.toList
+      finally ps.close()
+    }
+
+  override def statementById(id: Long): Option[StatementRow] =
+    withConn { c =>
+      val ps = c.prepareStatement(
+        s"SELECT $StatementColumns, run_profile::text AS run_profile" +
+          " FROM qodstate_stmt_history WHERE id = ?"
+      )
+      try
+        ps.setLong(1, id)
+        val rs = ps.executeQuery()
+        if rs.next() then Some(statementRowOf(rs, runProfile = Option(rs.getString("run_profile"))))
+        else None
+      finally ps.close()
+    }
+
+  /** The columns a statement row is read from (never `run_profile`, which only [[statementById]]
+    * reads).
+    */
+  private val StatementColumns: String =
+    "id, ts, username, tenant, pool, node_id, sql," +
+      " status, duration_ms, prepare_ms, error, pat_id," +
+      " tenant_db, shape, run_mode, fragments, bytes_read, split_reason, pipeline_breaker," +
+      " tasks::text AS tasks, compute_ms"
+
+  private def statementRowOf(rs: java.sql.ResultSet, runProfile: Option[String]): StatementRow =
+    def long(column: String): Option[Long] =
+      val v = rs.getLong(column)
+      if rs.wasNull() then None else Some(v)
+    val fragments = {
+      val v = rs.getInt("fragments")
+      if rs.wasNull() then None else Some(v)
+    }
+    StatementRow(
+      rs.getLong("id"),
+      StatementEvent(
+        rs.getTimestamp("ts").toInstant,
+        rs.getString("username"),
+        rs.getString("tenant"),
+        rs.getString("pool"),
+        rs.getString("node_id"),
+        rs.getString("sql"),
+        rs.getLong("duration_ms"),
+        long("prepare_ms"),
+        rs.getString("status"),
+        Option(rs.getString("error")),
+        Option(rs.getString("pat_id")),
+        tenantDb = Option(rs.getString("tenant_db")),
+        shape = Option(rs.getString("shape")),
+        runMode = rs.getString("run_mode"),
+        fragments = fragments,
+        bytesRead = long("bytes_read"),
+        splitReason = Option(rs.getString("split_reason")),
+        pipelineBreaker = rs.getBoolean("pipeline_breaker"),
+        tasks = StatementTask.fromJson(Option(rs.getString("tasks"))),
+        computeMs = long("compute_ms"),
+        runProfile = runProfile
+      )
+    )
+
+  override def recentMeasuredRuns(perShape: Int, limit: Int): List[MeasuredRun] =
+    withConn { c =>
+      // The partial index idx_qodstate_stmt_history_measured (0065) holds exactly these rows. The
+      // window runs over all of them before the LIMIT (bounded by history retention); the timeout
+      // keeps a slow control plane from holding the boot, whose caller then starts empty.
+      val ps = c.prepareStatement(
+        "SELECT tenant, tenant_db, pool, shape, duration_ms, bytes_read FROM (" +
+          "SELECT tenant, tenant_db, pool, shape, duration_ms, bytes_read, ts, id, row_number() OVER" +
+          " (PARTITION BY tenant, tenant_db, pool, shape ORDER BY ts DESC, id DESC) AS n" +
+          " FROM qodstate_stmt_history WHERE bytes_read > 0 AND run_mode = 'one_node'" +
+          " AND status = 'ok' AND shape IS NOT NULL AND tenant_db IS NOT NULL AND pipeline_breaker) r" +
+          " WHERE n <= ? ORDER BY ts DESC, id DESC LIMIT ?"
+      )
+      try
+        ps.setQueryTimeout(PostgresTelemetryStore.MeasuredRunsTimeoutSec)
+        ps.setInt(1, perShape)
+        ps.setInt(2, limit)
+        val rs  = ps.executeQuery()
+        val out = ListBuffer.empty[MeasuredRun]
+        while rs.next() do
+          out += MeasuredRun(
+            rs.getString(1),
+            rs.getString(2),
+            rs.getString(3),
+            rs.getString(4),
+            rs.getLong(5),
+            rs.getLong(6)
+          )
+        out.toList.reverse
       finally ps.close()
     }
 
@@ -403,7 +497,7 @@ final class PostgresTelemetryStore(
             val insHour = c.prepareStatement(
               "INSERT INTO qodstate_stmt_rollup" +
                 " (bucket_start, granularity, tenant, pool, username," +
-                "  stmt_count, error_count, denied_count, engine_ms_sum," +
+                "  stmt_count, error_count, denied_count, engine_ms_sum, compute_ms_sum," +
                 "  p50_ms, p95_ms, p99_ms)" +
                 // date_trunc on a timestamptz truncates in the session timezone; the
                 // AT TIME ZONE 'UTC' round-trip pins truncation to UTC boundaries so
@@ -414,6 +508,9 @@ final class PostgresTelemetryStore(
                 "   count(*) FILTER (WHERE status NOT IN ('ok', 'denied'))," +
                 "   count(*) FILTER (WHERE status = 'denied')," +
                 "   COALESCE(sum(duration_ms), 0)," +
+                // Compute time beside the wall time (plan E, decision 25): a distributed run's every
+                // task. engine_ms_sum stays the time callers waited, which tenant users read.
+                "   COALESCE(sum(COALESCE(compute_ms, duration_ms)), 0)," +
                 "   percentile_cont(0.5)  WITHIN GROUP (ORDER BY duration_ms)," +
                 "   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)," +
                 "   percentile_cont(0.99) WITHIN GROUP (ORDER BY duration_ms)" +
@@ -441,7 +538,7 @@ final class PostgresTelemetryStore(
             val insDay = c.prepareStatement(
               "INSERT INTO qodstate_stmt_rollup" +
                 " (bucket_start, granularity, tenant, pool, username," +
-                "  stmt_count, error_count, denied_count, engine_ms_sum," +
+                "  stmt_count, error_count, denied_count, engine_ms_sum, compute_ms_sum," +
                 "  p50_ms, p95_ms, p99_ms)" +
                 " SELECT date_trunc('day', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'," +
                 "   'day', tenant, pool, username," +
@@ -449,6 +546,9 @@ final class PostgresTelemetryStore(
                 "   count(*) FILTER (WHERE status NOT IN ('ok', 'denied'))," +
                 "   count(*) FILTER (WHERE status = 'denied')," +
                 "   COALESCE(sum(duration_ms), 0)," +
+                // Compute time beside the wall time (plan E, decision 25): a distributed run's every
+                // task. engine_ms_sum stays the time callers waited, which tenant users read.
+                "   COALESCE(sum(COALESCE(compute_ms, duration_ms)), 0)," +
                 "   NULL, NULL, NULL" +
                 " FROM qodstate_stmt_history" +
                 " WHERE ts >= ? AND ts < ?" +
@@ -499,7 +599,8 @@ final class PostgresTelemetryStore(
       val whereSql   = builtParts.map(_._1).mkString(" WHERE ", " AND ", "")
       val sql        =
         "SELECT bucket_start, granularity, tenant, pool, username," +
-          " stmt_count, error_count, denied_count, engine_ms_sum, p50_ms, p95_ms, p99_ms" +
+          " stmt_count, error_count, denied_count, engine_ms_sum, p50_ms, p95_ms, p99_ms," +
+          " COALESCE(compute_ms_sum, engine_ms_sum) AS compute_ms_sum" +
           s" FROM qodstate_stmt_rollup$whereSql" +
           " ORDER BY bucket_start ASC, tenant ASC, pool ASC, username ASC"
       val ps = c.prepareStatement(sql)
@@ -523,7 +624,8 @@ final class PostgresTelemetryStore(
             engineMsSum = rs.getLong("engine_ms_sum"),
             p50Ms = optDouble("p50_ms"),
             p95Ms = optDouble("p95_ms"),
-            p99Ms = optDouble("p99_ms")
+            p99Ms = optDouble("p99_ms"),
+            computeMsSum = rs.getLong("compute_ms_sum")
           )
         out.toList
       finally ps.close()
@@ -577,7 +679,8 @@ final class PostgresTelemetryStore(
       val whereSql   = builtParts.map(_._1).mkString(" WHERE ", " AND ", "")
       val sql        =
         s"SELECT $keyCols, bucket_start," +
-          " sum(stmt_count), sum(error_count), sum(denied_count), sum(engine_ms_sum)" +
+          " sum(stmt_count), sum(error_count), sum(denied_count), sum(engine_ms_sum)," +
+          " sum(COALESCE(compute_ms_sum, engine_ms_sum))" +
           s" FROM qodstate_stmt_rollup$whereSql" +
           s" GROUP BY $keyCols, bucket_start" +
           s" ORDER BY $keyCols, bucket_start"
@@ -598,7 +701,8 @@ final class PostgresTelemetryStore(
               statements = rs.getLong(keyCount + 2),
               errors = rs.getLong(keyCount + 3),
               denied = rs.getLong(keyCount + 4),
-              engineMs = rs.getLong(keyCount + 5)
+              engineMs = rs.getLong(keyCount + 5),
+              computeMs = rs.getLong(keyCount + 6)
             )
         finally rs.close()
 
@@ -626,6 +730,9 @@ final class PostgresTelemetryStore(
   override def close(): Unit = if !dataSource.isClosed then dataSource.close()
 
 object PostgresTelemetryStore:
+
+  /** The boot load's bound: past it the query fails and the shape statistics start empty. */
+  val MeasuredRunsTimeoutSec = 30
 
   /** Class of the append locks, in the two-int advisory key space (see `PatStore.LockClass`). */
   val AppendLockClass: Int = 0x51544c4d // "QTLM"

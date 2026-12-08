@@ -10,7 +10,9 @@
 #   BUILD             - `docker build` this repo's Dockerfile and tag the
 #                       result starlakeai/quack-on-demand:local (same image
 #                       name as the published one so the rest of this script
-#                       is identical for both flows)
+#                       is identical for both flows). The image bundles
+#                       qod-node, which git does not track: run
+#                       scripts/dev/fetch-qod-node-binaries.sh first
 #   LOCAL             - reuse starlakeai/quack-on-demand:local from a prior
 #                       BUILD without pulling or rebuilding (falls back to a
 #                       build when that image is absent)

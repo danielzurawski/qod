@@ -1,0 +1,19 @@
+# A session handle NodeHandlesSpec (Scala) mints from fixed inputs, and the prelude statement that
+# carries it (NodeHandles.prelude); handle_test.cpp verifies the handle and reads it back out of the
+# prelude (qod::PreludeHandle), so the two sides agree on both byte for byte. `context` is the
+# canonical session context NodeHandlesSpec builds (DecideContext.json) and `ctx` its SHA-256, the
+# handle's ctx; `credentials` is the canonical [id, updatedAt] array of the user's S3 credentials
+# (UserS3Credentials.digestJson) and `creds` its SHA-256, the handle's creds; `path` is the session
+# default path the handle carries (the pool's USE prelude target); `readOnly` lists the pool's
+# read-only catalogs it carries, comma-separated in the handle's (sorted) order (decision 24).
+# qod-node compares ctx, creds and path, and refuses every write into the readOnly catalogs.
+# Regenerate both sides together if either format changes (handle version 11, node protocol 13).
+key=bafdaeb38095c6be835ce8d4b771938bc7fe634c2f4a6e5ca0ea80a617340c70
+context={"claims":{},"columnPolicies":[],"groups":["g-1"],"permissions":[{"catalog":"acme_db","schema":"main","table":"*","verb":"RO"}],"pool":"acme/acme_db/bi","restriction":null,"roles":["r-1"],"rowPolicies":[],"user":"u-1","verbCeiling":null}
+ctx=adb8d82ce78c4c903829f0ba0b875bf1a859b3ad4f6feec627750c8ac5ee1b93
+credentials=[["0123456789abcdef0123456789abcdef",1761100000000]]
+creds=47704f89f0e8ec522fa737b3918c984890d673214b120afe91f24e4d53bc52e4
+path=acme_db.main
+readOnly=crm,erp_pg
+handle=eyJ2IjoxMSwibm9kZSI6InF1YWNrLWFjbWUtZGItYmktMSIsInJlcGxpY2EiOiJodHRwOi8vMTAuMC4wLjE6MjA5MDAiLCJwcmluY2lwYWwiOnsiaWQiOiJ1LTEiLCJuYW1lIjoiYWxpY2UiLCJ0ZW5hbnQiOiJhY21lIiwic3VwZXJ1c2VyIjpmYWxzZSwic3lzdGVtIjpmYWxzZX0sInBvb2wiOiJhY21lL2FjbWVfZGIvYmkiLCJwb2xpY3lWZXJzaW9uIjo0MiwiY3R4IjoiYWRiOGQ4MmNlNzhjNGM5MDM4MjlmMGJhMGI4NzViZjFhODU5YjNhZDRmNmZlZWM2Mjc3NTBjOGFjNWVlMWI5MyIsImNyZWRzIjoiNDc3MDRmODlmMGU4ZWM1MjJmYTczN2IzOTE4Yzk4NDg5MGQ2NzMyMTRiMTIwYWZlOTFmMjRlNGQ1M2JjNTJlNCIsInBhdGgiOiJhY21lX2RiLm1haW4iLCJ0YXNrIjoiIiwicmVhZE9ubHkiOlsiY3JtIiwiZXJwX3BnIl0sInJvd1BvbGljaWVzIjpbXSwiY29sdW1uUG9saWNpZXMiOltdLCJwb2xpY3lCdW5kbGUiOiIiLCJub25jZSI6IjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmIiwiZXhwIjoxNzYxMjAwMDYwMDAwfQ.37c887a9090996435293c4979330fde9e51baaef97c861472065e340850467d7
+prelude=CALL system.main.qod_session('eyJ2IjoxMSwibm9kZSI6InF1YWNrLWFjbWUtZGItYmktMSIsInJlcGxpY2EiOiJodHRwOi8vMTAuMC4wLjE6MjA5MDAiLCJwcmluY2lwYWwiOnsiaWQiOiJ1LTEiLCJuYW1lIjoiYWxpY2UiLCJ0ZW5hbnQiOiJhY21lIiwic3VwZXJ1c2VyIjpmYWxzZSwic3lzdGVtIjpmYWxzZX0sInBvb2wiOiJhY21lL2FjbWVfZGIvYmkiLCJwb2xpY3lWZXJzaW9uIjo0MiwiY3R4IjoiYWRiOGQ4MmNlNzhjNGM5MDM4MjlmMGJhMGI4NzViZjFhODU5YjNhZDRmNmZlZWM2Mjc3NTBjOGFjNWVlMWI5MyIsImNyZWRzIjoiNDc3MDRmODlmMGU4ZWM1MjJmYTczN2IzOTE4Yzk4NDg5MGQ2NzMyMTRiMTIwYWZlOTFmMjRlNGQ1M2JjNTJlNCIsInBhdGgiOiJhY21lX2RiLm1haW4iLCJ0YXNrIjoiIiwicmVhZE9ubHkiOlsiY3JtIiwiZXJwX3BnIl0sInJvd1BvbGljaWVzIjpbXSwiY29sdW1uUG9saWNpZXMiOltdLCJwb2xpY3lCdW5kbGUiOiIiLCJub25jZSI6IjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmIiwiZXhwIjoxNzYxMjAwMDYwMDAwfQ.37c887a9090996435293c4979330fde9e51baaef97c861472065e340850467d7')

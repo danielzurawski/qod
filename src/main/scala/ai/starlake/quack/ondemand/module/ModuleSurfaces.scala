@@ -4,6 +4,7 @@ import ai.starlake.quack.ondemand.rbac.{DeclaredPermission, PlatformPermissions}
 import ai.starlake.quack.spi.{
   ConsoleLink,
   ConsoleLinkAudience,
+  ConsoleLinkGroup,
   ConsolePage,
   ManagerModule,
   PlatformPermission,
@@ -28,7 +29,8 @@ final case class ResolvedConsoleLink(
     id: String,
     label: String,
     href: String,
-    audience: ConsoleLinkAudience
+    audience: ConsoleLinkAudience,
+    group: ConsoleLinkGroup = ConsoleLinkGroup.Top
 )
 
 /** A module's federated source type as `GET /api/federated-source-types` lists it: `label` is its
@@ -280,7 +282,7 @@ object ModuleSurfaces:
         if !linkIds.add(l.id) then err("its id is declared twice")
         if l.label.trim.isEmpty then err("its label is blank")
         linkHrefRefusal(d.mounts, l.href).foreach(err)
-        links += ResolvedConsoleLink(name, l.id, l.label, l.href, l.audience)
+        links += ResolvedConsoleLink(name, l.id, l.label, l.href, l.audience, l.group)
       }
     }
     declared.filter(_.hasSurface).foreach { d =>

@@ -303,7 +303,7 @@ export default function RoleSection({ tenant }: { tenant: string | null }) {
                     {
                       id: 'row-policies',
                       label: withCount('Row policies', rowPolicyCount),
-                      body: <RoleRowPoliciesSection roleId={selected.id} onCount={setRowPolicyCount} />,
+                      body: <RoleRowPoliciesSection roleId={selected.id} tenant={tenant} onCount={setRowPolicyCount} />,
                     },
                   ]),
                 ]}

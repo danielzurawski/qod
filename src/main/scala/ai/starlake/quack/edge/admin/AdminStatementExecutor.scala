@@ -473,74 +473,91 @@ final class AdminStatementExecutor(
             }
         }
 
-      case AdminCommand.CreateRowPolicy(ref, role, pred, orReplace) =>
+      case AdminCommand.CreateRowPolicy(name, ref, role, command, using, check) =>
         roleByName(ctx, role).flatMap {
           case Left(f)  => IO.pure(Left(f))
           case Right(r) =>
-            supervisor.listRowPoliciesByRole(r.id).flatMap { existing =>
-              // The node applies every policy of the role whose names fold to the table's as
-              // DuckDB binds names, row policies ORed, so the one to replace is found by folded
-              // names, and a replace leaves exactly one (dropping any stored before writes folded).
-              PolicyScope.matchingRows(existing, ref.catalog, ref.schema, ref.table) match
-                case p :: others if orReplace =>
-                  inOrder(
-                    supervisor.replaceRowPolicy(p.id, ref.catalog, ref.schema, ref.table, pred) ::
-                      others.map(o => supervisor.deleteRowPolicy(o.id))
-                  ).map(_.map { _ =>
-                    auditOk(
-                      ctx,
-                      AuditActions.RoleRowPolicySet,
-                      target = Some(p.id),
-                      Map("role" -> role, "table" -> ref.toString) ++ mergedDetail(others.map(_.id))
-                    )
-                    AdminResults.ok(s"row policy on $ref replaced")
-                  })
-                case _ :: _ =>
-                  IO.pure(
-                    Left(
-                      RouterFailure.AlreadyExists(
-                        s"row policy already exists on $ref for role $role; use CREATE OR REPLACE"
-                      )
-                    )
-                  )
-                case Nil =>
-                  mut(supervisor.createRowPolicy(r.id, ref.catalog, ref.schema, ref.table, pred)) {
-                    p =>
-                      auditOk(
-                        ctx,
-                        AuditActions.RoleRowPolicySet,
-                        target = Some(p.id),
-                        Map("role" -> role, "table" -> ref.toString)
-                      )
-                      AdminResults.ok(s"row policy on $ref created")
-                  }
+            mut(
+              supervisor.createRowPolicy(
+                r.id,
+                ref.catalog,
+                ref.schema,
+                ref.table,
+                name,
+                command,
+                using,
+                check
+              )
+            ) { p =>
+              auditOk(
+                ctx,
+                AuditActions.RoleRowPolicySet,
+                target = Some(p.id),
+                Map(
+                  "role"    -> role,
+                  "table"   -> ref.toString,
+                  "name"    -> name,
+                  "command" -> command.sql
+                )
+              )
+              AdminResults.ok(s"row policy $name on $ref created")
             }
         }
 
-      case AdminCommand.DropRowPolicy(ref, role, ifExists) =>
-        roleByName(ctx, role).flatMap {
-          case Left(_) if ifExists => IO.pure(Right(AdminResults.ok("row policy absent")))
-          case Left(f)             => IO.pure(Left(f))
-          case Right(r)            =>
-            supervisor.listRowPoliciesByRole(r.id).flatMap { existing =>
-              // Every policy whose names fold to the table's applies there, so all of them go.
-              PolicyScope.matchingRows(existing, ref.catalog, ref.schema, ref.table) match
-                case Nil if ifExists => IO.pure(Right(AdminResults.ok("row policy absent")))
-                case Nil             =>
-                  IO.pure(Left(RouterFailure.NotFound(s"not_found: row policy on $ref for $role")))
-                case matches =>
-                  inOrder(matches.map(p => supervisor.deleteRowPolicy(p.id))).map(_.map { _ =>
-                    matches.foreach(p =>
-                      auditOk(
-                        ctx,
-                        AuditActions.RoleRowPolicyDelete,
-                        target = Some(p.id),
-                        Map("role" -> role, "table" -> ref.toString)
-                      )
-                    )
-                    AdminResults.ok(s"row policy on $ref dropped")
-                  })
-            }
+      case AdminCommand.AlterRowPolicy(name, ref, change) =>
+        allRowPolicies(ctx).flatMap { all =>
+          PolicyScope.namedRow(all.map(_._2), ref.catalog, ref.schema, ref.table, name) match
+            case None =>
+              IO.pure(Left(RouterFailure.NotFound(s"not_found: row policy $name on $ref")))
+            case Some(p) =>
+              val roleIdE: IO[Either[RouterFailure, Option[String]]] = change match
+                case RowPolicyChange.Set(Some(roleName), _, _) =>
+                  roleByName(ctx, roleName).map(_.map(r => Some(r.id)))
+                case _ => IO.pure(Right(None))
+              roleIdE.flatMap {
+                case Left(f)       => IO.pure(Left(f))
+                case Right(roleId) =>
+                  val (newName, using, check) = change match
+                    case RowPolicyChange.Rename(n)    => (Some(n), None, None)
+                    case RowPolicyChange.Set(_, u, c) => (None, u, c)
+                  supervisor.alterRowPolicy(p.id, newName, roleId, using, check).flatMap {
+                    case Left(e)        => IO.pure(Left(toFailure(e)))
+                    case Right(altered) =>
+                      // By id when a role name cannot be read: the change is committed.
+                      IO.blocking(supervisor.listRoles(ctx.tenantId).map(r => r.id -> r.name).toMap)
+                        .handleError(_ => Map.empty[String, String])
+                        .map { names =>
+                          auditOk(
+                            ctx,
+                            AuditActions.RoleRowPolicySet,
+                            target = Some(p.id),
+                            Map("table" -> ref.toString) ++
+                              altered.auditDetail(id => names.getOrElse(id, id))
+                          )
+                          Right(AdminResults.ok(s"row policy $name on $ref altered"))
+                        }
+                  }
+              }
+        }
+
+      case AdminCommand.DropRowPolicy(name, ref, ifExists) =>
+        allRowPolicies(ctx).flatMap { all =>
+          PolicyScope.namedRow(all.map(_._2), ref.catalog, ref.schema, ref.table, name) match
+            case None if ifExists => IO.pure(Right(AdminResults.ok("row policy absent")))
+            case None             =>
+              IO.pure(Left(RouterFailure.NotFound(s"not_found: row policy $name on $ref")))
+            case Some(p) =>
+              val role =
+                all.collectFirst { case (r, q) if q.id == p.id => r.name }.getOrElse(p.roleId)
+              mut(supervisor.deleteRowPolicy(p.id)) { _ =>
+                auditOk(
+                  ctx,
+                  AuditActions.RoleRowPolicyDelete,
+                  target = Some(p.id),
+                  Map("role" -> role, "table" -> ref.toString, "name" -> name)
+                )
+                AdminResults.ok(s"row policy $name on $ref dropped")
+              }
         }
 
       case AdminCommand.CreateColumnPolicy(ref, col, role, action, transform, orReplace) =>
@@ -548,7 +565,7 @@ final class AdminStatementExecutor(
           case Left(f)  => IO.pure(Left(f))
           case Right(r) =>
             supervisor.listColumnPoliciesByRole(r.id).flatMap { existing =>
-              // As for row policies: found by folded names, and a replace leaves exactly one.
+              // Found by folded names, and a replace leaves exactly one.
               PolicyScope.matchingColumns(existing, ref.catalog, ref.schema, ref.table, col) match
                 case p :: others if orReplace =>
                   inOrder(
@@ -785,13 +802,15 @@ final class AdminStatementExecutor(
               applyFilter(all, filter)(p => (p.catalogName, p.schemaName, p.tableName))
             Right(
               AdminResults.table(
-                List("role", "catalog", "schema", "table", "predicate"),
+                List("name", "role", "catalog", "schema", "table", "command", "predicate"),
                 filtered.map { case (r, p) =>
                   List(
+                    Some(p.name),
                     Some(r.name),
                     Some(p.catalogName),
                     Some(p.schemaName),
                     Some(p.tableName),
+                    Some(p.command.sql),
                     Some(p.predicateSql)
                   )
                 }

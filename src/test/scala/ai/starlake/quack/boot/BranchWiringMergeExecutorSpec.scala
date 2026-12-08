@@ -114,6 +114,9 @@ class BranchWiringMergeExecutorSpec extends AnyFlatSpec with Matchers:
   private final class FakeClient(answer: String => IO[QuackResponse])
       extends QuackHttpClient(TestArrow.sharedAllocator):
     val sent = ListBuffer.empty[String]
+
+    /** The `abandoned` of each list handed over, in order. */
+    val abandonedFlags = new ConcurrentLinkedQueue[() => Boolean]()
     override def query(
         endpoint: String,
         token: String,
@@ -126,8 +129,10 @@ class BranchWiringMergeExecutorSpec extends AnyFlatSpec with Matchers:
         endpoint: String,
         token: String,
         authorize: () => String,
-        statements: List[String]
+        statements: List[String],
+        abandoned: () => Boolean
     ): IO[Either[ListFailure, Unit]] =
+      abandonedFlags.add(abandoned)
       statements.zipWithIndex.foldLeft(IO.pure[Either[ListFailure, Unit]](Right(()))) {
         case (done, (sql, entry)) =>
           done.flatMap {
@@ -622,6 +627,38 @@ class BranchWiringMergeExecutorSpec extends AnyFlatSpec with Matchers:
       eventually(10.seconds)(allocator.getAllocatedMemory == 0L)
       allocator.close()
   }
+
+  it should "mark the list abandoned before it answers the timeout, whenever the cancel lands" in {
+    // `timeoutAndForget` answers once it has started the fiber that cancels the list, which may
+    // not have run yet: on a busy runtime the statement in flight can answer first, and a list
+    // relying on the cancel alone then sends its COMMIT. The flag stops it, so it must be set by
+    // the time the timeout is answered.
+    val gate = new CountDownLatch(1)
+    try
+      listening { port =>
+        val client = new FakeClient(sql =>
+          val ok = IO(QuackResponse.Ok(TestArrow.emptyReader(), 1L, () => ()))
+          if sql.contains("UPDATE") then
+            IO.blocking(gate.await(GateSafetyNet.toSeconds, TimeUnit.SECONDS)) *> ok
+          else ok
+        )
+        val out = executorOver(new FakeBackend(port), client)
+          .withNode(spec)(_.exec(List("BEGIN", "UPDATE x SET i = 1", "COMMIT")))
+          .unsafeRunSync()
+        out.left.toOption.exists(_.startsWith(MergeExecutor.TimedOut)) shouldBe true
+        client.abandonedFlags.asScala.toList.map(_()) shouldBe List(true)
+      }
+    finally gate.countDown()
+  }
+
+  it should "not mark a list that answered in time abandoned" in
+    listening { port =>
+      val client = new FakeClient(_ => IO(QuackResponse.Ok(TestArrow.emptyReader(), 1L, () => ())))
+      executorOver(new FakeBackend(port), client)
+        .withNode(spec)(_.exec(List("BEGIN", "UPDATE x SET i = 1", "COMMIT")))
+        .unsafeRunSync() shouldBe Right(())
+      client.abandonedFlags.asScala.toList.map(_()) shouldBe List(false)
+    }
 
   /** An Apply's shape over the real client on `wire`: what `exec` answers. */
   private def applyOver(wire: ListWire): Either[String, Unit] =

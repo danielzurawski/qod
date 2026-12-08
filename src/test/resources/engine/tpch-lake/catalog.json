@@ -1,0 +1,5214 @@
+{
+  "snapshot" : 78,
+  "tables" : [
+    {
+      "columnStats" : {
+        "1" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "374983",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "749991",
+            "min" : "375008",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "1124999",
+            "min" : "750016",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "1500000",
+            "min" : "1125024",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "1874983",
+            "min" : "1500001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "2249991",
+            "min" : "1875008",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "2624999",
+            "min" : "2250016",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "3000000",
+            "min" : "2625024",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "3374983",
+            "min" : "3000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "3749991",
+            "min" : "3375008",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "4124999",
+            "min" : "3750016",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "4500000",
+            "min" : "4125024",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "4874983",
+            "min" : "4500001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "5249991",
+            "min" : "4875008",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "5624999",
+            "min" : "5250016",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "6000000",
+            "min" : "5625024",
+            "nullCount" : 0
+          }
+        ],
+        "10" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "O",
+            "min" : "F",
+            "nullCount" : 0
+          }
+        ],
+        "11" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "1998-12-01",
+            "min" : "1992-01-03",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "1998-12-01",
+            "min" : "1992-01-02",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "1998-12-01",
+            "min" : "1992-01-02",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "1998-12-01",
+            "min" : "1992-01-02",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "1998-11-30",
+            "min" : "1992-01-02",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "1998-11-30",
+            "min" : "1992-01-02",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "1998-12-01",
+            "min" : "1992-01-03",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "1998-12-01",
+            "min" : "1992-01-03",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "1998-12-01",
+            "min" : "1992-01-02",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "1998-12-01",
+            "min" : "1992-01-03",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "1998-12-01",
+            "min" : "1992-01-02",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "1998-11-30",
+            "min" : "1992-01-02",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "1998-11-30",
+            "min" : "1992-01-03",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "1998-12-01",
+            "min" : "1992-01-02",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "1998-12-01",
+            "min" : "1992-01-02",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "1998-11-30",
+            "min" : "1992-01-02",
+            "nullCount" : 0
+          }
+        ],
+        "12" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "1998-10-31",
+            "min" : "1992-01-31",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "1998-10-31",
+            "min" : "1992-01-31",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "1998-10-31",
+            "min" : "1992-01-31",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "1998-10-31",
+            "min" : "1992-01-31",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "1998-10-31",
+            "min" : "1992-01-31",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "1998-10-31",
+            "min" : "1992-01-31",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "1998-10-31",
+            "min" : "1992-01-31",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "1998-10-31",
+            "min" : "1992-01-31",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "1998-10-31",
+            "min" : "1992-01-31",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "1998-10-31",
+            "min" : "1992-01-31",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "1998-10-30",
+            "min" : "1992-01-31",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "1998-10-31",
+            "min" : "1992-01-31",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "1998-10-31",
+            "min" : "1992-01-31",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "1998-10-31",
+            "min" : "1992-02-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "1998-10-31",
+            "min" : "1992-01-31",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "1998-10-30",
+            "min" : "1992-01-31",
+            "nullCount" : 0
+          }
+        ],
+        "13" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "1998-12-25",
+            "min" : "1992-01-04",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "1998-12-27",
+            "min" : "1992-01-05",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "1998-12-31",
+            "min" : "1992-01-07",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "1998-12-28",
+            "min" : "1992-01-06",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "1998-12-28",
+            "min" : "1992-01-05",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "1998-12-26",
+            "min" : "1992-01-05",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "1998-12-30",
+            "min" : "1992-01-08",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "1998-12-30",
+            "min" : "1992-01-07",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "1998-12-28",
+            "min" : "1992-01-09",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "1998-12-27",
+            "min" : "1992-01-08",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "1998-12-30",
+            "min" : "1992-01-05",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "1998-12-29",
+            "min" : "1992-01-11",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "1998-12-27",
+            "min" : "1992-01-07",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "1998-12-27",
+            "min" : "1992-01-09",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "1998-12-28",
+            "min" : "1992-01-06",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "1998-12-29",
+            "min" : "1992-01-06",
+            "nullCount" : 0
+          }
+        ],
+        "14" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "TAKE BACK RETURN",
+            "min" : "COLLECT COD",
+            "nullCount" : 0
+          }
+        ],
+        "15" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "TRUCK",
+            "min" : "AIR",
+            "nullCount" : 0
+          }
+        ],
+        "16" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "zzle: pending i",
+            "min" : " Tiresias ",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "zzle. regul",
+            "min" : " Tiresias across the packages wake even exc",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "zzle. special, unusua",
+            "min" : " Tiresias ",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "zzle. regular accounts",
+            "min" : " Tiresias ",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "zzle. quickly ironic foxes boost. slyly ",
+            "min" : " Tiresias above",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "zzle. theodol",
+            "min" : " Tiresias after th",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "zzle? blithely ironi",
+            "min" : " Tiresias ",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "zzle. slyly pendi",
+            "min" : " Tiresias affix quickly f",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "zzle: silently ex",
+            "min" : " Tiresias ",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "zzle. quickl",
+            "min" : " Tiresias ",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "zzle? blithely regular foxes upon the quick",
+            "min" : " Tiresias ",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "zzle. regular dependencies along the re",
+            "min" : " Tiresias among the ",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "zzle. unusual, special requests",
+            "min" : " Tiresias about the slyly unus",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "zzle. blithely ",
+            "min" : " Tiresias aga",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "zzle? slyly final platelets sleep quickly. ",
+            "min" : " Tiresias ",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "zzle. regular fox",
+            "min" : " Tiresias above the furiously final th",
+            "nullCount" : 0
+          }
+        ],
+        "2" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "200000",
+            "min" : "2",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "200000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "200000",
+            "min" : "2",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "199999",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "200000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "200000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "200000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "200000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "199999",
+            "min" : "2",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "200000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "200000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "200000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "199999",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "200000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "200000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "200000",
+            "min" : "1",
+            "nullCount" : 0
+          }
+        ],
+        "3" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          }
+        ],
+        "4" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "7",
+            "min" : "1",
+            "nullCount" : 0
+          }
+        ],
+        "5" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "50.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          }
+        ],
+        "6" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "104899.50",
+            "min" : "904.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "104899.50",
+            "min" : "901.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "104049.50",
+            "min" : "905.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "104449.50",
+            "min" : "907.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "104649.50",
+            "min" : "904.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "104849.50",
+            "min" : "907.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "104949.50",
+            "min" : "904.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "104649.50",
+            "min" : "905.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "104449.50",
+            "min" : "904.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "104599.50",
+            "min" : "906.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "104899.50",
+            "min" : "906.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "104599.50",
+            "min" : "914.01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "104399.50",
+            "min" : "904.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "104749.50",
+            "min" : "903.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "104449.50",
+            "min" : "908.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "104649.50",
+            "min" : "907.00",
+            "nullCount" : 0
+          }
+        ],
+        "7" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "0.10",
+            "min" : "0.00",
+            "nullCount" : 0
+          }
+        ],
+        "8" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "0.08",
+            "min" : "0.00",
+            "nullCount" : 0
+          }
+        ],
+        "9" : [
+          {
+            "exact" : true,
+            "fileId" : 0,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 1,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 2,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 3,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 4,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 5,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 6,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 7,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 8,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 9,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 10,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 11,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 12,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 13,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 14,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 15,
+            "max" : "R",
+            "min" : "A",
+            "nullCount" : 0
+          }
+        ]
+      },
+      "columns" : [
+        {
+          "id" : 1,
+          "name" : "l_orderkey",
+          "type" : "int64"
+        },
+        {
+          "id" : 2,
+          "name" : "l_partkey",
+          "type" : "int64"
+        },
+        {
+          "id" : 3,
+          "name" : "l_suppkey",
+          "type" : "int64"
+        },
+        {
+          "id" : 4,
+          "name" : "l_linenumber",
+          "type" : "int64"
+        },
+        {
+          "id" : 5,
+          "name" : "l_quantity",
+          "type" : "decimal(15,2)"
+        },
+        {
+          "id" : 6,
+          "name" : "l_extendedprice",
+          "type" : "decimal(15,2)"
+        },
+        {
+          "id" : 7,
+          "name" : "l_discount",
+          "type" : "decimal(15,2)"
+        },
+        {
+          "id" : 8,
+          "name" : "l_tax",
+          "type" : "decimal(15,2)"
+        },
+        {
+          "id" : 9,
+          "name" : "l_returnflag",
+          "type" : "varchar"
+        },
+        {
+          "id" : 10,
+          "name" : "l_linestatus",
+          "type" : "varchar"
+        },
+        {
+          "id" : 11,
+          "name" : "l_shipdate",
+          "type" : "date"
+        },
+        {
+          "id" : 12,
+          "name" : "l_commitdate",
+          "type" : "date"
+        },
+        {
+          "id" : 13,
+          "name" : "l_receiptdate",
+          "type" : "date"
+        },
+        {
+          "id" : 14,
+          "name" : "l_shipinstruct",
+          "type" : "varchar"
+        },
+        {
+          "id" : 15,
+          "name" : "l_shipmode",
+          "type" : "varchar"
+        },
+        {
+          "id" : 16,
+          "name" : "l_comment",
+          "type" : "varchar"
+        }
+      ],
+      "files" : [
+        {
+          "id" : 0,
+          "pathHash" : -910206811836832976,
+          "recordCount" : 374749,
+          "sizeBytes" : 12876251
+        },
+        {
+          "id" : 1,
+          "pathHash" : -5580793579023047278,
+          "recordCount" : 375859,
+          "sizeBytes" : 12917321
+        },
+        {
+          "id" : 2,
+          "pathHash" : -4790447773590555144,
+          "recordCount" : 374308,
+          "sizeBytes" : 12853719
+        },
+        {
+          "id" : 3,
+          "pathHash" : -3715631140908765851,
+          "recordCount" : 374663,
+          "sizeBytes" : 12867735
+        },
+        {
+          "id" : 4,
+          "pathHash" : 1749054809475303965,
+          "recordCount" : 375880,
+          "sizeBytes" : 12911717
+        },
+        {
+          "id" : 5,
+          "pathHash" : -6842894680944401589,
+          "recordCount" : 374577,
+          "sizeBytes" : 12862331
+        },
+        {
+          "id" : 6,
+          "pathHash" : -3415696034285034647,
+          "recordCount" : 374480,
+          "sizeBytes" : 12863950
+        },
+        {
+          "id" : 7,
+          "pathHash" : 6978929437568545926,
+          "recordCount" : 375155,
+          "sizeBytes" : 12889888
+        },
+        {
+          "id" : 8,
+          "pathHash" : -488518971616580740,
+          "recordCount" : 375453,
+          "sizeBytes" : 12895434
+        },
+        {
+          "id" : 9,
+          "pathHash" : -3418796972948738324,
+          "recordCount" : 375684,
+          "sizeBytes" : 12904406
+        },
+        {
+          "id" : 10,
+          "pathHash" : 6151832836977198935,
+          "recordCount" : 374732,
+          "sizeBytes" : 12871943
+        },
+        {
+          "id" : 11,
+          "pathHash" : 5482908677199556354,
+          "recordCount" : 375043,
+          "sizeBytes" : 12882661
+        },
+        {
+          "id" : 12,
+          "pathHash" : -4544010648887677223,
+          "recordCount" : 375388,
+          "sizeBytes" : 12900454
+        },
+        {
+          "id" : 13,
+          "pathHash" : -705450271429556739,
+          "recordCount" : 374518,
+          "sizeBytes" : 12862583
+        },
+        {
+          "id" : 14,
+          "pathHash" : -4585006298025479830,
+          "recordCount" : 374623,
+          "sizeBytes" : 12870375
+        },
+        {
+          "id" : 15,
+          "pathHash" : -8216395482720108088,
+          "recordCount" : 376103,
+          "sizeBytes" : 12925062
+        }
+      ],
+      "id" : 1,
+      "name" : "lineitem",
+      "partitionColumns" : [
+      ],
+      "schema" : "main",
+      "sortExpressions" : [
+        "l_orderkey"
+      ],
+      "stats" : {
+        "fileSizeBytes" : 206155830,
+        "recordCount" : 6001215
+      }
+    },
+    {
+      "columnStats" : {
+        "1" : [
+          {
+            "exact" : true,
+            "fileId" : 16,
+            "max" : "374983",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 17,
+            "max" : "749991",
+            "min" : "375008",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 18,
+            "max" : "1124999",
+            "min" : "750016",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 19,
+            "max" : "1500000",
+            "min" : "1125024",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 20,
+            "max" : "1874983",
+            "min" : "1500001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 21,
+            "max" : "2249991",
+            "min" : "1875008",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 22,
+            "max" : "2624999",
+            "min" : "2250016",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 23,
+            "max" : "3000000",
+            "min" : "2625024",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 24,
+            "max" : "3374983",
+            "min" : "3000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 25,
+            "max" : "3749991",
+            "min" : "3375008",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 26,
+            "max" : "4124999",
+            "min" : "3750016",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 27,
+            "max" : "4500000",
+            "min" : "4125024",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 28,
+            "max" : "4874983",
+            "min" : "4500001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 29,
+            "max" : "5249991",
+            "min" : "4875008",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 30,
+            "max" : "5624999",
+            "min" : "5250016",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 31,
+            "max" : "6000000",
+            "min" : "5625024",
+            "nullCount" : 0
+          }
+        ],
+        "2" : [
+          {
+            "exact" : true,
+            "fileId" : 16,
+            "max" : "149999",
+            "min" : "4",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 17,
+            "max" : "149998",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 18,
+            "max" : "149999",
+            "min" : "2",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 19,
+            "max" : "149998",
+            "min" : "2",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 20,
+            "max" : "149998",
+            "min" : "2",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 21,
+            "max" : "149999",
+            "min" : "4",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 22,
+            "max" : "149999",
+            "min" : "4",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 23,
+            "max" : "149998",
+            "min" : "2",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 24,
+            "max" : "149999",
+            "min" : "4",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 25,
+            "max" : "149995",
+            "min" : "4",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 26,
+            "max" : "149999",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 27,
+            "max" : "149999",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 28,
+            "max" : "149999",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 29,
+            "max" : "149999",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 30,
+            "max" : "149999",
+            "min" : "4",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 31,
+            "max" : "149999",
+            "min" : "8",
+            "nullCount" : 0
+          }
+        ],
+        "3" : [
+          {
+            "exact" : true,
+            "fileId" : 16,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 17,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 18,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 19,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 20,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 21,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 22,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 23,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 24,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 25,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 26,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 27,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 28,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 29,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 30,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 31,
+            "max" : "P",
+            "min" : "F",
+            "nullCount" : 0
+          }
+        ],
+        "4" : [
+          {
+            "exact" : true,
+            "fileId" : 16,
+            "max" : "496167.96",
+            "min" : "917.35",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 17,
+            "max" : "504509.06",
+            "min" : "908.20",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 18,
+            "max" : "508668.52",
+            "min" : "870.88",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 19,
+            "max" : "508010.56",
+            "min" : "896.59",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 20,
+            "max" : "555285.16",
+            "min" : "866.90",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 21,
+            "max" : "522720.61",
+            "min" : "857.71",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 22,
+            "max" : "498810.26",
+            "min" : "933.96",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 23,
+            "max" : "495297.13",
+            "min" : "912.10",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 24,
+            "max" : "530604.44",
+            "min" : "908.18",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 25,
+            "max" : "522644.48",
+            "min" : "931.22",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 26,
+            "max" : "502906.33",
+            "min" : "884.52",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 27,
+            "max" : "491549.57",
+            "min" : "884.82",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 28,
+            "max" : "544089.09",
+            "min" : "925.27",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 29,
+            "max" : "477117.70",
+            "min" : "885.75",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 30,
+            "max" : "499290.83",
+            "min" : "875.52",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 31,
+            "max" : "499753.01",
+            "min" : "916.41",
+            "nullCount" : 0
+          }
+        ],
+        "5" : [
+          {
+            "exact" : true,
+            "fileId" : 16,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 17,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 18,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 19,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 20,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 21,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 22,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 23,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 24,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 25,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 26,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 27,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 28,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 29,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 30,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 31,
+            "max" : "1998-08-02",
+            "min" : "1992-01-01",
+            "nullCount" : 0
+          }
+        ],
+        "6" : [
+          {
+            "exact" : true,
+            "fileId" : 16,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 17,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 18,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 19,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 20,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 21,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 22,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 23,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 24,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 25,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 26,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 27,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 28,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 29,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 30,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 31,
+            "max" : "5-LOW",
+            "min" : "1-URGENT",
+            "nullCount" : 0
+          }
+        ],
+        "7" : [
+          {
+            "exact" : true,
+            "fileId" : 16,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 17,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 18,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 19,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 20,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 21,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 22,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 23,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 24,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 25,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 26,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 27,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 28,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 29,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 30,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 31,
+            "max" : "Clerk#000001000",
+            "min" : "Clerk#000000001",
+            "nullCount" : 0
+          }
+        ],
+        "8" : [
+          {
+            "exact" : true,
+            "fileId" : 16,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 17,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 18,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 19,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 20,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 21,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 22,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 23,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 24,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 25,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 26,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 27,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 28,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 29,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 30,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 31,
+            "max" : "0",
+            "min" : "0",
+            "nullCount" : 0
+          }
+        ],
+        "9" : [
+          {
+            "exact" : true,
+            "fileId" : 16,
+            "max" : "zzle. carefully enticing deposits nag furio",
+            "min" : " Tiresias about the blithely ironic a",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 17,
+            "max" : "zzle. slyly special platele",
+            "min" : " Tiresias above the carefully ironic packages nag about the pend",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 18,
+            "max" : "zzle. ironic, daring pinto beans are slyly furiously ironic de",
+            "min" : " Tiresias above the even",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 19,
+            "max" : "zzle slyly. blithely regular accounts use above the ironic depos",
+            "min" : " Tiresias about the regular, ironic accounts use along the special, sp",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 20,
+            "max" : "zzle. pinto beans use quickly. ac",
+            "min" : " Tiresias affix. carefully bold pinto beans are furiously. express platelets",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 21,
+            "max" : "zzle slyly final dependencies. slyly ironic platelets",
+            "min" : " Tiresias boost fluffily even instructions",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 22,
+            "max" : "zzle slyly regular asymptotes. fu",
+            "min" : " Tiresias across the quickly silent platelets cajole",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 23,
+            "max" : "zzle: furiously regular accounts eat furiously.",
+            "min" : " Tiresias boost about the deposits. fluffily final platelets cajole furiously ",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 24,
+            "max" : "zzle? furiously ironic instructions among the unusual t",
+            "min" : " Tiresias among the excuses use according to the final requests. ",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 25,
+            "max" : "zzle. regular, pending requests wake around the ",
+            "min" : " Tiresias are furiously against the slyly b",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 26,
+            "max" : "zzle. unusual foxes are furiously a",
+            "min" : " Tiresias are blithely final, regular packag",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 27,
+            "max" : "zzle. slyly regular asymptotes against the packag",
+            "min" : " Tiresias boost blithely a",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 28,
+            "max" : "zzle. unusual, pending accounts lose blithely. pending, iron",
+            "min" : " Tiresias are quickly. pending deposits haggle s",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 29,
+            "max" : "zzle slyly regular deposits: silently even dependencies affix da",
+            "min" : " Tiresias about the fina",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 30,
+            "max" : "zzle; ironic accounts affix slyly regular pinto b",
+            "min" : " Tiresias according to the",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 31,
+            "max" : "zzle; ideas use furiously? slyly darin",
+            "min" : " Tiresias haggle alongside o",
+            "nullCount" : 0
+          }
+        ]
+      },
+      "columns" : [
+        {
+          "id" : 1,
+          "name" : "o_orderkey",
+          "type" : "int64"
+        },
+        {
+          "id" : 2,
+          "name" : "o_custkey",
+          "type" : "int64"
+        },
+        {
+          "id" : 3,
+          "name" : "o_orderstatus",
+          "type" : "varchar"
+        },
+        {
+          "id" : 4,
+          "name" : "o_totalprice",
+          "type" : "decimal(15,2)"
+        },
+        {
+          "id" : 5,
+          "name" : "o_orderdate",
+          "type" : "date"
+        },
+        {
+          "id" : 6,
+          "name" : "o_orderpriority",
+          "type" : "varchar"
+        },
+        {
+          "id" : 7,
+          "name" : "o_clerk",
+          "type" : "varchar"
+        },
+        {
+          "id" : 8,
+          "name" : "o_shippriority",
+          "type" : "int32"
+        },
+        {
+          "id" : 9,
+          "name" : "o_comment",
+          "type" : "varchar"
+        }
+      ],
+      "files" : [
+        {
+          "id" : 16,
+          "pathHash" : -5015974067827797615,
+          "recordCount" : 93751,
+          "sizeBytes" : 3511953
+        },
+        {
+          "id" : 17,
+          "pathHash" : 4349148006258031757,
+          "recordCount" : 93752,
+          "sizeBytes" : 3512479
+        },
+        {
+          "id" : 18,
+          "pathHash" : -4203753715804109895,
+          "recordCount" : 93752,
+          "sizeBytes" : 3511557
+        },
+        {
+          "id" : 19,
+          "pathHash" : 4107063659072876069,
+          "recordCount" : 93745,
+          "sizeBytes" : 3511687
+        },
+        {
+          "id" : 20,
+          "pathHash" : -5057524043294855494,
+          "recordCount" : 93751,
+          "sizeBytes" : 3514662
+        },
+        {
+          "id" : 21,
+          "pathHash" : -5590554919059630681,
+          "recordCount" : 93752,
+          "sizeBytes" : 3512560
+        },
+        {
+          "id" : 22,
+          "pathHash" : -6925075093896631836,
+          "recordCount" : 93752,
+          "sizeBytes" : 3511348
+        },
+        {
+          "id" : 23,
+          "pathHash" : 3967526979475475185,
+          "recordCount" : 93745,
+          "sizeBytes" : 3512027
+        },
+        {
+          "id" : 24,
+          "pathHash" : 6831781724341628871,
+          "recordCount" : 93751,
+          "sizeBytes" : 3511856
+        },
+        {
+          "id" : 25,
+          "pathHash" : 7102269566282342824,
+          "recordCount" : 93752,
+          "sizeBytes" : 3509229
+        },
+        {
+          "id" : 26,
+          "pathHash" : -1614218554833410659,
+          "recordCount" : 93752,
+          "sizeBytes" : 3511410
+        },
+        {
+          "id" : 27,
+          "pathHash" : 4859524655915419921,
+          "recordCount" : 93745,
+          "sizeBytes" : 3510852
+        },
+        {
+          "id" : 28,
+          "pathHash" : 7018162025618299439,
+          "recordCount" : 93751,
+          "sizeBytes" : 3511760
+        },
+        {
+          "id" : 29,
+          "pathHash" : -1329082324380193377,
+          "recordCount" : 93752,
+          "sizeBytes" : 3509286
+        },
+        {
+          "id" : 30,
+          "pathHash" : 6352871877144067949,
+          "recordCount" : 93752,
+          "sizeBytes" : 3511948
+        },
+        {
+          "id" : 31,
+          "pathHash" : 7175277223497577122,
+          "recordCount" : 93745,
+          "sizeBytes" : 3510364
+        }
+      ],
+      "id" : 3,
+      "name" : "orders",
+      "partitionColumns" : [
+      ],
+      "schema" : "main",
+      "sortExpressions" : [
+        "o_orderkey"
+      ],
+      "stats" : {
+        "fileSizeBytes" : 56184978,
+        "recordCount" : 1500000
+      }
+    },
+    {
+      "columnStats" : {
+        "1" : [
+          {
+            "exact" : true,
+            "fileId" : 32,
+            "max" : "25000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 33,
+            "max" : "50000",
+            "min" : "25001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 34,
+            "max" : "75000",
+            "min" : "50001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 35,
+            "max" : "100000",
+            "min" : "75001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 36,
+            "max" : "125000",
+            "min" : "100001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 37,
+            "max" : "150000",
+            "min" : "125001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 38,
+            "max" : "175000",
+            "min" : "150001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 39,
+            "max" : "200000",
+            "min" : "175001",
+            "nullCount" : 0
+          }
+        ],
+        "2" : [
+          {
+            "exact" : true,
+            "fileId" : 32,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 33,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 34,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 35,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 36,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 37,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 38,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 39,
+            "max" : "10000",
+            "min" : "1",
+            "nullCount" : 0
+          }
+        ],
+        "3" : [
+          {
+            "exact" : true,
+            "fileId" : 32,
+            "max" : "9999",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 33,
+            "max" : "9999",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 34,
+            "max" : "9999",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 35,
+            "max" : "9999",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 36,
+            "max" : "9999",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 37,
+            "max" : "9999",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 38,
+            "max" : "9999",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 39,
+            "max" : "9999",
+            "min" : "1",
+            "nullCount" : 0
+          }
+        ],
+        "4" : [
+          {
+            "exact" : true,
+            "fileId" : 32,
+            "max" : "999.99",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 33,
+            "max" : "1000.00",
+            "min" : "1.01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 34,
+            "max" : "999.99",
+            "min" : "1.01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 35,
+            "max" : "1000.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 36,
+            "max" : "1000.00",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 37,
+            "max" : "1000.00",
+            "min" : "1.01",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 38,
+            "max" : "999.98",
+            "min" : "1.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 39,
+            "max" : "1000.00",
+            "min" : "1.01",
+            "nullCount" : 0
+          }
+        ],
+        "5" : [
+          {
+            "exact" : true,
+            "fileId" : 32,
+            "max" : "zzle quickly. silent, blithe requests nag furiously quickly final dependencies. regula",
+            "min" : " Tiresias along the pending, unusual dinos cajole carefully furiously bold accounts. fluffi",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 33,
+            "max" : "zzle. ironic, regular packages use about the slyly express notornis. furiously final ",
+            "min" : " Tiresias across the enticing, final ideas wake carefully along the fluffily even packages. fluffily bold ideas use blithely from the brave deposits. slyly ir",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 34,
+            "max" : "zzle special packages. ironic accounts are evenly above the slyly ironic accounts! blithely special platelets sle",
+            "min" : " Tiresias against the carefully special theodolites promise quickly after the ironic, ironic deposits. express deposits haggle furiously against the ironic foxes. quickly regular",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 35,
+            "max" : "zzle slyly. quickly regular dependencies according to the carefully final platelets wake furiously about the even asymptotes. even accounts integrate furiously slyly regular pinto beans. fluf",
+            "min" : " Tiresias according to the slyly express accounts wi",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 36,
+            "max" : "zzle. unusual decoys detect slyly blithely express frays. furiously ironic packages about the bold accounts are close requests. slowly silent reque",
+            "min" : " Tiresias across the quickly even pinto beans unwind final, ironic instructions. furiously unusual orbits haggle carefully above the furiously ironic plat",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 37,
+            "max" : "zzle. quickly final foxes wake slyly blithely regular pinto beans. regular, express requests wake. slyly permanent platelets ",
+            "min" : " Tiresias boost. slyly unusual pinto beans play around the carefully ironic frays. blithe, regular requests along the regular requests poach theodoli",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 38,
+            "max" : "zzle. frays hinder slyly among the slyly regular packages. slyly ironic depths according to the blithely even instructions wake slyly blithely special requests? carefully ironic deposi",
+            "min" : " Tiresias after the slyly bold requests play carefully pending instructions. fluffily unusual accounts use furiously. pending theodolites cajole.",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 39,
+            "max" : "zzle slyly final instructions. regular deposits wake doggedly. fluffily ",
+            "min" : " Tiresias according to the quiet courts sleep against the ironic, final requests. carefully unusual requests affix fluffily quickly ironic packages. regular ",
+            "nullCount" : 0
+          }
+        ]
+      },
+      "columns" : [
+        {
+          "id" : 1,
+          "name" : "ps_partkey",
+          "type" : "int64"
+        },
+        {
+          "id" : 2,
+          "name" : "ps_suppkey",
+          "type" : "int64"
+        },
+        {
+          "id" : 3,
+          "name" : "ps_availqty",
+          "type" : "int64"
+        },
+        {
+          "id" : 4,
+          "name" : "ps_supplycost",
+          "type" : "decimal(15,2)"
+        },
+        {
+          "id" : 5,
+          "name" : "ps_comment",
+          "type" : "varchar"
+        }
+      ],
+      "files" : [
+        {
+          "id" : 32,
+          "pathHash" : 2226884563444963983,
+          "recordCount" : 100000,
+          "sizeBytes" : 5308810
+        },
+        {
+          "id" : 33,
+          "pathHash" : -2076333326929429780,
+          "recordCount" : 100000,
+          "sizeBytes" : 5310113
+        },
+        {
+          "id" : 34,
+          "pathHash" : -1344162181410519822,
+          "recordCount" : 100000,
+          "sizeBytes" : 5311679
+        },
+        {
+          "id" : 35,
+          "pathHash" : -7428048994895866110,
+          "recordCount" : 100000,
+          "sizeBytes" : 5313322
+        },
+        {
+          "id" : 36,
+          "pathHash" : 8561928044290646685,
+          "recordCount" : 100000,
+          "sizeBytes" : 5310937
+        },
+        {
+          "id" : 37,
+          "pathHash" : 7844130201392016243,
+          "recordCount" : 100000,
+          "sizeBytes" : 5312573
+        },
+        {
+          "id" : 38,
+          "pathHash" : 1087290985016223690,
+          "recordCount" : 100000,
+          "sizeBytes" : 5316290
+        },
+        {
+          "id" : 39,
+          "pathHash" : 7128295232534740583,
+          "recordCount" : 100000,
+          "sizeBytes" : 5310502
+        }
+      ],
+      "id" : 5,
+      "name" : "partsupp",
+      "partitionColumns" : [
+      ],
+      "schema" : "main",
+      "sortExpressions" : [
+        "ps_partkey"
+      ],
+      "stats" : {
+        "fileSizeBytes" : 42494226,
+        "recordCount" : 800000
+      }
+    },
+    {
+      "columnStats" : {
+        "1" : [
+          {
+            "exact" : true,
+            "fileId" : 40,
+            "max" : "25000",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 41,
+            "max" : "50000",
+            "min" : "25001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 42,
+            "max" : "75000",
+            "min" : "50001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 43,
+            "max" : "100000",
+            "min" : "75001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 44,
+            "max" : "125000",
+            "min" : "100001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 45,
+            "max" : "150000",
+            "min" : "125001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 46,
+            "max" : "175000",
+            "min" : "150001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 47,
+            "max" : "200000",
+            "min" : "175001",
+            "nullCount" : 0
+          }
+        ],
+        "2" : [
+          {
+            "exact" : true,
+            "fileId" : 40,
+            "max" : "yellow white red chiffon tan",
+            "min" : "almond antique metallic honeydew green",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 41,
+            "max" : "yellow white lemon violet light",
+            "min" : "almond antique blue royal burnished",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 42,
+            "max" : "yellow white seashell lavender black",
+            "min" : "almond antique dodger royal pale",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 43,
+            "max" : "yellow white metallic peach brown",
+            "min" : "almond antique mint salmon moccasin",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 44,
+            "max" : "yellow white peach rosy light",
+            "min" : "almond antique cornsilk midnight medium",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 45,
+            "max" : "yellow white lemon turquoise black",
+            "min" : "almond antique magenta deep blush",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 46,
+            "max" : "yellow white peru red almond",
+            "min" : "almond antique lawn lime misty",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 47,
+            "max" : "yellow white royal thistle lavender",
+            "min" : "almond antique dodger blanched burnished",
+            "nullCount" : 0
+          }
+        ],
+        "3" : [
+          {
+            "exact" : true,
+            "fileId" : 40,
+            "max" : "Manufacturer#5",
+            "min" : "Manufacturer#1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 41,
+            "max" : "Manufacturer#5",
+            "min" : "Manufacturer#1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 42,
+            "max" : "Manufacturer#5",
+            "min" : "Manufacturer#1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 43,
+            "max" : "Manufacturer#5",
+            "min" : "Manufacturer#1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 44,
+            "max" : "Manufacturer#5",
+            "min" : "Manufacturer#1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 45,
+            "max" : "Manufacturer#5",
+            "min" : "Manufacturer#1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 46,
+            "max" : "Manufacturer#5",
+            "min" : "Manufacturer#1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 47,
+            "max" : "Manufacturer#5",
+            "min" : "Manufacturer#1",
+            "nullCount" : 0
+          }
+        ],
+        "4" : [
+          {
+            "exact" : true,
+            "fileId" : 40,
+            "max" : "Brand#55",
+            "min" : "Brand#11",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 41,
+            "max" : "Brand#55",
+            "min" : "Brand#11",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 42,
+            "max" : "Brand#55",
+            "min" : "Brand#11",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 43,
+            "max" : "Brand#55",
+            "min" : "Brand#11",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 44,
+            "max" : "Brand#55",
+            "min" : "Brand#11",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 45,
+            "max" : "Brand#55",
+            "min" : "Brand#11",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 46,
+            "max" : "Brand#55",
+            "min" : "Brand#11",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 47,
+            "max" : "Brand#55",
+            "min" : "Brand#11",
+            "nullCount" : 0
+          }
+        ],
+        "5" : [
+          {
+            "exact" : true,
+            "fileId" : 40,
+            "max" : "STANDARD POLISHED TIN",
+            "min" : "ECONOMY ANODIZED BRASS",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 41,
+            "max" : "STANDARD POLISHED TIN",
+            "min" : "ECONOMY ANODIZED BRASS",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 42,
+            "max" : "STANDARD POLISHED TIN",
+            "min" : "ECONOMY ANODIZED BRASS",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 43,
+            "max" : "STANDARD POLISHED TIN",
+            "min" : "ECONOMY ANODIZED BRASS",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 44,
+            "max" : "STANDARD POLISHED TIN",
+            "min" : "ECONOMY ANODIZED BRASS",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 45,
+            "max" : "STANDARD POLISHED TIN",
+            "min" : "ECONOMY ANODIZED BRASS",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 46,
+            "max" : "STANDARD POLISHED TIN",
+            "min" : "ECONOMY ANODIZED BRASS",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 47,
+            "max" : "STANDARD POLISHED TIN",
+            "min" : "ECONOMY ANODIZED BRASS",
+            "nullCount" : 0
+          }
+        ],
+        "6" : [
+          {
+            "exact" : true,
+            "fileId" : 40,
+            "max" : "50",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 41,
+            "max" : "50",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 42,
+            "max" : "50",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 43,
+            "max" : "50",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 44,
+            "max" : "50",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 45,
+            "max" : "50",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 46,
+            "max" : "50",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 47,
+            "max" : "50",
+            "min" : "1",
+            "nullCount" : 0
+          }
+        ],
+        "7" : [
+          {
+            "exact" : true,
+            "fileId" : 40,
+            "max" : "WRAP PKG",
+            "min" : "JUMBO BAG",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 41,
+            "max" : "WRAP PKG",
+            "min" : "JUMBO BAG",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 42,
+            "max" : "WRAP PKG",
+            "min" : "JUMBO BAG",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 43,
+            "max" : "WRAP PKG",
+            "min" : "JUMBO BAG",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 44,
+            "max" : "WRAP PKG",
+            "min" : "JUMBO BAG",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 45,
+            "max" : "WRAP PKG",
+            "min" : "JUMBO BAG",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 46,
+            "max" : "WRAP PKG",
+            "min" : "JUMBO BAG",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 47,
+            "max" : "WRAP PKG",
+            "min" : "JUMBO BAG",
+            "nullCount" : 0
+          }
+        ],
+        "8" : [
+          {
+            "exact" : true,
+            "fileId" : 40,
+            "max" : "1923.99",
+            "min" : "901.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 41,
+            "max" : "1948.99",
+            "min" : "926.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 42,
+            "max" : "1973.99",
+            "min" : "951.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 43,
+            "max" : "1998.99",
+            "min" : "976.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 44,
+            "max" : "2023.99",
+            "min" : "1001.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 45,
+            "max" : "2048.99",
+            "min" : "1026.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 46,
+            "max" : "2073.99",
+            "min" : "1051.00",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 47,
+            "max" : "2098.99",
+            "min" : "1076.00",
+            "nullCount" : 0
+          }
+        ],
+        "9" : [
+          {
+            "exact" : true,
+            "fileId" : 40,
+            "max" : "zzle quic",
+            "min" : " Tiresias boost a",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 41,
+            "max" : "zzle. quickly si",
+            "min" : " abou",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 42,
+            "max" : "zzle furiously f",
+            "min" : " Tiresia",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 43,
+            "max" : "zzle quickly ironic",
+            "min" : " Tiresias integrate b",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 44,
+            "max" : "zzle carefully. fi",
+            "min" : " Tire",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 45,
+            "max" : "zzle quickly",
+            "min" : " Tiresias ",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 46,
+            "max" : "zzle stealthily abo",
+            "min" : " Tiresias mus",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 47,
+            "max" : "zzle fluffily fluffi",
+            "min" : " Tiresias could",
+            "nullCount" : 0
+          }
+        ]
+      },
+      "columns" : [
+        {
+          "id" : 1,
+          "name" : "p_partkey",
+          "type" : "int64"
+        },
+        {
+          "id" : 2,
+          "name" : "p_name",
+          "type" : "varchar"
+        },
+        {
+          "id" : 3,
+          "name" : "p_mfgr",
+          "type" : "varchar"
+        },
+        {
+          "id" : 4,
+          "name" : "p_brand",
+          "type" : "varchar"
+        },
+        {
+          "id" : 5,
+          "name" : "p_type",
+          "type" : "varchar"
+        },
+        {
+          "id" : 6,
+          "name" : "p_size",
+          "type" : "int32"
+        },
+        {
+          "id" : 7,
+          "name" : "p_container",
+          "type" : "varchar"
+        },
+        {
+          "id" : 8,
+          "name" : "p_retailprice",
+          "type" : "decimal(15,2)"
+        },
+        {
+          "id" : 9,
+          "name" : "p_comment",
+          "type" : "varchar"
+        }
+      ],
+      "files" : [
+        {
+          "id" : 40,
+          "pathHash" : 8655413169352667746,
+          "recordCount" : 25000,
+          "sizeBytes" : 797163
+        },
+        {
+          "id" : 41,
+          "pathHash" : 7192959292353370209,
+          "recordCount" : 25000,
+          "sizeBytes" : 795698
+        },
+        {
+          "id" : 42,
+          "pathHash" : -3000466129926674665,
+          "recordCount" : 25000,
+          "sizeBytes" : 796096
+        },
+        {
+          "id" : 43,
+          "pathHash" : -2990338395924815964,
+          "recordCount" : 25000,
+          "sizeBytes" : 795396
+        },
+        {
+          "id" : 44,
+          "pathHash" : -5616350126873051002,
+          "recordCount" : 25000,
+          "sizeBytes" : 795602
+        },
+        {
+          "id" : 45,
+          "pathHash" : -4372426947124247332,
+          "recordCount" : 25000,
+          "sizeBytes" : 797035
+        },
+        {
+          "id" : 46,
+          "pathHash" : 2505695076546460547,
+          "recordCount" : 25000,
+          "sizeBytes" : 796091
+        },
+        {
+          "id" : 47,
+          "pathHash" : -409719301248101472,
+          "recordCount" : 25000,
+          "sizeBytes" : 796205
+        }
+      ],
+      "id" : 7,
+      "name" : "part",
+      "partitionColumns" : [
+      ],
+      "schema" : "main",
+      "sortExpressions" : [
+        "p_partkey"
+      ],
+      "stats" : {
+        "fileSizeBytes" : 6369286,
+        "recordCount" : 200000
+      }
+    },
+    {
+      "columnStats" : {
+        "1" : [
+          {
+            "exact" : true,
+            "fileId" : 48,
+            "max" : "18750",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 49,
+            "max" : "37500",
+            "min" : "18751",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 50,
+            "max" : "56250",
+            "min" : "37501",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 51,
+            "max" : "75000",
+            "min" : "56251",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 52,
+            "max" : "93750",
+            "min" : "75001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 53,
+            "max" : "112500",
+            "min" : "93751",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 54,
+            "max" : "131250",
+            "min" : "112501",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 55,
+            "max" : "150000",
+            "min" : "131251",
+            "nullCount" : 0
+          }
+        ],
+        "2" : [
+          {
+            "exact" : true,
+            "fileId" : 48,
+            "max" : "Customer#000018750",
+            "min" : "Customer#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 49,
+            "max" : "Customer#000037500",
+            "min" : "Customer#000018751",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 50,
+            "max" : "Customer#000056250",
+            "min" : "Customer#000037501",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 51,
+            "max" : "Customer#000075000",
+            "min" : "Customer#000056251",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 52,
+            "max" : "Customer#000093750",
+            "min" : "Customer#000075001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 53,
+            "max" : "Customer#000112500",
+            "min" : "Customer#000093751",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 54,
+            "max" : "Customer#000131250",
+            "min" : "Customer#000112501",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 55,
+            "max" : "Customer#000150000",
+            "min" : "Customer#000131251",
+            "nullCount" : 0
+          }
+        ],
+        "3" : [
+          {
+            "exact" : true,
+            "fileId" : 48,
+            "max" : "zzxGktzXTMKS1BxZlgQ9nqQ",
+            "min" : "   5L06W67,Mw8G",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 49,
+            "max" : "zzZWJlpDD8eDh8BaXld7BMBX0w",
+            "min" : "  GwkJgdiig2woGaaH4K4ysDTlUPs5H1U6",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 50,
+            "max" : "zzqMbchGPtUsGePB KPVfELTL93sJ",
+            "min" : "  5Ftcw1tnQoDQ62he1J2Xn93oPjIi",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 51,
+            "max" : "zzgaijuA14fhOnXqK",
+            "min" : "  3L1WBNUN6QapBQ2VFruuULwVkI59pn92VImrE9",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 52,
+            "max" : "zzttVGIvXehffHLFmKlMee 64F3gioPQHRwOFB",
+            "min" : "  Cvgv8MgvrZCmHaXTrEw",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 53,
+            "max" : "zzcnu1P7ytV",
+            "min" : "   2uZwVhQvwA",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 54,
+            "max" : "zzp OQy5Or22XP4QxS",
+            "min" : "  3Q UJOXDtbuQTGqf",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 55,
+            "max" : "zzidP9 P3e2hYwdFX1U9i",
+            "min" : "   821GWWou3sOyp,",
+            "nullCount" : 0
+          }
+        ],
+        "4" : [
+          {
+            "exact" : true,
+            "fileId" : 48,
+            "max" : "24",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 49,
+            "max" : "24",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 50,
+            "max" : "24",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 51,
+            "max" : "24",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 52,
+            "max" : "24",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 53,
+            "max" : "24",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 54,
+            "max" : "24",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 55,
+            "max" : "24",
+            "min" : "0",
+            "nullCount" : 0
+          }
+        ],
+        "5" : [
+          {
+            "exact" : true,
+            "fileId" : 48,
+            "max" : "34-999-121-7718",
+            "min" : "10-103-318-6809",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 49,
+            "max" : "34-999-379-6016",
+            "min" : "10-100-588-9355",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 50,
+            "max" : "34-999-535-1203",
+            "min" : "10-100-220-4520",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 51,
+            "max" : "34-999-473-9448",
+            "min" : "10-100-106-1617",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 52,
+            "max" : "34-999-195-7029",
+            "min" : "10-100-274-5785",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 53,
+            "max" : "34-999-618-6881",
+            "min" : "10-100-581-8579",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 54,
+            "max" : "34-998-711-2597",
+            "min" : "10-100-301-2651",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 55,
+            "max" : "34-999-283-6448",
+            "min" : "10-101-162-3523",
+            "nullCount" : 0
+          }
+        ],
+        "6" : [
+          {
+            "exact" : true,
+            "fileId" : 48,
+            "max" : "9999.72",
+            "min" : "-999.95",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 49,
+            "max" : "9999.64",
+            "min" : "-999.65",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 50,
+            "max" : "9999.49",
+            "min" : "-999.98",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 51,
+            "max" : "9999.99",
+            "min" : "-998.97",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 52,
+            "max" : "9999.23",
+            "min" : "-999.55",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 53,
+            "max" : "9998.86",
+            "min" : "-998.85",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 54,
+            "max" : "9999.59",
+            "min" : "-999.93",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 55,
+            "max" : "9999.74",
+            "min" : "-999.99",
+            "nullCount" : 0
+          }
+        ],
+        "7" : [
+          {
+            "exact" : true,
+            "fileId" : 48,
+            "max" : "MACHINERY",
+            "min" : "AUTOMOBILE",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 49,
+            "max" : "MACHINERY",
+            "min" : "AUTOMOBILE",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 50,
+            "max" : "MACHINERY",
+            "min" : "AUTOMOBILE",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 51,
+            "max" : "MACHINERY",
+            "min" : "AUTOMOBILE",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 52,
+            "max" : "MACHINERY",
+            "min" : "AUTOMOBILE",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 53,
+            "max" : "MACHINERY",
+            "min" : "AUTOMOBILE",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 54,
+            "max" : "MACHINERY",
+            "min" : "AUTOMOBILE",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 55,
+            "max" : "MACHINERY",
+            "min" : "AUTOMOBILE",
+            "nullCount" : 0
+          }
+        ],
+        "8" : [
+          {
+            "exact" : true,
+            "fileId" : 48,
+            "max" : "zzle. blithely regular instructions cajol",
+            "min" : " Tiresias among the boldly regular pinto beans wake pending",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 49,
+            "max" : "zzle requests-- regular pinto beans haggle blithely across the bl",
+            "min" : " about the accounts nag slyly ironic theodolites. furiously i",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 50,
+            "max" : "zzle ironically silent foxes. slyly daring theodolites into the even pinto be",
+            "min" : " Tiresias sleep slyly about the asymptotes. slyly regular deposits haggle a",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 51,
+            "max" : "zzle slyly after the slyly ironic pinto beans. bold, fina",
+            "min" : " Tiresias along the blithely regular packages affix boldly express, pending packag",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 52,
+            "max" : "zzle blithely against the carefully regular pinto beans. carefully final pains haggle carefully slyly",
+            "min" : " Tiresias detect always about ",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 53,
+            "max" : "zzle quickly bold packages. silent, ironic packages sl",
+            "min" : " Tiresias affix ideas. carefully special accounts run carefully boldly special packages. carefully unusual",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 54,
+            "max" : "zzle blithely furiously regular excuses. regular ideas try to nag carefully! carefully regular instructions",
+            "min" : " Tiresias according to the slyly blithe instructions detect quickly at the slyly express courts. express dinos wake ",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 55,
+            "max" : "zzle blithely. accounts sleep slyly. furious, even depths affix fluffily again",
+            "min" : " about the blithely ironic excuses. pending packages are. ironic ideas wake quickly above the unusual, ",
+            "nullCount" : 0
+          }
+        ]
+      },
+      "columns" : [
+        {
+          "id" : 1,
+          "name" : "c_custkey",
+          "type" : "int64"
+        },
+        {
+          "id" : 2,
+          "name" : "c_name",
+          "type" : "varchar"
+        },
+        {
+          "id" : 3,
+          "name" : "c_address",
+          "type" : "varchar"
+        },
+        {
+          "id" : 4,
+          "name" : "c_nationkey",
+          "type" : "int32"
+        },
+        {
+          "id" : 5,
+          "name" : "c_phone",
+          "type" : "varchar"
+        },
+        {
+          "id" : 6,
+          "name" : "c_acctbal",
+          "type" : "decimal(15,2)"
+        },
+        {
+          "id" : 7,
+          "name" : "c_mktsegment",
+          "type" : "varchar"
+        },
+        {
+          "id" : 8,
+          "name" : "c_comment",
+          "type" : "varchar"
+        }
+      ],
+      "files" : [
+        {
+          "id" : 48,
+          "pathHash" : -8807444505325140735,
+          "recordCount" : 18750,
+          "sizeBytes" : 1548478
+        },
+        {
+          "id" : 49,
+          "pathHash" : -2208758666998006651,
+          "recordCount" : 18750,
+          "sizeBytes" : 1546731
+        },
+        {
+          "id" : 50,
+          "pathHash" : 7138726328836078118,
+          "recordCount" : 18750,
+          "sizeBytes" : 1540817
+        },
+        {
+          "id" : 51,
+          "pathHash" : 1168155025922465588,
+          "recordCount" : 18750,
+          "sizeBytes" : 1542760
+        },
+        {
+          "id" : 52,
+          "pathHash" : 8444575600272187580,
+          "recordCount" : 18750,
+          "sizeBytes" : 1543632
+        },
+        {
+          "id" : 53,
+          "pathHash" : 2908589222776662066,
+          "recordCount" : 18750,
+          "sizeBytes" : 1543042
+        },
+        {
+          "id" : 54,
+          "pathHash" : -7351859711121132998,
+          "recordCount" : 18750,
+          "sizeBytes" : 1542197
+        },
+        {
+          "id" : 55,
+          "pathHash" : 722622833403697299,
+          "recordCount" : 18750,
+          "sizeBytes" : 1547618
+        }
+      ],
+      "id" : 9,
+      "name" : "customer",
+      "partitionColumns" : [
+      ],
+      "schema" : "main",
+      "sortExpressions" : [
+        "c_custkey"
+      ],
+      "stats" : {
+        "fileSizeBytes" : 12355275,
+        "recordCount" : 150000
+      }
+    },
+    {
+      "columnStats" : {
+        "1" : [
+          {
+            "exact" : true,
+            "fileId" : 56,
+            "max" : "2500",
+            "min" : "1",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 57,
+            "max" : "5000",
+            "min" : "2501",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 58,
+            "max" : "7500",
+            "min" : "5001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 59,
+            "max" : "10000",
+            "min" : "7501",
+            "nullCount" : 0
+          }
+        ],
+        "2" : [
+          {
+            "exact" : true,
+            "fileId" : 56,
+            "max" : "Supplier#000002500",
+            "min" : "Supplier#000000001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 57,
+            "max" : "Supplier#000005000",
+            "min" : "Supplier#000002501",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 58,
+            "max" : "Supplier#000007500",
+            "min" : "Supplier#000005001",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 59,
+            "max" : "Supplier#000010000",
+            "min" : "Supplier#000007501",
+            "nullCount" : 0
+          }
+        ],
+        "3" : [
+          {
+            "exact" : true,
+            "fileId" : 56,
+            "max" : "zzfDhdtZcvmVzA8rNFU,Yctj1zBN",
+            "min" : "  h4Z,AoykWBrD",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 57,
+            "max" : "zxjUE,0eR7cIyqKj88gzjSS",
+            "min" : " 02Q4zPvy2fluiMZSpr",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 58,
+            "max" : "zz7AA867zRvbpsZIRmoiQ5",
+            "min" : "  9aW1wwnBJJPnCx,nox0MA48Y0zpI1IeVfYZ",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 59,
+            "max" : "zz6MbTdtLbEZy8yJ3KpNR5Sk4cF",
+            "min" : "  b86VKFmew29PylyHMFY9DBwMM",
+            "nullCount" : 0
+          }
+        ],
+        "4" : [
+          {
+            "exact" : true,
+            "fileId" : 56,
+            "max" : "24",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 57,
+            "max" : "24",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 58,
+            "max" : "24",
+            "min" : "0",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 59,
+            "max" : "24",
+            "min" : "0",
+            "nullCount" : 0
+          }
+        ],
+        "5" : [
+          {
+            "exact" : true,
+            "fileId" : 56,
+            "max" : "34-998-900-4911",
+            "min" : "10-108-564-6160",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 57,
+            "max" : "34-997-988-3905",
+            "min" : "10-102-116-6785",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 58,
+            "max" : "34-996-657-4788",
+            "min" : "10-106-222-1832",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 59,
+            "max" : "34-990-303-7174",
+            "min" : "10-111-184-7959",
+            "nullCount" : 0
+          }
+        ],
+        "6" : [
+          {
+            "exact" : true,
+            "fileId" : 56,
+            "max" : "9993.46",
+            "min" : "-990.13",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 57,
+            "max" : "9997.04",
+            "min" : "-994.73",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 58,
+            "max" : "9998.20",
+            "min" : "-997.61",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 59,
+            "max" : "9999.72",
+            "min" : "-998.22",
+            "nullCount" : 0
+          }
+        ],
+        "7" : [
+          {
+            "exact" : true,
+            "fileId" : 56,
+            "max" : "yond the blithely close dinos cajole quickly fluffily special theodolite",
+            "min" : " about the blithely express foxes. bli",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 57,
+            "max" : "ys final ideas haggle after the furiously express requ",
+            "min" : " about the even ideas. quickly pending asymptotes are slyly! regular foxe",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 58,
+            "max" : "zzle among the blithely sly packages. pending excuses pri",
+            "min" : " about the carefully final excuses are blithely across the regula",
+            "nullCount" : 0
+          },
+          {
+            "exact" : true,
+            "fileId" : 59,
+            "max" : "zzle furiously. bold accounts haggle furiously ironic excuses. fur",
+            "min" : " about the brave packages. dependencies along the quickly i",
+            "nullCount" : 0
+          }
+        ]
+      },
+      "columns" : [
+        {
+          "id" : 1,
+          "name" : "s_suppkey",
+          "type" : "int64"
+        },
+        {
+          "id" : 2,
+          "name" : "s_name",
+          "type" : "varchar"
+        },
+        {
+          "id" : 3,
+          "name" : "s_address",
+          "type" : "varchar"
+        },
+        {
+          "id" : 4,
+          "name" : "s_nationkey",
+          "type" : "int32"
+        },
+        {
+          "id" : 5,
+          "name" : "s_phone",
+          "type" : "varchar"
+        },
+        {
+          "id" : 6,
+          "name" : "s_acctbal",
+          "type" : "decimal(15,2)"
+        },
+        {
+          "id" : 7,
+          "name" : "s_comment",
+          "type" : "varchar"
+        }
+      ],
+      "files" : [
+        {
+          "id" : 56,
+          "pathHash" : -7964102756626835038,
+          "recordCount" : 2500,
+          "sizeBytes" : 201087
+        },
+        {
+          "id" : 57,
+          "pathHash" : 851508553191680731,
+          "recordCount" : 2500,
+          "sizeBytes" : 199534
+        },
+        {
+          "id" : 58,
+          "pathHash" : 5305549583129437050,
+          "recordCount" : 2500,
+          "sizeBytes" : 199052
+        },
+        {
+          "id" : 59,
+          "pathHash" : 9008596032428125680,
+          "recordCount" : 2500,
+          "sizeBytes" : 198648
+        }
+      ],
+      "id" : 11,
+      "name" : "supplier",
+      "partitionColumns" : [
+      ],
+      "schema" : "main",
+      "sortExpressions" : [
+        "s_suppkey"
+      ],
+      "stats" : {
+        "fileSizeBytes" : 798321,
+        "recordCount" : 10000
+      }
+    },
+    {
+      "columnStats" : {
+        "1" : [
+          {
+            "exact" : true,
+            "fileId" : 60,
+            "max" : "24",
+            "min" : "0",
+            "nullCount" : 0
+          }
+        ],
+        "2" : [
+          {
+            "exact" : true,
+            "fileId" : 60,
+            "max" : "VIETNAM",
+            "min" : "ALGERIA",
+            "nullCount" : 0
+          }
+        ],
+        "3" : [
+          {
+            "exact" : true,
+            "fileId" : 60,
+            "max" : "4",
+            "min" : "0",
+            "nullCount" : 0
+          }
+        ],
+        "4" : [
+          {
+            "exact" : true,
+            "fileId" : 60,
+            "max" : "y final packages. slow foxes cajole quickly. quickly silent platelets breach ironic accounts. unusual pinto be",
+            "min" : " haggle. carefully final deposits detect slyly agai",
+            "nullCount" : 0
+          }
+        ]
+      },
+      "columns" : [
+        {
+          "id" : 1,
+          "name" : "n_nationkey",
+          "type" : "int32"
+        },
+        {
+          "id" : 2,
+          "name" : "n_name",
+          "type" : "varchar"
+        },
+        {
+          "id" : 3,
+          "name" : "n_regionkey",
+          "type" : "int32"
+        },
+        {
+          "id" : 4,
+          "name" : "n_comment",
+          "type" : "varchar"
+        }
+      ],
+      "files" : [
+        {
+          "id" : 60,
+          "pathHash" : -2892453963105215943,
+          "recordCount" : 25,
+          "sizeBytes" : 2489
+        }
+      ],
+      "id" : 13,
+      "name" : "nation",
+      "partitionColumns" : [
+      ],
+      "schema" : "main",
+      "sortExpressions" : [
+        "n_nationkey"
+      ],
+      "stats" : {
+        "fileSizeBytes" : 2489,
+        "recordCount" : 25
+      }
+    },
+    {
+      "columnStats" : {
+        "1" : [
+        ],
+        "2" : [
+        ],
+        "3" : [
+        ]
+      },
+      "columns" : [
+        {
+          "id" : 1,
+          "name" : "r_regionkey",
+          "type" : "int32"
+        },
+        {
+          "id" : 2,
+          "name" : "r_name",
+          "type" : "varchar"
+        },
+        {
+          "id" : 3,
+          "name" : "r_comment",
+          "type" : "varchar"
+        }
+      ],
+      "files" : [
+      ],
+      "id" : 15,
+      "name" : "region",
+      "partitionColumns" : [
+      ],
+      "schema" : "main",
+      "sortExpressions" : [
+        "r_regionkey"
+      ],
+      "stats" : {
+        "fileSizeBytes" : 0,
+        "recordCount" : 5
+      }
+    }
+  ]
+}

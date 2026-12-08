@@ -1,5 +1,6 @@
 #include "describer.hpp"
 #include "row_policies.hpp"
+#include "authz.hpp"
 #include "protected_scan.hpp"
 
 #include "crypto.hpp"
@@ -719,6 +720,12 @@ public:
 	    : context_(context), row_policies_(policies), column_policies_(columns) {
 	}
 
+	//! Records every call the walk reaches, as a facts call reads them (ReachedCalls): its lowercased name and
+	//! its argument count as written. Judges nothing more.
+	void Collect(std::vector<ReachedCall> *calls) {
+		calls_ = calls;
+	}
+
 	//! Every statement of `sql`.
 	void Sql(const std::string &sql) {
 		Parser parser(context_);
@@ -733,7 +740,22 @@ public:
 	//! the client's context, judged here, and the definitions of the views it reads, walked in full.
 	void Statement(SQLStatement &statement) {
 		CatalogEntryRetriever session(context_);
-		for (auto &reached : ReachedNames(context_, statement)) {
+		std::vector<ReachedName> all;
+		if (calls_) {
+			// Collecting needs every name: a statement the screen would refuse midway is one it cannot list.
+			auto complete = AllReachedNames(context_, statement);
+			if (!complete) {
+				Unsupported("a statement the parse screen refuses, whose calls the facts call cannot all name");
+			}
+			all = std::move(*complete);
+		} else {
+			all = ReachedNames(context_, statement);
+		}
+		for (auto &reached : all) {
+			if (reached.kind == ReachedName::Kind::VALUE_CALL && !calls_) {
+				// The facts call's alone: the node's own walk judges no column name.
+				continue;
+			}
 			Reached(reached, session);
 			if (!reached.scoped) {
 				continue;
@@ -782,10 +804,14 @@ private:
 			Written(reached.name, retriever, Write::MERGE);
 			break;
 		case ReachedName::Kind::TABLE_CALL:
-			Resolution(reached.name, CatalogType::TABLE_FUNCTION_ENTRY, retriever);
+			Resolution(reached.name, reached.arguments, CatalogType::TABLE_FUNCTION_ENTRY, retriever);
+			break;
+		case ReachedName::Kind::VALUE_CALL:
+			// A column name the binder may bind as a call: Statement passes one only when collecting.
+			Resolution(reached.name, 0, CatalogType::SCALAR_FUNCTION_ENTRY, retriever);
 			break;
 		default:
-			Resolution(reached.name, CatalogType::SCALAR_FUNCTION_ENTRY, retriever);
+			Resolution(reached.name, reached.arguments, CatalogType::SCALAR_FUNCTION_ENTRY, retriever);
 			break;
 		}
 	}
@@ -838,13 +864,16 @@ private:
 		}
 	}
 
-	//! A classified name resolving to an entry that is not DuckDB's own is refused.
-	void Resolution(const QualifiedName &name, CatalogType type, CatalogEntryRetriever &retriever) {
+	//! A classified name resolving to an entry that is not DuckDB's own is refused. A walk that collects calls
+	//! (Collect) resolves every name, classified or not, since it must know them all: one that is not DuckDB's
+	//! own (a superuser's macro, whose body it does not read) is refused there too.
+	void Resolution(const QualifiedName &name, idx_t arguments, CatalogType type, CatalogEntryRetriever &retriever) {
 		auto lower = StringUtil::Lower(Text(name.Name()));
 		RefuseUnfilteredChangeFeed(lower);
-		if (!IsClassifiedFunction(lower)) {
+		if (!IsClassifiedFunction(lower) && !calls_) {
 			return;
 		}
+		Note(lower, arguments);
 		auto entry = Resolved(name, type, retriever);
 		if (entry && !BuiltIn(*entry)) {
 			NotOwn(lower, *entry);
@@ -865,9 +894,11 @@ private:
 
 	//! A call inside a view's or a macro's body, which no screen saw: the entry it resolves to, its
 	//! classification, and outside a secure view's boundary its class.
-	void Call(const QualifiedName &name, CatalogType type, CatalogEntryRetriever &retriever, Rules rules) {
+	void Call(const QualifiedName &name, idx_t arguments, CatalogType type, CatalogEntryRetriever &retriever,
+	          Rules rules) {
 		auto lower = StringUtil::Lower(Text(name.Name()));
 		RefuseUnfilteredChangeFeed(lower);
+		Note(lower, arguments);
 		auto entry = Resolved(name, type, retriever);
 		if (rules.secure && lower == "current_setting") {
 			// The plan rule (Walker::AddFunction), for a call DuckDB folded away (reviews m-R7, m-R9).
@@ -1275,7 +1306,8 @@ private:
 			auto &function = ref.Cast<TableFunctionRef>();
 			if (function.function && function.function->GetExpressionClass() == ExpressionClass::FUNCTION) {
 				auto &call = function.function->Cast<FunctionExpression>();
-				Call(call.GetQualifiedName(), CatalogType::TABLE_FUNCTION_ENTRY, retriever, rules);
+				Call(call.GetQualifiedName(), call.GetArguments().size(), CatalogType::TABLE_FUNCTION_ENTRY, retriever,
+				     rules);
 				QueryCall(call, retriever, rules);
 				ParsedExpressionIterator::EnumerateChildren(
 				    call, [&](const ParsedExpression &child) { Expr(child, retriever, rules); });
@@ -1374,14 +1406,27 @@ private:
 			}
 			break;
 		}
-		case ExpressionClass::FUNCTION:
-			Call(expr.Cast<FunctionExpression>().GetQualifiedName(), CatalogType::SCALAR_FUNCTION_ENTRY, retriever,
+		case ExpressionClass::FUNCTION: {
+			auto &call = expr.Cast<FunctionExpression>();
+			Call(call.GetQualifiedName(), call.GetArguments().size(), CatalogType::SCALAR_FUNCTION_ENTRY, retriever,
 			     rules);
 			break;
-		case ExpressionClass::WINDOW:
-			Call(expr.Cast<WindowExpression>().GetQualifiedName(), CatalogType::SCALAR_FUNCTION_ENTRY, retriever,
+		}
+		case ExpressionClass::COLUMN_REF: {
+			// A column name the binder may bind as a call (SqlValueFunction): for the facts call only.
+			auto &column = expr.Cast<ColumnRefExpression>();
+			auto function = column.IsQualified() ? "" : SqlValueFunction(column.GetColumnName().GetIdentifierName());
+			if (calls_ && !function.empty()) {
+				Resolution(QualifiedName(Identifier(function)), 0, CatalogType::SCALAR_FUNCTION_ENTRY, retriever);
+			}
+			break;
+		}
+		case ExpressionClass::WINDOW: {
+			auto &call = expr.Cast<WindowExpression>();
+			Call(call.GetQualifiedName(), call.GetArguments().size(), CatalogType::SCALAR_FUNCTION_ENTRY, retriever,
 			     rules);
 			break;
+		}
 		default:
 			break;
 		}
@@ -1389,9 +1434,17 @@ private:
 		    expr, [&](const ParsedExpression &child) { Expr(child, retriever, rules); });
 	}
 
+	//! A call for Collect. A built-in macro is noted itself, and its body's calls as the walk reads them.
+	void Note(const std::string &lower, idx_t arguments) {
+		if (calls_) {
+			calls_->push_back(ReachedCall {lower, arguments});
+		}
+	}
+
 	ClientContext &context_;
 	const std::vector<RowPolicy> *row_policies_;
 	const std::vector<ColumnPolicy> *column_policies_;
+	std::vector<ReachedCall> *calls_ = nullptr;
 	//! The views and macros on the walk's current path, for cycles.
 	std::set<const CatalogEntry *> path_;
 	//! How deep query() literals nest on the current path.
@@ -1438,6 +1491,10 @@ public:
 	//! is reported as such first).
 	void CheckSession();
 
+	//! After the walk, which counted every reference of the plan: each table scan whose `filename` the
+	//! statement uses. Refused to anyone but a superuser or the system principal; else described.
+	void LocationReads();
+
 	std::string Canonical(const std::string &statement) const {
 		return CanonicalJson(JsonObject({{"control", ToArray(control_)},
 		                                 {"functions", ToArray(functions_)},
@@ -1450,6 +1507,11 @@ public:
 	//! The catalogs the walk found written or targeted (Described::written_catalogs).
 	const std::set<std::string> &Written() const {
 		return written_;
+	}
+
+	//! Every catalog an object of the walk lives in (Described::catalogs).
+	const std::set<std::string> &Catalogs() const {
+		return catalogs_;
 	}
 
 private:
@@ -1527,6 +1589,23 @@ private:
 	Elements settings_;
 	Elements control_;
 	std::set<std::string> written_;
+	std::set<std::string> catalogs_;
+	//! Per column binding (table index, column index), the bound column references to it in the whole
+	//! plan, correlated ones (depth > 0) included. Read only once the walk is over: a correlated
+	//! subquery, a LATERAL or an unnest references a scan from a sibling subtree, walked after the scan.
+	std::map<std::pair<idx_t, idx_t>, idx_t> column_refs_;
+	//! The bindings an UPDATE, DELETE or MERGE names as its row ids (Binder::BindRowIdColumns): the
+	//! references the binder adds for the write, past the values it writes. Each is the write's own use
+	//! of its target scan's column, and is allowed that one reference.
+	std::set<std::pair<idx_t, idx_t>> row_id_refs_;
+	//! The table scans that bind a `filename` virtual column, judged by LocationReads.
+	struct LocationScan {
+		LogicalGet *get;
+		TableCatalogEntry *table;
+		std::string via;
+	};
+	std::vector<LocationScan> location_scans_;
+	void RowIds(LogicalOperator &op);
 };
 
 // ---- objects ---------------------------------------------------------------------------------
@@ -1539,6 +1618,7 @@ void Walker::AddObject(const std::string &kind, const std::string &access, const
 		Unsupported("a temporary object inside a secure view");
 	}
 	InView(catalog, via);
+	catalogs_.insert(StringUtil::Lower(catalog));
 	if (access != "read") {
 		written_.insert(StringUtil::Lower(catalog));
 	}
@@ -1678,6 +1758,19 @@ void Walker::SchemaPath(const std::string &access, const QualifiedName &name, co
 	Identifier unused = schema;
 	DefaultQualification(catalog, unused);
 	auto found = Catalog::GetCatalogEntry(context_, catalog);
+	if (access == "drop" && found && found->SupportsNestedSchemas()) {
+		// A DROP of a schema that holds nested schemas (CASCADE drops them and their entries with it) acts on
+		// them too: refused like every other statement on a nested schema.
+		auto nested = false;
+		found->ScanSchemas(context_, [&](SchemaCatalogEntry &entry) {
+			auto parent = entry.GetParentSchema();
+			nested = nested ||
+			         (parent && !parent->GetParentSchema() && StringUtil::CIEquals(Text(parent->name), Text(schema)));
+		});
+		if (nested) {
+			Unsupported("a nested schema");
+		}
+	}
 	AddObject("schema", access, Text(catalog), found ? found->GetCatalogType() : "",
 	          found && found->IsTemporaryCatalog(), Text(schema), "", {}, via);
 }
@@ -1694,6 +1787,13 @@ std::string Walker::ViewKind(const QualifiedName &name) {
 }
 
 // ---- operators -------------------------------------------------------------------------------
+
+//! The virtual columns of a table scan that name where its data lives: a multi-file scan's (DuckLake's, an
+//! Iceberg or Delta table's) `filename`, the data file each row comes from. DuckLake's `file_index` and
+//! `file_row_number` are numbers, its `rowid` and `snapshot_id` too.
+bool LocationVirtualColumn(const std::string &name) {
+	return StringUtil::CIEquals(name, "filename");
+}
 
 void Walker::Get(LogicalGet &get, const std::string &via) {
 	auto table = get.GetTable();
@@ -1715,6 +1815,12 @@ void Walker::Get(LogicalGet &get, const std::string &via) {
 		} else {
 			AddEntry("table", "read", *table, columns, via);
 		}
+		for (auto &index : get.GetColumnIds()) {
+			if (index.IsVirtualColumn() && LocationVirtualColumn(Text(get.GetColumnName(index)))) {
+				location_scans_.push_back({&get, table.get(), via});
+				break;
+			}
+		}
 		return;
 	}
 	auto &qualified = get.function.GetQualifiedName();
@@ -1723,6 +1829,102 @@ void Walker::Get(LogicalGet &get, const std::string &via) {
 		Unsupported("qod_session outside the prelude");
 	}
 	AddFunction("table", qualified, TableArgs(get, name, via), via);
+}
+
+//! The scans of LocationScan, judged now that every reference of the plan is counted. A scan's
+//! `filename` is read when the plan references it more often than the row ids of a write name it: an
+//! UPDATE, DELETE or MERGE on DuckLake binds it on its target scan as a row id, which the write consumes
+//! through that one reference; any other (a SET, a WHERE, a correlated subquery, another scan of the
+//! table) carries the value somewhere the caller sees or tests it.
+void Walker::LocationReads() {
+	for (auto &scan : location_scans_) {
+		auto &ids = scan.get->GetColumnIds();
+		std::set<std::string> read;
+		for (idx_t i = 0; i < ids.size(); i++) {
+			if (!ids[i].IsVirtualColumn()) {
+				continue;
+			}
+			auto name = Text(scan.get->GetColumnName(ids[i]));
+			if (!LocationVirtualColumn(name)) {
+				continue;
+			}
+			std::pair<idx_t, idx_t> binding {scan.get->table_index.index, i};
+			auto refs = column_refs_.find(binding);
+			idx_t used = refs == column_refs_.end() ? 0 : refs->second;
+			idx_t allowed = row_id_refs_.count(binding) ? 1 : 0;
+			if (used > allowed) {
+				read.insert(StringUtil::Lower(name));
+			}
+		}
+		if (read.empty()) {
+			continue;
+		}
+		auto &schema = scan.table->ParentSchema();
+		auto &catalog = schema.ParentCatalog();
+		auto qualified = Text(catalog.GetName()) + "." + Text(schema.name) + "." + Text(scan.table->name);
+		if (!Trusted()) {
+			// The value is the data file's full URL: for a managed database the operator's bucket.
+			throw PermissionException("QoD: reading the " + *read.begin() + " column of " + qualified +
+			                          " names where its data files are stored, which only superusers read");
+		}
+		AddObject("table", "read", Text(catalog.GetName()), catalog.GetCatalogType(), catalog.IsTemporaryCatalog(),
+		          Text(schema.name), Text(scan.table->name), {}, scan.via, false, false, false,
+		          {{"virtual", Strings(std::vector<std::string>(read.begin(), read.end()))}});
+	}
+}
+
+//! The row ids `op`, an UPDATE, DELETE or MERGE, writes by: the bound column references the binder adds
+//! after the values it writes. A DELETE's own expressions are only those. An UPDATE's and a MERGE's sit
+//! at the end of the projection under them: past the last column the UPDATE's values read, from the
+//! MERGE's row_id_start. Any other shape names none, so every `filename` reference counts as a read.
+void Walker::RowIds(LogicalOperator &op) {
+	auto add = [&](duckdb::Expression &expr) {
+		if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return;
+		}
+		auto &ref = expr.Cast<BoundColumnRefExpression>();
+		if (ref.Depth() == 0 && ref.Binding().column_index.IsValid()) {
+			row_id_refs_.insert({ref.Binding().table_index.index, ref.Binding().column_index.GetIndex()});
+		}
+	};
+	if (op.type == LogicalOperatorType::LOGICAL_DELETE) {
+		for (auto &expr : op.expressions) {
+			if (expr) {
+				add(*expr);
+			}
+		}
+		return;
+	}
+	if (op.children.size() != 1 || !op.children[0] ||
+	    op.children[0]->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return;
+	}
+	auto &projection = op.children[0]->Cast<LogicalProjection>();
+	idx_t start = 0;
+	if (op.type == LogicalOperatorType::LOGICAL_MERGE_INTO) {
+		start = op.Cast<LogicalMergeInto>().row_id_start;
+	} else {
+		for (auto &expr : op.expressions) {
+			// Each value an UPDATE writes is a column of the projection; anything else is a shape this walk
+			// does not know where the row ids start in.
+			if (!expr || expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+				return;
+			}
+			auto &binding = expr->Cast<BoundColumnRefExpression>().Binding();
+			if (!(binding.table_index == projection.table_index) || !binding.column_index.IsValid()) {
+				return;
+			}
+			start = std::max(start, binding.column_index.GetIndex() + 1);
+		}
+		if (start == 0) {
+			return;
+		}
+	}
+	for (idx_t i = start; i < projection.expressions.size(); i++) {
+		if (projection.expressions[i]) {
+			add(*projection.expressions[i]);
+		}
+	}
 }
 
 //! Names as DuckDB resolves identifiers: without case.
@@ -1788,9 +1990,14 @@ optional_ptr<TableCatalogEntry> Walker::CurrentDuckLakeTable(TableCatalogEntry &
 //! that snapshot: the manager's column and row policies match the names the statement wrote. A table dropped
 //! since has no current table to judge it by: refused to a principal other than a superuser or the system,
 //! as is a read whose columns cannot be matched to the current table's; for those two the read is described
-//! as bound.
+//! as bound. A table of a nested schema is refused at any snapshot, whoever the principal.
 void Walker::DuckLakeRead(LogicalGet &get, TableCatalogEntry &bound, const std::set<std::string> &columns,
                           const std::string &via) {
+	// Refused as every entry of a nested schema is (InSchema), a table dropped or replaced since included: it
+	// has no current entry left to be refused by.
+	if (bound.ParentSchema().GetParentSchema()) {
+		Unsupported("a nested schema");
+	}
 	auto bound_name =
 	    Text(bound.ParentCatalog().GetName()) + "." + Text(bound.ParentSchema().name) + "." + Text(bound.name);
 	auto current = CurrentDuckLakeTable(bound);
@@ -1901,14 +2108,16 @@ std::string AsciiFolded(const std::string &column) {
 	return "translate(" + column + ", 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')";
 }
 
-//! The versions of every table of schema `schema` (its name compared without case) of the DuckLake catalog
-//! whose metadata tables `prefix` names, by table id then begin, read from `ducklake_table` and
-//! `ducklake_schema` on a connection of the node's (not a quack session: nothing on it is decided or
-//! attributed to the client, and the client's plan never names the metadata catalog). `ok` false when they
+//! The versions of every table of the top-level schema `schema` (its name compared without case) of the
+//! DuckLake catalog whose metadata tables `prefix` names, by table id then begin, read from `ducklake_table`
+//! and `ducklake_schema` on a connection of the node's (not a quack session: nothing on it is decided or
+//! attributed to the client, and the client's plan never names the metadata catalog). A nested schema can
+//! share the name: its tables are another schema's, so they are left out when `nested_schemas`, the catalog
+//! supporting them (DuckLake 1.1; an earlier catalog has no parent_schema_id column). `ok` false when they
 //! cannot be read.
 std::vector<DuckLakeTableVersion> DuckLakeTableVersions(ClientContext &context, const std::string &prefix,
-                                                        const std::string &schema, const std::string &bound_name,
-                                                        bool &ok) {
+                                                        const std::string &schema, bool nested_schemas,
+                                                        const std::string &bound_name, bool &ok) {
 	ok = false;
 	std::vector<DuckLakeTableVersion> versions;
 	if (prefix.empty()) {
@@ -1919,7 +2128,8 @@ std::vector<DuckLakeTableVersion> DuckLakeTableVersions(ClientContext &context, 
 	    "SELECT t.table_id, t.begin_snapshot, coalesce(t.end_snapshot, -1), t.table_name FROM " + prefix +
 	    ".ducklake_table t WHERE t.schema_id IN (SELECT schema_id FROM " + prefix + ".ducklake_schema WHERE " +
 	    AsciiFolded("schema_name") + " = " + SQLString::ToString(StringUtil::Lower(schema)) +
-	    ") ORDER BY t.table_id, t.begin_snapshot LIMIT " + std::to_string(kMaxDuckLakeHistory + 1));
+	    (nested_schemas ? " AND parent_schema_id IS NULL" : "") + ") ORDER BY t.table_id, t.begin_snapshot LIMIT " +
+	    std::to_string(kMaxDuckLakeHistory + 1));
 	if (result->HasError()) {
 		return versions;
 	}
@@ -2046,7 +2256,8 @@ void Walker::DroppedDuckLakeRead(LogicalGet &get, TableCatalogEntry &bound, cons
 	};
 	auto prefix = DuckLakeMetadataPrefix(context_, catalog_name);
 	bool ok = false;
-	auto versions = DuckLakeTableVersions(context_, prefix, schema_name, bound_name, ok);
+	auto versions =
+	    DuckLakeTableVersions(context_, prefix, schema_name, catalog.SupportsNestedSchemas(), bound_name, ok);
 	if (!ok) {
 		cannot_find();
 	}
@@ -2702,6 +2913,7 @@ void Walker::Operator(LogicalOperator &op, const std::string &via) {
 	}
 	case LogicalOperatorType::LOGICAL_UPDATE: {
 		auto &update = op.Cast<LogicalUpdate>();
+		RowIds(op);
 		AddTable(update.table, "update", via);
 		if (update.return_chunk) {
 			Returning(update.table, via);
@@ -2710,6 +2922,7 @@ void Walker::Operator(LogicalOperator &op, const std::string &via) {
 	}
 	case LogicalOperatorType::LOGICAL_DELETE: {
 		auto &del = op.Cast<LogicalDelete>();
+		RowIds(op);
 		AddTable(del.table, "delete", via);
 		if (del.return_chunk) {
 			Returning(del.table, via);
@@ -2718,6 +2931,7 @@ void Walker::Operator(LogicalOperator &op, const std::string &via) {
 	}
 	case LogicalOperatorType::LOGICAL_MERGE_INTO: {
 		auto &merge = op.Cast<LogicalMergeInto>();
+		RowIds(op);
 		for (auto &entry : merge.actions) {
 			for (auto &action : entry.second) {
 				switch (action->action_type) {
@@ -3019,6 +3233,13 @@ void Walker::Expr(duckdb::Expression &expr, const std::string &via) {
 	case ExpressionClass::BOUND_AGGREGATE:
 		AddFunction("aggregate", expr.Cast<BoundAggregateExpression>().Function().GetQualifiedName(), {}, via);
 		break;
+	case ExpressionClass::BOUND_COLUMN_REF: {
+		auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		if (binding.column_index.IsValid()) {
+			column_refs_[{binding.table_index.index, binding.column_index.GetIndex()}]++;
+		}
+		break;
+	}
 	case ExpressionClass::BOUND_WINDOW: {
 		auto &window = expr.Cast<BoundWindowExpression>();
 		if (window.AggregateFunction()) {
@@ -3182,6 +3403,14 @@ void Walker::AddSetting(const Identifier &raw, SetScope scope, const Value *valu
 
 } // namespace
 
+std::vector<ReachedCall> ReachedCalls(ClientContext &context, const std::string &sql) {
+	std::vector<ReachedCall> calls;
+	CallNames names(context);
+	names.Collect(&calls);
+	names.Sql(sql);
+	return calls;
+}
+
 Handling OperatorHandling(LogicalOperatorType type) {
 	switch (type) {
 	case LogicalOperatorType::LOGICAL_PROJECTION:
@@ -3324,9 +3553,11 @@ Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan
                    const std::vector<ColumnPolicy> *column_policies) {
 	std::string canonical;
 	std::set<std::string> written;
+	std::set<std::string> catalogs;
 	try {
 		Walker walker(context, principal, statement_text, plan);
 		walker.Operator(plan, "");
+		walker.LocationReads();
 		walker.CheckSession();
 		if (!principal.superuser && !principal.system && statement_text) {
 			// Item 32 B: every call name the statement reaches, as written, which the plan may not show:
@@ -3336,6 +3567,8 @@ Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan
 		}
 		canonical = walker.Canonical(duckdb::LogicalOperatorToString(plan.type));
 		written = walker.Written();
+		catalogs = walker.Catalogs();
+		catalogs.insert(written.begin(), written.end());
 	} catch (duckdb::PermissionException &) {
 		throw;
 	} catch (std::invalid_argument &) {
@@ -3349,7 +3582,7 @@ Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan
 		// parser, permission... error does): a refusal, plain.
 		throw duckdb::PermissionException("QoD: statement could not be described");
 	}
-	return Described {canonical, Hex(Sha256(canonical)), std::move(written)};
+	return Described {canonical, Hex(Sha256(canonical)), std::move(written), std::move(catalogs)};
 }
 
 void JudgeFailedStatement(duckdb::ClientContext &context, duckdb::SQLStatement &statement) {
@@ -3428,6 +3661,15 @@ std::string CopyFromLiteralPath(duckdb::ClientContext &context, const std::strin
 	}
 	auto &info = *statement->Cast<duckdb::CopyStatement>().info;
 	return info.is_from ? LiteralPath(info) : "";
+}
+
+std::string ReservedCatalogNamed(const std::string &sql) {
+	for (auto &name : QualifiersIn(sql)) {
+		if (IsReservedCatalog(name)) {
+			return name;
+		}
+	}
+	return "";
 }
 
 } // namespace qod

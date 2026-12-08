@@ -4,7 +4,7 @@ import ai.starlake.quack.model.PoolKey
 import cats.effect.{IO, SyncIO}
 import cats.effect.std.Semaphore
 
-import java.sql.{Connection, DriverManager}
+import java.sql.{Connection, PreparedStatement, SQLException}
 import java.util.concurrent.ConcurrentHashMap
 
 /** Serializes pool mutations across manager replicas. A pool-mutating handler on any replica and
@@ -85,17 +85,21 @@ final class InProcessPoolLocker extends PoolLocker:
 
 /** Session advisory lock on a dedicated connection per acquisition (mirrors DuckLakeInitializer).
   * Session scope means a crashed holder's lock frees as soon as Postgres notices the dead session -
-  * no lease bookkeeping. Pool mutations are rare and can be slow (pod startup), so one short-lived
-  * connection per mutation is fine.
+  * no lease bookkeeping: at once when the holder's process dies on a host that stays up, and
+  * [[LockSession.releaseAfterSec]] after it last heard from a holder whose host or network was
+  * lost. A holder that is up and reachable keeps its lock however long its mutation takes. Pool
+  * mutations are rare and can be slow (pod startup), so one short-lived connection per mutation is
+  * fine. Every connection has [[LockSession]]'s bounds; a wait for the lock is a series of waits of
+  * [[LockSession.lockWaitSliceMs]], so the socket timeout ends a wait only when the server stops
+  * answering, never one for a mutation that takes long.
   *
   * NOTE: each acquisition opens its OWN connection and takes a SESSION advisory lock. Nesting two
   * `withLock` calls with the SAME key from the same logical flow would self-deadlock (the second
   * connection blocks forever waiting on a lock held by the first). PoolSupervisor is wired so no
   * locked method invokes another locked method with the same key.
   */
-final class PgPoolLocker(jdbcUrl: String, user: String, password: String) extends PoolLocker:
-
-  Class.forName("org.postgresql.Driver")
+final class PgPoolLocker(jdbcUrl: String, user: String, password: String, session: LockSession)
+    extends PoolLocker:
 
   def withLock[A](key: PoolKey)(io: IO[A]): IO[A] =
     IO.blocking(acquire(key)).bracket(_ => io)(c => IO.blocking(c.close()))
@@ -113,14 +117,20 @@ final class PgPoolLocker(jdbcUrl: String, user: String, password: String) extend
   private def lockName(key: PoolKey): String =
     s"qod-pool:${key.tenant}/${key.tenantDb}/${key.pool}"
 
+  private def open(): Connection =
+    session.open(jdbcUrl, user, password, PgPoolLocker.ApplicationName, LockSession.Holder.PoolLock)
+
   private def acquire(key: PoolKey): Connection =
-    val c = DriverManager.getConnection(jdbcUrl, user, password)
+    val c = open()
     try
-      val st = c.prepareStatement("SELECT pg_advisory_lock(hashtext(?))")
-      try
-        st.setString(1, lockName(key))
-        st.execute()
+      val st = c.createStatement()
+      try st.execute(s"SET lock_timeout = ${session.lockWaitSliceMs}")
       finally st.close()
+      val ps = c.prepareStatement("SELECT pg_advisory_lock(hashtext(?))")
+      try
+        ps.setString(1, lockName(key))
+        waitForLock(ps)
+      finally ps.close()
       c
     catch
       case t: Throwable =>
@@ -128,11 +138,23 @@ final class PgPoolLocker(jdbcUrl: String, user: String, password: String) extend
         catch case _: Throwable => ()
         throw t
 
+  /** Runs `ps` until it takes the lock: each run waits at most one slice (`lock_timeout`, which
+    * applies to advisory locks), so its answer comes well within the socket timeout.
+    */
+  @annotation.tailrec
+  private def waitForLock(ps: PreparedStatement): Unit =
+    val taken =
+      try
+        ps.executeQuery().close()
+        true
+      catch case e: SQLException if e.getSQLState == PgPoolLocker.LockNotAvailable => false
+    if !taken then waitForLock(ps)
+
   /** A fresh connection holding the pool's session lock, or None (connection closed) when another
     * session holds it.
     */
   private def tryAcquire(key: PoolKey): Option[Connection] =
-    val c = DriverManager.getConnection(jdbcUrl, user, password)
+    val c = open()
     try
       val st  = c.prepareStatement("SELECT pg_try_advisory_lock(hashtext(?))")
       val got =
@@ -150,3 +172,10 @@ final class PgPoolLocker(jdbcUrl: String, user: String, password: String) extend
         try c.close()
         catch case _: Throwable => ()
         throw t
+
+object PgPoolLocker:
+  /** The `application_name` of a pool lock's session. */
+  val ApplicationName: String = "qod-pool-lock"
+
+  /** `lock_not_available`: a wait `lock_timeout` ended. */
+  private val LockNotAvailable: String = "55P03"

@@ -1,0 +1,13 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0067-qodstate-stmt-history-run-profile
+      author: quack-on-demand
+      changes:
+        # A distributed run's profile for the console's diagram (RunProfile, format v1): its stages
+        # summarized for display, its exchanges and every task's timing, never SQL. NULL for a
+        # statement that ran on one node, a run that started no task, and a principal holding
+        # column or row policies (EngineRun.shapeShown). At most 256 KiB per row.
+        - addColumn:
+            tableName: qodstate_stmt_history
+            columns:
+              - column: { name: run_profile, type: JSONB }

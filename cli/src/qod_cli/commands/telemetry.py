@@ -122,6 +122,13 @@ def statements(
     )
 
 
+@history_app.command("run")
+@covers("GET", "/api/history/statements/{id}/run", {"id": "ID"})
+def statement_run(ctx: typer.Context, statement_id: int = typer.Argument(..., metavar="ID", help="The statement's history id.")):
+    """How one distributed statement ran: its stages, exchanges and tasks."""
+    call(ctx, "GET", f"/api/history/statements/{statement_id}/run")
+
+
 @history_app.command()
 @covers(
     "GET",

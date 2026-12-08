@@ -80,6 +80,13 @@ certs/
 # spill scratch dirs the load-{tpch,tpcds}-dbgen.sh scripts anchor for
 # SF>=10 dsdgen / dbgen runs. Both regenerate on demand from the network.
 .duckdb/
+# Arrow C++ with Flight, built once by scripts/run-jar.sh (QOD_VERSION=BUILD) for the host's qod-node.
+.arrow-flight/
+# qod-node binaries: CI builds them (qod-node.yml) and git keeps none. The workflows stage their
+# run's (scripts/release/stage-qod-node-binaries.sh), scripts/dev/fetch-qod-node-binaries.sh fetches
+# them for a checkout, and run-jar.sh's BUILD writes the host's.
+/native/qod-node/binaries/
+/cli/src/qod_cli/qod-node/
 .tmp/
 
 datasets/

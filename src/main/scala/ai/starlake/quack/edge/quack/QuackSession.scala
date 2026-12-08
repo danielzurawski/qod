@@ -49,6 +49,11 @@ final class QuackSession(
   val current: AtomicReference[Option[QuackStatement]]         = new AtomicReference(None)
   val txLink: AtomicReference[Option[(String, QuackNodeLink)]] = new AtomicReference(None)
 
+  /** The text of the client's latest PREPARE: what an error relayed for it may echo, which the
+    * front door leaves as written ([[QuackFrontDoor]]'s `shownToSession`).
+    */
+  val statementText: AtomicReference[String] = new AtomicReference("")
+
   /** A fresh link a node answered a statement on, between the router's Ok and the front door
     * storing the statement: the PREPARE releases it if it ends before then (cancelled), so the link
     * and its hold on the node are never orphaned.

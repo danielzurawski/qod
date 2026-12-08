@@ -310,6 +310,10 @@ final class BranchService(
           .localFilesBlockOf(parent)
           .map(BranchFailure.badRequest(PoolSupervisor.LocalFilesOffCode, _))
           .toLeft(())
+        _ <- sup
+          .azureAccountBlockOf(parent)
+          .map(BranchFailure.badRequest(PoolSupervisor.AzureAccountRequiredCode, _))
+          .toLeft(())
         _ <- onQodServer(parent)
         _ <- noDuplicate(parent, name)
         _ <- underLimit(parent)

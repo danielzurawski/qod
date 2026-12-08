@@ -8,8 +8,9 @@ import scala.collection.concurrent.TrieMap
   * (decision 26), from `system.main.qod_authz_stats()`: plan decisions its verdict cache answered
   * and did not, decide calls and those answered unavailable or refused, refusals the node made
   * alone, statements its parse screen judged, and verdicts its cache evicted for room (LRU, not
-  * expiry); with two sizes as of the reading (Task 11 addendum 6), which are no counters: the
-  * verdicts its cache holds and the S3 credential sets it keeps.
+  * expiry); with four sizes as of the reading, which are no counters: the verdicts its cache holds,
+  * the S3 credential sets it keeps (Task 11 addendum 6), and the distributed runs and exchange
+  * partitions its exchange store holds (none once every run it took part in is closed or expired).
   */
 final case class NodeAuthzStats(
     planCacheHits: Long,
@@ -22,7 +23,9 @@ final case class NodeAuthzStats(
     verdictCacheSize: Long,
     verdictCacheEvictions: Long,
     credentialSetsSize: Long,
-    rowPolicyRefusals: Long = 0L
+    rowPolicyRefusals: Long = 0L,
+    exchangeRuns: Long = 0L,
+    exchangePartitions: Long = 0L
 ):
 
   /** The counters in [[NodeAuthzStats.Counters]]' order. */
@@ -39,7 +42,8 @@ final case class NodeAuthzStats(
   )
 
   /** The sizes in [[NodeAuthzStats.Sizes]]' order. */
-  def sizes: List[Long] = List(verdictCacheSize, credentialSetsSize)
+  def sizes: List[Long] =
+    List(verdictCacheSize, credentialSetsSize, exchangeRuns, exchangePartitions)
 
   /** The counters added, the sizes `o`'s (the later reading's). */
   def plus(o: NodeAuthzStats): NodeAuthzStats = NodeAuthzStats(
@@ -53,7 +57,9 @@ final case class NodeAuthzStats(
     o.verdictCacheSize,
     verdictCacheEvictions + o.verdictCacheEvictions,
     o.credentialSetsSize,
-    rowPolicyRefusals + o.rowPolicyRefusals
+    rowPolicyRefusals + o.rowPolicyRefusals,
+    o.exchangeRuns,
+    o.exchangePartitions
   )
 
   /** The counters' increase since `o`, the sizes this reading's. */
@@ -68,14 +74,16 @@ final case class NodeAuthzStats(
     verdictCacheSize,
     verdictCacheEvictions - o.verdictCacheEvictions,
     credentialSetsSize,
-    rowPolicyRefusals - o.rowPolicyRefusals
+    rowPolicyRefusals - o.rowPolicyRefusals,
+    exchangeRuns,
+    exchangePartitions
   )
 
 object NodeAuthzStats:
 
   /** The columns of qod-node's `qod_authz_stats()` (`AuthzStatsColumns`,
     * native/qod-node/src/authz_stats.cpp), in its order: Task 8's seven counters, then the cache
-    * columns appended by Task 11 addendum 6.
+    * columns appended by Task 11 addendum 6, then the exchange store's holdings.
     */
   val Columns: List[String] = List(
     "plan_cache_hits",
@@ -88,7 +96,9 @@ object NodeAuthzStats:
     "verdict_cache_size",
     "verdict_cache_evictions",
     "credential_sets_size",
-    "row_policy_refusals"
+    "row_policy_refusals",
+    "exchange_runs",
+    "exchange_partitions"
   )
 
   /** The columns that only grow while the node runs, each exported as
@@ -100,7 +110,18 @@ object NodeAuthzStats:
   /** The columns that are sizes as of the reading, each exported as the gauge
     * `qod_node_authz_<size>`.
     */
-  val Sizes: List[String] = List("verdict_cache_size", "credential_sets_size")
+  val Sizes: List[String] =
+    List("verdict_cache_size", "credential_sets_size", "exchange_runs", "exchange_partitions")
+
+  /** The gauge each of [[Sizes]] is exported as, in its order: the authorization caches' under
+    * `qod_node_authz_`, the exchange store's holdings under `qod_node_exchange_`.
+    */
+  val SizeGauges: List[String] = List(
+    "qod_node_authz_verdict_cache_size",
+    "qod_node_authz_credential_sets_size",
+    "qod_node_exchange_runs",
+    "qod_node_exchange_partitions"
+  )
 
   /** The probe's read. The node answers it to the system principal only. */
   val sql: String = s"SELECT ${Columns.mkString(", ")} FROM system.main.qod_authz_stats()"
@@ -130,8 +151,8 @@ object NodeAuthzStats:
     catch case _: Throwable => None
 
   private def fromValues(vs: List[Long]): Option[NodeAuthzStats] = vs match
-    case List(a, b, c, d, e, f, g, size, evictions, sets, rows) =>
-      Some(NodeAuthzStats(a, b, c, d, e, f, g, size, evictions, sets, rows))
+    case List(a, b, c, d, e, f, g, size, evictions, sets, rows, runs, partitions) =>
+      Some(NodeAuthzStats(a, b, c, d, e, f, g, size, evictions, sets, rows, runs, partitions))
     case _ => None
 
   /** What `current` adds to `previous`, the node's last reading: each counter's increase; or, when
@@ -147,8 +168,8 @@ object NodeAuthzStats:
 /** Each node's authorization counters as the manager exports them
   * (`qod_node_authz_<counter>_total`, MetricsBindings): the sum of the increases between the health
   * probe's readings ([[NodeAuthzStats.delta]]), so a total only grows, across node restarts too;
-  * with the latest reading's sizes (`qod_node_authz_<size>`). Written by the probe's read, read on
-  * scrape. A node the probe has not read yet has no entry.
+  * with the latest reading's sizes ([[NodeAuthzStats.SizeGauges]]). Written by the probe's read,
+  * read on scrape. A node the probe has not read yet has no entry.
   */
 final class NodeAuthzStatsTracker:
   private final case class Seen(last: NodeAuthzStats, total: NodeAuthzStats)

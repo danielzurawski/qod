@@ -15,6 +15,14 @@ import scala.sys.process.*
 // C:\lake that the test runner has no access to - and, on the Windows twin, so New-Item never
 // touches (and potentially fails to create, aborting the whole script under
 // $ErrorActionPreference = 'Stop') a real drive root.
+private object SpawnScriptTempDir:
+
+  /** The manager's store keys and settings (QOD_S3_*, QOD_AZURE_*), which a spawned script must not
+    * inherit from the JVM running the suite: a case names the ones it needs.
+    */
+  def isStoreVariable(name: String): Boolean =
+    name.startsWith("QOD_S3_") || name.startsWith("QOD_AZURE_")
+
 private trait SpawnScriptTempDir extends BeforeAndAfterEach:
   this: AnyFlatSpec =>
 
@@ -39,8 +47,8 @@ private trait SpawnScriptTempDir extends BeforeAndAfterEach:
       Some(tempDir)
     )
     val builder = new java.lang.ProcessBuilder(cmd.asJava)
-    // Only what a case names: this JVM holds the manager's store keys for a spec that needs a store.
-    builder.environment().keySet.removeIf(_.startsWith("QOD_S3_"))
+    // Only what a case names: this JVM can hold the manager's store keys and settings.
+    builder.environment().keySet.removeIf(SpawnScriptTempDir.isStoreVariable)
     (plain ++ Seq(
       NodeSecretFiles.DirEnv       -> dir.toString,
       NodeSecretFiles.EphemeralEnv -> "1"

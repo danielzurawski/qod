@@ -67,12 +67,14 @@ final class UsageHandlers(store: TelemetryStore, now: () => Instant = () => Inst
               errors = g.errors,
               denied = g.denied,
               engineMs = g.engineMs,
+              computeMs = Some(g.computeMs),
               days = g.days.map(d =>
                 UsageDayEntry(
                   day = d.day.toString,
                   statements = d.statements,
                   errors = d.errors,
-                  engineMs = d.engineMs
+                  engineMs = d.engineMs,
+                  computeMs = Some(d.computeMs)
                 )
               )
             )

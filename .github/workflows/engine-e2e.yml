@@ -1,0 +1,151 @@
+# The distributed SELECT engine end to end on Linux: a real manager with four qod-node processes that
+# serve the exchange, over TPC-H at scale factor 1 on DuckLake (EngineTpchE2ESpec: the 22 queries split
+# against one node, row and column policies, a node killed mid-stage, a stream cut, a directive that
+# expires), and the planner's TPC-H recording checked against a fresh one (TpchLakeRecordingSpec).
+# qod-node.yml, called first, builds this commit's qod-node on its six platforms (the two Windows ones
+# without the engine, QOD_NODE_ENGINE=OFF) and runs the engine's differential test; this job runs its Linux
+# binary from the {bin,lib} layout a manager installs.
+#
+# On pull requests that change the engine, the node or these specs, and by hand. The specs cancel off
+# Linux and without a fixture, so the last step fails the job on any cancelled test.
+name: engine e2e
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'src/main/scala/ai/starlake/quack/split/**'
+      - 'src/main/scala/ai/starlake/quack/edge/authz/Stage*.scala'
+      - 'src/main/scala/ai/starlake/quack/edge/authz/ExchangeTokens.scala'
+      - 'native/qod-node/src/**'
+      - 'scripts/spawn-quack-node.sh'
+      - 'src/test/scala/ai/starlake/quack/it/EngineTpchE2ESpec.scala'
+      - 'src/test/scala/ai/starlake/quack/it/EngineTpchWorld.scala'
+      - 'src/test/scala/ai/starlake/quack/it/ExchangeRelay.scala'
+      - 'src/test/scala/ai/starlake/quack/split/engine/TpchLake*.scala'
+      - 'src/test/scala/ai/starlake/quack/split/engine/RecordedCatalog*.scala'
+      - 'src/test/scala/ai/starlake/quack/split/engine/DifferentialQueries.scala'
+      - 'src/test/scala/ai/starlake/quack/split/engine/EngineDifferentialSpec.scala'
+      - 'src/test/resources/engine/tpch-lake/**'
+      - '.github/workflows/engine-e2e.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qod-node:
+    uses: ./.github/workflows/qod-node.yml
+
+  e2e:
+    name: TPC-H SF1 on four nodes
+    needs: qod-node
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: azizam
+          POSTGRES_DB: qod
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      SL_TEST_PG_HOST: localhost
+      SL_TEST_PG_PORT: "5432"
+      SL_TEST_PG_USER: postgres
+      SL_TEST_PG_PASSWORD: azizam
+      QOD_PG_HOST: localhost
+      QOD_PG_PORT: "5432"
+      QOD_PG_USER: postgres
+      QOD_PG_PASSWORD: azizam
+      SBT_OPTS: "-Xss8M -Xmx4G"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Temurin 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: sbt
+
+      - name: Setup sbt launcher
+        uses: sbt/setup-sbt@v1
+
+      - name: Read the DuckDB pin
+        run: |
+          set -euo pipefail
+          duckdb="$(sed -nE 's/^[[:space:]]*val duckdb[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)\.[0-9]+".*/\1/p' project/Versions.scala)"
+          [[ -n "$duckdb" ]] || { echo "::error::cannot read val duckdb from project/Versions.scala"; exit 1; }
+          echo "DUCKDB_VERSION=$duckdb" >> "$GITHUB_ENV"
+
+      # The cache layout the forked test JVM preloads libduckdb from ($DUCKDB_CACHE_DIR/<version>/lib),
+      # and the extensions the specs load: nodes install none themselves but httpfs and avro.
+      - name: Stage DuckDB v${{ env.DUCKDB_VERSION }} (CLI, libduckdb, extensions)
+        run: |
+          set -euo pipefail
+          cache="$RUNNER_TEMP/duckdb"
+          home="$cache/$DUCKDB_VERSION"
+          mkdir -p "$home/bin" "$home/lib"
+          base="https://github.com/duckdb/duckdb/releases/download/v$DUCKDB_VERSION"
+          tmp="$(mktemp -d)"
+          curl -fsSL -o "$tmp/cli.tar.gz" "$base/duckdb-cli-linux-amd64.tar.gz"
+          curl -fsSL -o "$tmp/libs.tar.gz" "$base/duckdb-shared-libs-linux-amd64.tar.gz"
+          tar -xzf "$tmp/cli.tar.gz" -C "$home/bin" duckdb
+          tar -xzf "$tmp/libs.tar.gz" -C "$home/lib"
+          chmod +x "$home/bin/duckdb"
+          echo "DUCKDB_CACHE_DIR=$cache" >> "$GITHUB_ENV"
+          echo "$home/bin" >> "$GITHUB_PATH"
+          for ext in ducklake postgres tpch httpfs avro; do
+            "$home/bin/duckdb" -c "INSTALL $ext;"
+          done
+
+      - name: Download this run's Linux qod-node
+        uses: actions/download-artifact@v8
+        with:
+          name: qod-node-linux-x86_64
+          path: ${{ runner.temp }}/qod-node-artifact
+
+      # The shipped binary's only rpath is ../lib: it runs from a {bin,lib} layout next to the pinned
+      # libduckdb, as QodNodeBinary installs it. --build-info checks that libduckdb and says
+      # exchange=true.
+      - name: Install it in a {bin,lib} layout
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/qod-node"
+          mkdir -p "$root/bin"
+          install -m 0755 "$RUNNER_TEMP/qod-node-artifact/qod-node" "$root/bin/qod-node"
+          ln -s "$DUCKDB_CACHE_DIR/$DUCKDB_VERSION/lib" "$root/lib"
+          "$root/bin/qod-node" --build-info | tee "$RUNNER_TEMP/build-info.txt"
+          grep -q 'exchange=true' "$RUNNER_TEMP/build-info.txt"
+          echo "QOD_NODE_BIN=$root/bin/qod-node" >> "$GITHUB_ENV"
+
+      # Resource generation is skipped (the UI and the bundled binaries are not needed): the host's
+      # libquackwire is staged in the runtime resource layout by hand, as qod-node.yml does.
+      - name: The engine end to end and the TPC-H recording
+        run: |
+          set -euo pipefail
+          mkdir -p src/main/resources/native/linux-x86_64
+          cp libquackwire/binaries/linux-x86_64/libquackwire.so src/main/resources/native/linux-x86_64/
+          cp libquackwire/binaries/VERSION src/main/resources/native/
+          sbt -no-colors 'set Compile / resourceGenerators := Seq.empty' \
+            'testOnly ai.starlake.quack.it.EngineTpchE2ESpec ai.starlake.quack.split.engine.TpchLakeRecordingSpec ai.starlake.quack.split.engine.TpchLakePlanSpec' \
+            2>&1 | tee "$RUNNER_TEMP/engine-e2e.log"
+
+      # sbt's exit code says nothing of a cancelled test: a missing fixture would pass silently.
+      - name: Fail on a cancelled or aborted test
+        run: |
+          set -euo pipefail
+          if grep -En '!!! CANCELED !!!|\*\*\* ABORTED \*\*\*' "$RUNNER_TEMP/engine-e2e.log"; then
+            echo "::error::a test was cancelled or aborted (the reason is on the next line of the log)"
+            exit 1
+          fi

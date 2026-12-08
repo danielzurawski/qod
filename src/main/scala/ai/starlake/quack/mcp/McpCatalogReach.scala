@@ -4,6 +4,7 @@ import ai.starlake.quack.model.TenantDb
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.{
   BranchHandlers,
+  CatalogHistoryCommit,
   CatalogHistoryResponse,
   CatalogSnapshotEntry,
   CatalogTableDetailResponse,
@@ -13,6 +14,7 @@ import ai.starlake.quack.ondemand.api.{
   TenantDbGate
 }
 import ai.starlake.quack.ondemand.auth.SessionScope
+import ai.starlake.quack.ondemand.branch.BranchMergeSql
 import ai.starlake.quack.ondemand.catalog.DuckLakeCatalogReader.MemberSnapshot
 import ai.starlake.quack.ondemand.rbac.{Attenuation, EffectiveSet, HandshakeDenial}
 import io.circe.Json
@@ -30,7 +32,10 @@ import java.util.Locale
   * name a reply carries, along with storage paths a member has no use for. So are row and file
   * counts for a member holding a row policy: the catalog's counts are the table's, not the rows the
   * policy lets them read, so they would tell how many rows it hides, and a table's file count grows
-  * with it (the branch endpoints give such a viewer no counts either).
+  * with it (the branch endpoints give such a viewer no counts either). And a member holding a
+  * column or a row policy reads the author and the commit message of their own commits only (#314):
+  * another writer's are free text and an identity that may tell what the policy keeps from them.
+  * For the same reason they get no tag another user's name is on (a branch merge's).
   */
 private[mcp] final class McpCatalogReach(sup: PoolSupervisor, scopeOf: SessionScope.Resolver):
 
@@ -53,7 +58,7 @@ private[mcp] final class McpCatalogReach(sup: PoolSupervisor, scopeOf: SessionSc
       database: String
   ): Either[String, Reach] =
     if asAdmin(apiKey, tenant) then
-      Right(Reach(scopeOf, None, countsRows = true, underPolicy = false))
+      Right(Reach(scopeOf, None, countsRows = true, underPolicy = false, ownAuthor = None))
     else
       val tid = tenantId(tenant)
       // The one spelling pool keys and `findTenantDb` hold.
@@ -68,7 +73,10 @@ private[mcp] final class McpCatalogReach(sup: PoolSupervisor, scopeOf: SessionSc
           countsRows = eff.rowPolicies.isEmpty,
           // The node's own condition for judging a time-travel read by the stability of the
           // table's name (ProtectedWriteGuard.check): any column or row policy of the principal.
-          underPolicy = eff.columnPolicies.nonEmpty || eff.rowPolicies.nonEmpty
+          underPolicy = eff.columnPolicies.nonEmpty || eff.rowPolicies.nonEmpty,
+          // What a commit of theirs is stamped with: the tenant's id and their user name.
+          ownAuthor = Some(BranchMergeSql.author(tid, caller.identity)),
+          ownName = Some(caller.identity)
         )
       }
 
@@ -132,13 +140,17 @@ object McpCatalogReach:
 
   /** What the catalog handlers are handed and what a reply may name. `sees` None: an admin, who
     * sees every table. `countsRows` false: the reply carries [[Withheld]] for every row count and
-    * [[WithheldFiles]] for every file count.
+    * [[WithheldFiles]] for every file count. `ownAuthor`: the author stamp of a member's own
+    * commits, the only ones whose author and message they read while `underPolicy`. `ownName`: the
+    * member's user name, the only `createdBy` a tag they get may carry while `underPolicy`.
     */
   final case class Reach(
       scopeOf: SessionScope.Resolver,
       sees: Option[(String, String) => Boolean],
       countsRows: Boolean,
-      underPolicy: Boolean
+      underPolicy: Boolean,
+      ownAuthor: Option[String],
+      ownName: Option[String] = None
   ):
     def visible(schema: String, table: String): Boolean = sees.forall(_(schema, table))
 
@@ -155,19 +167,27 @@ object McpCatalogReach:
     def detail(d: CatalogTableDetailResponse): CatalogTableDetailResponse =
       if !isMember then d else d.copy(table = entry(d.table), dataFiles = Nil)
 
-    def history(h: CatalogHistoryResponse): CatalogHistoryResponse =
-      if countsRows then h
+    /** Whether the reply may carry the author and the message of a commit stamped `author`. Under a
+      * policy only an exact match with the member's own stamp does: no author, or any other
+      * spelling, reads as another's (fail closed).
+      */
+    private def attributed(author: Option[String]): Boolean =
+      !underPolicy || author.exists(ownAuthor.contains)
+
+    private def commit(c: CatalogHistoryCommit): CatalogHistoryCommit =
+      val named =
+        if attributed(c.author) then c else c.copy(author = None, commitMessage = None)
+      if countsRows then named
       else
-        h.copy(commits =
-          h.commits.map(
-            _.copy(
-              rowsAdded = Withheld,
-              rowsRemoved = Withheld,
-              filesAdded = WithheldFiles,
-              filesRemoved = WithheldFiles
-            )
-          )
+        named.copy(
+          rowsAdded = Withheld,
+          rowsRemoved = Withheld,
+          filesAdded = WithheldFiles,
+          filesRemoved = WithheldFiles
         )
+
+    def history(h: CatalogHistoryResponse): CatalogHistoryResponse =
+      h.copy(commits = h.commits.map(commit))
 
     /** A member's snapshots (the reader names each table as it is today, and leaves out a dropped
       * one, or under a column or row policy one whose name history is not stable): those that
@@ -175,7 +195,9 @@ object McpCatalogReach:
       * whole database's activity). The counts and the commit message are the whole snapshot's, so
       * they are withheld when it also touched a table the member cannot see or when some entry of
       * its changes named no table the reader resolved (fail closed: that entry may be a hidden
-      * table's); the counts also for a member who does not count rows. The author stays.
+      * table's); the counts also for a member who does not count rows. Under a column or a row
+      * policy, the author and the message of a commit that is not the member's own are withheld
+      * too; their own keeps its author, and its message unless withheld as above.
       */
     def snapshots(ss: List[MemberSnapshot]): List[CatalogSnapshotEntry] =
       if !isMember then ss.map(_.entry)
@@ -185,10 +207,12 @@ object McpCatalogReach:
           if seen.isEmpty then None
           else
             val clean = accounted && seen.size == s.affectedTables.size
+            val mine  = attributed(s.author)
             val named = s.copy(
               changes = "",
               affectedTables = seen,
-              commitMessage = if clean then s.commitMessage else None
+              author = if mine then s.author else None,
+              commitMessage = if clean && mine then s.commitMessage else None
             )
             Some(
               if clean && countsRows then named
@@ -203,9 +227,17 @@ object McpCatalogReach:
 
     /** The tags a member sees: those on a snapshot visible to them (`visibleSnapshots`: the ids
       * [[snapshots]] kept out of the snapshots the tags name, wherever those sit in the history).
+      * Under a column or a row policy, a tag whose `createdBy` is set and is not exactly the
+      * member's user name is left out too: only a branch merge sets it, and the tag's name
+      * (`merge-<branch>-<id>`) and creator would give back the message and author withheld.
       */
     def tags(ts: List[CatalogTagEntry], visibleSnapshots: Set[Long]): List[CatalogTagEntry] =
-      if !isMember then ts else ts.filter(t => visibleSnapshots.contains(t.snapshotId))
+      if !isMember then ts
+      else
+        ts.filter(t =>
+          visibleSnapshots.contains(t.snapshotId) &&
+            (!underPolicy || t.createdBy.forall(ownName.contains))
+        )
 
     /** The handlers' own answer for a table that does not exist, so a hidden one reads the same. */
     def notFound(schema: String, table: String): String =

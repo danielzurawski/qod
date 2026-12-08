@@ -8,6 +8,7 @@ import ai.starlake.quack.model.{
   FederatedSourceType,
   Pool,
   RoleDistribution,
+  SplitSettings,
   Tenant,
   TenantDb,
   TenantDbKind
@@ -101,7 +102,8 @@ class ManifestRoundTripSpec extends AnyFlatSpec with Matchers:
         podTemplateYaml = "apiVersion: v1\nkind: Pod\nspec:\n  nodeName: n1\n",
         // writeonly + dual = 2 write-capable nodes, so the floor must be >= 2.
         minNodes = Some(2),
-        maxNodes = Some(4)
+        maxNodes = Some(4),
+        split = SplitSettings(enabled = true)
       )
     )
 
@@ -206,6 +208,8 @@ class ManifestRoundTripSpec extends AnyFlatSpec with Matchers:
     // into the Pool(...) build, not just the exporter's read side.
     restoredPool.minNodes shouldBe Some(2)
     restoredPool.maxNodes shouldBe Some(4)
+    // The distributed-query setting survives the round trip too.
+    restoredPool.split shouldBe SplitSettings(enabled = true)
 
     // Step 7: second export from the imported store
     val manifest2 = exportOk(ManifestExporter.build(dst, ExportedAt, AdminVersion, Hostname))
@@ -729,6 +733,8 @@ class ManifestRoundTripSpec extends AnyFlatSpec with Matchers:
         |""".stripMargin
     val parsed = parser.parse(yaml).flatMap(_.as[ConfigManifest]).fold(throw _, identity)
     parsed.tenants.head.pools.head.suspended shouldBe false
+    // An older manifest has no split setting: the pool imports with split off.
+    parsed.tenants.head.pools.head.split shouldBe false
 
     val dst = new InMemoryControlPlaneStore()
     ManifestImporter.apply(parsed, dst, requireEncryption = false) shouldBe Right(())
@@ -736,6 +742,39 @@ class ManifestRoundTripSpec extends AnyFlatSpec with Matchers:
     val tenantId = dst.listTenants().find(_.displayName == "tpch").map(_.id).get
     val db       = dst.listTenantDbs(tenantId).find(_.name == "tpch_tpch1").get
     dst.listPools(db.id).find(_.name == "sales").get.suspended shouldBe false
+  }
+
+  it should "apply a manifest's split setting to a pool that already exists" in {
+    def manifest(extra: String) = parser
+      .parse(
+        s"""apiVersion: quack-on-demand/v1
+           |kind: ConfigManifest
+           |exportedAt: '2026-06-05T12:00:00Z'
+           |exportedFrom: { managerVersion: x, hostname: y }
+           |tenants:
+           |  - name: tpch
+           |    tenantDbs:
+           |      - name: tpch_tpch1
+           |    pools:
+           |      - name: sales
+           |        tenantDb: tpch_tpch1
+           |        roleDistribution: { writeonly: 0, readonly: 0, dual: 1 }
+           |$extra""".stripMargin
+      )
+      .flatMap(_.as[ConfigManifest])
+      .fold(throw _, identity)
+    val dst = new InMemoryControlPlaneStore()
+    ManifestImporter.apply(manifest(""), dst, requireEncryption = false) shouldBe Right(())
+    val tenantId = dst.listTenants().find(_.displayName == "tpch").map(_.id).get
+    val db       = dst.listTenantDbs(tenantId).find(_.name == "tpch_tpch1").get
+    dst.listPools(db.id).find(_.name == "sales").get.split shouldBe SplitSettings.Default
+    // the two settings an earlier build exported are ignored
+    val again = manifest(
+      "        split: true\n        splitCopartition: false\n        splitShuffle: false\n"
+    )
+    ManifestImporter.apply(again, dst, requireEncryption = false) shouldBe Right(())
+    val db2 = dst.listTenantDbs(tenantId).find(_.name == "tpch_tpch1").get
+    dst.listPools(db2.id).find(_.name == "sales").get.split shouldBe SplitSettings(enabled = true)
   }
 
   // ------------------------------------------------------------------

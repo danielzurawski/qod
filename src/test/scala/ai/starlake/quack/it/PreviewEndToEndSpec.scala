@@ -89,7 +89,7 @@ class PreviewEndToEndSpec
       test: (FlightSqlRouter, PoolKey) => A
   ): A =
     val store   = new InMemoryControlPlaneStore()
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val keys    = ai.starlake.quack.edge.authz.NodeKeys.ephemeral()
     val backend = new LocalQuackBackend(
       min = 24900,

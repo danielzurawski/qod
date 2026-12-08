@@ -103,10 +103,14 @@ final class StdoutTelemetrySink(
       catch case NonFatal(_) => dropHook(1)
     }
 
+  /** A statement line carries no run profile: it is the console's (up to 256 KiB, cut bounds
+    * included), not an audit fact.
+    */
   private def redact(e: StatementEvent): StatementEvent =
     e.copy(
       sql = AdminSqlParser.redactLiterals(e.sql),
-      error = e.error.map(scrubError(_, e.sql))
+      error = e.error.map(scrubError(_, e.sql)),
+      runProfile = None
     )
 
   private def redact(e: AuditEvent): AuditEvent =
@@ -146,7 +150,9 @@ final class StdoutTelemetrySink(
   def purgeAudit(olderThan: Instant): Int                     = inner.purgeAudit(olderThan)
   def searchStatements(q: StatementQuery): List[StatementRow] = inner.searchStatements(q)
   def purgeStatements(olderThan: Instant): Int                = inner.purgeStatements(olderThan)
-  def rollupWatermark(): Option[Instant]                      = inner.rollupWatermark()
+  override def recentMeasuredRuns(perShape: Int, limit: Int): List[MeasuredRun] =
+    inner.recentMeasuredRuns(perShape, limit)
+  def rollupWatermark(): Option[Instant] = inner.rollupWatermark()
   def recomputeRollups(fromExclusive: Option[Instant], toInclusive: Instant): Unit =
     inner.recomputeRollups(fromExclusive, toInclusive)
   def advanceRollupWatermark(to: Instant): Unit                  = inner.advanceRollupWatermark(to)

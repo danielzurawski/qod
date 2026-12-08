@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.state
 
 import ai.starlake.quack.model.Names
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import ai.starlake.quack.ondemand.auth.TokenRestriction
 import com.typesafe.scalalogging.LazyLogging
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
@@ -61,7 +62,7 @@ final class PatStore(
     hc.setMinimumIdle(math.min(2, poolSize))
     hc.setConnectionTimeout(5000)
     hc.setPoolName("qod-pat-store")
-    new HikariDataSource(hc)
+    new HikariDataSource(ReadCommitted.pin(hc))
 
   private def withConn[A](f: Connection => A): A =
     val c = dataSource.getConnection
@@ -496,7 +497,10 @@ object PatStore:
   /** Build a store from the global `defaultMetastore` map. Same shape as
     * `UserStore.fromDefaultMetastore` so the PAT table lives next to the user table by default.
     */
-  def fromDefaultMetastore(meta: Map[String, String]): PatStore =
+  def fromDefaultMetastore(
+      meta: Map[String, String],
+      tls: PgTls = PgTls.fromEnv()
+  ): PatStore =
     def required(k: String) =
       meta
         .get(k)
@@ -509,5 +513,5 @@ object PatStore:
     val user = required("pgUser")
     val pass = required("pgPassword")
     val db   = required("dbName")
-    val url  = s"jdbc:postgresql://$host:$port/$db"
+    val url  = PgJdbcUrl.build(host, port, db, tls)
     new PatStore(url, user, pass)

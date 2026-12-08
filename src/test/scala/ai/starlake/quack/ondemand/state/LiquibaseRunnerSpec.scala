@@ -80,6 +80,7 @@ class LiquibaseRunnerSpec extends AnyFlatSpec with Matchers:
           "qodstate_role_row_policy",
           "qodstate_rollup_watermark",
           "qodstate_snapshot_tag",
+          "qodstate_split_pin",
           "qodstate_stmt_history",
           "qodstate_stmt_rollup",
           "qodstate_tenant",
@@ -130,8 +131,9 @@ class LiquibaseRunnerSpec extends AnyFlatSpec with Matchers:
       // 1 tenant-location table (tenant_location, Liquibase 0051) +
       // 1 user S3 credential table (user_s3_credential, Liquibase 0052) +
       // 1 release-gate table (release, Liquibase 0059) +
-      // 3 platform-role tables (Liquibase 0061).
+      // 3 platform-role tables (Liquibase 0061) +
+      // 1 split-pin table (split_pin, Liquibase 0066).
       // qodstate_tenant_identity is gone -- auth provider is a tenant attribute now.
-      rs.getInt(1) shouldBe 40
+      rs.getInt(1) shouldBe 41
     finally c.close()
   }

@@ -715,6 +715,17 @@ object TenantDb {
   def sessionCatalog(kind: TenantDbKind, name: String, metastore: Map[String, String]): String =
     catalogAlias(metastore, fallback = if kind == TenantDbKind.InMemory then "memory" else name)
 
+  /** The refusal of a catalog alias (`catalogAlias`, else `dbName`: [[catalogAlias]]) starting with
+    * QoD's reserved prefix (decision 15), which `database/create` gives for every such alias and
+    * `database/update` for one the update moves to. A stored one blocks its database
+    * (`PoolSupervisor.reservedAliasBlock`), since no node attaches it (node protocol 13).
+    */
+  def reservedAliasError(metastore: Map[String, String]): Option[String] =
+    Some(catalogAlias(metastore)).filter(DuckDbCatalogs.isReserved).map { a =>
+      s"the catalog alias '$a' (catalogAlias, else dbName) is reserved: names starting with " +
+        s"${DuckDbCatalogs.ReservedPrefix} are QoD's own catalogs"
+    }
+
   /** The REST error code of [[defaultDatabaseError]]. */
   val DefaultDatabaseMismatchCode: String = "default_database_mismatch"
 
