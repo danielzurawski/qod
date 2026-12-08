@@ -14,7 +14,7 @@
 [![PyPI Downloads](https://static.pepy.tech/badge/qod)](https://pepy.tech/projects/qod)
 [![Docker Pulls](https://img.shields.io/docker/pulls/starlakeai/quack-on-demand.svg)](https://hub.docker.com/r/starlakeai/quack-on-demand)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
-[![Discord](https://img.shields.io/badge/discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/xHj9D6Rebp)
+[![Discord](https://img.shields.io/badge/discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/rmNHUsJMxK)
 
 ```bash
 uvx qod@latest serve --demo             # the full gateway on your laptop: no install, no Postgres
@@ -485,7 +485,7 @@ Apache 2.0.
 
 ## Community
 
-- **Questions / discussion** -> [Discord](https://discord.gg/xHj9D6Rebp)
+- **Questions / discussion** -> [Discord](https://discord.gg/rmNHUsJMxK)
 - **Bug or feature** -> file an issue using the templates
 
 ## Contributing
