@@ -9,6 +9,8 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/statement/set_statement.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -26,6 +28,7 @@ struct CredentialRefresher::Resolution {
 	std::string error;
 	//! Read and written by the refresher's thread only.
 	bool reported = false;
+	int64_t warning_at_steady_ms = 0;
 };
 
 struct CredentialRefresher::Signal {
@@ -142,8 +145,37 @@ InstallOutcome InstallIfOurs(DatabaseInstance &db, const ChainSecret &secret, co
 	return outcome;
 }
 
+bool UsesDuckDBHTTP(const CredentialNetworkSettings &settings) {
+	for (auto &setting : settings) {
+		if (setting.first == "aws_network_calls_via_duckdb") {
+			return !setting.second.IsNull() && setting.second.GetValue<bool>();
+		}
+	}
+	return false;
+}
+
+//! SET semantics run extension callbacks as well as storing the value (e.g. selecting the HTTP
+//! implementation). Values remain typed; neither their SQL rendering nor a value-bearing failure
+//! is exposed in the node's log. The private database keeps its default, disabled query logging.
+void ApplyNetworkSettings(Connection &con, const CredentialNetworkSettings &settings) {
+	for (auto &setting : settings) {
+		try {
+			auto statement = make_uniq<SetVariableStatement>(Identifier(setting.first),
+			                                                 ConstantExpression::FromValue(setting.second),
+			                                                 SetScope::GLOBAL);
+			auto result = con.Query(std::move(statement));
+			if (!result->HasError()) {
+				continue;
+			}
+		} catch (std::exception &) {
+			// The callback's error can quote the setting's value, including a proxy password.
+		}
+		throw std::runtime_error("applying credential network setting '" + setting.first + "' failed");
+	}
+}
+
 unique_ptr<DuckDB> OpenPrivateDatabase(const ExtensionPolicy &policy, const std::string &extension_directory,
-                                       const Identifier &type) {
+                                       const Identifier &type, const CredentialNetworkSettings &network_settings) {
 	DBConfig config;
 	ApplyExtensionPolicy(config, policy);
 	config.SetOptionByName("autoinstall_known_extensions", Value::BOOLEAN(false));
@@ -153,16 +185,19 @@ unique_ptr<DuckDB> OpenPrivateDatabase(const ExtensionPolicy &policy, const std:
 	}
 	auto private_db = make_uniq<DuckDB>(nullptr, &config);
 	Connection con(*private_db);
-	if (StringUtil::Lower(type.GetIdentifierName()) != "aws") {
+	if (StringUtil::Lower(type.GetIdentifierName()) != "aws" || UsesDuckDBHTTP(network_settings)) {
 		RunStrict(con, "LOAD httpfs", "loading httpfs");
 	}
 	RunStrict(con, "LOAD aws", "loading aws");
+	// Extension-defined options exist only after LOAD; the AWS HTTP bridge needs GLOBAL values.
+	ApplyNetworkSettings(con, network_settings);
 	return private_db;
 }
 
 unique_ptr<KeyValueSecret> ResolveInPrivateDatabase(const ChainSecret &secret, const ExtensionPolicy &policy,
-                                                    const std::string &extension_directory) {
-	auto private_db = OpenPrivateDatabase(policy, extension_directory, secret.type);
+                                                    const std::string &extension_directory,
+                                                    const CredentialNetworkSettings &network_settings) {
+	auto private_db = OpenPrivateDatabase(policy, extension_directory, secret.type, network_settings);
 	Connection con(*private_db);
 	CreateSecretInput input;
 	input.type = secret.type;
@@ -255,16 +290,47 @@ RefreshClocks SystemRefreshClocks() {
 	        [] { return SinceEpochMs(std::chrono::steady_clock::now().time_since_epoch()); }};
 }
 
-ChainResolver PrivateDatabaseResolver(const ExtensionPolicy &policy, std::string extension_directory) {
-	return [policy, extension_directory](const ChainSecret &secret) {
-		return ResolveInPrivateDatabase(secret, policy, extension_directory);
+CredentialNetworkSettings CaptureCredentialNetworkSettings(DatabaseInstance &db) {
+	CredentialNetworkSettings settings;
+	// A fresh connection sees the database's settings without the init connection's session
+	// overrides. Its lookup also runs legacy getters: http_proxy lives in DBConfig::options,
+	// which DatabaseInstance::TryGetCurrentSetting does not inspect in DuckDB 2.0.1.
+	Connection con(db);
+	auto capture = [&](const char *name) {
+		Value value;
+		if (con.context->TryGetCurrentSetting(name, value)) {
+			// Empty values and false are significant: they can override environment defaults.
+			settings.emplace_back(name, std::move(value));
+		}
+	};
+	for (auto name : {"aws_network_calls_via_duckdb", "http_proxy", "http_proxy_username", "http_proxy_password"}) {
+		capture(name);
+	}
+	if (UsesDuckDBHTTP(settings)) {
+		// These are consumed by httpfs only on the opted-in AWS HTTP bridge. The native SDK
+		// transport keeps its own configuration. Never clone the node's access restrictions.
+		for (auto name : {"httpfs_client_implementation", "httpfs_connection_caching", "http_timeout", "http_retries",
+		                  "http_retry_wait_ms", "http_retry_backoff", "http_keep_alive", "ca_cert_file",
+		                  "enable_server_cert_verification", "enable_curl_server_cert_verification",
+		                  "extra_http_headers"}) {
+			capture(name);
+		}
+	}
+	return settings;
+}
+
+ChainResolver PrivateDatabaseResolver(const ExtensionPolicy &policy, std::string extension_directory,
+                                       CredentialNetworkSettings network_settings) {
+	return [policy, extension_directory, network_settings = std::move(network_settings)](const ChainSecret &secret) {
+		return ResolveInPrivateDatabase(secret, policy, extension_directory, network_settings);
 	};
 }
 
 void CheckPrivateDatabase(const ExtensionPolicy &policy, const std::string &extension_directory,
-                          const std::vector<ChainSecret> &secrets) {
+                          const std::vector<ChainSecret> &secrets,
+                          const CredentialNetworkSettings &network_settings) {
 	for (auto &secret : secrets) {
-		OpenPrivateDatabase(policy, extension_directory, secret.type);
+		OpenPrivateDatabase(policy, extension_directory, secret.type, network_settings);
 	}
 }
 
@@ -325,6 +391,7 @@ void CredentialRefresher::Release(Tracked &entry, const char *what_happened) {
 
 std::shared_ptr<CredentialRefresher::Resolution> CredentialRefresher::StartResolution(const ChainSecret &secret) {
 	auto resolution = std::make_shared<Resolution>();
+	resolution->warning_at_steady_ms = clocks.steady_ms() + resolve_wait.count();
 	std::thread([resolution, signal = signal, resolve = resolve, secret] {
 		unique_ptr<KeyValueSecret> fresh;
 		std::string error;
@@ -346,10 +413,16 @@ std::shared_ptr<CredentialRefresher::Resolution> CredentialRefresher::StartResol
 	return resolution;
 }
 
-bool CredentialRefresher::Await(Resolution &resolution) {
+bool CredentialRefresher::HasReadyResolutionLocked() const {
+	return std::any_of(tracked.begin(), tracked.end(), [](const Tracked &entry) {
+		return entry.pending && entry.pending->answered;
+	});
+}
+
+bool CredentialRefresher::WaitForReady(std::chrono::milliseconds timeout) {
 	std::unique_lock<std::mutex> guard(signal->lock);
-	signal->changed.wait_for(guard, resolve_wait, [&] { return resolution.answered || signal->stopping; });
-	return resolution.answered;
+	signal->changed.wait_for(guard, timeout, [this] { return signal->stopping || HasReadyResolutionLocked(); });
+	return !signal->stopping && HasReadyResolutionLocked();
 }
 
 bool CredentialRefresher::Answered(Resolution &resolution) {
@@ -399,41 +472,20 @@ bool CredentialRefresher::Apply(Tracked &entry, Resolution &resolution) {
 
 size_t CredentialRefresher::RefreshDue() {
 	size_t replaced = 0;
+	auto failed = [this](Tracked &entry, std::exception &error) {
+		Schedule(entry, {kRefreshRetryMs, std::nullopt});
+		std::cerr << "[qod-node] cannot refresh the credentials of secret '"
+		          << entry.secret.name.GetIdentifierName()
+		          << "', keeping the current ones: " << ErrorData(error).RawMessage() << std::endl;
+	};
+
+	// Collect answers first. Only this thread touches the serving database or the schedule.
 	for (auto &entry : tracked) {
 		if (Stopping()) {
 			break;
 		}
 		try {
-			auto answered = entry.pending && Answered(*entry.pending);
-			if (!answered && !Due(entry)) {
-				continue;
-			}
-			if (!entry.pending) {
-				switch (CurrentState(db, entry.secret, *entry.expected)) {
-				case SecretState::DROPPED:
-					Release(entry, "was dropped");
-					continue;
-				case SecretState::REPLACED:
-					Release(entry, "was replaced");
-					continue;
-				case SecretState::OURS:
-					break;
-				}
-				entry.pending = StartResolution(entry.secret);
-				answered = Await(*entry.pending);
-			}
-			if (!answered) {
-				if (Stopping()) {
-					break;
-				}
-				if (!entry.pending->reported) {
-					entry.pending->reported = true;
-					std::cerr << "[qod-node] cannot refresh the credentials of secret '"
-					          << entry.secret.name.GetIdentifierName()
-					          << "', keeping the current ones: the credential chain has not answered within "
-					          << resolve_wait.count() << " ms" << std::endl;
-				}
-				Schedule(entry, {kRefreshRetryMs, std::nullopt});
+			if (!entry.pending || !Answered(*entry.pending)) {
 				continue;
 			}
 			auto resolution = std::move(entry.pending);
@@ -441,10 +493,48 @@ size_t CredentialRefresher::RefreshDue() {
 				replaced++;
 			}
 		} catch (std::exception &error) {
-			Schedule(entry, {kRefreshRetryMs, std::nullopt});
+			failed(entry, error);
+		}
+	}
+
+	// Start all due resolutions without waiting for any one provider. One pending attempt per secret
+	// bounds the threads even if a credential_process never answers.
+	for (auto &entry : tracked) {
+		if (Stopping()) {
+			break;
+		}
+		try {
+			if (entry.released || entry.pending || !Due(entry)) {
+				continue;
+			}
+			switch (CurrentState(db, entry.secret, *entry.expected)) {
+			case SecretState::DROPPED:
+				Release(entry, "was dropped");
+				continue;
+			case SecretState::REPLACED:
+				Release(entry, "was replaced");
+				continue;
+			case SecretState::OURS:
+				break;
+			}
+			entry.pending = StartResolution(entry.secret);
+		} catch (std::exception &error) {
+			failed(entry, error);
+		}
+	}
+
+	// A slow attempt remains pending: starting another one would leak a thread on every retry.
+	for (auto &entry : tracked) {
+		if (Stopping()) {
+			break;
+		}
+		if (entry.pending && !entry.pending->reported && !Answered(*entry.pending) &&
+		    clocks.steady_ms() >= entry.pending->warning_at_steady_ms) {
+			entry.pending->reported = true;
 			std::cerr << "[qod-node] cannot refresh the credentials of secret '"
 			          << entry.secret.name.GetIdentifierName()
-			          << "', keeping the current ones: " << ErrorData(error).RawMessage() << std::endl;
+			          << "', keeping the current ones: the credential chain has not answered within "
+			          << resolve_wait.count() << " ms" << std::endl;
 		}
 	}
 	tracked.erase(std::remove_if(tracked.begin(), tracked.end(), [](const Tracked &entry) { return entry.released; }),
@@ -457,12 +547,25 @@ int64_t CredentialRefresher::MsUntilNextDue() {
 	auto wall = clocks.wall_ms();
 	auto wait = kRefreshRetryMs;
 	for (auto &entry : tracked) {
+		if (entry.pending) {
+			if (Answered(*entry.pending)) {
+				return 0;
+			}
+			if (!entry.pending->reported) {
+				wait = std::min(wait, entry.pending->warning_at_steady_ms - steady);
+			}
+			continue;
+		}
 		wait = std::min(wait, entry.due_steady_ms - steady);
 		if (entry.due_wall_ms) {
 			wait = std::min(wait, *entry.due_wall_ms - wall);
 		}
 	}
-	return std::max(wait, kRefreshMinimumWaitMs);
+	return std::max<int64_t>(wait, 0);
+}
+
+size_t CredentialRefresher::Pending() const {
+	return std::count_if(tracked.begin(), tracked.end(), [](const Tracked &entry) { return entry.pending != nullptr; });
 }
 
 size_t CredentialRefresher::Tracking() const {
@@ -474,8 +577,7 @@ void CredentialRefresher::Start() {
 		while (!Stopping()) {
 			RefreshDue();
 			auto wait = std::chrono::milliseconds(MsUntilNextDue());
-			std::unique_lock<std::mutex> guard(signal->lock);
-			signal->changed.wait_for(guard, wait, [this] { return signal->stopping; });
+			WaitForReady(wait);
 		}
 	});
 }
