@@ -348,6 +348,11 @@ object Main extends IOApp with LazyLogging:
     NettyMemory.warning().foreach(w => System.err.println(w))
     // Tenant folders with nodes that cannot read them.
     BootPreflight.checkNodeFiles(mgrCfg0.nodeFiles, mgrCfg0.tenantFiles).left.foreach(sys.error)
+    // A Kubernetes node port with no exchange port above it: every pod would be refused.
+    BootPreflight
+      .checkKubernetesNodePort(mgrCfg0.runtimeType, mgrCfg0.k8s.quackPort)
+      .left
+      .foreach(sys.error)
     // The seeded accounts are tenant-less: only kind admin makes them superusers.
     BootPreflight.checkAdminKind(mgrCfg0.admin.kind).left.foreach(sys.error)
     // The Azure credential chain the nodes receive, and a default data path it cannot sign.

@@ -5,7 +5,8 @@
 #
 # The NetworkPolicies must open, from the manager to the node pods, exactly the port node pods listen
 # on (QOD_K8S_QUACK_PORT, from quackNode.port), at the default and at another value (#419). The
-# removed networkPolicy.nodePortRange and a QOD_K8S_QUACK_PORT set through env must be refused.
+# removed networkPolicy.nodePortRange and a QOD_K8S_QUACK_PORT set through env must be refused, and so
+# must a quackNode.port of 65535, which leaves no exchange port above it.
 set -euo pipefail
 
 chart=deploy/charts/quack-on-demand
@@ -68,5 +69,7 @@ expect 8080
 expect 9090 --set quackNode.port=9090
 refused "networkPolicy.nodePortRange was removed" --set networkPolicy.nodePortRange.from=8080
 refused "env.QOD_K8S_QUACK_PORT must stay unset" --set-string env.QOD_K8S_QUACK_PORT=9090
+expect 65534 --set quackNode.port=65534
+refused "quackNode.port must be a port number from 1 to 65534" --set quackNode.port=65535
 refused "quackNode.port must be a port number" --set quackNode.port=70000
 refused "quackNode.port must be a port number" --set-string quackNode.port=http

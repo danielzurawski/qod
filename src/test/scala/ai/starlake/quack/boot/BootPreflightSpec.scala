@@ -36,6 +36,27 @@ class BootPreflightSpec extends AnyFlatSpec with Matchers:
         case Right(()) => fail(s"expected Left for '$raw'")
   }
 
+  "checkKubernetesNodePort" should "take a node port from 1 to 65534 on Kubernetes" in {
+    BootPreflight.checkKubernetesNodePort("kubernetes", 8080) shouldBe Right(())
+    BootPreflight.checkKubernetesNodePort("k8s", 1) shouldBe Right(())
+    BootPreflight.checkKubernetesNodePort("Kubernetes", 65534) shouldBe Right(())
+  }
+
+  it should "refuse one that leaves no exchange port above it, or none at all, naming the setting" in {
+    for p <- List(65535, 70000, 0, -1) do
+      BootPreflight.checkKubernetesNodePort("kubernetes", p) match
+        case Left(msg) =>
+          msg should include("QOD_K8S_QUACK_PORT")
+          msg should include(s"is $p")
+          msg should include("1 to 65534")
+        case Right(()) => fail(s"expected Left for $p")
+  }
+
+  it should "leave the setting alone on a runtime that starts no pod" in {
+    BootPreflight.checkKubernetesNodePort("local", 65535) shouldBe Right(())
+    BootPreflight.checkKubernetesNodePort("fleet", 0) shouldBe Right(())
+  }
+
   "checkLockoutSmtp" should "refuse lockout enabled with no SMTP host configured" in {
     val result = BootPreflight.checkLockoutSmtp(lockoutEnabled = true, smtpHost = None)
     result match

@@ -2,6 +2,7 @@ package ai.starlake.quack.edge.adapter
 
 import ai.starlake.quack.edge.authz.NodeHandles
 import cats.effect.{IO, Poll}
+import cats.effect.kernel.DeferredSource
 import cats.effect.unsafe.IORuntime
 import com.typesafe.scalalogging.LazyLogging
 import org.apache.arrow.memory.BufferAllocator
@@ -56,6 +57,19 @@ open class QuackHttpClient(
       authorize: () => String
   ): IO[QuackResponse] =
     queryNative(endpoint, token, sql, Some(authorize), within = None)
+
+  /** [[query]] for an engine run's final stage: `interrupt` completed before `sql` left keeps it
+    * unsent (Transient, `notSent`), and completed while it runs has the node interrupt it, the call
+    * still ending with the node's answer ([[NodeInterrupt]]).
+    */
+  def queryInterruptible(
+      endpoint: String,
+      token: String,
+      sql: String,
+      authorize: () => String,
+      interrupt: DeferredSource[IO, Unit]
+  ): IO[QuackResponse] =
+    queryNative(endpoint, token, sql, Some(authorize), within = None, interrupt = Some(interrupt))
 
   /** The node lease as a duration: how long a node may go without answering before it is not
     * serving ([[QuackHttpAdapter.probe]] bounds the health probe by it).
@@ -135,7 +149,8 @@ open class QuackHttpClient(
       sql: String,
       authorize: Option[() => String],
       within: Option[FiniteDuration],
-      setup: List[(String, () => String)] = Nil
+      setup: List[(String, () => String)] = Nil,
+      interrupt: Option[DeferredSource[IO, Unit]] = None
   ): IO[QuackResponse] =
     IO.uncancelable { poll =>
       IO.monotonic.flatMap { startNanos =>
@@ -151,7 +166,7 @@ open class QuackHttpClient(
           .open(endpoint, token, within)
           .flatMap { conn =>
             (checkpoint(poll, conn.close()) *> runSetup(poll, conn, setup) *>
-              install(poll, conn, authorize) *> IO(sent.set(true)) *> conn.execute(sql))
+              install(poll, conn, authorize) *> executed(conn, sql, interrupt, sent))
               .handleErrorWith(t => conn.close() *> IO.raiseError(t))
           }
           .attempt
@@ -172,6 +187,26 @@ open class QuackHttpClient(
           }
       }
     }
+
+  /** `sql` on `conn`, `sent` set right before it goes out. With an `interrupt`: one already
+    * completed sends nothing ([[NodeInterrupt.Unsent]], Transient, so `notSent`), and one that
+    * completes while `sql` runs has the node interrupt it ([[NodeInterrupt.around]]).
+    */
+  private def executed(
+      conn: Connection,
+      sql: String,
+      interrupt: Option[DeferredSource[IO, Unit]],
+      sent: java.util.concurrent.atomic.AtomicBoolean
+  )(using IORuntime): IO[org.apache.arrow.vector.ipc.ArrowReader] =
+    interrupt match
+      case None    => IO(sent.set(true)) *> conn.execute(sql)
+      case Some(i) =>
+        i.tryGet.flatMap {
+          case Some(_) => IO.raiseError(QuackWireError.Transient(NodeInterrupt.Unsent))
+          case None    =>
+            IO(sent.set(true)) *>
+              NodeInterrupt.around(i, conn.interrupt(NodeInterrupt.Within))(conn.execute(sql))
+        }
 
   /** A cancel point between two masked node calls: a cancel requested meanwhile is observed here,
     * and `release` frees what the step before acquired. Without it a timed-out caller would still

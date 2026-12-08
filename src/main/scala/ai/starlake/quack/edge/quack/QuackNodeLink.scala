@@ -2,6 +2,7 @@ package ai.starlake.quack.edge.quack
 
 import ai.starlake.quack.edge.adapter.{
   NodeHold,
+  NodeInterrupt,
   QuackNativeBridge,
   QuackNativeSupport,
   QuackProtocol,
@@ -11,6 +12,7 @@ import ai.starlake.quack.edge.adapter.{
 import ai.starlake.quack.edge.authz.NodeHandles
 import ai.starlake.quack.model.RunningNode
 import cats.effect.{IO, Outcome}
+import cats.effect.kernel.DeferredSource
 import com.typesafe.scalalogging.LazyLogging
 
 import java.net.URI
@@ -118,16 +120,27 @@ final class QuackNodeLink(
 
   /** Relay `req` as this connection's next PREPARE, after a fresh session handle; the node's
     * response bytes as they are. A failed handle ([[LinkFailure.HandleFailed]]) means `req` was not
-    * sent.
+    * sent. With an `interrupt` (an engine run's final stage): one already completed once the handle
+    * is in keeps `req` unsent (`Transient`, [[NodeInterrupt.Unsent]]), and one that completes while
+    * `req` runs has the node interrupt it ([[interrupt]], [[NodeInterrupt.around]]); either way the
+    * call still ends with the node's own answer.
     */
   def prepare(
       req: QuackWire.PrepareRequest,
-      clientQueryId: Long
+      clientQueryId: Long,
+      interrupt: Option[DeferredSource[IO, Unit]] = None
   ): IO[Either[LinkFailure, Array[Byte]]] =
     authorized(clientQueryId).flatMap {
       case Left(f)   => IO.pure(Left(f))
       case Right(()) =>
-        relay(QuackWire.encodePrepareRequest(nodeConnectionId, clientQueryId, req))
+        val sent = relay(QuackWire.encodePrepareRequest(nodeConnectionId, clientQueryId, req))
+        interrupt match
+          case None    => sent
+          case Some(i) =>
+            i.tryGet.flatMap {
+              case Some(_) => IO.pure(Left(LinkFailure.Transient(NodeInterrupt.Unsent)))
+              case None    => NodeInterrupt.around(i, this.interrupt(NodeInterrupt.Within))(sent)
+            }
     }
 
   /** Run `sql` on this connection after a fresh session handle, and discard its result: the
@@ -240,6 +253,20 @@ final class QuackNodeLink(
         }
         .timeoutTo(within, IO.unit)
         .handleError(_ => ())
+
+  /** Ask the node to interrupt the statement this link runs: a CANCEL_REQUEST (the wildcard uuid)
+    * on a request of its own, through `send` on any link, which `within` bounds; the statement's
+    * request then ends with DuckDB's interrupt (decision 10). For an engine run's final stage,
+    * whose link is not [[cancelable]] as the front door relays it ([[prepare]]'s `interrupt`). Best
+    * effort, never fails; sent even when the process was replaced, as it carries no statement.
+    */
+  def interrupt(within: FiniteDuration): IO[Unit] =
+    IO.defer(transport.send(url, QuackWire.encodeCancel(nodeConnectionId)))
+      .void
+      .timeoutTo(within, IO.unit)
+      .handleError { e =>
+        logger.debug(s"CANCEL for $nodeConnectionId failed (ignored): ${e.getMessage}")
+      }
 
   /** A heartbeat needs a link whose requests a caller's cancel can end: on any other it is refused,
     * and sends nothing.

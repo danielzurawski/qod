@@ -180,15 +180,16 @@ azure.credentialChain, else workload_identity when workload identity is on.
 
 {{/*
 The port node pods listen on (quackNode.port, QOD_K8S_QUACK_PORT), also the
-one port the NetworkPolicies open from the manager to the nodes.
+one port the NetworkPolicies open from the manager to the nodes. At most 65534, as
+the exchange takes the port above it (the manager refuses to boot otherwise).
 */}}
 {{- define "qod.nodePort" -}}
 {{- $port := .Values.quackNode.port | default 8080 | toString -}}
 {{- if not (regexMatch "^[0-9]+$" $port) -}}
 {{- fail "quackNode.port must be a port number" -}}
 {{- end -}}
-{{- if or (lt (atoi $port) 1) (gt (atoi $port) 65535) -}}
-{{- fail "quackNode.port must be a port number from 1 to 65535" -}}
+{{- if or (lt (atoi $port) 1) (gt (atoi $port) 65534) -}}
+{{- fail "quackNode.port must be a port number from 1 to 65534: node pods also serve the exchange on the port above it" -}}
 {{- end -}}
 {{- $port -}}
 {{- end -}}

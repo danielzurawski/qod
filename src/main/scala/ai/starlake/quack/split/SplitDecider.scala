@@ -30,10 +30,10 @@ import scala.util.control.NonFatal
   * with the reason it does not split, or `split` (reason `would_split`) with the engine's plan,
   * which the engine runs ([[engine.EngineRunner]]). `basis` is the rate it was judged by, for
   * `qod_split_decisions_total`; `bytesRead` the bytes the planner measured after pruning, which
-  * history keeps and the shape learns from. `pipelineBreaker`: the statement's plan facts hold an
-  * aggregate, a DISTINCT, an ORDER BY, a top-n or a window, so the node answers only once the whole
-  * run is done and its latency to the first answer is the run's duration; only such a decision
-  * teaches a rate (owner, 2026-12-02). False for every decision made before the facts.
+  * history keeps and the shape learns from. `pipelineBreaker`: the node answers the statement only
+  * once it has read every row it reads ([[SplitDecider.pipelineBreaker]]), so its latency to the
+  * first answer is the run's duration; only such a decision teaches a rate (owner, 2026-12-02).
+  * False for every decision made before the facts.
   */
 final case class SplitDecision(
     decision: String,
@@ -589,16 +589,36 @@ object SplitDecider:
     val roles = RoleMatcher.preferred(StatementKind.Select)
     snapshot.nodes.filter(n => roles.contains(n.role)).forall(n => exchangeAddress(n).isDefined)
 
-  /** Whether the node answers a statement of these facts only once its whole run is done: an
-    * aggregate, a DISTINCT, an ORDER BY, a top-n or a window holds back the first answer until
-    * every row is read.
+  /** Whether the node answers a statement of these facts only once it has read every row it reads,
+    * as DuckDB 2.0.1 plans it: the walk follows the path the first answer comes up, from the root.
+    * A filter, a projection and a limit pass it on; a join passes it to its probe side, since its
+    * build side is read whole before the probe starts; a materialized CTE passes it to its
+    * consumer, since the definition is read whole first. It ends true at an ORDER BY, a top-n, an
+    * aggregate, a DISTINCT, a window holding a call with a PARTITION BY or an ORDER BY (one with
+    * neither can stream), and a UNION, EXCEPT or INTERSECT other than a UNION ALL (DuckDB reads
+    * every input of those whole first). Under a limit, a DISTINCT or a grouping with no aggregate
+    * call ends false: DuckDB stops it once it holds enough groups. Anything else ends false, a
+    * UNION ALL included, as it answers from one input while another still reads. False is the safe
+    * answer: such a run teaches nothing.
     */
   def pipelineBreaker(facts: PlanFacts): Boolean =
-    facts.operators.exists(_.body match
-      case _: OpBody.Aggregate | _: OpBody.Distinct | _: OpBody.Order | _: OpBody.TopN |
-          _: OpBody.Window =>
-        true
-      case _ => false)
+    @scala.annotation.tailrec
+    def waits(id: Int, limited: Boolean): Boolean =
+      val o = facts.op(id)
+      o.body match
+        case OpBody.Filter | OpBody.Projection => waits(o.children.head, limited)
+        case _: OpBody.Limit                   => waits(o.children.head, limited = true)
+        case _: OpBody.Join | _: OpBody.DelimJoin | _: OpBody.AnyJoin | OpBody.CrossProduct =>
+          waits(o.children.head, limited)
+        case _: OpBody.MaterializedCte            => waits(o.children(1), limited)
+        case _: OpBody.Order | _: OpBody.TopN     => true
+        case OpBody.Aggregate(groups, aggregates) =>
+          !limited || groups.isEmpty || aggregates.nonEmpty
+        case _: OpBody.Distinct   => !limited
+        case OpBody.Window(calls) => calls.exists(c => c.partitions.nonEmpty || c.orders.nonEmpty)
+        case OpBody.SetOperation(setOp, all) => !(setOp == "union" && all)
+        case _                               => false
+    waits(facts.root, limited = false)
 
   /** The `catalog.schema.table` reads in the session catalog `alias`, as (schema, table). */
   def tablesIn(alias: String, reads: Set[String]): Set[(String, String)] =

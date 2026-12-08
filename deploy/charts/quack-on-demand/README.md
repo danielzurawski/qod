@@ -109,7 +109,7 @@ See [`values.yaml`](values.yaml) for the full list. The most-used:
 | `service.flightsql.type` | `ClusterIP` | Override to `LoadBalancer` / `NodePort` to expose externally. |
 | `dataEdge.enabled` | `false` | Read-only REST data edge under `/data/v1` on the manager port (`QOD_DATA_EDGE_ENABLED`), plain HTTP like the rest of that port. PATs only. Expose it by routing only the `/data/` prefix (a reverse proxy, or `ingress` paths `/data/` with `pathType: Prefix`), never the whole port; the proxy must rate-limit per client and per `Authorization` value. A NetworkPolicy cannot tell `/data/` from the admin API on the same port, so in-cluster callers reach both. |
 | `networkPolicy.enabled` | `false` | Ingress and egress policies for the manager and the node pods. Manager-to-node traffic is opened on `quackNode.port` alone. |
-| `quackNode.port` | `8080` | The port node pods and their Services listen on (`QOD_K8S_QUACK_PORT`), and the one port the NetworkPolicies open from the manager to the nodes. |
+| `quackNode.port` | `8080` | The port node pods and their Services listen on (`QOD_K8S_QUACK_PORT`), and the one port the NetworkPolicies open from the manager to the nodes. From 1 to 65534, as the exchange takes the port above it. |
 | `ingress.enabled` | `false` | REST/UI only. The default path `/` exposes the whole manager port (admin API, console, `/mcp`, `/metrics`); for the data edge alone use path `/data/`, `pathType: Prefix`. |
 | `serviceMonitor.enabled` | `false` | Set true when you run Prometheus Operator. |
 | `metrics.sink` | `prometheus` | One of `prometheus` \| `aws` \| `azure` \| `gcp` \| `none`. |

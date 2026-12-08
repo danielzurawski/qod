@@ -483,14 +483,14 @@ final class QuackFrontDoor(
     * kill (a REST thread) and `finishStatement` (which runs it on the blocking pool) both need the
     * node to have seen the message when they return.
     *
-    * The pinned node refuses CANCEL_REQUEST and has no interrupt: DISCONNECT is the only kill it
-    * supports, and a streaming result cannot advance once its connection is gone. A fresh link is
-    * therefore simply DISCONNECTed, which both releases it and kills whatever runs on it. A link
-    * reused inside a client transaction must outlive the statement (`releaseTx` disconnects it on
-    * COMMIT / ROLLBACK), so its handle only acts while the statement is still the session's live
-    * one, that is, on an admin kill: it ends the transaction ([[abortTx]]), and the fence answers
-    * [[QuackFrontDoor.TxKilledMessage]]. Once `finishStatement` has retired the statement the same
-    * handle is a no-op.
+    * The handle kills with DISCONNECT (a run's final stage is interrupted with CANCEL_REQUEST
+    * instead, through [[QuackNodeLink.prepare]]'s interrupt): a streaming result cannot advance
+    * once its connection is gone, so a fresh link is simply DISCONNECTed, which both releases it
+    * and kills whatever runs on it. A link reused inside a client transaction must outlive the
+    * statement (`releaseTx` disconnects it on COMMIT / ROLLBACK), so its handle only acts while the
+    * statement is still the session's live one, that is, on an admin kill: it ends the transaction
+    * ([[abortTx]]), and the fence answers [[QuackFrontDoor.TxKilledMessage]]. Once
+    * `finishStatement` has retired the statement the same handle is a no-op.
     */
   private def closer(
       s: QuackSession,
@@ -572,7 +572,7 @@ final class QuackFrontDoor(
   private def onLink[A](s: QuackSession, cq: Long)(
       body: (QuackNodeLink, Boolean, Boolean, () => IO[Long]) => IO[NodeOutcome[A]]
   ): FlightSqlRouter.NodeSend[A] =
-    (node, _, prelude, recordLoad, principal) =>
+    (node, _, prelude, recordLoad, principal, _) =>
       IO.defer {
         val reuse = s.txLink.get().filter(_._1 == node.nodeId).map(_._2)
         val stale = reuse.filterNot(_.node.sameProcessAs(node))
@@ -652,7 +652,7 @@ final class QuackFrontDoor(
     val kind         = router.classifier.classify(prep.sql)
     val opensTx      = kind == StatementKind.Begin
     val clientCommit = kind == StatementKind.Commit
-    (node, wrappedSql, prelude, recordLoad, principal) =>
+    (node, wrappedSql, prelude, recordLoad, principal, interrupt) =>
       onLink[PrepareOutcome](s, cq) { (link, stamped, reused, elapsed) =>
         val reopen: IO[Either[LinkFailure, Unit]] =
           if reopenTx then link.runDiscard("BEGIN", cq) else IO.pure(Right(()))
@@ -660,7 +660,7 @@ final class QuackFrontDoor(
           // The reopened BEGIN of a client's ROLLBACK: no COMMIT is in flight.
           case Left(fail) => linkFailed(s, link, reused, fail, elapsed, clientCommit = false)
           case Right(())  =>
-            link.prepare(prep.copy(sql = wrappedSql), cq).flatMap {
+            link.prepare(prep.copy(sql = wrappedSql), cq, interrupt).flatMap {
               case Left(fail)  => linkFailed(s, link, reused, fail, elapsed, clientCommit)
               case Right(resp) =>
                 if messageType(resp) == Type.ErrorResponse then
@@ -685,7 +685,7 @@ final class QuackFrontDoor(
                   )
             }
         }
-      }(node, wrappedSql, prelude, recordLoad, principal)
+      }(node, wrappedSql, prelude, recordLoad, principal, interrupt)
 
   /** The router's [[FlightSqlRouter.NodeSend]] that reads a small result back for the manager
     * ([[NodeRows]]): a SUMMARIZE's columns, a computed file location's value. Inside a client
@@ -695,7 +695,7 @@ final class QuackFrontDoor(
     * by the native bridge, as on the Arrow path, never encoded.
     */
   private[quack] def evaluateSend(s: QuackSession, cq: Long): FlightSqlRouter.NodeSend[NodeRows] =
-    (node, wrappedSql, _, recordLoad, principal) =>
+    (node, wrappedSql, _, recordLoad, principal, _) =>
       IO.defer {
         val tx    = s.txLink.get()
         val stale = tx.collect {

@@ -1281,3 +1281,73 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
         transport.steps.last shouldBe "disconnect"
       finally allocator.close()
     }
+
+  describe("queryInterruptible"):
+    /** A node that answers the session handle at once and the statement once a CANCEL_REQUEST
+      * arrived, with DuckDB's interrupt, as qod-node does, or after 3 s with another error, so a
+      * call that sends no cancel fails rather than hangs (the client runs the request masked).
+      * Counts the statements and records the connection of every CANCEL_REQUEST.
+      */
+    final class InterruptingNode extends QuackTransport:
+      private val cancelled                                  = cats.effect.Deferred.unsafe[IO, Unit]
+      val statements                                         = AtomicInteger(0)
+      val cancels                                            = ConcurrentLinkedQueue[String]()
+      def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
+        val t = QuackNativeBridge.parseMessageType(body)
+        if t == MessageType.PrepareRequest.wireOrdinal && isPrelude(body) then IO(preludeOk)
+        else if t == MessageType.PrepareRequest.wireOrdinal then
+          IO(statements.incrementAndGet()) *> IO.race(cancelled.get, IO.sleep(3.seconds)).map {
+            case Left(_) =>
+              QuackTestFixtures.serializeSampleErrorResponse("INTERRUPT Error: Interrupted!")
+            case Right(_) => QuackTestFixtures.serializeSampleErrorResponse("no CANCEL arrived")
+          }
+        else if t == ai.starlake.quack.edge.quack.QuackWire.Type.CancelRequest then
+          val id =
+            ai.starlake.quack.edge.quack.QuackWire.frame(body).toOption.get.header.connectionId
+          IO(cancels.add(id)) *>
+            cancelled.complete(()).as(ai.starlake.quack.edge.quack.QuackWire.encodeSuccess())
+        else IO(QuackTestFixtures.serializeSampleConnectionResponse(connId))
+      }
+
+    it(
+      "has the node interrupt the statement once the interrupt completes, ending with its answer"
+    ) {
+      val transport = InterruptingNode()
+      val allocator = new RootAllocator()
+      try
+        val client  = clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
+        val stop    = cats.effect.Deferred.unsafe[IO, Unit]
+        val started = System.nanoTime()
+        val resp    = (IO.sleep(100.millis) *> stop.complete(())).background
+          .surround(client.queryInterruptible(endpoint, token, "SELECT 42", authorize, stop))
+          .timeout(5.seconds)
+          .unsafeRunSync()
+        resp match
+          case QuackResponse.Failed(QuackError.Permanent(msg), _) =>
+            msg should include("Interrupted")
+          case other => unexpected(other, "Failed(Permanent)")
+        transport.cancels.asScala.toList.distinct shouldBe List(connId)
+        transport.statements.get shouldBe 1
+        (System.nanoTime() - started).nanos should be < 3.seconds
+      finally allocator.close()
+    }
+
+    it("sends no statement once the interrupt completed, answering not sent") {
+      val transport = InterruptingNode()
+      val allocator = new RootAllocator()
+      try
+        val client = clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
+        val stop   = cats.effect.Deferred.unsafe[IO, Unit]
+        stop.complete(()).unsafeRunSync()
+        client
+          .queryInterruptible(endpoint, token, "SELECT 42", authorize, stop)
+          .timeout(5.seconds)
+          .unsafeRunSync() match
+          case QuackResponse.Failed(QuackError.Transient(msg, notSent), _) =>
+            msg shouldBe NodeInterrupt.Unsent
+            notSent shouldBe true
+          case other => unexpected(other, "Failed(Transient)")
+        transport.statements.get shouldBe 0
+        transport.cancels shouldBe empty
+      finally allocator.close()
+    }

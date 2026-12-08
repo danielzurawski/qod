@@ -103,7 +103,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   "executeWith" should "run the pipeline around a custom node call and record the outcome" in:
     val fx   = setup()
     var seen = List.empty[(String, String, Option[String], Boolean)]
-    val send: FlightSqlRouter.NodeSend[String] = (node, sql, prelude, recordLoad, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (node, sql, prelude, recordLoad, _, _) =>
       IO {
         seen = seen :+ (node.nodeId, sql, prelude, recordLoad)
         NodeOutcome.Ok("payload", 7L, () => ())
@@ -133,7 +133,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "keep the statement registered until the caller closes it" in:
     val fx                                     = setup()
     var during                                 = -1
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _, _) =>
       IO {
         during = fx.router.registry.list().size
         NodeOutcome.Ok("payload", 1L, () => ())
@@ -157,7 +157,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "retry a transient failure on another node" in:
     val fx                                     = setup(nodeCount = 2)
     var calls                                  = List.empty[String]
-    val send: FlightSqlRouter.NodeSend[String] = (node, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (node, _, _, _, _, _) =>
       IO {
         calls = calls :+ node.nodeId
         if calls.size == 1 then NodeOutcome.Transient("connection refused", 2L)
@@ -180,7 +180,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "give up on a transient failure when no other node exists" in:
     val fx                                     = setup()
     val send: FlightSqlRouter.NodeSend[String] =
-      (_, _, _, _, _) => IO.pure(NodeOutcome.Transient("connection refused", 2L))
+      (_, _, _, _, _, _) => IO.pure(NodeOutcome.Transient("connection refused", 2L))
     val out = fx.router
       .executeWith(
         "c-4",
@@ -208,7 +208,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
     it should s"not retry a possibly-sent transient failure of a write: $sql" in:
       val fx                                     = setup(nodeCount = 2)
       var calls                                  = 0
-      val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+      val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _, _) =>
         IO {
           calls += 1
           if calls == 1 then NodeOutcome.Transient("connection reset", 2L)
@@ -235,7 +235,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "retry a write on another node when the failure never sent it" in:
     val fx                                     = setup(nodeCount = 2)
     var calls                                  = List.empty[String]
-    val send: FlightSqlRouter.NodeSend[String] = (node, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (node, _, _, _, _, _) =>
       IO {
         calls = calls :+ node.nodeId
         if calls.size == 1 then NodeOutcome.Transient("connection refused", 2L, notSent = true)
@@ -258,7 +258,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "answer the unknown outcome when a write's retry fails after it was sent" in:
     val fx                                     = setup(nodeCount = 2)
     var calls                                  = 0
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _, _) =>
       IO {
         calls += 1
         if calls == 1 then NodeOutcome.Transient("connection refused", 2L, notSent = true)
@@ -283,7 +283,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "classify a permanent node error without retrying" in:
     val fx                                     = setup(nodeCount = 2)
     var calls                                  = 0
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _, _) =>
       IO {
         calls += 1
         NodeOutcome.Permanent("Catalog Error: Table with name t does not exist", 2L)
@@ -307,7 +307,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "record a node's refusal as a denial under the caller's source" in:
     val fx                                     = setup()
     var calls                                  = 0
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _, _) =>
       IO {
         calls += 1
         NodeOutcome.Permanent("Permission Error: QoD: user:alice lacks grants on t", 1L)
@@ -336,7 +336,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "stamp a successful write's audit event with the caller's source" in:
     val fx                                     = setup()
     val send: FlightSqlRouter.NodeSend[String] =
-      (_, _, _, _, _) => IO.pure(NodeOutcome.Ok("count", 1L, () => ()))
+      (_, _, _, _, _, _) => IO.pure(NodeOutcome.Ok("count", 1L, () => ()))
     fx.router
       .executeWith(
         "c-7",
@@ -357,7 +357,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "hand every node call the principal of the statement's effective set" in:
     val fx   = setup(nodeCount = 2)
     var seen = List.empty[ai.starlake.quack.edge.authz.NodePrincipal]
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, principal) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, principal, _) =>
       IO {
         seen = seen :+ principal
         if seen.size == 1 then NodeOutcome.Transient("connection refused", 1L)
@@ -402,7 +402,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   "a dry run's statement" should "reach the node call with a DryRun context and record nothing" in:
     val fx   = setup()
     var seen = List.empty[ai.starlake.quack.edge.authz.NodePrincipal]
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, principal) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, principal, _) =>
       IO {
         seen = seen :+ principal
         NodeOutcome.Permanent("Permission Error: QoD: dry run", 1L)
@@ -446,7 +446,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "never wake a suspended pool" in:
     val fx                                     = setup()
     var calls                                  = 0
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _, _) =>
       IO {
         calls += 1
         NodeOutcome.Ok("ran", 1L, () => ())
@@ -472,7 +472,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
   it should "be refused for a superuser and for the system, before any pool lookup or node call" in:
     val fx                                     = setup()
     var calls                                  = 0
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _, _) =>
       IO {
         calls += 1
         NodeOutcome.Ok("ran", 1L, () => ())
@@ -553,7 +553,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
       effectiveSet: Option[ai.starlake.quack.ondemand.rbac.EffectiveSet]
   ) =
     val send: FlightSqlRouter.NodeSend[String] =
-      (_, _, _, _, _) => IO.pure(NodeOutcome.Permanent(nodeError, 1L))
+      (_, _, _, _, _, _) => IO.pure(NodeOutcome.Permanent(nodeError, 1L))
     fx.router
       .executeWith(
         "c-managed",
@@ -592,7 +592,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
       val sql  = s"SELECT CAST('$guess' AS INT)"
       val echo = s"Conversion Error: Could not convert string '$guess' to INT32\n\nLINE 1: $sql"
       val send: FlightSqlRouter.NodeSend[String] =
-        (_, _, _, _, _) => IO.pure(NodeOutcome.Permanent(echo, 1L))
+        (_, _, _, _, _, _) => IO.pure(NodeOutcome.Permanent(echo, 1L))
       val got = fx.router
         .executeWith(
           "c-guess",

@@ -38,7 +38,8 @@ import ai.starlake.quack.split.engine.{
   ScheduleSpec,
   TpchStageGraphsSpec
 }
-import cats.effect.{FiberIO, IO}
+import cats.effect.{Deferred, FiberIO, IO}
+import cats.effect.kernel.DeferredSource
 import cats.effect.unsafe.implicits.global
 import org.apache.arrow.vector.ipc.ArrowReader
 import org.apache.arrow.vector.types.pojo.Schema
@@ -108,25 +109,27 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     ): Unit = learned.add((shape, status, decision)): Unit
   }
 
-  /** A run that sends `Combine` as its final stage, as the caller under [[Directive]], and answers
-    * with it, or answers `result`.
+  /** A run that sends `Combine` as its final stage, as the caller under [[Directive]] and with
+    * `interrupt` as its interrupt, and answers with it, or answers `result`.
     */
   private final class StubRunner(
       result: EngineRunRequest => IO[SplitRunResult[Nothing]],
       combines: Boolean = false
   ) extends EngineRunning {
-    val requests = new ConcurrentLinkedQueue[EngineRunRequest]()
+    val requests  = new ConcurrentLinkedQueue[EngineRunRequest]()
+    val interrupt = Deferred.unsafe[IO, Unit]
     def run[A](
         request: EngineRunRequest,
-        finalStage: (RunningNode, String, NodePrincipal) => IO[NodeOutcome[A]]
+        finalStage: EngineRunning.FinalStage[A]
     ): IO[SplitRunResult[A]] =
       IO(requests.add(request)) *> {
         if combines then
-          finalStage(request.preferred, Combine, request.principal.forStage(Directive)).map {
-            case NodeOutcome.Ok(value, latency, close) =>
-              SplitRunResult.Answered(value, close, request.preferred, latency, Record)
-            case _ => SplitRunResult.Rerun(EngineReasons.TaskFailed, Record)
-          }
+          finalStage(request.preferred, Combine, request.principal.forStage(Directive), interrupt)
+            .map {
+              case NodeOutcome.Ok(value, latency, close) =>
+                SplitRunResult.Answered(value, close, request.preferred, latency, Record)
+              case _ => SplitRunResult.Rerun(EngineReasons.TaskFailed, Record)
+            }
         else result(request)
       }
   }
@@ -179,7 +182,9 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       store: RecordingTelemetryStore,
       sup: PoolSupervisor,
       sent: ConcurrentLinkedQueue[String],
-      tracker: NodeLoadTracker
+      tracker: NodeLoadTracker,
+      /** The interrupt of each statement sent with one: a run's final stage. */
+      interrupts: ConcurrentLinkedQueue[DeferredSource[IO, Unit]]
   )
 
   private def setup(
@@ -191,12 +196,13 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
         ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled,
       history: StatementHistoryStore = new StatementHistoryStore()
   ): Setup = {
-    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
-    val sup     = buildSupervisor(tracker, nodes)
-    val store   = new RecordingTelemetryStore
-    val journal = new EventJournal(store)
-    val sent    = new ConcurrentLinkedQueue[String]()
-    val client  = new QuackHttpClient(TestArrow.sharedAllocator) {
+    val tracker    = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
+    val sup        = buildSupervisor(tracker, nodes)
+    val store      = new RecordingTelemetryStore
+    val journal    = new EventJournal(store)
+    val sent       = new ConcurrentLinkedQueue[String]()
+    val interrupts = new ConcurrentLinkedQueue[DeferredSource[IO, Unit]]()
+    val client     = new QuackHttpClient(TestArrow.sharedAllocator) {
       override def query(
           endpoint: String,
           token: String,
@@ -204,6 +210,13 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
           session: Option[String],
           authorize: () => String
       ) = IO(sent.add(sql)) *> IO.pure(answer())
+      override def queryInterruptible(
+          endpoint: String,
+          token: String,
+          sql: String,
+          authorize: () => String,
+          interrupt: DeferredSource[IO, Unit]
+      ) = IO(interrupts.add(interrupt)) *> query(endpoint, token, sql, None, authorize)
     }
     val adapter =
       new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
@@ -219,7 +232,7 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       splitDecisions = decisions,
       splitRunner = runner
     )
-    Setup(router, journal, store, sup, sent, tracker)
+    Setup(router, journal, store, sup, sent, tracker, interrupts)
   }
 
   private def onlyRow(s: Setup): StatementEvent = {
@@ -251,6 +264,19 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       e.nodeId shouldBe routed.toOption.get.nodeId
       decisions.learned shouldBe empty
     }
+
+  it should "hand the run's interrupt to the node call of its final stage, and to no other" in {
+    val runner = new StubRunner(_ => IO.never, combines = true)
+    val s      = setup(new StubDecisions(Some(Decision)), runner)
+    s.router.execute("run-i", "alice", poolKey, Sql).unsafeRunSync().foreach(_.close())
+    s.sent.asScala.toList shouldBe List(Combine)
+    s.interrupts.asScala.toList.map(_ eq runner.interrupt) shouldBe List(true)
+    // A statement that does not split goes out with none.
+    val one = setup(new StubDecisions(None), new StubRunner(_ => IO.never))
+    one.router.execute("run-j", "alice", poolKey, Sql).unsafeRunSync().foreach(_.close())
+    one.sent.asScala.toList should have size 1
+    one.interrupts shouldBe empty
+  }
 
   it should "rerun the statement as written on the picked node after a run that ended before its first byte" in {
     val decisions = new StubDecisions(Some(Decision))
@@ -541,14 +567,15 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     val runner = new EngineRunning {
       def run[A](
           r: EngineRunRequest,
-          finalStage: (RunningNode, String, NodePrincipal) => IO[NodeOutcome[A]]
+          finalStage: EngineRunning.FinalStage[A]
       ): IO[SplitRunResult[A]] =
         IO.uncancelable { _ =>
           IO(callers.acquire(r.poolKey.tenant, r.user)) *> started.complete(r) *>
             IO.race(r.killed, gate.get) *> finalStage(
               r.preferred,
               Combine,
-              r.principal.forStage(Directive)
+              r.principal.forStage(Directive),
+              Deferred.unsafe[IO, Unit]
             ).map {
               case NodeOutcome.Ok(value, latency, close) =>
                 val closeAll: () => Unit = () => {
@@ -603,18 +630,19 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     val runner = new EngineRunning {
       def run[A](
           r: EngineRunRequest,
-          finalStage: (RunningNode, String, NodePrincipal) => IO[NodeOutcome[A]]
+          finalStage: EngineRunning.FinalStage[A]
       ): IO[SplitRunResult[A]] =
-        finalStage(r.preferred, Combine, r.principal.forStage(Directive)).flatMap {
-          case NodeOutcome.Ok(value, latency, close) =>
-            IO {
-              val registry = router.get.registry
-              registry.list().foreach(a => registry.kill(a.id))
-              val closeAll: () => Unit = () => { closes.incrementAndGet(); close() }
-              SplitRunResult.Answered(value, closeAll, r.preferred, latency, Record)
-            }
-          case _ => IO.pure(SplitRunResult.Rerun(EngineReasons.TaskFailed, Record))
-        }
+        finalStage(r.preferred, Combine, r.principal.forStage(Directive), Deferred.unsafe[IO, Unit])
+          .flatMap {
+            case NodeOutcome.Ok(value, latency, close) =>
+              IO {
+                val registry = router.get.registry
+                registry.list().foreach(a => registry.kill(a.id))
+                val closeAll: () => Unit = () => { closes.incrementAndGet(); close() }
+                SplitRunResult.Answered(value, closeAll, r.preferred, latency, Record)
+              }
+            case _ => IO.pure(SplitRunResult.Rerun(EngineReasons.TaskFailed, Record))
+          }
     }
     val s = setup(new StubDecisions(Some(Decision)), runner)
     router.set(s.router)
@@ -821,12 +849,13 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     val runner  = new EngineRunning {
       def run[A](
           r: EngineRunRequest,
-          finalStage: (RunningNode, String, NodePrincipal) => IO[NodeOutcome[A]]
+          finalStage: EngineRunning.FinalStage[A]
       ): IO[SplitRunResult[A]] =
         IO(callers.acquire(r.poolKey.tenant, r.user)) *> finalStage(
           r.preferred,
           Combine,
-          r.principal.forStage(Directive)
+          r.principal.forStage(Directive),
+          Deferred.unsafe[IO, Unit]
         ).map {
           case NodeOutcome.Ok(value, latency, close) =>
             val closeAll: () => Unit = () => {
@@ -894,7 +923,7 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     // The first node fails before sending; the retry node answers at the end of a masked region,
     // as a real node call does (the client's hand-over, the load tracker's bookkeeping), so the
     // cancel requested meanwhile is seen only once the router holds the answer.
-    val send: FlightSqlRouter.NodeSend[CommitOnClose] = (_, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[CommitOnClose] = (_, _, _, _, _, _) =>
       if calls.getAndIncrement() == 0 then
         IO.pure(NodeOutcome.Transient("no connection", 1L, notSent = true))
       else

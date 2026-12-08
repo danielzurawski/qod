@@ -4,6 +4,7 @@ import ai.starlake.quack.edge.authz.{MintedHandle, NodeHandles, NodeKeys, NodePr
 import ai.starlake.quack.model.RunningNode
 import ai.starlake.quack.route.NodeUnhealthy
 import cats.effect.{IO, Outcome}
+import cats.effect.kernel.DeferredSource
 import com.typesafe.scalalogging.LazyLogging
 
 import scala.concurrent.duration.FiniteDuration
@@ -30,7 +31,8 @@ final class QuackHttpAdapter(
     *
     * `stampPrelude` when supplied routes to [[QuackHttpClient.queryStamped]] to run the prelude and
     * sql as two PREPARE statements on one wire connection; when None, routes to
-    * [[QuackHttpClient.query]].
+    * [[QuackHttpClient.query]], or to [[QuackHttpClient.queryInterruptible]] given an `interrupt`
+    * (an engine run's final stage, which is never stamped: [[NodeInterrupt]]).
     */
   def send(
       node: RunningNode,
@@ -40,12 +42,14 @@ final class QuackHttpAdapter(
       recordLoad: Boolean = true,
       stampPrelude: Option[String] = None,
       /** Told every handle minted for the call: the OPA dry run collects their nonces. */
-      onMint: MintedHandle => Unit = _ => ()
+      onMint: MintedHandle => Unit = _ => (),
+      interrupt: Option[DeferredSource[IO, Unit]] = None
   ): IO[QuackResponse] =
     call(node, principal, recordLoad, onMint) { (endpoint, authorize) =>
-      stampPrelude match
-        case Some(p) => client.queryStamped(endpoint, node.token, authorize, p, sql)
-        case None    => client.query(endpoint, node.token, sql, session, authorize)
+      (stampPrelude, interrupt) match
+        case (Some(p), _)    => client.queryStamped(endpoint, node.token, authorize, p, sql)
+        case (None, Some(i)) => client.queryInterruptible(endpoint, node.token, sql, authorize, i)
+        case (None, None)    => client.query(endpoint, node.token, sql, session, authorize)
     }
 
   /** [[send]] for a write that must carry its commit message (a restore's or an undrop's: its

@@ -59,7 +59,8 @@ trait QuackTransport:
 
   /** One POST of `body`, as [[post]] sends it, which a transport may also end when its caller is
     * cancelled ([[QuackProtocol.JdkHttpTransport]] does), where [[post]] never does. Only a plan E
-    * link ([[ai.starlake.quack.edge.quack.QuackNodeLink]]'s `cancelable`) calls it.
+    * link ([[ai.starlake.quack.edge.quack.QuackNodeLink]]'s `cancelable`) and the bounded
+    * CANCEL_REQUEST of an interrupted call ([[NodeInterrupt]]) call it.
     */
   def send(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer(post(uri, body))
 
@@ -512,6 +513,22 @@ final class Connection private[adapter] (
       try while reader.loadNextBatch() do ()
       finally reader.close(false)
     }
+
+  /** Asks the node to interrupt the statement this connection runs: a CANCEL_REQUEST for every
+    * query of the connection (the wildcard uuid), on a request of its own, which the node answers
+    * while the statement's request waits (decision 10); the statement's request then ends with
+    * DuckDB's interrupt. Through `send`, so `within` bounds it; best effort, never fails
+    * ([[NodeInterrupt]]).
+    */
+  def interrupt(within: FiniteDuration): IO[Unit] =
+    transport
+      .send(url, ai.starlake.quack.edge.quack.QuackWire.encodeCancel(connectionId))
+      .void
+      .timeoutTo(within, IO.unit)
+      .handleError { e =>
+        logger.debug(s"CANCEL for $connectionId failed (ignored): ${e.getMessage}")
+        ()
+      }
 
   /** Stops the heartbeats (without waiting for an in-flight one), then sends a best-effort
     * DISCONNECT_MESSAGE. A half-dead node must not crash the caller's `IO`, so we swallow any

@@ -232,7 +232,10 @@ macOS builds serve the exchange (`QOD_NODE_EXCHANGE`, Arrow C++ with Flight from
 `native/qod-node/cmake/build-arrow-flight.sh`; marker `exchange=true`); Windows builds say
 `exchange=false`. Windows nodes carry no distributed engine at all (`QOD_NODE_ENGINE`, off and refused on
 Windows): no exchange store or expiry, none of its functions, and a handle naming a task is refused.
-The exchange port is the node port plus one on every runtime (`ExchangePort`): the local
+The exchange port is the node port plus one on every runtime (`ExchangePort`), so a node port is at
+most 65534: the chart refuses a larger `quackNode.port` and a Kubernetes manager a larger
+`QOD_K8S_QUACK_PORT` at boot (`BootPreflight.checkKubernetesNodePort`; `qod fleet join --node-port`
+does not check it yet). The local
 `PortAllocator` leases pairs when the binary serves the exchange, Kubernetes pods and Services name the
 two ports `quack` and `exchange`, `qod fleet join` refuses a qod-node without it and passes the port on
 (fleet servers must reach each other on both ports; the single-host deploy spaces its workers two ports
@@ -1109,7 +1112,11 @@ node reads at the shape's rate (`secPerGib`) plus a fixed 0.25 s; an exchange mo
 at the pool's learned rate: the median of the last 32 rates of producer tasks that sent at least
 64 MiB, each its bytes over its duration, and 256 MiB/s until a pool has one. Rates are kept per
 replica and per pool, in memory: a restart, or another replica, starts from 256 MiB/s. A shape's rate
-is the median of its last 20 measured runs that read at least 64 MiB (`ShapeStats`, per replica, loaded
+is the median of its last 20 measured runs that read at least 64 MiB, a measured run being a one-node
+run whose first answer waits for every row the node reads (`SplitDecider.pipelineBreaker`, which walks
+the path the first answer comes up: an ORDER BY, a top-n, an aggregate, a DISTINCT, a window with a
+partitioned or ordered call, a set operation other than UNION ALL; under a LIMIT, a DISTINCT or a
+grouping with no aggregate call streams) (`ShapeStats`, per replica, loaded
 from statement history at boot), else its pool's, else `QOD_SPLIT_DEFAULT_SEC_PER_GIB`.
 `QOD_SPLIT_LEARN=false` (`quack-on-demand.split.learn`, default true) learns neither rate, from runs or
 from history: every decision then reads the configured rate and 256 MiB/s. Groups DuckDB
@@ -1128,7 +1135,9 @@ the coordinator and idle nodes that exchange are claimed (`held`, which routing 
 is `nodes_busy`); the writer, `qod_plan_write(spec)` on the coordinator as the system principal after
 the pool's USE, renders every task's statement (`split.engine.PlanWrite`; a refusal is `plan_drift`
 or `plan_refused`, counted by code, and `bad_spec` / `bad_stage_graph`, the manager's bugs, are logged
-at ERROR by code only); the snapshot is pinned (`SplitPinStore`, a 120 s lease renewed every 40 s);
+at ERROR by code only); the snapshot is pinned (`SplitPinStore`, a 120 s lease renewed every 40 s),
+until the run ends without an answer or its answer is closed, so the final stage and the rows it
+streams read the run's snapshot;
 every receiving node is opened as the system principal with `qod_exchange_open('<directive>')`
 (`exchange_open_failed` when one refuses or fails, else `timeout` when one outlasts its bound); each
 claimed node runs one producer task at a time as the
@@ -1147,8 +1156,12 @@ failures among them cool the shape down for `QOD_SPLIT_COOLDOWN_MIN` (`SplitFeed
 the one place cooling is decided). A refused task does not: it says something about the caller. Nor
 does `timeout`, a call past its own bound (the writer's or an open's, `max(planTimeoutMs, 10 s)`; an
 open that a node refused or failed reads `exchange_open_failed`, which cools): owner ruling, load is
-not the shape's fault. `run_timeout` does. A kill during the writer, the opens or the stages ends the run there; a final stage already
-sent runs to its answer, which is closed. A task or final stage its node answers with DuckDB's
+not the shape's fault. `run_timeout` does. A kill during the writer, the opens or the stages ends the run there. A kill or the
+run's limit while the final stage runs has its node interrupt it: the door's call sends a
+CANCEL_REQUEST on its own connection, again every 200 ms until the call ends (`NodeInterrupt`, the
+`interrupt` of `FlightSqlRouter.NodeSend`, `EngineRunning.FinalStage`), and the run ends through the
+node's answer, killed or `run_timeout`, an answer that arrived meanwhile closed; one stopped before
+its send sends nothing. A task or final stage its node answers with DuckDB's
 interrupt (`EngineReasons.interrupted`: its statement cancelled there, a send blocked on a peer
 included, which plan 4 keeps an interrupt) ends the run as a kill does: never a failed task, never
 run again, cooling nothing. A task's error is read on its prefix after DuckDB's `<type> Error: `
@@ -1164,7 +1177,8 @@ waits for the run's expiry. Nothing of the writer's answer, a task's SQL or a no
 **The time limit.** `QOD_ENGINE_RUN_TIMEOUT_SEC` (`quack-on-demand.engine.runTimeoutSec`, default
 3600, refused at boot outside 1 to 86400) bounds a run from its start (before the writer), and every
 directive and exchange credential it signs expires then. Past it before the answer's first byte
-reaches the client: `run_timeout`, then a rerun on one node, and the shape cools, since its next run
+reaches the client (a final stage still running is interrupted on its node): `run_timeout`, then a
+rerun on one node, and the shape cools, since its next run
 would spend the same time before its rerun. After the first byte: the answer still open
 is cut and the statement fails, never run again. Nodes check expiry against their own clocks, so at
 86400 a node whose clock trails the manager's refuses the open (`exchange_open_failed`) and the

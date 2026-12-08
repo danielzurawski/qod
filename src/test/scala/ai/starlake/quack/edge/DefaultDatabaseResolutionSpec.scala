@@ -220,7 +220,7 @@ class DefaultDatabaseResolutionSpec extends AnyFlatSpec with Matchers:
 
   private def frontDoor(router: FlightSqlRouter, sql: String, eff: EffectiveSet): Unit =
     val send: FlightSqlRouter.NodeSend[org.apache.arrow.vector.ipc.ArrowReader] =
-      (node, wrappedSql, prelude, recordLoad, principal) =>
+      (node, wrappedSql, prelude, recordLoad, principal, _) =>
         router.adapter
           .send(node, wrappedSql, principal, None, recordLoad = recordLoad, stampPrelude = prelude)
           .map(NodeOutcome.fromQuackResponse)

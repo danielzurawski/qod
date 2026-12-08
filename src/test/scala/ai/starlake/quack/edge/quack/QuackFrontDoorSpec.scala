@@ -1651,7 +1651,8 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       "SELECT 1",
       None,
       true,
-      ai.starlake.quack.edge.authz.NodePrincipal.System
+      ai.starlake.quack.edge.authz.NodePrincipal.System,
+      None
     ).unsafeRunSync() match
       case NodeOutcome.Transient(m, _, _) => m should include("is draining")
       case other                          => fail(s"expected Transient, got $other")

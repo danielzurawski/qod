@@ -10,7 +10,8 @@ import ai.starlake.quack.ondemand.telemetry.StatementTask
 import ai.starlake.quack.route.{PoolSnapshot, RoleMatcher}
 import ai.starlake.quack.split.*
 import cats.effect.std.Queue
-import cats.effect.{Fiber, IO, Outcome, Ref}
+import cats.effect.{Deferred, Fiber, IO, Outcome, Ref}
+import cats.effect.kernel.DeferredSource
 import cats.syntax.all.*
 
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
@@ -50,21 +51,30 @@ final case class EngineRunRequest(
 
 /** A distributed run of the engine ([[EngineRunner]] in production). `finalStage` sends the final
   * stage's statement to the coordinator as the given principal (the caller holding the final
-  * stage's directive) through the door's own node call.
+  * stage's directive) through the door's own node call, which the run interrupts through the given
+  * source ([[EngineRunning.FinalStage]]).
   */
 trait EngineRunning:
   def run[A](
       request: EngineRunRequest,
-      finalStage: (RunningNode, String, NodePrincipal) => IO[NodeOutcome[A]]
+      finalStage: EngineRunning.FinalStage[A]
   ): IO[SplitRunResult[A]]
 
 object EngineRunning:
+
+  /** The door's call of a run's final stage: `(coordinator, text, principal, interrupt)`. The run
+    * completes `interrupt` at a kill or at its deadline, whichever comes first; the call then keeps
+    * the statement unsent, or has the node interrupt it, and still ends with the node's answer
+    * ([[ai.starlake.quack.edge.adapter.NodeInterrupt]]).
+    */
+  type FinalStage[A] =
+    (RunningNode, String, NodePrincipal, DeferredSource[IO, Unit]) => IO[NodeOutcome[A]]
 
   /** Runs nothing: the statement runs on one node under its decision's reason. */
   val Off: EngineRunning = new EngineRunning:
     def run[A](
         request: EngineRunRequest,
-        finalStage: (RunningNode, String, NodePrincipal) => IO[NodeOutcome[A]]
+        finalStage: EngineRunning.FinalStage[A]
     ): IO[SplitRunResult[A]] = IO.pure(SplitRunResult.NotStarted(request.decision.reason))
 
 /** A distributed SELECT (design: "Scheduling", "Exchange", "Failures"). In order:
@@ -75,7 +85,8 @@ object EngineRunning:
   *      USE: a refusal is `plan_drift` or `plan_refused`, counted by code, and its two codes that
   *      mean the manager wrote a bad spec are logged at ERROR by code only; past its bound,
   *      `timeout`;
-  *   3. the pin, renewed while the run goes on;
+  *   3. the pin, renewed while the run goes on, and held until the run ends without an answer or
+  *      its answer is closed;
   *   4. every receiving node opened as the system principal, each with every exchange it receives
   *      (`exchange_open_failed` when one refuses or fails, else `timeout` when one outlasts its
   *      bound);
@@ -87,15 +98,17 @@ object EngineRunning:
   *   6. the final stage on the coordinator through the door, as the caller under its directive.
   * `QOD_ENGINE_RUN_TIMEOUT_SEC` bounds the run from its start (before the writer): every text it
   * signs expires then, and past it the run ends with `run_timeout` (a rerun on one node, which
-  * cools the shape) unless its final stage answered before; an answer still open then is closed, so
-  * the statement fails with rows already sent and never runs again. Every node is closed
-  * (`qod_exchange_close`, as the system principal) on every end: the workers once the stages end,
-  * the coordinator when the answer is closed or the run ends without one. A kill during the writer,
-  * the opens or the stages ends the run there (`Killed`); a final stage already sent runs to its
-  * answer, which is closed. A task or final stage its node answers with DuckDB's interrupt (its
-  * statement cancelled there, a blocked send included) ends the run as a kill does, never as a
-  * failed task: it does not run again and cools nothing. Nothing of the writer's answer, a task's
-  * SQL or a node's error is logged or returned. `run` never fails.
+  * cools the shape) unless its final stage answered before: a final stage still running then is
+  * interrupted on its node, and an answer still open is closed, so the statement fails with rows
+  * already sent and never runs again. Every node is closed (`qod_exchange_close`, as the system
+  * principal) on every end: the workers once the stages end, the coordinator when the answer is
+  * closed or the run ends without one. A kill during the writer, the opens or the stages ends the
+  * run there (`Killed`); a kill while the final stage runs has its node interrupt it, and the run
+  * ends as killed once the node answers, an answer that arrived meanwhile closed. A task or final
+  * stage its node answers with DuckDB's interrupt (its statement cancelled there, a blocked send
+  * included) ends the run as a kill does, never as a failed task: it does not run again and cools
+  * nothing. Nothing of the writer's answer, a task's SQL or a node's error is logged or returned.
+  * `run` never fails.
   */
 final class EngineRunner(
     split: SplitConfig,
@@ -129,7 +142,7 @@ final class EngineRunner(
 
   def run[A](
       r: EngineRunRequest,
-      finalStage: (RunningNode, String, NodePrincipal) => IO[NodeOutcome[A]]
+      finalStage: EngineRunning.FinalStage[A]
   ): IO[SplitRunResult[A]] =
     val tenant = r.poolKey.tenant
     IO.uncancelable { poll =>
@@ -324,7 +337,7 @@ final class EngineRunner(
     private val closeAll: IO[Unit]     = claimed.toList.parTraverse_(c => close(c._1))
 
     def run[A](
-        finalStage: (RunningNode, String, NodePrincipal) => IO[NodeOutcome[A]]
+        finalStage: EngineRunning.FinalStage[A]
     ): IO[SplitRunResult[A]] =
       PlanWrite.spec(r.sql, r.planned.snapshot, r.planned.facts, graph, runId) match
         case None       => IO.pure(notStarted(r, EngineReasons.TaskFailed))
@@ -346,11 +359,14 @@ final class EngineRunner(
           }
 
     /** The pin, renewed while the run goes on; the opens, the stages and the final stage under it.
+      * It is held until the run ends without an answer, or until its answer is closed: the final
+      * stage reads the tables at the run's snapshot while its rows stream, and an expiry run in
+      * between could delete the files it reads. Released once, whichever comes first.
       */
     private def pinned[A](
         clock0: Clock,
         written: Vector[Vector[String]],
-        finalStage: (RunningNode, String, NodePrincipal) => IO[NodeOutcome[A]]
+        finalStage: EngineRunning.FinalStage[A]
     ): IO[SplitRunResult[A]] =
       val directives = new Directives(
         schedule,
@@ -375,39 +391,49 @@ final class EngineRunner(
         pin.attempt.flatMap {
           case Left(e)  => IO(failureLog("pin", e)).as(notStarted[A](r, SplitDecider.PlanFailed))
           case Right(_) =>
-            val work = IO.defer(
-              opened(directives)
-                .flatMap {
-                  case Left(reason) => IO.pure(Left(reason))
-                  case Right(())    => stages(directives, written)
-                }
-                .timeoutTo(remaining(), IO.pure(Left(EngineReasons.RunTimeout)))
-            )
-            poll(IO.race(r.killed, renew.background.surround(work)))
-              .guarantee(closeWorkers *> releaseNodes *> unpin)
-              .flatMap {
-                case Left(_)                               => closeAll *> IO(killed(record()))
-                case Right(Left(EngineRunner.Interrupted)) => closeAll *> IO(killed(record()))
-                case Right(Left(reason)) => closeAll.as(ended[A](reason, record()))
-                case Right(Right(state)) =>
-                  val finalTask = new AtomicReference[Option[StatementTask]](None)
-                  poll(
-                    IO.race(r.killed, finished(directives, written, state, finalTask, finalStage))
-                  ).flatMap {
-                    case Left(_) =>
-                      closeAnswer *> closeAll *> IO(killed(record(finalTask.get.toList)))
-                    case Right(Right(answer)) =>
-                      IO { quietly("feedback")(completed(answer.record, state)); answer }
-                    case Right(Left((EngineRunner.Interrupted, rec))) => IO(killed(rec))
-                    case Right(Left((reason, rec)))                   => IO(ended[A](reason, rec))
+            renew.start.flatMap { renewing =>
+              val unpinned          = new AtomicBoolean(false)
+              val release: IO[Unit] = IO.defer(
+                if unpinned.compareAndSet(false, true) then renewing.cancel *> unpin else IO.unit
+              )
+              val work = IO.defer(
+                opened(directives)
+                  .flatMap {
+                    case Left(reason) => IO.pure(Left(reason))
+                    case Right(())    => stages(directives, written)
                   }
-              }
-              .handleErrorWith { e =>
-                IO(failureLog("run", e)) *> closeAll.as(
-                  ended[A](EngineReasons.TaskFailed, record())
-                )
-              }
-              .onCancel(closeAnswer *> closeAll)
+                  .timeoutTo(remaining(), IO.pure(Left(EngineReasons.RunTimeout)))
+              )
+              poll(IO.race(r.killed, work))
+                .guarantee(closeWorkers *> releaseNodes)
+                .flatMap {
+                  case Left(_)                               => closeAll *> IO(killed(record()))
+                  case Right(Left(EngineRunner.Interrupted)) => closeAll *> IO(killed(record()))
+                  case Right(Left(reason)) => closeAll.as(ended[A](reason, record()))
+                  case Right(Right(state)) =>
+                    poll(finished(directives, written, state, finalStage, release)).flatMap {
+                      case Right(answer) =>
+                        IO { quietly("feedback")(completed(answer.record, state)); answer }
+                      case Left((EngineRunner.Interrupted, rec)) => IO(killed(rec))
+                      case Left((reason, rec))                   => IO(ended[A](reason, rec))
+                    }
+                }
+                .handleErrorWith { e =>
+                  IO(failureLog("run", e)) *> closeAll.as(
+                    ended[A](EngineReasons.TaskFailed, record())
+                  )
+                }
+                .onCancel(closeAnswer *> closeAll)
+                .guaranteeCase {
+                  // An answer releases the pin when it is closed (`finished`).
+                  case Outcome.Succeeded(result) =>
+                    result.flatMap {
+                      case _: SplitRunResult.Answered[?] => IO.unit
+                      case _                             => release
+                    }
+                  case _ => release
+                }
+            }
         }
       }
 
@@ -512,7 +538,10 @@ final class EngineRunner(
                       }
                     )
                 }
-            body.start.flatMap(f => fibers.update(f :: _))
+            // Started and kept for the cleanup below as one step a cancel cannot split: a task
+            // started but not kept would run on after the run ended. The task itself stays
+            // cancelable.
+            IO.uncancelable(_ => body.start.flatMap(f => fibers.update(f :: _)))
           def dispatch(state: RunState): IO[RunState] =
             (0 until claimed.size).toList.foldLeftM(state) { (st, n) =>
               st.next(n) match
@@ -575,72 +604,109 @@ final class EngineRunner(
             .guarantee(fibers.get.flatMap(_.parTraverse_(_.cancel)))
         }
 
-    /** The final stage, sent and answered as one step a kill does not cut: its answer (Right), or
-      * the reason the run ends and its record (Left). A kill seen before the send sends nothing.
+    /** The final stage, sent and answered: its answer (Right), or the reason the run ends and its
+      * record (Left). A kill or the run's deadline, whichever comes first, stops it: before the
+      * send, nothing is sent; once sent, the door's call has the node interrupt the statement
+      * ([[EngineRunning.FinalStage]]) and still ends with the node's answer, so the run ends
+      * through that answer, never past it, and an answer that arrived meanwhile is closed. A stop
+      * by a kill ends the run as killed, one by the deadline with `run_timeout`. An answer keeps
+      * the pin until it is closed: closing it runs `release`.
       */
     private def finished[A](
         directives: Directives,
         written: Vector[Vector[String]],
         state: RunState,
-        finalTask: AtomicReference[Option[StatementTask]],
-        finalStage: (RunningNode, String, NodePrincipal) => IO[NodeOutcome[A]]
+        finalStage: EngineRunning.FinalStage[A],
+        release: IO[Unit]
     ): IO[Either[(String, SplitRecord), SplitRunResult.Answered[A]]] =
       val last      = graph.finalStage
       val directive = directives.task(last, 0, 0, state)
-      IO.uncancelable { poll =>
-        IO(clock()).flatMap { c0 =>
-          poll(IO.unit) *> finalStage(
-            coordinator,
-            written(last)(0),
-            r.principal.forStage(directive)
-          ).attempt.flatMap {
-            case Right(NodeOutcome.Ok(_, latency, close)) if spent() =>
-              // Answered past the run's time, before any byte went out: closed, and the run ends.
-              val task =
-                StatementTask(coordinator.nodeId, EngineRun.FinalTask, latency, StatementTask.Ok)
-              finalTask.set(Some(task))
-              taskMeter(StatementTask.Ok)
-              IO(quietly("close")(close())) *>
-                closeAll.as(Left(EngineReasons.RunTimeout -> record(List(task))))
-            case Right(NodeOutcome.Ok(value, latency, close)) =>
-              val task =
-                StatementTask(coordinator.nodeId, EngineRun.FinalTask, latency, StatementTask.Ok)
-              finalTask.set(Some(task))
-              taskMeter(StatementTask.Ok)
-              val done                = new AtomicBoolean(false)
-              val cut                 = new AtomicReference[() => Unit](() => ())
-              val closeIt: () => Unit = () =>
-                if done.compareAndSet(false, true) then
-                  try
-                    cut.get()()
-                    close()
-                  finally
-                    releaseCaller()
-                    closeAll.unsafeRunAndForget()(using cats.effect.unsafe.implicits.global)
-              answered.set(Some(closeIt))
-              // An answer still open when the run's time is spent is closed: the client then reads
-              // an error after the rows it received, and the statement never runs again.
-              val cutter = IO.sleep(remaining()) *> IO(quietly("close")(closeIt()))
-              val cancel = cutter.unsafeRunCancelable()(using cats.effect.unsafe.implicits.global)
-              cut.set(() => cancel(): Unit)
-              IO.pure(
-                Right(
-                  SplitRunResult.Answered(value, closeIt, coordinator, latency, record(List(task)))
+      Deferred[IO, String].flatMap { stop =>
+        // How the run stops its final stage: the end a kill or the deadline gives it.
+        val watch = IO
+          .race(r.killed, IO.sleep(remaining()))
+          .flatMap(w =>
+            stop.complete(if w.isLeft then EngineRunner.Interrupted else EngineReasons.RunTimeout)
+          )
+          .void
+        val interrupt: DeferredSource[IO, Unit] = new DeferredSource[IO, Unit]:
+          def get: IO[Unit]            = stop.get.void
+          def tryGet: IO[Option[Unit]] = stop.tryGet.map(_.void)
+        IO.uncancelable { poll =>
+          watch.background.surround(
+            IO(clock()).flatMap { c0 =>
+              poll(IO.unit) *> stop.tryGet.flatMap {
+                // Stopped before the send: nothing sent.
+                case Some(why) => closeAll.as(Left(why -> record()))
+                case None      =>
+                  finalStage(
+                    coordinator,
+                    written(last)(0),
+                    r.principal.forStage(directive),
+                    interrupt
+                  ).attempt.flatMap(answer =>
+                    stop.tryGet.flatMap(stopped => settled(answer, stopped, c0, release))
+                  )
+              }
+            }
+          )
+        }
+      }
+
+    /** The run's end once its final stage answered, `stopped` naming a kill's or the deadline's end
+      * when either came first. An answer runs `release` when it is closed.
+      */
+    private def settled[A](
+        answer: Either[Throwable, NodeOutcome[A]],
+        stopped: Option[String],
+        c0: Long,
+        release: IO[Unit]
+    ): IO[Either[(String, SplitRecord), SplitRunResult.Answered[A]]] =
+      def ends(task: StatementTask, reason: String) =
+        IO(taskMeter(task.status)) *> closeAll.as(Left(reason -> record(List(task))))
+      def task(latency: Long, status: String) =
+        StatementTask(coordinator.nodeId, EngineRun.FinalTask, latency, status)
+      answer match
+        case Right(NodeOutcome.Ok(_, latency, close)) if stopped.isDefined || spent() =>
+          // Answered once stopped or past the run's time, before any byte went out: closed, and
+          // the run ends.
+          IO(quietly("close")(close())) *>
+            ends(task(latency, StatementTask.Ok), stopped.getOrElse(EngineReasons.RunTimeout))
+        case Right(NodeOutcome.Ok(value, latency, close)) =>
+          val ran = task(latency, StatementTask.Ok)
+          taskMeter(StatementTask.Ok)
+          val done                = new AtomicBoolean(false)
+          val cut                 = new AtomicReference[() => Unit](() => ())
+          val closeIt: () => Unit = () =>
+            if done.compareAndSet(false, true) then
+              try
+                cut.get()()
+                close()
+              finally
+                releaseCaller()
+                (closeAll *> release).unsafeRunAndForget()(using
+                  cats.effect.unsafe.implicits.global
                 )
-              )
-            case Right(NodeOutcome.Permanent(message, latency))
-                if EngineReasons.interrupted(message) =>
-              val task = StatementTask(
-                coordinator.nodeId,
-                EngineRun.FinalTask,
-                latency,
-                StatementTask.Cancelled
-              )
-              finalTask.set(Some(task))
-              taskMeter(StatementTask.Cancelled)
-              closeAll.as(Left(EngineRunner.Interrupted -> record(List(task))))
-            case other =>
-              other.swap.foreach(e => failureLog("final", e))
+          answered.set(Some(closeIt))
+          // An answer still open when the run's time is spent is closed: the client then reads
+          // an error after the rows it received, and the statement never runs again.
+          val cutter = IO.sleep(remaining()) *> IO(quietly("close")(closeIt()))
+          val cancel = cutter.unsafeRunCancelable()(using cats.effect.unsafe.implicits.global)
+          cut.set(() => cancel(): Unit)
+          IO.pure(
+            Right(SplitRunResult.Answered(value, closeIt, coordinator, latency, record(List(ran))))
+          )
+        case Right(NodeOutcome.Permanent(message, latency)) if EngineReasons.interrupted(message) =>
+          // The node interrupted it: the run's own stop, else a kill on the node.
+          ends(
+            task(latency, StatementTask.Cancelled),
+            stopped.getOrElse(EngineRunner.Interrupted)
+          )
+        case other =>
+          other.swap.foreach(e => failureLog("final", e))
+          stopped match
+            case Some(why) => ends(task(clock() - c0, StatementTask.Cancelled), why)
+            case None      =>
               val reason = other match
                 case _ if spent()                             => EngineReasons.RunTimeout
                 case Right(NodeOutcome.Permanent(message, _)) =>
@@ -649,14 +715,7 @@ final class EngineRunner(
               val status =
                 if reason == EngineReasons.TaskRefused then StatementTask.Refused
                 else StatementTask.Failed
-              val task =
-                StatementTask(coordinator.nodeId, EngineRun.FinalTask, clock() - c0, status)
-              finalTask.set(Some(task))
-              taskMeter(status)
-              closeAll.as(Left(reason -> record(List(task))))
-          }
-        }
-      }
+              ends(task(clock() - c0, status), reason)
 
     /** Feedback, the learned throughput and the meters of a run whose final stage answered. */
     private def completed(rec: SplitRecord, state: RunState): Unit =

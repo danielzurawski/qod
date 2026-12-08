@@ -242,7 +242,7 @@ quackNode:
   image: ""
   # The port every node pod listens on, and the port of its Service
   # (QOD_K8S_QUACK_PORT). The NetworkPolicies open exactly this port from the
-  # manager to the node pods.
+  # manager to the node pods. From 1 to 65534: the exchange takes the port above.
   port: 8080
 
 # --- DuckLake storage --------------------------------------------------------

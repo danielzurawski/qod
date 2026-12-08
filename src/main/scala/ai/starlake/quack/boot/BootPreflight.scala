@@ -491,6 +491,20 @@ object BootPreflight extends LazyLogging:
     val shown = if host.contains(':') && !host.startsWith("[") then s"[$host]" else host
     s"node decide URL: $url (listening on $shown:$port)"
 
+  /** The port node pods serve on, on Kubernetes: every pod also serves the exchange on the port
+    * above it ([[ai.starlake.quack.ondemand.runtime.ExchangePort]]) and declares both, so the API
+    * server would refuse every pod of a port of 65535. Another runtime starts no pod on it.
+    */
+  def checkKubernetesNodePort(runtimeType: String, quackPort: Int): Either[String, Unit] =
+    if !RuntimeType.isKubernetes(runtimeType) || (quackPort >= 1 && quackPort <= 65534) then
+      Right(())
+    else
+      Left(
+        s"QOD_K8S_QUACK_PORT (quack-on-demand.k8s.quackPort) is $quackPort, but node pods serve " +
+          "on it and on the port above it, where the nodes of a pool exchange a distributed " +
+          "query's rows: set a port from 1 to 65534"
+      )
+
   /** The port of the node verdict listener, clear of the manager's other listeners and of the ports
     * its nodes lease.
     */

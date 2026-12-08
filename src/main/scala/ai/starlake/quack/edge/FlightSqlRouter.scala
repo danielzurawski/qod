@@ -590,7 +590,7 @@ final class FlightSqlRouter(
     * around. `session` is always None on the outbound wire.
     */
   private val adapterSend: FlightSqlRouter.NodeSend[org.apache.arrow.vector.ipc.ArrowReader] =
-    (node, wrappedSql, prelude, recordLoad, principal) =>
+    (node, wrappedSql, prelude, recordLoad, principal, interrupt) =>
       adapter
         .send(
           node,
@@ -598,7 +598,8 @@ final class FlightSqlRouter(
           principal,
           session = None,
           recordLoad = recordLoad,
-          stampPrelude = prelude
+          stampPrelude = prelude,
+          interrupt = interrupt
         )
         .map(NodeOutcome.fromQuackResponse)
 
@@ -608,7 +609,7 @@ final class FlightSqlRouter(
     */
   private val adapterSendStampRequired
       : FlightSqlRouter.NodeSend[org.apache.arrow.vector.ipc.ArrowReader] =
-    (node, wrappedSql, prelude, recordLoad, principal) =>
+    (node, wrappedSql, prelude, recordLoad, principal, _) =>
       adapter
         .sendStampRequired(node, wrappedSql, principal, prelude, recordLoad)
         .map(NodeOutcome.fromQuackResponse)
@@ -627,8 +628,8 @@ final class FlightSqlRouter(
       kind == StatementKind.Dml || kind == StatementKind.Ddl
     }
     val send = if namesWrite then adapterSendStampRequired else adapterSend
-    (node, wrappedSql, prelude, recordLoad, principal) =>
-      send(node, wrappedSql, prelude, recordLoad, principal).map {
+    (node, wrappedSql, prelude, recordLoad, principal, interrupt) =>
+      send(node, wrappedSql, prelude, recordLoad, principal, interrupt).map {
         // The answer of the system principal (the routed executor's system caller) or of a stage
         // task (an engine run's final stage, run as the caller): the manager's own text, never
         // shown in an excerpt (decision 29).
@@ -642,7 +643,7 @@ final class FlightSqlRouter(
     * runs as [[adapterSend]] runs it, its rows are read and its reader closed inside the call.
     */
   private val adapterEvaluate: FlightSqlRouter.NodeSend[NodeRows] =
-    (node, wrappedSql, prelude, recordLoad, principal) =>
+    (node, wrappedSql, prelude, recordLoad, principal, _) =>
       adapter
         .send(node, wrappedSql, principal, session = None, recordLoad = recordLoad)
         .flatMap {
@@ -693,7 +694,7 @@ final class FlightSqlRouter(
     val connectionId = s"opa-dry-run-${java.util.UUID.randomUUID()}"
     val nonces       = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     val send: FlightSqlRouter.NodeSend[org.apache.arrow.vector.ipc.ArrowReader] =
-      (node, wrappedSql, prelude, recordLoad, principal) =>
+      (node, wrappedSql, prelude, recordLoad, principal, _) =>
         adapter
           .send(
             node,
@@ -1440,9 +1441,11 @@ final class FlightSqlRouter(
         // the door's own node call, so its bytes reach the client as the node wrote them (the
         // native front door relays them untouched). It answers the statement on the coordinator,
         // the picked node, so it runs on the statement's slot there.
-        val finalStage: (RunningNode, String, NodePrincipal) => IO[NodeOutcome[A]] =
-          (n, text, staged) =>
-            onSlot(Some(slot), n)(recordLoad => send(n, text, None, recordLoad, staged))
+        val finalStage: EngineRunning.FinalStage[A] =
+          (n, text, staged, interrupt) =>
+            onSlot(Some(slot), n)(recordLoad =>
+              send(n, text, None, recordLoad, staged, Some(interrupt))
+            )
         val killedAnswer: FlightSqlRouter.SplitAnswer[A] =
           Right(Left(RouterFailure.AccessDenied(FlightSqlRouter.KilledReason)))
         // The statement answered as killed, nothing sent for it (its entry is gone): recorded with
@@ -1881,7 +1884,7 @@ final class FlightSqlRouter(
                                       obs.switches
                                     )
                                 onSlot(slot, node)(recordLoad =>
-                                  send(node, wrappedSql, prelude, recordLoad, principal)
+                                  send(node, wrappedSql, prelude, recordLoad, principal, None)
                                 )
                                   .flatMap {
                                     case NodeOutcome.Ok(_, _, close)
@@ -2280,7 +2283,7 @@ final class FlightSqlRouter(
                         .register(user, poolKey.tenant, poolKey.pool, nodeId, clientSql, patId)
                     )
                   else None
-                send(n, wrapped, prelude, recordLoad, principal)
+                send(n, wrapped, prelude, recordLoad, principal, None)
                   .map {
                     case NodeOutcome.Ok(_, _, close)
                         if internal && stmtId.exists(id => !registry.isRegistered(id)) =>
@@ -2794,11 +2797,14 @@ object FlightSqlRouter:
   private val ClientDataScan = "scan_data_from_quack_client"
 
   /** One node call for [[FlightSqlRouter.executeWith]]: `(node, wrappedSql, stampPrelude,
-    * recordLoad, principal) => outcome`. `principal` is who the statement runs for: the call sends
-    * a fresh session handle for it before every PREPARE
-    * ([[ai.starlake.quack.edge.adapter.QuackHttpAdapter.authorizer]]). Implementations must book
-    * load through [[ai.starlake.quack.edge.adapter.QuackHttpAdapter.tracked]] (or `send`) so both
-    * transports feed the per-node stats identically.
+    * recordLoad, principal, interrupt) => outcome`. `principal` is who the statement runs for: the
+    * call sends a fresh session handle for it before every PREPARE
+    * ([[ai.starlake.quack.edge.adapter.QuackHttpAdapter.authorizer]]). `interrupt` is None for
+    * every call but an engine run's final stage, whose run completes it at a kill or at its
+    * deadline: the call then keeps its statement unsent, or has the node interrupt it, and ends
+    * with the node's answer ([[ai.starlake.quack.edge.adapter.NodeInterrupt]]). Implementations
+    * must book load through [[ai.starlake.quack.edge.adapter.QuackHttpAdapter.tracked]] (or `send`)
+    * so both transports feed the per-node stats identically.
     */
   type NodeSend[A] =
     (
@@ -2806,7 +2812,8 @@ object FlightSqlRouter:
         String,
         Option[String],
         Boolean,
-        ai.starlake.quack.edge.authz.NodePrincipal
+        ai.starlake.quack.edge.authz.NodePrincipal,
+        Option[cats.effect.kernel.DeferredSource[IO, Unit]]
     ) => IO[ai.starlake.quack.edge.adapter.NodeOutcome[A]]
 
   private val TransactionEnds = Set("ROLLBACK", "ABORT", "COMMIT", "END")

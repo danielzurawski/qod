@@ -301,3 +301,37 @@ class EngineExchangeLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAft
       case Right(rows)   => fail(s"answered $rows")
     p.close()
   }
+
+  it should "have a node interrupt a statement at once when the final stage's interrupt completes" in {
+    // What a run's deadline or a kill relies on: the manager's CANCEL_REQUEST on the statement's
+    // own connection stops it on the node while its PREPARE waits, which then answers DuckDB's
+    // interrupt (the statement below would otherwise run for hours).
+    val node = live.head
+    // A first connection pays for the node's start: the interrupt must come once the statement is
+    // out, or the call rightly sends nothing.
+    node.query(client, "SELECT 1") shouldBe Right(List("1"))
+    val stop    = cats.effect.Deferred.unsafe[cats.effect.IO, Unit]
+    val stopped = new java.util.concurrent.atomic.AtomicLong(0L)
+    // No statistic proves the filter empty, so the node reads every row before it answers.
+    val long = "SELECT count(*) FROM range(10000000000000) r(i) WHERE hash(i) = 42"
+    val out  =
+      (cats.effect.IO.sleep(1500.millis) *> cats.effect.IO(stopped.set(System.nanoTime())) *>
+        stop.complete(())).background
+        .surround(
+          client.queryInterruptible(node.endpoint, node.token, long, node.authorize(), stop)
+        )
+        .timeout(60.seconds)
+        .unsafeRunSync()
+    val answeredAfter = (System.nanoTime() - stopped.get).nanos
+    out match
+      case QuackResponse.Failed(QuackError.Permanent(message), _) =>
+        EngineReasons.interrupted(message) shouldBe true
+      case ok: QuackResponse.Ok =>
+        ok.close()
+        fail(s"answered in ${ok.latencyMs} ms, not interrupted")
+      case other => fail(s"not interrupted: $other")
+    stopped.get should be > 0L
+    answeredAfter should be < 5.seconds
+    // The node still serves: the connection was the statement's alone.
+    node.query(client, "SELECT 42") shouldBe Right(List("42"))
+  }

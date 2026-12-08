@@ -640,3 +640,67 @@ class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
     t.sent should have size 2
     frame(t.sent(1)).toOption.get.header shouldBe
       Header(Type.HeartbeatRequest, "NODE1", InvalidIndex)
+
+  // ---- an engine run's final stage: an interruptible PREPARE on a link the front door opened
+
+  /** A node that answers the session handle at once and the statement once a CANCEL_REQUEST for its
+    * connection arrived, with DuckDB's interrupt, as qod-node does, or after 3 s with another
+    * error, so a call that sends no cancel fails rather than hangs. Records the SQL of every
+    * PREPARE and the connection of every CANCEL_REQUEST.
+    */
+  private final class InterruptingNode extends QuackTransport:
+    private val cancelled = cats.effect.Deferred.unsafe[IO, Unit]
+    val prepared          = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+    val cancels           = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+    def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
+      val f = frame(body).toOption.get
+      f.header.msgType match
+        case Type.ConnectionRequest => IO.pure(connResp("NODE1"))
+        case Type.PrepareRequest    =>
+          val sql = decodePrepareRequest(f).toOption.get.sql
+          prepared.add(sql)
+          if sql == handleSql then IO.pure(prepareResp(more = false))
+          else
+            IO.race(cancelled.get, IO.sleep(3.seconds)).map {
+              case Left(_)  => errorResp("INTERRUPT Error: Interrupted!")
+              case Right(_) => errorResp("no CANCEL arrived")
+            }
+        case Type.CancelRequest =>
+          IO(cancels.add(f.header.connectionId)) *> cancelled.complete(()).as(encodeSuccess())
+        case _ => IO.pure(encodeSuccess())
+    }
+
+  private def plainOn(t: QuackTransport): QuackNodeLink =
+    QuackNodeLink
+      .open(t, node, hello, 5L, authorize, NodeHold.none, QuackNodeLink.AlwaysServes)
+      .unsafeRunSync()
+      .toOption
+      .get
+      ._1
+
+  private val statement = PrepareRequest("SELECT 42", Some(QuackNodeLink.randomUuid()), None)
+
+  "prepare with an interrupt" should "have the node interrupt the statement once the interrupt completes, answering the node's response" in:
+    val t       = new InterruptingNode
+    val link    = plainOn(t)
+    val stop    = cats.effect.Deferred.unsafe[IO, Unit]
+    val started = System.nanoTime()
+    val out     = (IO.sleep(100.millis) *> stop.complete(())).background
+      .surround(link.prepare(statement, 7L, Some(stop)))
+      .timeout(5.seconds)
+      .unsafeRunSync()
+    out.map(messageType) shouldBe Right(Type.ErrorResponse)
+    decodeErrorText(out.toOption.get).toOption.get should include("Interrupted")
+    t.cancels.toArray.toList.distinct shouldBe List("NODE1")
+    t.prepared.toArray.toList shouldBe List(handleSql, "SELECT 42")
+    (System.nanoTime() - started).nanos should be < 3.seconds
+
+  it should "send no statement once its interrupt completed" in:
+    val t    = new InterruptingNode
+    val link = plainOn(t)
+    val stop = cats.effect.Deferred.unsafe[IO, Unit]
+    stop.complete(()).unsafeRunSync()
+    link.prepare(statement, 7L, Some(stop)).timeout(5.seconds).unsafeRunSync() shouldBe
+      Left(LinkFailure.Transient(ai.starlake.quack.edge.adapter.NodeInterrupt.Unsent))
+    t.prepared.toArray.toList shouldBe List(handleSql)
+    t.cancels shouldBe empty

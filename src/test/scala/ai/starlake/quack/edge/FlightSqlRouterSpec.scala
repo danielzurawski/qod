@@ -40,7 +40,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       preferredNode: Option[String] = None
   ): Either[RouterFailure, QueryResult] =
     val send: FlightSqlRouter.NodeSend[org.apache.arrow.vector.ipc.ArrowReader] =
-      (node, wrappedSql, prelude, recordLoad, principal) =>
+      (node, wrappedSql, prelude, recordLoad, principal, _) =>
         router.adapter
           .send(node, wrappedSql, principal, None, recordLoad = recordLoad, stampPrelude = prelude)
           .map(NodeOutcome.fromQuackResponse)
@@ -954,7 +954,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     // must end it there too (D-m8). FlightSQL passes no fence and gets the same failure.
     val (router, sessions, _)                 = setup()
     val fenced                                = scala.collection.mutable.ListBuffer.empty[String]
-    val relay: FlightSqlRouter.NodeSend[Unit] = (node, wrappedSql, _, _, principal) =>
+    val relay: FlightSqlRouter.NodeSend[Unit] = (node, wrappedSql, _, _, principal, _) =>
       router.adapter.send(node, wrappedSql, principal, None).map {
         case QuackResponse.Ok(_, ms, close) => NodeOutcome.Ok((), ms, close)
         case QuackResponse.Failed(err, ms)  => NodeOutcome.Permanent(err.toString, ms)
@@ -3719,7 +3719,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
   )
 
   private def okSend: FlightSqlRouter.NodeSend[String] =
-    (_, _, _, _, _) => IO.pure(NodeOutcome.Ok("count", 1L, () => ()))
+    (_, _, _, _, _, _) => IO.pure(NodeOutcome.Ok("count", 1L, () => ()))
 
   it should "refuse a client-fed INSERT on the FlightSQL path (the scan would wait forever)" in:
     val (router, _, _) =

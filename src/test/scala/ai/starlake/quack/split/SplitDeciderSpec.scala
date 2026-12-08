@@ -444,31 +444,84 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     small.fallbacks("one_node_cheaper") shouldBe 1.0
   }
 
-  it should "mark a decision whose facts hold an aggregate, a DISTINCT, an ORDER BY, a top-n or a window, and no other" in {
+  it should "mark a decision only when its first answer waits for every row the node reads" in {
     new Harness().decide().map(_.pipelineBreaker) shouldBe Some(true)
-    def facts(
-        op: (
-            FactsBuilder,
-            ai.starlake.quack.split.engine.Node
-        ) => ai.starlake.quack.split.engine.Node
-    ): PlanFacts =
-      val b   = new FactsBuilder
-      val get = b.get("t", List("k" -> "BIGINT", "v" -> "DOUBLE"), 1000L)
-      b.build(op(b, get))
-    SplitDecider.pipelineBreaker(facts((b, g) => b.filter(g, 10L))) shouldBe false
-    SplitDecider.pipelineBreaker(facts((b, g) => b.limit(g, 5L))) shouldBe false
-    SplitDecider.pipelineBreaker(facts((b, g) => b.order(g, List(g.cols(0))))) shouldBe true
-    SplitDecider.pipelineBreaker(facts((b, g) => b.topN(g, List(g.cols(0)), 5L))) shouldBe true
-    SplitDecider.pipelineBreaker(facts((b, g) => b.window(g, List(List(g.cols(0)))))) shouldBe
+    type Node = ai.starlake.quack.split.engine.Node
+    def breaker(op: FactsBuilder => Node): Boolean =
+      val b = new FactsBuilder
+      SplitDecider.pipelineBreaker(b.build(op(b)))
+    def scan(b: FactsBuilder, table: String = "t"): Node =
+      b.get(table, List("k" -> "BIGINT", "v" -> "DOUBLE"), 1000L)
+    def sum(b: FactsBuilder, table: String = "t", grouped: Boolean = false): Node =
+      val s = scan(b, table)
+      b.aggregate(
+        s,
+        if grouped then List(s.cols(0)) else Nil,
+        List(("sum", Some(s.cols(1)), false)),
+        1L
+      )
+
+    // What answers before its reads end.
+    breaker(b => b.filter(scan(b), 10L)) shouldBe false
+    breaker(b => b.limit(scan(b), 5L)) shouldBe false
+    // row_number() with no partition or order: DuckDB streams it.
+    breaker(b => b.window(scan(b), List(Nil))) shouldBe false
+    // A scalar subquery: its aggregate is the join's build side, and the probe side streams.
+    breaker { b =>
+      val t = scan(b)
+      val a = sum(b, "u")
+      b.join("inner", t, a, List(t.cols(1) -> a.cols(0)), 10L)
+    } shouldBe false
+    // Under a LIMIT, a DISTINCT or a grouping with no aggregate call stops once it holds enough.
+    breaker { b =>
+      val t = scan(b)
+      b.limit(b.distinct(t, "hash", List(t.cols(0)), 10L), 5L)
+    } shouldBe false
+    breaker { b =>
+      val t = scan(b)
+      val g = b.aggregate(t, List(t.cols(0)), Nil, 10L)
+      b.limit(b.projection(g, g.cols), 5L)
+    } shouldBe false
+    // A UNION ALL answers from one input while another still reads.
+    breaker(b => b.setOperation("union", true, List(sum(b), sum(b, "u")), 2L)) shouldBe false
+    // A materialized CTE read as it is: the consumer streams the materialized rows.
+    breaker { b =>
+      val d = sum(b)
+      b.materializedCte(0, d, b.filter(b.cteRef(0, d), 1L))
+    } shouldBe false
+
+    // What answers only once every read is done.
+    def onKey(op: (FactsBuilder, Node, Int) => Node): Boolean =
+      breaker { b =>
+        val t = scan(b)
+        op(b, t, t.cols(0))
+      }
+    onKey((b, t, k) => b.order(t, List(k))) shouldBe true
+    onKey((b, t, k) => b.topN(t, List(k), 5L)) shouldBe true
+    onKey((b, t, k) => b.window(t, List(List(k)))) shouldBe true
+    onKey((b, t, k) => b.distinct(t, "hash", List(k), 10L)) shouldBe true
+    breaker(b => sum(b)) shouldBe true
+    breaker { b =>
+      val a = sum(b, grouped = true)
+      b.projection(b.filter(a, 1L), a.cols)
+    } shouldBe true
+    // A join whose probe side waits: its build side was read before the probe began.
+    breaker { b =>
+      val a = sum(b)
+      val u = scan(b, "u")
+      b.join("inner", a, u, List(a.cols(0) -> u.cols(1)), 10L)
+    } shouldBe true
+    breaker(b => b.limit(sum(b, grouped = true), 5L)) shouldBe true
+    // UNION, EXCEPT and INTERSECT, ALL or not but UNION ALL: DuckDB sinks every input first.
+    breaker(b => b.setOperation("union", false, List(scan(b), scan(b, "u")), 2L)) shouldBe true
+    breaker(b => b.setOperation("except", true, List(scan(b), scan(b, "u")), 2L)) shouldBe true
+    breaker(b => b.setOperation("intersect", false, List(scan(b), scan(b, "u")), 2L)) shouldBe
       true
-    SplitDecider.pipelineBreaker(
-      facts((b, g) => b.distinct(g, "hash", List(g.cols(0)), 10L))
-    ) shouldBe
-      true
-    SplitDecider.pipelineBreaker(
-      facts((b, g) => b.aggregate(g, Nil, List(("sum", Some(g.cols(1)), false)), 1L))
-    ) shouldBe
-      true
+    breaker { b =>
+      val d = scan(b)
+      val r = b.cteRef(0, d)
+      b.materializedCte(0, d, b.aggregate(r, Nil, List(("sum", Some(r.cols(1)), false)), 1L))
+    } shouldBe true
     // a decision made before the facts has nothing to mark
     new Harness().decide(request(kind = StatementKind.Dml)).map(_.pipelineBreaker) shouldBe Some(
       false

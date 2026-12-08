@@ -16,6 +16,7 @@ import ai.starlake.quack.ondemand.telemetry.StatementTask
 import ai.starlake.quack.route.PoolSnapshot
 import ai.starlake.quack.split.*
 import cats.effect.IO
+import cats.effect.kernel.DeferredSource
 import cats.effect.unsafe.implicits.global
 import ch.qos.logback.classic.Logger as LogbackLogger
 import ch.qos.logback.classic.spi.ILoggingEvent
@@ -123,7 +124,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       writer: IO[SystemRows] = IO.pure(SystemRows.Answered(Written)),
       open: String => IO[SystemRows] = _ => IO.pure(SystemRows.Answered(Nil)),
       task: (String, NodePrincipal, String) => IO[TaskAnswer] = (_, p, _) => IO.pure(sentAll(p)),
-      finalAnswer: IO[NodeOutcome[String]] = IO.pure(NodeOutcome.Ok("rows", 15L, () => ())),
+      /** The final stage's answer, given the interrupt the run hands its node call. */
+      finalAnswer: DeferredSource[IO, Unit] => IO[NodeOutcome[String]] = _ =>
+        IO.pure(NodeOutcome.Ok("rows", 15L, () => ())),
       killed: IO[Unit] = IO.never,
       nodeCount: Int = 3,
       exchangeOf: RunningNode => Option[String] = n => Some(s"127.0.0.1:${n.port + 1}"),
@@ -141,6 +144,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     val rates         = new ExchangeRates()
     val finalSent     = new ConcurrentLinkedQueue[(String, String, NodePrincipal)]()
     val pinned        = new ConcurrentLinkedQueue[String]()
+    val pinsAtFinal   = new java.util.concurrent.atomic.AtomicReference[Set[String]](Set.empty)
     val expiries      = new ConcurrentLinkedQueue[java.lang.Long]()
     private val ticks = new AtomicLong(0L)
     val runner        = new EngineRunner(
@@ -192,7 +196,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
             killed,
             shapeShown
           ),
-          (n, sql, p) => IO(finalSent.add((n.nodeId, sql, p))) *> finalAnswer
+          (n, sql, p, interrupt) =>
+            IO(finalSent.add((n.nodeId, sql, p))) *> IO(pinsAtFinal.set(pins.runIds)) *>
+              finalAnswer(interrupt)
         )
         .unsafeRunSync()
 
@@ -271,14 +277,17 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
         record.tasks.count(_.mode == EngineRun.StageTask) shouldBe 16
         record.tasks.last shouldBe StatementTask("n0", EngineRun.FinalTask, 15L, StatementTask.Ok)
         h.allReleased shouldBe true
+        // The snapshot stays pinned while the final stage scans its tables and its answer is open.
         h.pinned.asScala.toList shouldBe List(RunId)
-        h.pins.runIds shouldBe empty
+        h.pinsAtFinal.get shouldBe Set(RunId)
+        h.pins.runIds shouldBe Set(RunId)
         // The workers close once the stages end; the coordinator holds the answer's rows.
         h.nodes.calls("qod_exchange_close").sorted shouldBe List("n1", "n2")
         h.callers.busy("acme", "alice") shouldBe true
         close()
         h.callers.busy("acme", "alice") shouldBe false
         eventually(h.nodes.calls("qod_exchange_close").sorted shouldBe List("n0", "n1", "n2"))
+        eventually(h.pins.runIds shouldBe empty)
         h.runs(EngineInstruments.Completed) shouldBe 1.0
         h.tasks(StatementTask.Ok) shouldBe 17.0
       case other => fail(s"not answered: $other")
@@ -486,7 +495,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
   it should "end with run_timeout when the final stage answers past QOD_ENGINE_RUN_TIMEOUT_SEC, closing its answer" in {
     val closed = new java.util.concurrent.atomic.AtomicBoolean(false)
     val h      = new Harness(
-      finalAnswer = IO.sleep(1500.millis).as(NodeOutcome.Ok("rows", 1L, () => closed.set(true))),
+      finalAnswer =
+        _ => IO.sleep(1500.millis).as(NodeOutcome.Ok("rows", 1L, () => closed.set(true))),
       engine = EngineConfig(runTimeoutSec = 1)
     )
     h.run() match
@@ -498,10 +508,61 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     h.callers.busy("acme", "alice") shouldBe false
   }
 
+  /** A final stage that runs until its interrupt completes, then answers as a node does once it
+    * interrupted the statement, or answers rows after `otherwise`; `interrupted` says which.
+    */
+  private def stalled(
+      interrupted: java.util.concurrent.atomic.AtomicBoolean,
+      otherwise: FiniteDuration = 4.seconds
+  ): DeferredSource[IO, Unit] => IO[NodeOutcome[String]] =
+    i =>
+      IO.race(i.get, IO.sleep(otherwise)).flatMap {
+        case Left(_) =>
+          IO(interrupted.set(true)).as(NodeOutcome.Permanent("INTERRUPT Error: Interrupted!", 1L))
+        case Right(_) => IO.pure(NodeOutcome.Ok("rows", 1L, () => ()))
+      }
+
+  it should "interrupt a final stage still running at QOD_ENGINE_RUN_TIMEOUT_SEC, ending with run_timeout" in {
+    val interrupted = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val h           = new Harness(
+      finalAnswer = stalled(interrupted),
+      engine = EngineConfig(runTimeoutSec = 1)
+    )
+    val t0 = System.nanoTime()
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.RunTimeout, record) =>
+        interrupted.get shouldBe true
+        record.tasks.last.mode shouldBe EngineRun.FinalTask
+        record.tasks.last.status shouldBe StatementTask.Cancelled
+      case other => fail(s"not a run timeout: $other")
+    (System.nanoTime() - t0).nanos should be < 3.seconds
+    h.nodes.calls("qod_exchange_close").sorted shouldBe List("n0", "n1", "n2")
+    h.pins.runIds shouldBe empty
+    h.callers.busy("acme", "alice") shouldBe false
+  }
+
+  it should "interrupt a final stage still running when the statement is killed, ending as killed" in {
+    val interrupted = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val h           = new Harness(finalAnswer = stalled(interrupted), killed = IO.sleep(100.millis))
+    val t0          = System.nanoTime()
+    h.run() match
+      case SplitRunResult.Killed(record) =>
+        interrupted.get shouldBe true
+        record.tasks.last.mode shouldBe EngineRun.FinalTask
+        record.tasks.last.status shouldBe StatementTask.Cancelled
+      case other => fail(s"not killed: $other")
+    (System.nanoTime() - t0).nanos should be < 3.seconds
+    h.nodes.calls("qod_exchange_close").sorted shouldBe List("n0", "n1", "n2")
+    h.pins.runIds shouldBe empty
+    h.callers.busy("acme", "alice") shouldBe false
+    h.cooled shouldBe false
+    h.runs(EngineInstruments.Rerun) shouldBe 0.0
+  }
+
   it should "cut an answer still open at QOD_ENGINE_RUN_TIMEOUT_SEC, never running it again" in {
     val closed = new java.util.concurrent.atomic.AtomicBoolean(false)
     val h      = new Harness(
-      finalAnswer = IO.pure(NodeOutcome.Ok("rows", 1L, () => closed.set(true))),
+      finalAnswer = _ => IO.pure(NodeOutcome.Ok("rows", 1L, () => closed.set(true))),
       engine = EngineConfig(runTimeoutSec = 1)
     )
     h.run() match
@@ -511,6 +572,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
         eventually(closed.get shouldBe true)
         h.callers.busy("acme", "alice") shouldBe false
         eventually(h.nodes.calls("qod_exchange_close").sorted shouldBe List("n0", "n1", "n2"))
+        eventually(h.pins.runIds shouldBe empty)
       case other => fail(s"not answered: $other")
   }
 
@@ -550,9 +612,33 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     h.cooled shouldBe false
   }
 
+  it should "cancel every task it started when a kill lands while it hands tasks out" in
+    // The kill fires from inside the first task, while the run is still starting the others: a
+    // task started but not yet kept for the run's cleanup would run on after the run ended.
+    (1 to 200).foreach { round =>
+      val kill      = cats.effect.Deferred.unsafe[IO, Unit]
+      val started   = new java.util.concurrent.atomic.AtomicInteger(0)
+      val cancelled = new java.util.concurrent.atomic.AtomicInteger(0)
+      // A task counts as started only where its cancel is counted too: one cancelled before
+      // either counts as neither.
+      val h = new Harness(
+        task = (_, _, sql) =>
+          IO.uncancelable { poll =>
+            IO(started.incrementAndGet()) *>
+              (if sql == "S0T0" then kill.complete(()).void else IO.unit) *>
+              poll(IO.never[TaskAnswer]).onCancel(IO(cancelled.incrementAndGet()).void)
+          },
+        killed = kill.get
+      )
+      withClue(s"round $round") {
+        h.run() shouldBe a[SplitRunResult.Killed]
+        eventually(cancelled.get shouldBe started.get)
+      }
+    }
+
   it should "end with the final stage's reason when it does not answer" in {
     val h = new Harness(finalAnswer =
-      IO.pure(NodeOutcome.Permanent("Invalid Input Error: QoD: exchange_incomplete: e1", 3L))
+      _ => IO.pure(NodeOutcome.Permanent("Invalid Input Error: QoD: exchange_incomplete: e1", 3L))
     )
     h.run() match
       case SplitRunResult.Rerun(reason, record) =>
@@ -560,6 +646,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
         record.tasks.last.mode shouldBe EngineRun.FinalTask
         record.tasks.last.status shouldBe StatementTask.Failed
       case other => fail(s"not a rerun: $other")
+    h.pinsAtFinal.get shouldBe Set(RunId)
+    h.pins.runIds shouldBe empty
     h.nodes.calls("qod_exchange_close").sorted shouldBe List("n0", "n1", "n2")
     h.callers.busy("acme", "alice") shouldBe false
   }
@@ -567,7 +655,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
   it should "close the answer of a final stage a kill caught in flight" in {
     val closed = new java.util.concurrent.atomic.AtomicBoolean(false)
     val k      = new Harness(
-      finalAnswer = IO.sleep(300.millis).as(NodeOutcome.Ok("rows", 1L, () => closed.set(true))),
+      finalAnswer =
+        _ => IO.sleep(300.millis).as(NodeOutcome.Ok("rows", 1L, () => closed.set(true))),
       killed = IO.sleep(100.millis)
     )
     k.run() match
@@ -576,6 +665,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
         record.tasks.last.mode shouldBe EngineRun.FinalTask
       case other => fail(s"not killed: $other")
     k.callers.busy("acme", "alice") shouldBe false
+    k.pins.runIds shouldBe empty
     eventually(k.nodes.calls("qod_exchange_close").sorted shouldBe List("n0", "n1", "n2"))
   }
 
@@ -601,7 +691,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
 
   it should "end as killed, never running again, when the node interrupts the final stage" in {
     val h =
-      new Harness(finalAnswer = IO.pure(NodeOutcome.Permanent("INTERRUPT Error: Interrupted!", 3L)))
+      new Harness(finalAnswer =
+        _ => IO.pure(NodeOutcome.Permanent("INTERRUPT Error: Interrupted!", 3L))
+      )
     h.run() match
       case SplitRunResult.Killed(record) =>
         record.tasks.last.mode shouldBe EngineRun.FinalTask
