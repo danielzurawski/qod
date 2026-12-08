@@ -296,6 +296,41 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     g.stages.flatMap(_.ops.filter(_.op == rolled.op).map(_.mode)) shouldBe List(OpMode.Whole)
     holding(g, big.op).tasks should be > 1
 
+  it should "split a rollup over a large input at its finest grouping, the sets made in one final task" in:
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val rolled = b.aggregate(
+      big,
+      List(big.cols(1)),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows / 1000,
+      sets = Some(List(List(0), Nil)),
+      grouping = true
+    )
+    val g = graph(b.build(b.projection(rolled, rolled.cols)))
+    g.stages.flatMap(_.ops.filter(_.op == rolled.op).map(_.mode)) shouldBe List(
+      OpMode.Partial,
+      OpMode.Final
+    )
+    g.exchanges.map(_.kind) shouldBe List(ExchangeKind.Gather)
+
+  it should "never split a rollup whose calls do not decompose" in:
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val median = b.aggregate(
+      big,
+      List(big.cols(1)),
+      List(("median", Some(big.cols(2)), false)),
+      BigRows / 10,
+      sets = Some(List(List(0), Nil))
+    )
+    plan(b.build(b.projection(median, median.cols))).outcome match
+      case Left(reason) => reason shouldBe "one_node_cheaper"
+      case Right(p)     =>
+        p.graph.stages.flatMap(_.ops.filter(_.op == median.op).map(_.mode)) shouldBe List(
+          OpMode.Whole
+        )
+
   it should "refuse gets of several catalogs" in:
     val b      = new FactsBuilder
     val big    = b.get("big", BigCols, BigRows)

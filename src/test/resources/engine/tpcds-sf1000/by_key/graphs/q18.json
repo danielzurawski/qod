@@ -166,6 +166,14 @@
       "ops" : [
         {
           "mode" : "whole",
+          "op" : 0
+        },
+        {
+          "mode" : "whole",
+          "op" : 1
+        },
+        {
+          "mode" : "whole",
           "op" : 5
         },
         {
@@ -195,12 +203,32 @@
         {
           "mode" : "whole",
           "op" : 12
+        },
+        {
+          "mode" : "whole",
+          "op" : 13
+        },
+        {
+          "mode" : "whole",
+          "op" : 14
+        },
+        {
+          "mode" : "partial",
+          "op" : 15
         }
       ],
       "outputs" : [
         1
       ],
       "reads" : [
+        {
+          "cut" : null,
+          "op" : 0
+        },
+        {
+          "cut" : null,
+          "op" : 1
+        },
         {
           "cut" : {
             "column" : "c_customer_sk",
@@ -259,7 +287,7 @@
           "op" : 11
         }
       ],
-      "root" : 12,
+      "root" : 15,
       "tasks" : 8
     },
     {
@@ -267,29 +295,13 @@
       "inputs" : [
         {
           "exchange" : 1,
-          "op" : 13,
-          "slot" : 1
+          "op" : 15,
+          "slot" : 0
         }
       ],
       "ops" : [
         {
-          "mode" : "whole",
-          "op" : 0
-        },
-        {
-          "mode" : "whole",
-          "op" : 1
-        },
-        {
-          "mode" : "whole",
-          "op" : 13
-        },
-        {
-          "mode" : "whole",
-          "op" : 14
-        },
-        {
-          "mode" : "whole",
+          "mode" : "final",
           "op" : 15
         },
         {
@@ -308,14 +320,6 @@
       "outputs" : [
       ],
       "reads" : [
-        {
-          "cut" : null,
-          "op" : 0
-        },
-        {
-          "cut" : null,
-          "op" : 1
-        }
       ],
       "root" : 18,
       "tasks" : 1

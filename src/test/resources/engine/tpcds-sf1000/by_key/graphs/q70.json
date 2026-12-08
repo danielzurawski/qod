@@ -210,6 +210,10 @@
         {
           "mode" : "whole",
           "op" : 15
+        },
+        {
+          "mode" : "partial",
+          "op" : 16
         }
       ],
       "outputs" : [
@@ -274,7 +278,7 @@
           "op" : 3
         }
       ],
-      "root" : 15,
+      "root" : 16,
       "tasks" : 8
     },
     {
@@ -288,7 +292,7 @@
       ],
       "ops" : [
         {
-          "mode" : "whole",
+          "mode" : "final",
           "op" : 16
         },
         {

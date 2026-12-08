@@ -116,18 +116,17 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         // Each scalar subquery answering several rows raises DuckDB's guard composed as alone.
         val guards = DifferentialQueries.Raising.map(_.name)
         guards.filterNot(g => lines.exists(_.startsWith(s"$g: same error, "))) shouldBe empty
-        // A grouping-sets aggregate runs whole above distributed inputs: q05's shape (rollup5)
-        // splits, and every rollup that splits answers what it answers alone.
+        // A grouping-sets aggregate splits at its finest grouping, its sets made in one final task,
+        // or runs whole above distributed inputs: every rollup splits and answers what it answers
+        // alone.
         val rollups = DifferentialQueries.Rollups.map(_.name)
         planned
           .collect { case (q, outcome) if rollups.contains(q.name) => (q.name, outcome) }
           .foreach((name, outcome) =>
             info(s"$profile: $name " + outcome.fold(r => s"not split, $r", _ => "split"))
           )
-        split.map(_._1.name) should contain("rollup5")
-        rollups
-          .filter(r => split.exists(_._1.name == r))
-          .filterNot(r => lines.exists(_.startsWith(s"$r: same, "))) shouldBe empty
+        split.map(_._1.name) should contain allElementsOf rollups
+        rollups.filterNot(r => lines.exists(_.startsWith(s"$r: same, "))) shouldBe empty
         // The gate is only as good as what it splits: most queries, every exchange kind the profile
         // allows (`eager` broadcasts nothing past 4 KiB) and both halves of an aggregate.
         split.size should be >= queries.size * 8 / 10
