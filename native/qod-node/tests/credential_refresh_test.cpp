@@ -913,6 +913,9 @@ int TestChainUnderLockDown() {
 
 	duckdb::DuckDB db(nullptr);
 	duckdb::Connection con(db);
+	// No persistent secret storage: once external access is off, a lookup that reached the user's own
+	// ~/.duckdb/stored_secrets would fail reading it (qod-node sets and loads a directory of its own first).
+	Run(con, "SET allow_persistent_secrets = false");
 	for (auto extension : {"httpfs", "aws"}) {
 		switch (Load(con, extension)) {
 		case Availability::NOT_INSTALLABLE:
