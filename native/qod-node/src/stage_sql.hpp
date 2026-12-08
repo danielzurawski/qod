@@ -8,15 +8,16 @@
 //     cut, only its task's range of the cut column;
 //   - an exchange input at child `slot` of operator `op`: system.main.qod_input('<run>', <exchange>,
 //     <partition>, CAST(NULL AS STRUCT(<the producer's columns>))), the partition the task's number for a hash
-//     exchange, 0 for a broadcast or a gather; a cte_ref is replaced by the input it reads;
+//     or range exchange, 0 for a broadcast or a gather; a cte_ref is replaced by the input it reads;
 //   - an aggregate's final half: the partial results regrouped (count summed, sum summed, min of the minima,
 //     ..., avg as the sum of the sums over the sum of the counts);
 //   - a materialized_cte, which is in no stage: its body.
 // A stage root run as a partial: an aggregate's partial results per group, or a top-n or limit that keeps
-// limit + offset rows. A producer task is SELECT exchange, partition, rows, bytes over
+// limit + offset rows. A producer task is SELECT exchange, partition, rows, bytes, wire over
 // system.main.qod_exchange_send((<stage> plus one partition column per exchange), '<run>', [<exchanges>]); a
-// hash exchange's partition is hash(CAST(<key> AS <type>), ...) % <partitions>. Every column a stage passes on
-// is named c<column id>. The final stage answers the planning call's names and types.
+// hash exchange's partition is hash(CAST(<key> AS <type>), ...) % <partitions>; a range exchange's partition is a
+// CASE over its cut's ranges, NULL keys in partition 0. Every column a stage passes on is named c<column id>. The
+// final stage answers the planning call's names and types.
 //
 // The writer binds every task (StageCheck), and refuses `stage_schema` when a stage's columns differ from the
 // plan's, or the final stage's names and types from the planning call's.
@@ -41,7 +42,12 @@ constexpr int64_t kStageGraphVersion = 1;
 constexpr int64_t kMaxStageGraphStages = 256;
 
 enum class StageOpMode { WHOLE, PARTIAL, FINAL };
-enum class ExchangeKind { HASH, BROADCAST, GATHER };
+enum class ExchangeKind { HASH, RANGE, BROADCAST, GATHER };
+
+//! A hash or range exchange: partition p goes to task p of each reader, every reader running one task per partition.
+inline bool Partitioned(ExchangeKind kind) {
+	return kind == ExchangeKind::HASH || kind == ExchangeKind::RANGE;
+}
 
 //! One task's range of a cut: lo <= column < hi, an absent bound open, plus the NULLs when `nulls`.
 struct CutRange {
@@ -89,6 +95,8 @@ struct GraphExchange {
 	std::vector<ExchangeKey> keys;
 	int64_t partitions = 1;
 	std::vector<int64_t> readers;
+	//! A range exchange's cut (its `column` empty): task i of each reader receives the rows whose key lies in range i.
+	std::optional<StageCut> cut;
 };
 
 struct StageGraph {
@@ -102,15 +110,17 @@ struct StageGraph {
 //! ranges, nothing listed twice but an exchange key (a join on `a.x = b.y AND a.x = b.z` hashes a on [x, x]). Then
 //! checks what rendering relies on, as plan 2's planner writes it: ids in order, stages in graph order with the final
 //! one last (one task, no outputs), each input on an exchange the stage reads, every stage an exchange lists as a
-//! reader reading it, a hash exchange's readers running one task per partition, keys only on a hash exchange, a cut's
-//! ranges one per task covering the column once in task order (the first open below and alone holding the NULLs, the
-//! last open above, each starting where the one before ends), each operator run once whole or split in two (its
-//! partial half the root of the stage that sends it, its final half in a later stage reading exactly that exchange at
-//! the operator's input, nothing else reading it), each partial half sending into one exchange, gathered or hashed,
-//! every stage of more than one task running over rows its tasks split between them (a cut read or a hash input), no
-//! more exchanges than a directive's ids name (kMaxStageExchangeId + 1), no stage feeding more partitions than one
-//! qod_exchange_send takes (kMaxSendPartitions) and no stage feeding or reading more exchanges than its tasks'
-//! directives list (kMaxStageDirectiveEntries each). Throws std::invalid_argument("bad stage graph: <rule>").
+//! reader reading it, a hash or range exchange's readers running one task per partition, keys only on a hash or range
+//! exchange, a range exchange's one key, its cut with one range per partition (as a cut read's ranges), and a cut on
+//! no other exchange, a cut's ranges one per task covering the column once in task order (the first open below and
+//! alone holding the NULLs, the last open above, each starting where the one before ends), each operator run once
+//! whole or split in two (its partial half the root of the stage that sends it, its final half in a later stage
+//! reading exactly that exchange at the operator's input, nothing else reading it), each partial half sending into one
+//! exchange, gathered or hashed, every stage of more than one task running over rows its tasks split between them (a
+//! cut read or a hash or range input), no more exchanges than a directive's ids name (kMaxStageExchangeId + 1), no
+//! stage feeding more partitions than one qod_exchange_send takes (kMaxSendPartitions) and no stage feeding or reading
+//! more exchanges than its tasks' directives list (kMaxStageDirectiveEntries each). Throws
+//! std::invalid_argument("bad stage graph: <rule>").
 StageGraph ReadStageGraph(const JsonValue &graph);
 
 //! A writer refusal: `code` is unrenderable, stage_schema, bad stage graph, bad spec (a DuckLake read with no

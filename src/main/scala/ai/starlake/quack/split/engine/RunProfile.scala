@@ -33,6 +33,12 @@ final case class ProfileStage(
     cuts: List[ProfileCut]
 )
 
+/** An exchange of the run: `bytes` its producers produced (as DuckDB held them), `wireBytes` the
+  * bytes of those that went to another node as they crossed the wire, after compression (rows a
+  * node delivered to itself count none); None in a profile recorded without them. `wireBytes` is
+  * summed over every stream: a partition sent to several nodes counts once per node, so `wireBytes`
+  * can exceed `bytes`.
+  */
 final case class ProfileExchange(
     id: Int,
     kind: String,
@@ -40,7 +46,8 @@ final case class ProfileExchange(
     readers: List[Int],
     partitions: Int,
     keys: List[String],
-    bytes: Long
+    bytes: Long,
+    wireBytes: Option[Long]
 )
 
 /** The range a task read of its stage's first cut table, the bounds as DuckLake wrote them. */
@@ -95,6 +102,8 @@ object RunProfile:
     }
     val sentBytes: Map[Int, Long] =
       tasks.flatMap(_.sent.getOrElse(Nil)).groupMapReduce(_.exchange)(_.bytes)(_ + _)
+    val wireBytes: Map[Int, Long] =
+      tasks.flatMap(_.sent.getOrElse(Nil)).groupMapReduce(_.exchange)(_.wire)(_ + _)
     val exchanges = graph.exchanges.map { e =>
       ProfileExchange(
         e.id,
@@ -103,7 +112,8 @@ object RunProfile:
         e.readers,
         e.partitions,
         e.keys.map(k => columnName(facts, k.col)),
-        sentBytes.getOrElse(e.id, 0L)
+        sentBytes.getOrElse(e.id, 0L),
+        Some(wireBytes.getOrElse(e.id, 0L))
       )
     }
     val profiled = tasks.map { t =>
@@ -214,10 +224,20 @@ object RunProfile:
   given Encoder[ProfileStage] = Encoder.forProduct5("id", "tasks", "final", "ops", "cuts")(s =>
     (s.id, s.tasks, s.isFinal, s.ops, s.cuts)
   )
-  given Encoder[ProfileExchange] =
-    Encoder.forProduct7("id", "kind", "from", "readers", "partitions", "keys", "bytes")(e =>
-      (e.id, e.kind, e.from, e.readers, e.partitions, e.keys, e.bytes)
-    )
+  given Encoder[ProfileExchange] = Encoder.instance { e =>
+    Json
+      .obj(
+        "id"         -> e.id.asJson,
+        "kind"       -> e.kind.asJson,
+        "from"       -> e.from.asJson,
+        "readers"    -> e.readers.asJson,
+        "partitions" -> e.partitions.asJson,
+        "keys"       -> e.keys.asJson,
+        "bytes"      -> e.bytes.asJson,
+        "wireBytes"  -> e.wireBytes.asJson
+      )
+      .dropNullValues
+  }
   given Encoder[ProfileRange] =
     Encoder.forProduct3("lo", "hi", "nulls")(r => (r.lo, r.hi, r.nulls))
   given Encoder[ProfileTask] = Encoder.instance { t =>

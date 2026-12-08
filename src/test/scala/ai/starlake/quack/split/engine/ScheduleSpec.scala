@@ -1,6 +1,7 @@
 package ai.starlake.quack.split.engine
 
 import ai.starlake.quack.edge.authz.{
+  ExchangeCompression,
   ExchangeOpening,
   ExchangeTokens,
   NodeHandles,
@@ -109,6 +110,7 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
     s.finish(0, 0, 0, List(SentRows(1, 0, 1L, 1L))).isLeft shouldBe true
     s.finish(0, 0, 0, List(SentRows(0, Q01.exchange(0).partitions, 1L, 1L))).isLeft shouldBe true
     s.finish(0, 0, 0, List(SentRows(0, 0, -1L, 1L))).isLeft shouldBe true
+    s.finish(0, 0, 0, List(SentRows(0, 0, 1L, 1L, -1L))).isLeft shouldBe true
     s.finish(0, 0, 0, List(SentRows(0, 0, 1L, 1L), SentRows(0, 0, 1L, 1L))).isLeft shouldBe true
     s.finish(0, 0, 0, Nil).isRight shouldBe true
   }
@@ -129,7 +131,15 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
       ExchangeTokens.credential(NodeHandles.nodeKey(Secret, r), r, s, run, e, p, expires)
 
   "Directives" should "open each receiving node with every exchange it receives, and only those" in {
-    val d = new Directives(Schedule(Q01, 3), Nodes, Run, Clock, 1761200300000L, Signer)
+    val d = new Directives(
+      Schedule(Q01, 3),
+      Nodes,
+      Run,
+      Clock,
+      1761200300000L,
+      Signer,
+      ExchangeCompression.Lz4
+    )
     d.receiving shouldBe List(0, 1, 2)
     val opening = Schedule(Q01, 3)
       .openings(1)
@@ -141,8 +151,9 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
 
   it should "write each task's sends with a credential per receiver, and its reads with each node's rows" in {
     val sched = Schedule(Q01, 3)
-    val d     = new Directives(sched, Nodes, Run, Clock, 1761200300000L, Signer)
-    val leaf  = d.task(0, 0, 2, RunState.start(sched))
+    val d     =
+      new Directives(sched, Nodes, Run, Clock, 1761200300000L, Signer, ExchangeCompression.Lz4)
+    val leaf = d.task(0, 0, 2, RunState.start(sched))
     leaf.reads shouldBe Nil
     leaf.sends.map(_.exchange) shouldBe List(0)
     leaf.sends.head.to.map(_.node) shouldBe List("n-0", "n-1", "n-2")
@@ -168,8 +179,44 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
       Clock,
       Run,
       Nil,
-      List(StageReceive(1, 0, List(StageSender("n-1", 3L))))
+      List(StageReceive(1, 0, List(StageSender("n-1", 3L)))),
+      ExchangeCompression.Lz4
     )
+    leaf.compression shouldBe ExchangeCompression.Lz4
+    new Directives(sched, Nodes, Run, Clock, 1761200300000L, Signer, ExchangeCompression.Zstd)
+      .task(0, 0, 2, RunState.start(sched))
+      .compression shouldBe ExchangeCompression.Zstd
+  }
+
+  "a range exchange" should "pin its readers' tasks and give each partition one node, as a hash does" in {
+    val cut = ExchangeCut(
+      "BIGINT",
+      Vector(RangeSpec(None, Some("5"), nulls = true), RangeSpec(Some("5"), None, nulls = false))
+    )
+    val g = StageGraph(
+      List(
+        Stage(0, 0, 1, List(StageOp(0, OpMode.Whole)), List(StageRead(0, None)), Nil, List(0)),
+        Stage(
+          1,
+          1,
+          2,
+          List(StageOp(1, OpMode.Whole), StageOp(3, OpMode.Whole)),
+          List(StageRead(3, Some(CutSpec("k", cut.typeName, cut.ranges)))),
+          List(StageInput(0, 1, 0)),
+          List(1)
+        ),
+        Stage(2, 2, 1, List(StageOp(2, OpMode.Whole)), Nil, List(StageInput(1, 2, 0)), Nil)
+      ),
+      List(
+        Exchange(0, ExchangeKind.Range, 0, List(ExchangeKey(0, "BIGINT")), 2, List(1), Some(cut)),
+        Exchange(1, ExchangeKind.Gather, 1, Nil, 1, List(2))
+      ),
+      2
+    )
+    StageGraph.check(g) shouldBe None
+    val s = Schedule(g, 2)
+    s.pins(1) shouldBe Vector(Some(Schedule.owner(0, 2)), Some(Schedule.owner(1, 2)))
+    s.receivers(0) shouldBe List(0, 1).groupBy(Schedule.owner(_, 2)).toList.sortBy(_._1)
   }
 
   "RunNode.address" should "bracket an IPv6 host" in {

@@ -70,13 +70,15 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     )
 
   /** What a task answers by default: one row of 1 MiB to every partition of each exchange its
-    * directive sends to.
+    * directive sends to, 256 KiB of it on the wire.
     */
   private def sentAll(p: NodePrincipal): TaskAnswer =
     TaskAnswer.Sent(
       p.stage.toList
         .flatMap(_.sends)
-        .flatMap(s => (0 until s.partitions).map(part => SentRows(s.exchange, part, 1L, 1L << 20)))
+        .flatMap(s =>
+          (0 until s.partitions).map(part => SentRows(s.exchange, part, 1L, 1L << 20, 1L << 18))
+        )
     )
 
   /** Names each text, and keeps every expiry it was asked to sign. */
@@ -311,6 +313,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
         // Every producer sends 1 MiB to each partition it writes: e0 has 8 partitions per leaf
         // task, e1 one per stage 1 task.
         p.exchanges.map(_.bytes) shouldBe List(64L << 20, 8L << 20)
+        p.exchanges.map(_.wireBytes) shouldBe List(Some(16L << 20), Some(2L << 20))
         p.wallMs should be > 0L
         RunProfile.json(p) should not include Sql
       case other => fail(s"not answered: $other")

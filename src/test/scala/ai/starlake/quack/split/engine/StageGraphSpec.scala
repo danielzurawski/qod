@@ -34,12 +34,12 @@ class StageGraphSpec extends AnyFlatSpec with Matchers:
   )
 
   private val golden =
-    """{"exchanges":[{"from":0,"id":0,"keys":[{"col":3,"type":"BIGINT"}],"kind":"hash","partitions":2,"readers":[1]},{"from":1,"id":1,"keys":[],"kind":"gather","partitions":1,"readers":[2]}],"final":2,"stages":[{"id":0,"inputs":[],"ops":[{"mode":"whole","op":0},{"mode":"partial","op":1}],"outputs":[0],"reads":[{"cut":{"column":"k","ranges":[{"hi":"100","lo":null,"nulls":true},{"hi":null,"lo":"100","nulls":false}],"type":"BIGINT"},"op":0}],"root":1,"tasks":2},{"id":1,"inputs":[{"exchange":0,"op":1,"slot":0}],"ops":[{"mode":"final","op":1}],"outputs":[1],"reads":[],"root":1,"tasks":2},{"id":2,"inputs":[{"exchange":1,"op":2,"slot":0}],"ops":[{"mode":"whole","op":2}],"outputs":[],"reads":[],"root":2,"tasks":1}],"v":1}"""
+    """{"exchanges":[{"cut":null,"from":0,"id":0,"keys":[{"col":3,"type":"BIGINT"}],"kind":"hash","partitions":2,"readers":[1]},{"cut":null,"from":1,"id":1,"keys":[],"kind":"gather","partitions":1,"readers":[2]}],"final":2,"stages":[{"id":0,"inputs":[],"ops":[{"mode":"whole","op":0},{"mode":"partial","op":1}],"outputs":[0],"reads":[{"cut":{"column":"k","ranges":[{"hi":"100","lo":null,"nulls":true},{"hi":null,"lo":"100","nulls":false}],"type":"BIGINT"},"op":0}],"root":1,"tasks":2},{"id":1,"inputs":[{"exchange":0,"op":1,"slot":0}],"ops":[{"mode":"final","op":1}],"outputs":[1],"reads":[],"root":1,"tasks":2},{"id":2,"inputs":[{"exchange":1,"op":2,"slot":0}],"ops":[{"mode":"whole","op":2}],"outputs":[],"reads":[],"root":2,"tasks":1}],"v":1}"""
 
   "StageGraph.json" should "write the format's keys, sorted, and read back the same graph" in:
     val text = StageGraph.json(graph)
     text should startWith(
-      """{"exchanges":[{"from":0,"id":0,"keys":[{"col":3,"type":"BIGINT"}],"kind":"hash""""
+      """{"exchanges":[{"cut":null,"from":0,"id":0,"keys":[{"col":3,"type":"BIGINT"}],"kind":"hash""""
     )
     text should include(""""cut":{"column":"k","ranges":[{"hi":"100","lo":null,"nulls":true}""")
     text should include(""""final":2""")
@@ -207,3 +207,89 @@ class StageGraphSpec extends AnyFlatSpec with Matchers:
     val s1  = graph.stages(1).copy(ops = List(StageOp(1, OpMode.Partial)))
     val bad = graph.copy(stages = graph.stages.updated(1, s1))
     StageGraph.check(bad) shouldBe neither(1)
+
+  private val TwoRanges =
+    Vector(RangeSpec(None, Some("5"), nulls = true), RangeSpec(Some("5"), None, nulls = false))
+
+  /** Stage 0 reads get 0 whole in one task and moves it by range into stage 1's two tasks, which
+    * read get 3 cut on the same ranges (`reads`) and gather into the final stage.
+    */
+  private def ranged(
+      change: Exchange => Exchange = identity,
+      reads: List[StageRead] = List(StageRead(3, Some(CutSpec("k", "BIGINT", TwoRanges))))
+  ): StageGraph =
+    val cut = ExchangeCut("BIGINT", TwoRanges)
+    StageGraph(
+      List(
+        Stage(0, 0, 1, List(StageOp(0, OpMode.Whole)), List(StageRead(0, None)), Nil, List(0)),
+        Stage(
+          1,
+          1,
+          2,
+          List(StageOp(1, OpMode.Whole), StageOp(3, OpMode.Whole)),
+          reads,
+          List(StageInput(0, 1, 0)),
+          List(1)
+        ),
+        Stage(2, 2, 1, List(StageOp(2, OpMode.Whole)), Nil, List(StageInput(1, 2, 0)), Nil)
+      ),
+      List(
+        change(
+          Exchange(0, ExchangeKind.Range, 0, List(ExchangeKey(0, "BIGINT")), 2, List(1), Some(cut))
+        ),
+        Exchange(1, ExchangeKind.Gather, 1, Nil, 1, List(2))
+      ),
+      2
+    )
+
+  "a range exchange" should "keep the format's rules and round-trip with its cut" in:
+    StageGraph.check(ranged()) shouldBe None
+    StageGraph.parse(StageGraph.json(ranged())) shouldBe Right(ranged())
+    StageGraph.json(ranged()) should include(
+      """"cut":{"ranges":[{"hi":"5","lo":null,"nulls":true},{"hi":null,"lo":"5","nulls":false}],"type":"BIGINT"}"""
+    )
+    StageGraph.json(ranged()) should include(""""cut":null""")
+
+  it should "be refused without one key, a cut, its partitions' ranges or the key's type" in:
+    StageGraph.check(ranged(_.copy(cut = None))).get should include("has not one key and a cut")
+    StageGraph.check(ranged(e => e.copy(keys = e.keys ++ e.keys))).get should include(
+      "has not one key and a cut"
+    )
+    StageGraph
+      .check(ranged(e => e.copy(cut = e.cut.map(c => c.copy(ranges = c.ranges.take(1))))))
+      .get should include("ranges that are not its 2 partitions' contiguous ranges")
+    StageGraph
+      .check(ranged(e => e.copy(keys = List(ExchangeKey(0, "INTEGER")))))
+      .get should include("keys a type other than its cut's")
+
+  it should "be refused when a reader holds no cut read on its ranges" in:
+    val refused = "range exchange 0 reader stage 1 has no cut read on its ranges"
+    StageGraph.check(ranged(reads = Nil)) shouldBe Some(refused)
+    StageGraph.check(ranged(reads = List(StageRead(3, None)))) shouldBe Some(refused)
+    // Another bound, and another type.
+    val moved = TwoRanges
+      .updated(0, TwoRanges(0).copy(hi = Some("6")))
+      .updated(1, TwoRanges(1).copy(lo = Some("6")))
+    StageGraph.check(
+      ranged(reads = List(StageRead(3, Some(CutSpec("k", "BIGINT", moved)))))
+    ) shouldBe
+      Some(refused)
+    StageGraph.check(
+      ranged(reads = List(StageRead(3, Some(CutSpec("k", "INTEGER", TwoRanges)))))
+    ) shouldBe Some(refused)
+    // Another count: three ranges in a stage of two tasks are refused as the read's own cut.
+    val three = Vector(
+      RangeSpec(None, Some("3"), nulls = true),
+      RangeSpec(Some("3"), Some("5"), nulls = false),
+      RangeSpec(Some("5"), None, nulls = false)
+    )
+    StageGraph
+      .check(ranged(reads = List(StageRead(3, Some(CutSpec("k", "BIGINT", three))))))
+      .get should include("stage 1 cuts get 3 into ranges that are not 2 contiguous ranges")
+
+  "an exchange that does not range" should "be refused a cut" in:
+    val cut = ExchangeCut("BIGINT", Vector(RangeSpec(None, None, nulls = true)))
+    val g   = ranged()
+    StageGraph
+      .check(g.copy(exchanges = g.exchanges.updated(1, g.exchanges(1).copy(cut = Some(cut)))))
+      .get should include("gather exchange 1 has a cut")

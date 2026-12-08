@@ -45,7 +45,7 @@ set(QOD_NODE_ARROW_HOME "" CACHE PATH "Where cmake/build-arrow-flight.sh install
 option(QOD_NODE_STRIP "Drop unreached code, local symbols and debug information (the builds that ship)" OFF)
 
 # Handle and verdict protocol generation, recorded in the build marker.
-set(QOD_NODE_PROTOCOL 13)
+set(QOD_NODE_PROTOCOL 14)
 
 if(NOT DUCKDB_HOME)
   set(DUCKDB_HOME $ENV{DUCKDB_HOME})
@@ -195,6 +195,7 @@ set(QOD_NODE_CORE_SOURCES
   src/authz.cpp
   src/authz_stats.cpp
   src/build_info.cpp
+  src/credential_refresh.cpp
   src/credentials.cpp
   src/crypto.cpp
   src/decide_client.cpp
@@ -379,7 +380,7 @@ if(QOD_NODE_TESTS)
   qod_node_test(crypto_test)
   add_test(NAME crypto COMMAND crypto_test)
   qod_node_test(handle_test)
-  add_test(NAME handle COMMAND handle_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/handle-v11.txt)
+  add_test(NAME handle COMMAND handle_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/handle-v12.txt)
   qod_node_test(authz_test)
   add_test(NAME authz COMMAND authz_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/unavailable-marker-v1.txt)
   qod_node_test(authz_engine_test)
@@ -481,6 +482,21 @@ if(QOD_NODE_TESTS)
   add_test(NAME node_config COMMAND node_config_test)
   qod_node_test(spill_dir_test)
   add_test(NAME spill_dir COMMAND spill_dir_test)
+  qod_node_test(credential_refresh_test)
+  add_test(NAME credential_refresh COMMAND credential_refresh_test refresher)
+  add_test(NAME credential_refresh_chain COMMAND credential_refresh_test chain)
+  set_tests_properties(credential_refresh_chain PROPERTIES SKIP_RETURN_CODE 77)
+  qod_node_test(credential_refresh_proxy_test)
+  target_link_libraries(credential_refresh_proxy_test PRIVATE qod_node_test_http)
+  add_test(NAME credential_refresh_proxy COMMAND credential_refresh_proxy_test s3)
+  add_test(NAME credential_refresh_proxy_aws COMMAND credential_refresh_proxy_test aws)
+  add_test(NAME credential_refresh_proxy_cleared COMMAND credential_refresh_proxy_test cleared)
+  set_tests_properties(credential_refresh_proxy credential_refresh_proxy_aws credential_refresh_proxy_cleared
+    PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  qod_node_test(credential_refresh_imds_test)
+  target_link_libraries(credential_refresh_imds_test PRIVATE qod_node_test_http)
+  add_test(NAME credential_refresh_imds COMMAND credential_refresh_imds_test)
+  set_tests_properties(credential_refresh_imds PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   qod_node_test(s3_env_test)
   add_test(NAME s3_env COMMAND s3_env_test)
   # Fake credentials in this test's environment only, never in the shell's.

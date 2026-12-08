@@ -1,9 +1,10 @@
 package ai.starlake.quack.split.engine
 
-/** What a producer task said it sent: `rows` rows, `bytes` bytes to partition `partition` of
-  * exchange `exchange` (one row of its answer, summed over its threads by the task's own SQL).
+/** What a producer task said it sent: `rows` rows, `bytes` bytes (as DuckDB held them) to partition
+  * `partition` of exchange `exchange`, `wire` of them on the wire (after compression; 0 for rows
+  * that stayed on the node). One row of its answer, summed over its threads by the task's own SQL.
   */
-final case class SentRows(exchange: Int, partition: Int, rows: Long, bytes: Long)
+final case class SentRows(exchange: Int, partition: Int, rows: Long, bytes: Long, wire: Long = 0L)
 
 /** A run's progress over its [[Schedule]] (design: "Scheduling" and "The barrier"): the tasks done,
   * running and waiting, and the rows each node sent each partition (`sent`, by exchange, partition
@@ -63,7 +64,8 @@ final case class RunState(
     val keys    = answer.map(r => (r.exchange, r.partition))
     val bad     = answer.exists(r =>
       !outputs(r.exchange) || r.partition < 0 ||
-        r.partition >= graph.exchange(r.exchange).partitions || r.rows < 0 || r.bytes < 0
+        r.partition >= graph.exchange(r.exchange).partitions ||
+        r.rows < 0 || r.bytes < 0 || r.wire < 0
     )
     if bad || keys.distinct.size != keys.size then Left("a producer's answer")
     else
@@ -88,8 +90,9 @@ final case class RunState(
   def senders(e: Int, p: Int): List[(Int, Long)] =
     sent.collect { case ((`e`, `p`, n), rows) => n -> rows }.toList.sortBy(_._1)
 
-  /** What task `t` of stage `s` reads: each exchange it reads once, partition `t` of a hash
-    * exchange and the one partition of a broadcast or a gather, with the nodes that sent there.
+  /** What task `t` of stage `s` reads: each exchange it reads once, partition `t` of a hash or
+    * range exchange and the one partition of a broadcast or a gather, with the nodes that sent
+    * there.
     */
   def reads(s: Int, t: Int): List[(Int, Int, List[(Int, Long)])] =
     graph
@@ -99,7 +102,7 @@ final case class RunState(
       .distinct
       .sorted
       .map { e =>
-        val p = if graph.exchange(e).kind == ExchangeKind.Hash then t else 0
+        val p = if graph.exchange(e).kind.partitioned then t else 0
         (e, p, senders(e, p))
       }
 

@@ -192,8 +192,8 @@ again: a statement's success (`served`) clears a probe's failure but never admit
 inconclusive canary (a timeout, a 5xx: `ProbeVerdict.Unverified`, healthy) admits nothing and
 withdraws nothing, so a serving node does not flap. A node started before session handles does not
 know `qod_session` and is never routed to either. Nor is a node of an earlier node protocol, on any backend: the handle's
-`v` is 11 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 13), and such a node
-refuses every handle of another version, the probe's included (and a protocol 13 node refuses theirs).
+`v` is 12 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 14), and such a node
+refuses every handle of another version, the probe's included (and a protocol 14 node refuses theirs).
 The handle carries a required `task` (`NodeTask`): `""` for an ordinary statement, and `"facts"` for
 the facts call of the distributed engine ("Distributed queries" below), which qod-node answers with the
 statement's plan facts v2 (`plan_facts.hpp`: the statement planned again without the node's policy insertion,
@@ -202,15 +202,17 @@ statement, one row under the column `plan_facts`; a facts call does not run the 
 naming `"plan"`, the earlier splitter's planning call, is refused: that call went with its `split_*`
 code and the `__qod_split` catalog every node attached at start (node protocol 13).
 `split.engine.PlanFacts` reads a facts answer and `split.engine.EnginePlanner` plans it into a
-`StageGraph` (format version 1: stages, the gets each reads whole or by range, hash, broadcast and
-gather exchanges) or a reason to stay on one node, reading the `engine` block (`QOD_ENGINE_*`) plus
-`QOD_SPLIT_SMALL_TABLE_BYTES` and `QOD_SPLIT_MAX_OVERLAP` ("Distributed queries" below).
+`StageGraph` (format version 1: stages, the gets each reads whole or by range, hash, broadcast,
+gather and range exchanges) or a reason to stay on one node, reading the `engine` block
+(`QOD_ENGINE_*`) plus `QOD_SPLIT_SMALL_TABLE_BYTES` and `QOD_SPLIT_MAX_OVERLAP` ("Distributed
+queries" below).
 `"stage"` runs one task of a distributed run under the handle's `stage` directive (`StageDirective`: the
 run, the exchanges it sends with their partitions, the partitions it reads with the rows each holds, and
-the facts call's `clock`), every statement of the task under that clock (`ClockPin`) and with the
-bind-time settings that could change its rows held at DuckDB's defaults (`SettingsPin`,
-`default_collation` included; a facts call made while another of them differs is refused
-`session_setting`, and one that reads a string under a `default_collation` is refused `collated_column`):
+the facts call's `clock`, and the `compression` of the streams it sends), every statement of the
+task under that clock (`ClockPin`) and with the bind-time settings that could change its rows held at
+DuckDB's defaults (`SettingsPin`, `default_collation` included; a facts call made while another of
+them differs is refused `session_setting`, and one that reads a string under a
+`default_collation` is refused `collated_column`):
 only such a session binds `qod_input` and `qod_exchange_send` (`stage_functions.hpp`, over the node's
 in-process `ExchangeStore`), and `qod_plan_write(spec)`, the system principal's, renders every task's
 statement from a stage graph (`stage_sql.hpp`). Each pin sets a setting only where it differs from what
@@ -277,7 +279,7 @@ lost answer a COMMIT still in flight can land; it says `retryable` and "nothing 
 node itself refused the COMMIT because DuckLake gave up on its retries. A restore answers that refusal `409
 concurrent_write`, like the fence's (`MergeDecision.retriesExhausted`).
 
-**Node-side authorization (node protocol 13).** A non-superuser statement is decided on what
+**Node-side authorization (node protocol 14).** A non-superuser statement is decided on what
 DuckDB resolved for it, on the node, before it runs, and nowhere else. The parse screen re-parses every PREPARE with
 DuckDB's own parser and refuses what binding would already do outside the node (IMPORT, CONNECT,
 DESCRIBE / SHOW / SUMMARIZE of a table or query (the listing forms such as SHOW TABLES stay), PRAGMAs
@@ -522,6 +524,53 @@ S3 endpoint, so an S3-compatible (non-AWS) warehouse is read only with users' ow
 credentials. A change of the default metastore's `dataPath`
 in the configuration bumps no policy version: restart the nodes after one.
 
+**Credential refresh under the lock-down.** A `PROVIDER credential_chain` secret created with
+`REFRESH 'auto'` (`qod_data_s3`, an Iceberg source's `qod_ice_<alias>`) stores its options in
+`refresh_info`. httpfs and iceberg renew it by replaying them through the provider, which the aws
+extension refuses once `enable_external_access` is false (`QOD_NODE_ALLOW_LOCAL_FILES=false`); they
+log that only at DEBUG and keep the old keys, so every read fails once the session token expires.
+On such a node only, qod-node renews these secrets itself (`credential_refresh.cpp`): after the init
+SQL it records every such TEMPORARY secret and checks that a private in-memory DuckDB loads the aws
+and httpfs extensions and accepts its credential-network settings (the node's extension policy and
+`extension_directory`, no install; when it cannot, the node does not start, so the launcher sees the
+failure at once and not hours later as failed reads). After init SQL the refresher captures an owned
+snapshot of the database-wide AWS HTTP transport and proxy settings, including proxy credentials.
+When `aws_network_calls_via_duckdb` is on, it also captures the selected httpfs transport, TLS,
+timeout, retry and header settings. Each private database applies the snapshot globally, with the
+settings' validation and callbacks, before resolving credentials; an AWS-type secret also loads
+httpfs when that transport is selected. Setting values are never included in configuration errors.
+This network snapshot is fixed for the node's lifetime: restart nodes after changing their startup
+network configuration. The credential chain itself is still resolved on each refresh.
+15 min before a secret's credentials expire (every 4 min when they name no expiry;
+when they expire sooner, every minute, or after half their remaining life when that is shorter) it
+creates the secret again with the recorded options in such a database, which keeps external access
+and is closed after each refresh, and installs the result as a static secret of the same name, type,
+scope and storage, without `refresh_info`. The install checks, in its own transaction, that the
+secret still holds the keys the refresher last saw: a secret a superuser dropped or replaced after
+start is left as it is and no longer renewed (logged). A failure keeps the current keys, logs
+`cannot refresh the credentials of secret`, and is retried after a minute. So is a chain that hands
+out no keys for a secret that has some (with `VALIDATION 'none'`, as `qod_data_s3` has, a credential
+source that is down hands out none instead of failing); for a secret without keys (a node without
+credentials) it is asked again after 15 min. An expiry from 2100 on (`kNoExpiryFromMs`) reads as
+none: the AWS SDK gives credentials that report no expiry `time_point::max`, which the aws extension
+stores as it is, and an EC2 instance profile's are among them (the SDK drops the expiry the instance
+metadata service sends), as are static keys; read as an expiry, that value put the first refresh
+centuries away. The 4 min stay under the 5 min by which an instance publishes new credentials
+before the old ones expire, and an unchanged answer installs nothing. `credential_refresh_imds` runs
+it against a loopback stand-in for the metadata service. Every due secret starts its resolution independently,
+with at most one outstanding attempt per secret, so a slow or failed source never delays another
+secret's renewal or ends the node. Completed answers wake the refresher immediately. A chain that
+has not answered within a minute is logged once and its answer used when it comes; the warning
+does not start a duplicate attempt, and stopping the node does not wait for it. So a
+`credential_process` that never exits leaves its secret unrenewed until the node restarts, and
+nothing more is logged when the keys the node holds expire. Retries run on the steady
+clock, refreshes before an expiry on both clocks. A node with such a secret in PERSISTENT storage
+does not start: the refresher installs only temporary secrets. Residual: a statement, or a native
+front door transaction, that started before an install keeps reading the secret it started with
+(DuckDB's catalog MVCC), so one still open when those keys expire fails its later reads; nothing
+renews them for it, as the old secret's `refresh_info` replay is refused under the lock-down and the
+installed one has none.
+
 **Node S3 hardening (decision 23).** Every node opens with `enable_external_file_cache` and
 `enable_http_metadata_cache` false (both are node-wide and keyed by path, so a session could read
 bytes another user's keys fetched). Nodes hold no unscoped `quack_s3` any more (only the manager's own
@@ -582,7 +631,10 @@ loaded as a local path; `allowed_paths` set to the five CA bundles httpfs looks 
 the list at every DuckDB pin bump), since it reads them through DuckDB's file system and refuses every
 HTTPS request when it may not ask; `enable_external_access` false. Then nothing on the node opens a local
 path outside DuckDB's own temp directory and those five files, for anyone, a catalog's file list,
-deletion schedule or Iceberg manifest included (`Permission Error: Cannot access file ...`), and DuckDB
+deletion schedule or Iceberg manifest included (`Permission Error: Cannot access file ...`), except
+qod-node's own credential refresh (above): its private database, which no statement reaches, loads the
+aws and httpfs extension files, and the AWS credential chain reads the AWS config and credentials files
+and may start a `credential_process`, as it did for the init SQL. DuckDB
 refuses SET or RESET of `enable_external_access`, `allowed_directories`, `allowed_paths` and
 `temp_directory` while it runs. Spills keep working. It applies at each node's next start, and the health
 probe checks it: with `false` it also reads `current_setting('enable_external_access')` on each node, as
@@ -1072,7 +1124,12 @@ holds (default true; every replica must agree). Every node of the pool that may 
 exchange (`exchange=true`, Linux and macOS builds), else every statement runs on one node with
 `no_exchange`: a Windows pool never distributes. Config: the `split` block (`QOD_SPLIT_*`: the gate,
 the rule and the cooldown) and the `engine` block (`QOD_ENGINE_*`: the planner's stages, workers,
-broadcast and partition sizes, and `QOD_ENGINE_RUN_TIMEOUT_SEC`). Design:
+broadcast and partition sizes, and `QOD_ENGINE_RUN_TIMEOUT_SEC`).
+`QOD_ENGINE_EXCHANGE_COMPRESSION` (`lz4` by default, `zstd` or `none`) compresses exchange streams; a
+profile's exchange carries `wireBytes`, the bytes on the wire, beside `bytes`. `wireBytes` is summed
+over every stream: a partition sent to several nodes counts once per node, so `wireBytes` can exceed
+`bytes`. A join may move its other side into the cut ranges of a range-cut side (`range` exchange),
+and the planner prices a broadcast against a small table's whole read in every task. Design:
 docs/superpowers/specs/2026-12-03-distributed-select-engine-design.md.
 
 **The decision** (`split.SplitDecider`, before any node is claimed). The gate: a lone SELECT outside a

@@ -251,7 +251,7 @@
       "rollback_blocked_by": [],
       "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.17.0/CHANGELOG.md",
       "steps": [
-        { "when": "after", "boot_refuses_until_done": false, "text": "Restart every node so it runs node protocol 13: a node an earlier release started refuses this manager's handles (version 11) and is never routed to. On Kubernetes pull this release's node image; fleet servers need this release's qod fleet join." }
+        { "when": "after", "boot_refuses_until_done": false, "text": "Restart every node so it runs node protocol 14: a node an earlier release started refuses this manager's handles (version 12) and is never routed to. On Kubernetes pull this release's node image; fleet servers need this release's qod fleet join." }
       ]
     }
   ]

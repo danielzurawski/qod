@@ -99,17 +99,79 @@ class TpchLakePlanSpec extends AnyFlatSpec with Matchers:
         include(" split stages=")
     }
 
-  it should "keep on four nodes by default the TPC-H queries it predicts gain less" in
-    // On four nodes q05, q08, q09 and q11 gain less than QOD_SPLIT_MIN_GAIN (1.5): the comparison
-    // that set the benchmark at eight.
+  it should "keep on four nodes by default the TPC-H queries it predicts gain less" in {
+    // On four nodes q09 and q11 gain less than QOD_SPLIT_MIN_GAIN (1.5) in both schemas, and q05
+    // and q08 on by_date, where lineitem is cut by date only: the comparison that set the benchmark
+    // at eight. On by_key q05 and q08 split, since lineitem stays in its order key ranges and the
+    // joins' other sides move into them by range exchanges instead of hashing lineitem.
+    val gainLess =
+      Map("by_key" -> List("q09", "q11"), "by_date" -> List("q05", "q08", "q09", "q11"))
     TpchSf1000.Schemas.foreach { s =>
       answers(sf1000(s), s"sf1000 $s n4", "default", TpchLake.Queries)
         .filter(_.contains(" one_node "))
         .map(_.split(' ').toList)
         .collect { case q :: _ :: _ :: _ :: _ :: _ :: reason :: _ => q -> reason }
-        .toMap shouldBe OneNodeAtSf1000(s) ++
-        List("q05", "q08", "q09", "q11").map(_ -> SplitDecider.NotWorthIt)
+        .toMap shouldBe OneNodeAtSf1000(s) ++ gainLess(s).map(_ -> SplitDecider.NotWorthIt)
     }
+  }
+
+  it should "broadcast supplier and keep lineitem in its order key ranges for q05 at scale factor 1000" in {
+    val dir     = TpchSf1000.Dir.resolve("by_key")
+    val catalog =
+      new RecordedCatalog(RecordedCatalog.read(Files.readString(dir.resolve("catalog.json"))))
+    val facts  = Files.readString(dir.resolve("q05.facts"))
+    val (d, _) =
+      decide(
+        catalog,
+        facts,
+        "q05",
+        "USE lake.by_key",
+        SplitConfig(),
+        EngineConfig(),
+        BenchmarkNodes
+      )
+    val g = d.plan.getOrElse(fail("q05 not planned")).plan.graph
+    // Each get's table by its operator id, as the facts name it.
+    val tables: Map[Int, String] = parse(facts)
+      .fold(e => throw e, identity)
+      .hcursor
+      .downField("operators")
+      .focus
+      .flatMap(_.asArray)
+      .getOrElse(Vector.empty)
+      .flatMap { op =>
+        val c = op.hcursor
+        for
+          id    <- c.get[Int]("id").toOption
+          _     <- c.get[String]("type").toOption.filter(_ == "get")
+          table <- c.get[String]("table").toOption
+        yield id -> table
+      }
+      .toMap
+    def table(r: StageRead): String = tables.getOrElse(r.op, s"op ${r.op}")
+    def readsOf(stage: Int)         =
+      g.stage(stage).reads.map(r => s"${table(r)}:${r.cut.fold("whole")(_.column)}").mkString(",")
+    val shown = g.exchanges
+      .map(e =>
+        s"${e.id} ${e.kind.wire} from=${e.from} keys=${e.keys.map(_.col).mkString(",")} " +
+          s"reads=${readsOf(e.from)}"
+      )
+      .mkString("\n")
+    withClue(s"q05's exchanges:\n$shown\n") {
+      val broadcasts = g.exchanges.filter(_.kind == ExchangeKind.Broadcast)
+      broadcasts should not be empty
+      all(broadcasts.map(e => g.stage(e.from).reads.map(table))) should contain("supplier")
+      g.exchanges.map(_.kind) should contain(ExchangeKind.Range)
+      val lineitemStages = g.stages
+        .filter(
+          _.reads.exists(r => table(r) == "lineitem" && r.cut.exists(_.column == "l_orderkey"))
+        )
+        .map(_.id)
+        .toSet
+      lineitemStages should not be empty
+      all(g.exchanges.filter(e => lineitemStages(e.from)).map(_.kind)) shouldBe ExchangeKind.Gather
+    }
+  }
 
 object TpchLakePlans:
 

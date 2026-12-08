@@ -13,12 +13,17 @@ export interface ProfileStage {
 }
 export interface ProfileExchange {
   id: number;
-  kind: string; // hash | broadcast | gather
+  kind: string; // hash | range | broadcast | gather
   from: number;
   readers: number[];
   partitions: number;
   keys: string[];
+  /** The bytes its producers produced, uncompressed. */
   bytes: number;
+  /** The bytes of those that crossed the wire to another node, after compression; absent from profiles
+   * recorded without them. Summed over every stream: a partition sent to several nodes counts once per
+   * node, so it can exceed `bytes`. */
+  wireBytes?: number;
 }
 export interface ProfileRange { lo?: string; hi?: string; nulls: boolean }
 export interface ProfileTask {
@@ -68,6 +73,7 @@ export function parseProfile(raw: unknown): RunProfile | null {
     if (!isObj(e) || !isNum(e.id) || !ids.has(e.from as number) || !Array.isArray(e.readers)) return null;
     if (!(e.readers as unknown[]).every(r => ids.has(r as number))) return null;
     if (!Array.isArray(e.keys)) return null;
+    if (e.wireBytes !== undefined && !isNum(e.wireBytes)) return null;
   }
   for (const t of tasks) {
     if (!isObj(t) || !ids.has(t.stage as number) || !isNum(t.startMs) || !isNum(t.durationMs)) return null;
@@ -84,6 +90,18 @@ export function formatBytes(bytes: number): string {
   while (v >= 1024 && u < units.length - 1) { v /= 1024; u++; }
   if (u === 0) return `${Math.round(v)} B`;
   return `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[u]}`;
+}
+
+/** An exchange's kind, with its partition count when it has several. */
+export function exchangeKindLabel(e: ProfileExchange): string {
+  return e.kind === 'hash' || e.kind === 'range' ? `${e.kind} ×${e.partitions}` : e.kind;
+}
+
+/** An exchange's tooltip line: its kind, its keys, the bytes it moved and, when reported, the bytes on the wire. */
+export function exchangeTitle(e: ProfileExchange): string {
+  const keys = e.keys.length ? ` on ${e.keys.join(', ')}` : '';
+  const wire = e.wireBytes != null ? ` · ${formatBytes(e.wireBytes)} on the wire` : '';
+  return `${exchangeKindLabel(e)}${keys} · ${formatBytes(e.bytes)}${wire}`;
 }
 
 /** `850 ms`, `5.9 s`, `2 min 05 s`. */

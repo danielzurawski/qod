@@ -89,10 +89,12 @@ inline qod::JsonValue StageReadJson(const qod::StageReceive &read) {
 	                        {"senders", qod::JsonArray(senders)}});
 }
 
-//! A stage directive's JSON: `sends` as {exchange, partitions} pairs, `reads` with their senders.
+//! A stage directive's JSON: `sends` as {exchange, partitions} pairs, `reads` with their senders, its sends
+//! compressed with `compression`.
 inline std::string StageDirectiveReading(const std::string &run, const std::vector<std::pair<int64_t, int64_t>> &sends,
                                          const std::vector<qod::StageReceive> &reads,
-                                         const qod::StageClock &clock = DefaultStageClock()) {
+                                         const qod::StageClock &clock = DefaultStageClock(),
+                                         const std::string &compression = "lz4") {
 	std::vector<qod::JsonValue> send_json;
 	for (auto &send : sends) {
 		send_json.push_back(qod::JsonObject(
@@ -105,6 +107,7 @@ inline std::string StageDirectiveReading(const std::string &run, const std::vect
 	return qod::CanonicalJson(qod::JsonObject({{"clock", qod::JsonObject({{"calendar", qod::JsonString(clock.calendar)},
 	                                                                       {"start", qod::JsonInt(clock.start)},
 	                                                                       {"timeZone", qod::JsonString(clock.time_zone)}})},
+	                                           {"compression", qod::JsonString(compression)},
 	                                           {"run", qod::JsonString(run)},
 	                                           {"sends", qod::JsonArray(send_json)},
 	                                           {"reads", qod::JsonArray(read_json)}}));
@@ -114,15 +117,17 @@ inline std::string StageDirectiveReading(const std::string &run, const std::vect
 //! sent by the tests' node alone (ReadsFrom).
 inline std::string StageDirectiveJson(const std::string &run, const std::vector<std::pair<int64_t, int64_t>> &sends,
                                       const std::vector<std::vector<int64_t>> &reads,
-                                      const qod::StageClock &clock = DefaultStageClock()) {
-	return StageDirectiveReading(run, sends, ReadsFrom(reads), clock);
+                                      const qod::StageClock &clock = DefaultStageClock(),
+                                      const std::string &compression = "lz4") {
+	return StageDirectiveReading(run, sends, ReadsFrom(reads), clock, compression);
 }
 
 //! A stage directive's JSON whose sends carry receivers (plan 4): each send's `to` as the directive writes it
 //! (none when a send has no target).
 inline std::string StageDirectiveWithTargets(const std::string &run, const std::vector<qod::StageSend> &sends,
                                              const std::vector<qod::StageReceive> &reads,
-                                             const qod::StageClock &clock = DefaultStageClock()) {
+                                             const qod::StageClock &clock = DefaultStageClock(),
+                                             const std::string &compression = "lz4") {
 	std::vector<qod::JsonValue> send_json;
 	for (auto &send : sends) {
 		std::map<std::string, qod::JsonValue> members {{"exchange", qod::JsonInt(send.exchange)},
@@ -150,6 +155,7 @@ inline std::string StageDirectiveWithTargets(const std::string &run, const std::
 	return qod::CanonicalJson(qod::JsonObject({{"clock", qod::JsonObject({{"calendar", qod::JsonString(clock.calendar)},
 	                                                                       {"start", qod::JsonInt(clock.start)},
 	                                                                       {"timeZone", qod::JsonString(clock.time_zone)}})},
+	                                           {"compression", qod::JsonString(compression)},
 	                                           {"run", qod::JsonString(run)},
 	                                           {"sends", qod::JsonArray(send_json)},
 	                                           {"reads", qod::JsonArray(read_json)}}));
@@ -171,7 +177,7 @@ inline std::string MintWith(const MintSpec &spec) {
 		    {"schema", qod::JsonString(p.schema)}, {"table", qod::JsonString(p.table)},
 		    {"column", qod::JsonString(p.column)}, {"action", qod::JsonString(p.action)}, {"sql", qod::JsonString(p.sql)}}));
 	}
-	auto payload = std::string("{\"v\":11,\"node\":\"") + spec.node + "\",\"replica\":\"" + spec.replica +
+	auto payload = std::string("{\"v\":12,\"node\":\"") + spec.node + "\",\"replica\":\"" + spec.replica +
 				   "\",\"principal\":{\"id\":\"" + spec.principal_id + "\",\"name\":\"" + spec.principal_id +
 				   "\",\"tenant\":" + (spec.superuser ? "null" : "\"acme\"") +
 				   ",\"superuser\":" + (spec.superuser ? "true" : "false") +

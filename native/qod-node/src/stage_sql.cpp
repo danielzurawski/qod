@@ -186,11 +186,12 @@ GraphStage ReadStage(const JsonValue &json) {
 }
 
 GraphExchange ReadExchange(const JsonValue &json) {
-	Members(json, {"from", "id", "keys", "kind", "partitions", "readers"}, "an exchange");
+	Members(json, {"cut", "from", "id", "keys", "kind", "partitions", "readers"}, "an exchange");
 	GraphExchange exchange;
 	exchange.id = Int(json, "id");
 	auto &kind = json.Get("kind", JsonValue::Kind::STRING).string;
 	exchange.kind = kind == "hash"        ? ExchangeKind::HASH
+	                : kind == "range"     ? ExchangeKind::RANGE
 	                : kind == "broadcast" ? ExchangeKind::BROADCAST
 	                : kind == "gather"    ? ExchangeKind::GATHER
 	                                      : (Bad("an exchange's kind"), ExchangeKind::GATHER);
@@ -213,6 +214,21 @@ GraphExchange ReadExchange(const JsonValue &json) {
 			Bad("a reader twice");
 		}
 		exchange.readers.push_back(reader.integer);
+	}
+	if (auto cut = Nullable(json, "cut", JsonValue::Kind::OBJECT)) {
+		Members(*cut, {"ranges", "type"}, "an exchange's cut");
+		StageCut c;
+		c.type = cut->Get("type", JsonValue::Kind::STRING).string;
+		for (auto &range : cut->Get("ranges", JsonValue::Kind::ARRAY).array) {
+			Members(range, {"hi", "lo", "nulls"}, "a cut's range");
+			c.ranges.push_back({NullableText(range, "lo"), NullableText(range, "hi"),
+			                    range.Get("nulls", JsonValue::Kind::BOOLEAN).boolean});
+		}
+		if (c.ranges.empty()) {
+			Bad("a range exchange's ranges");
+		}
+		CheckRanges(c.ranges);
+		exchange.cut = std::move(c);
 	}
 	return exchange;
 }
@@ -239,6 +255,23 @@ std::string Literal(const std::string &text) {
 		}
 	}
 	return out + "'";
+}
+
+//! The bounds of `range` of a cut of type `type` over `column` (SQL text), without its NULLs: lo <= column < hi, an
+//! absent bound open; empty when the range is open at both ends. A cut read keeps the rows it holds; a range exchange
+//! sends the rows it holds to the range's task, so a value goes where the cut read of the same family holds it.
+std::string RangeBounds(const std::string &column, const std::string &type, const CutRange &range) {
+	std::vector<std::string> bounds;
+	if (range.lo) {
+		bounds.push_back(column + " >= CAST(" + Literal(*range.lo) + " AS " + type + ")");
+	}
+	if (range.hi) {
+		bounds.push_back(column + " < CAST(" + Literal(*range.hi) + " AS " + type + ")");
+	}
+	if (bounds.empty()) {
+		return "";
+	}
+	return "(" + bounds[0] + (bounds.size() > 1 ? " AND " + bounds[1] : "") + ")";
 }
 
 std::string Col(int64_t id) {
@@ -591,7 +624,7 @@ private:
 	//! qod_input of the task's partition of `input`'s exchange, declared with the producer's columns.
 	std::string InputCall(const StageInput &input, const Schema &schema) const {
 		auto &exchange = ExchangeOf(input);
-		auto partition = exchange.kind == ExchangeKind::HASH ? task_ : 0;
+		auto partition = Partitioned(exchange.kind) ? task_ : 0;
 		std::string columns;
 		for (size_t i = 0; i < schema.names.size(); i++) {
 			columns += (i ? ", " : "") + Ident(schema.names[i]) + " " + schema.types[i].ToString();
@@ -751,13 +784,7 @@ private:
 		auto column = Ident(table->alias.GetIdentifierName()) + "." +
 		              Ident(table->column_name_alias[index].GetIdentifierName());
 		auto &range = cut.ranges[static_cast<size_t>(task_)];
-		std::vector<std::string> bounds;
-		if (range.lo) {
-			bounds.push_back(column + " >= CAST(" + Literal(*range.lo) + " AS " + cut.type + ")");
-		}
-		if (range.hi) {
-			bounds.push_back(column + " < CAST(" + Literal(*range.hi) + " AS " + cut.type + ")");
-		}
+		auto bounds = RangeBounds(column, cut.type, range);
 		std::string predicate;
 		if (bounds.empty()) {
 			if (range.nulls) {
@@ -765,10 +792,7 @@ private:
 			}
 			predicate = column + " IS NOT NULL";
 		} else {
-			predicate = "(" + bounds[0] + (bounds.size() > 1 ? " AND " + bounds[1] : "") + ")";
-			if (range.nulls) {
-				predicate = "(" + predicate + " OR " + column + " IS NULL)";
-			}
+			predicate = range.nulls ? "(" + bounds + " OR " + column + " IS NULL)" : bounds;
 		}
 		auto parsed = ParseExpression(predicate);
 		if (parsed.size() != 1) {
@@ -783,14 +807,19 @@ private:
 		return relation;
 	}
 
-	//! A cut is of its column's type, so that its bounds order as the column's values compare, and its bounds are
-	//! values of that type in order (equal bounds leave a range empty, which is no wrong row).
+	//! A cut read's cut holds one range per task of its stage, and values CheckCutValues admits.
 	void CheckBounds(const StageCut &cut, const LogicalType &type) const {
-		if (cut.type != type.ToString()) {
-			BadGraph("a cut's type other than its column's");
-		}
 		if (static_cast<int64_t>(cut.ranges.size()) != stage_->tasks) {
 			BadGraph("a cut's ranges");
+		}
+		CheckCutValues(cut, type);
+	}
+
+	//! A cut is of its column's type, so that its bounds order as the column's values compare, and its bounds are
+	//! values of that type in order (equal bounds leave a range empty, which is no wrong row).
+	void CheckCutValues(const StageCut &cut, const LogicalType &type) const {
+		if (cut.type != type.ToString()) {
+			BadGraph("a cut's type other than its column's");
 		}
 		std::vector<Value> bounds;
 		for (size_t i = 0; i + 1 < cut.ranges.size(); i++) {
@@ -1210,26 +1239,44 @@ private:
 		for (size_t i = 0; i < stage_->outputs.size(); i++) {
 			auto &exchange = graph_.exchanges[static_cast<size_t>(stage_->outputs[i])];
 			std::string partition = "CAST(0 AS BIGINT)";
+			auto key_of = [&](const ExchangeKey &key) {
+				auto name = Col(key.col);
+				if (std::find(body_schema_.names.begin(), body_schema_.names.end(), name) == body_schema_.names.end()) {
+					throw StageRefusal("unrenderable", "an exchange key outside its stage's columns");
+				}
+				return "CAST(q." + Ident(name) + " AS " + key.type + ")";
+			};
 			if (exchange.kind == ExchangeKind::HASH) {
 				std::string keys;
 				for (size_t k = 0; k < exchange.keys.size(); k++) {
-					auto name = Col(exchange.keys[k].col);
-					if (std::find(body_schema_.names.begin(), body_schema_.names.end(), name) ==
-					    body_schema_.names.end()) {
-						throw StageRefusal("unrenderable", "an exchange key outside its stage's columns");
-					}
-					keys += (k ? ", " : "") + std::string("CAST(q.") + Ident(name) + " AS " + exchange.keys[k].type + ")";
+					keys += (k ? ", " : "") + key_of(exchange.keys[k]);
 				}
 				partition = "CAST(" + Builtin("%") + "(" + Builtin("hash") + "(" + keys + "), CAST(" +
 				            std::to_string(exchange.partitions) + " AS UBIGINT)) AS BIGINT)";
+			} else if (exchange.kind == ExchangeKind::RANGE) {
+				auto &cut = *exchange.cut;
+				if (task_ == 0) {
+					CheckCutValues(cut, TransformStringToLogicalType(cut.type, context_));
+				}
+				// NULL keys go to task 0, whose range alone holds the NULLs; the ranges cover the type with open ends,
+				// so every other key matches one WHEN, and a CASE with no match would answer NULL, which
+				// qod_exchange_send refuses.
+				auto key = key_of(exchange.keys[0]);
+				partition = "CASE WHEN " + key + " IS NULL THEN CAST(0 AS BIGINT)";
+				for (size_t r = 0; r < cut.ranges.size(); r++) {
+					auto bounds = RangeBounds(key, cut.type, cut.ranges[r]);
+					partition += " WHEN " + (bounds.empty() ? std::string("TRUE") : bounds) + " THEN CAST(" +
+					             std::to_string(r) + " AS BIGINT)";
+				}
+				partition += " END";
 			}
 			partitions += ", " + partition + " AS " + Ident("qod_partition_" + std::to_string(exchange.id));
 			exchanges += (i ? ", " : "") + std::to_string(exchange.id);
 		}
 		return "SELECT \"exchange\", \"partition\", CAST(" + Builtin("sum") + "(\"rows\") AS BIGINT) AS \"rows\", CAST(" +
-		       Builtin("sum") + "(\"bytes\") AS BIGINT) AS \"bytes\" FROM " + Builtin("qod_exchange_send") +
-		       "((SELECT q.*" + partitions + " FROM (" + body + ") AS q), " + Literal(run_) + ", [" + exchanges +
-		       "]) GROUP BY 1, 2 ORDER BY 1, 2";
+		       Builtin("sum") + "(\"bytes\") AS BIGINT) AS \"bytes\", CAST(" + Builtin("sum") +
+		       "(\"wire\") AS BIGINT) AS \"wire\" FROM " + Builtin("qod_exchange_send") + "((SELECT q.*" + partitions +
+		       " FROM (" + body + ") AS q), " + Literal(run_) + ", [" + exchanges + "]) GROUP BY 1, 2 ORDER BY 1, 2";
 	}
 
 	ClientContext &context_;
@@ -1298,14 +1345,27 @@ StageGraph ReadStageGraph(const JsonValue &json) {
 			Bad("an exchange's ids");
 		}
 		if (exchange.partitions < 1 || exchange.partitions > kMaxStagePartitions ||
-		    (exchange.kind != ExchangeKind::HASH && exchange.partitions != 1)) {
+		    (!Partitioned(exchange.kind) && exchange.partitions != 1)) {
 			Bad("an exchange's partitions");
 		}
 		if (exchange.kind == ExchangeKind::HASH && exchange.keys.empty()) {
 			Bad("a hash exchange's keys");
 		}
-		if (exchange.kind != ExchangeKind::HASH && !exchange.keys.empty()) {
+		if (exchange.kind == ExchangeKind::RANGE && exchange.keys.size() != 1) {
+			Bad("a range exchange's keys");
+		}
+		if (!Partitioned(exchange.kind) && !exchange.keys.empty()) {
 			Bad("keys on an exchange that does not hash");
+		}
+		if (exchange.kind == ExchangeKind::RANGE && !exchange.cut) {
+			Bad("a range exchange's cut");
+		}
+		if (exchange.kind == ExchangeKind::RANGE &&
+		    static_cast<int64_t>(exchange.cut->ranges.size()) != exchange.partitions) {
+			Bad("a range exchange's ranges");
+		}
+		if (exchange.kind != ExchangeKind::RANGE && exchange.cut) {
+			Bad("a cut on an exchange that does not range");
 		}
 		auto &from = graph.stages[static_cast<size_t>(exchange.from)].outputs;
 		if (std::find(from.begin(), from.end(), e) == from.end()) {
@@ -1316,7 +1376,7 @@ StageGraph ReadStageGraph(const JsonValue &json) {
 				Bad("a reader after its producer");
 			}
 			auto tasks = graph.stages[static_cast<size_t>(reader)].tasks;
-			if ((exchange.kind == ExchangeKind::HASH && tasks != exchange.partitions) ||
+			if ((Partitioned(exchange.kind) && tasks != exchange.partitions) ||
 			    (exchange.kind == ExchangeKind::GATHER && tasks != 1)) {
 				Bad("a reader's tasks");
 			}
@@ -1424,16 +1484,17 @@ StageGraph ReadStageGraph(const JsonValue &json) {
 				// "a partial's exchange read other than by its final"). Kept as the guard of outputs[0] below.
 				Bad("a partial stage that does not feed one exchange");
 			}
-			if (graph.exchanges[static_cast<size_t>(stage.outputs[0])].kind == ExchangeKind::BROADCAST) {
+			auto kind = graph.exchanges[static_cast<size_t>(stage.outputs[0])].kind;
+			if (kind == ExchangeKind::BROADCAST || kind == ExchangeKind::RANGE) {
 				Bad("a partial's exchange that neither gathers nor hashes");
 			}
 		}
 		auto cut = std::any_of(stage.reads.begin(), stage.reads.end(),
 		                       [](const StageRead &read) { return read.cut.has_value(); });
-		auto hashed = std::any_of(stage.inputs.begin(), stage.inputs.end(), [&](const StageInput &input) {
-			return graph.exchanges[static_cast<size_t>(input.exchange)].kind == ExchangeKind::HASH;
+		auto split_input = std::any_of(stage.inputs.begin(), stage.inputs.end(), [&](const StageInput &input) {
+			return Partitioned(graph.exchanges[static_cast<size_t>(input.exchange)].kind);
 		});
-		if (stage.tasks > 1 && !cut && !hashed) {
+		if (stage.tasks > 1 && !cut && !split_input) {
 			Bad(partial ? "a partial over rows every task holds" : "a stage of several tasks over rows every task holds");
 		}
 	}
@@ -1480,6 +1541,16 @@ std::vector<StageTask> RenderStages(ClientContext &context, FactsPlan &facts, co
 				throw StageRefusal("bad stage graph", "an exchange key's type");
 			}
 			key.type = *type;
+		}
+		if (exchange.cut) {
+			auto type = NormalizedType(context, exchange.cut->type);
+			if (!type) {
+				throw StageRefusal("bad stage graph", "a range exchange's type");
+			}
+			exchange.cut->type = *type;
+			if (exchange.keys[0].type != *type) {
+				throw StageRefusal("bad stage graph", "a range exchange's key not of its cut's type");
+			}
 		}
 	}
 	for (auto &stage : normalized.stages) {

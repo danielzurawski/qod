@@ -95,10 +95,18 @@ struct StageClock {
 	}
 };
 
+//! How a stage task compresses the streams it sends (the directive's `compression`): Arrow IPC body compression with
+//! LZ4 frame or ZSTD, or none.
+enum class ExchangeCodec { LZ4, ZSTD, NONE };
+
+//! The codec a directive names, or throws std::invalid_argument.
+ExchangeCodec ExchangeCodecOf(const std::string &name);
+
 //! What a stage task's handle admits (the distributed SELECT engine, plan 3): qod_exchange_send into each
 //! exchange of `sends`, qod_input of each partition of `receives`, both of run `run` only, every statement
-//! under `clock`. The handle's `stage` member: {"clock": {"calendar": "<name>", "start": <micros>,
-//! "timeZone": "<name>"}, "run": "<32 lowercase hex>", "sends": [{"exchange": e, "partitions": p}...],
+//! under `clock`, every send compressed with `codec`. The handle's `stage` member: {"clock": {"calendar": "<name>",
+//! "start": <micros>, "timeZone": "<name>"}, "compression": "lz4"|"zstd"|"none", "run": "<32 lowercase hex>",
+//! "sends": [{"exchange": e, "partitions": p}...],
 //! "reads": [{"exchange": e, "partition": p, "senders": [{"node": "<id>", "rows": n}...]}...]}: each sender a
 //! node that sends to the partition, named once, with the rows its tasks sent there; a node that sent none there
 //! listed with 0 or left out (plan 4; plan 3 had one `rows` for all senders). A send may carry `to` (plan 4):
@@ -109,8 +117,10 @@ struct StageDirective {
 	StageClock clock;
 	std::vector<StageSend> sends;
 	std::vector<StageReceive> receives;
+	ExchangeCodec codec = ExchangeCodec::LZ4;
 	bool operator==(const StageDirective &other) const {
-		return run == other.run && clock == other.clock && sends == other.sends && receives == other.receives;
+		return run == other.run && clock == other.clock && sends == other.sends && receives == other.receives &&
+		       codec == other.codec;
 	}
 	bool operator!=(const StageDirective &other) const {
 		return !(*this == other);
@@ -190,8 +200,10 @@ struct Handle {
 //! ordinary statement (the whole query, on the coordinator) never serves. Version 11 is protocol 13's:
 //! no planning call, no `__qod_split` catalog attached at start, and no catalog whose name starts with
 //! `__qod_` named by any principal but the system one, so a node that still attaches that catalog, or
-//! lets a superuser attach one, never serves.
-constexpr int64_t kHandleVersion = 11;
+//! lets a superuser attach one, never serves. Version 12 is protocol 14's: a stage graph may hold range
+//! exchanges and a stage directive names its compression, and a protocol 13 node refuses range exchanges,
+//! ignores a directive's compression and answers no wire column, so such a node never serves.
+constexpr int64_t kHandleVersion = 12;
 
 //! How far ahead of this node's clock a handle may expire: the manager mints them for 60 s, and the
 //! rest tolerates a manager clock up to 4 minutes ahead of the node's. That is the one direction it

@@ -2,7 +2,7 @@ package ai.starlake.quack.split.engine
 
 import ai.starlake.quack.{EngineConfig, SplitConfig}
 import ai.starlake.quack.edge.adapter.{NodeHold, NodeOutcome, NodeSlot, SystemRows}
-import ai.starlake.quack.edge.authz.{NodePrincipal, StageClock, StageDirective}
+import ai.starlake.quack.edge.authz.{ExchangeCompression, NodePrincipal, StageClock, StageDirective}
 import ai.starlake.quack.model.{PoolKey, RunningNode, SqlLiterals, StatementKind}
 import ai.starlake.quack.observability.metrics.{EngineInstruments, SplitInstruments}
 import ai.starlake.quack.ondemand.state.SplitPinStore
@@ -135,6 +135,10 @@ final class EngineRunner(
     split.planTimeoutMs.millis.max(EngineRunner.SystemFloor)
 
   private val runTimeout: FiniteDuration = engine.runTimeoutSec.seconds
+
+  /** How every stage task compresses its sends: EngineConfig refused any other value. */
+  private val compression: ExchangeCompression =
+    ExchangeCompression.of(engine.exchangeCompression).get
 
   private def quietly(step: String)(f: => Unit): Unit =
     try f
@@ -374,7 +378,8 @@ final class EngineRunner(
         runId,
         StageClock(clock0.start, clock0.timeZone, clock0.calendar),
         expires,
-        signer
+        signer,
+        compression
       )
       val pin = r.planned.snapshot.fold(IO.unit)(s =>
         IO.blocking {

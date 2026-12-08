@@ -40,7 +40,8 @@ class StageHandlesSpec extends AnyFlatSpec with Matchers:
         1,
         List(StageSender("quack--acme--db--bi--1", 40L), StageSender("quack--acme--db--bi--2", 2L))
       )
-    )
+    ),
+    ExchangeCompression.Lz4
   )
 
   private def mint(task: NodeTask, stage: Option[StageDirective]): MintedHandle =
@@ -69,6 +70,7 @@ class StageHandlesSpec extends AnyFlatSpec with Matchers:
   "StageDirective.json" should "write the members qod-node reads, in this shape" in {
     CanonicalJson.render(Directive.json) shouldBe
       """{"clock":{"calendar":"gregorian","start":1761200000000000,"timeZone":"Europe/Paris"},""" +
+      """"compression":"lz4",""" +
       """"reads":[{"exchange":0,"partition":1,"senders":[{"node":"quack--acme--db--bi--1",""" +
       """"rows":40},{"node":"quack--acme--db--bi--2","rows":2}]}],""" +
       """"run":"00112233445566778899aabbccddeeff",""" +
@@ -139,6 +141,7 @@ class StageHandlesSpec extends AnyFlatSpec with Matchers:
     val json   = HandleInspector.payload(handle.text)
     json.hcursor.get[String]("task") shouldBe Right("stage")
     json.hcursor.downField("stage").focus shouldBe Some(Directive.json)
+    json.hcursor.downField("stage").get[String]("compression") shouldBe Right("lz4")
     HandleInspector
       .payload(mint(NodeTask.Statement, None).text)
       .hcursor

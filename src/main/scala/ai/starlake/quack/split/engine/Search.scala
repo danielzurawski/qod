@@ -10,7 +10,14 @@ import scala.collection.mutable
 enum PNode:
   case Op(op: Int, mode: OpMode, children: List[PNode])
   case Read(get: Int, cut: Option[LeafCut])
-  case Move(kind: ExchangeKind, keys: List[ExchangeKey], partitions: Int, tasks: Int, below: PNode)
+  case Move(
+      kind: ExchangeKind,
+      keys: List[ExchangeKey],
+      partitions: Int,
+      tasks: Int,
+      below: PNode,
+      cut: Option[ExchangeCut] = None
+  )
   case CteRead(ref: Int, cteId: Int, kind: ExchangeKind, keys: List[ExchangeKey], partitions: Int)
 
 /** One way to build a subtree: where its rows are, the seconds of the stages it closed, the bytes
@@ -153,18 +160,32 @@ final class Search(
   private def asSingle(a: Alt): Alt =
     a.copy(dist = Dist.Single, work = a.work + a.replicated, replicated = 0)
 
-  /** `a` closed into an exchange of `b` bytes of the given kind. */
-  private def move(a: Alt, b: Double, kind: ExchangeKind, keys: List[ExchangeKey], p: Int): Alt =
+  /** `a` closed into an exchange of `b` bytes of the given kind. A partitioned move places its rows
+    * by `placement` (by default a hash of `keys`); a range move sends by `cut`.
+    */
+  private def move(
+      a: Alt,
+      b: Double,
+      kind: ExchangeKind,
+      keys: List[ExchangeKey],
+      p: Int,
+      cut: Option[ExchangeCut] = None,
+      placement: Option[Placement] = None
+  ): Alt =
+    require(
+      kind != ExchangeKind.Range || (cut.isDefined && placement.isDefined),
+      "a range move needs its cut and placement"
+    )
     val tasks = tasksOf(a.dist)
-    val plan  = PNode.Move(kind, keys, if kind == ExchangeKind.Hash then p else 1, tasks, a.plan)
+    val plan  = PNode.Move(kind, keys, if kind.partitioned then p else 1, tasks, a.plan, cut)
     kind match
       case ExchangeKind.Gather =>
         Alt(Dist.Single, total(a) + transferSec(b), b, 0, plan)
       case ExchangeKind.Broadcast =>
         Alt(Dist.Replicated, total(a) + transferSec(b), 0, b, plan)
-      case ExchangeKind.Hash =>
+      case ExchangeKind.Hash | ExchangeKind.Range =>
         Alt(
-          Dist.Spread(p, hashPlacement(keys)),
+          Dist.Spread(p, placement.getOrElse(hashPlacement(keys))),
           total(a) + transferSec(b / nodes),
           b / p * math.ceil(p.toDouble / nodes),
           0,
@@ -187,13 +208,19 @@ final class Search(
           case _               => move(a, bytes(c), ExchangeKind.Gather, Nil, 1)
       })
 
-  /** `c`'s rows in every task: already, or broadcast when under the broadcast limit. */
-  private def replicated(c: FactOp): Option[Alt] =
-    table(c.id).filter(_.dist == Dist.Replicated).sortBy(total).headOption.orElse {
+  /** Every way to have `c`'s rows in every task: its cheapest alternative already in every task (a
+    * small get read whole by each task), and a broadcast exchange of its rows when they are under
+    * the broadcast limit. The join prices each: a table read whole is read once per task, which a
+    * stage of more tasks than nodes pays several times per node, where a broadcast sends only the
+    * columns the plan needs, once.
+    */
+  private def replicated(c: FactOp): List[Alt] =
+    val already   = table(c.id).filter(_.dist == Dist.Replicated).sortBy(total).headOption
+    val broadcast =
       if bytes(c) > settings.broadcastMaxBytes then None
       else if isCteRef(c) then cteRead(c, ExchangeKind.Broadcast, Nil, 1)
       else cheapest(table(c.id).map(a => move(a, bytes(c), ExchangeKind.Broadcast, Nil, 1)))
-    }
+    already.toList ++ broadcast.toList
 
   /** `c`'s rows hashed on `keys` into `p` partitions: already, or through a hash exchange. */
   private def hashed(c: FactOp, keys: List[ExchangeKey], p: Int): Option[Alt] =
@@ -204,6 +231,44 @@ final class Search(
           case Dist.Spread(t, Placement.Hash(ks)) if t == p && sameKeys(ks, keys) => a
           case _ => move(a, bytes(c), ExchangeKind.Hash, keys, p)
       })
+
+  /** The cut of `family` (every leaf of a family shares its bounds), if the plan reads one. */
+  private def familyCut(family: Int): Option[LeafCut] =
+    leaves.cuts.valuesIterator.flatten.find(_.family == family)
+
+  /** `other`'s rows moved into the ranges `kept` sits in, when `kept` is spread by a range cut on
+    * one side of a plain pair of `pairs` (`leftSide`: `kept` is the join's left input): each row to
+    * the task whose range holds its value of the pair's other column, NULLs to the first. Priced by
+    * [[move]] as a hash move into as many partitions. None for a CTE reference, a cast pair, or a
+    * column of another type than the cut's.
+    */
+  private def rangeMoved(
+      kept: Alt,
+      other: FactOp,
+      pairs: List[KeyPair],
+      leftSide: Boolean
+  ): Option[Alt] =
+    kept.dist match
+      case Dist.Spread(t, Placement.Range(family, cols)) if !isCteRef(other) =>
+        for
+          cut <- familyCut(family).filter(_.tasks == t)
+          spec = cut.spec
+          pair <- pairs.find(p => p.plain && cols(if leftSide then p.left else p.right))
+          col = if leftSide then pair.right else pair.left
+          if typeOf(col) == spec.typeName
+          moved <- cheapest(table(other.id).map { a =>
+            move(
+              a,
+              bytes(other),
+              ExchangeKind.Range,
+              List(ExchangeKey(col, spec.typeName)),
+              t,
+              cut = Some(ExchangeCut(spec.typeName, spec.ranges)),
+              placement = Some(Placement.Range(family, Set(col)))
+            )
+          })
+        yield moved
+      case _ => None
 
   private def sameKeys(ks: List[HashKey], keys: List[ExchangeKey]): Boolean =
     ks.size == keys.size && ks.zip(keys).forall((k, e) => k.cols(e.col) && k.typeName == e.typeName)
@@ -238,12 +303,14 @@ final class Search(
       keys.flatMap(k => position.get(k.col).map(i => k.copy(col = definition.output(i))))
     Option.when(defKeys.size == keys.size) {
       val plan =
-        PNode.CteRead(ref.id, cteId, kind, defKeys, if kind == ExchangeKind.Hash then p else 1)
+        PNode.CteRead(ref.id, cteId, kind, defKeys, if kind.partitioned then p else 1)
       val b = bytes(ref)
       kind match
         case ExchangeKind.Gather    => Alt(Dist.Single, transferSec(b), b, 0, plan)
         case ExchangeKind.Broadcast => Alt(Dist.Replicated, transferSec(b), 0, b, plan)
-        case ExchangeKind.Hash      =>
+        case ExchangeKind.Range     =>
+          sys.error(s"a CTE reference (op ${ref.id}) is never read through a range exchange")
+        case ExchangeKind.Hash =>
           Alt(
             Dist.Spread(p, hashPlacement(keys)),
             transferSec(b / nodes),
@@ -387,9 +454,10 @@ final class Search(
     }
 
   /** A join (design, "Operators"): co-located inputs, one input in every task when the join never
-    * emits that input's unmatched rows, both hashed on the pairs (or one hashed to match the
-    * other), or both in one task. `pairs` is empty for a join with no equality, a cross product and
-    * a null-aware mark join, which then only broadcasts or gathers.
+    * emits that input's unmatched rows, both hashed on the pairs (or one hashed to match the other,
+    * or moved into the other's cut ranges), or both in one task. `pairs` is empty for a join with
+    * no equality, a cross product and a null-aware mark join, which then only broadcasts or
+    * gathers.
     */
   private def join(op: FactOp, joinType: String, pairs: List[KeyPair]): List[Alt] =
     val l        = facts.op(op.children(0))
@@ -467,11 +535,15 @@ final class Search(
                 .flatMap(combine(_, b))
             case _ => None
         }
-        leftKept ++ rightKept
+        val leftRanged =
+          la.flatMap(a => rangeMoved(a, r, pairs, leftSide = true).flatMap(combine(a, _)))
+        val rightRanged =
+          ra.flatMap(b => rangeMoved(b, l, pairs, leftSide = false).flatMap(combine(_, b)))
+        leftKept ++ rightKept ++ leftRanged ++ rightRanged
     val broadcastRight =
-      if repRight then replicated(r).toList.flatMap(b => la.flatMap(combine(_, b))) else Nil
+      if repRight then replicated(r).flatMap(b => la.flatMap(combine(_, b))) else Nil
     val broadcastLeft =
-      if repLeft then replicated(l).toList.flatMap(a => ra.flatMap(combine(a, _))) else Nil
+      if repLeft then replicated(l).flatMap(a => ra.flatMap(combine(a, _))) else Nil
     val gathered = (single(l), single(r)) match
       case (Some(a), Some(b)) => combine(a, b).toList
       case _                  => Nil

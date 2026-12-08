@@ -25,6 +25,37 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       List(big.op -> Some("k"), big2.op -> Some("k"))
     stage.inputs shouldBe Nil
 
+  it should "move the other side of a join into the ranges of a side cut on the key" in:
+    // big is cut on k; big3 is cut on j, so its k is in no range big's tasks share: big3 moves by
+    // range on k into big's ranges, and big stays where it is.
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val big3   = b.get("big3", Big3Cols, BigRows)
+    val joined = b.join("inner", big, big3, List(big.cols(0) -> big3.cols(1)), BigRows)
+    val g      = graph(b.build(summed(b, joined, big.cols(2))))
+    val stage  = holding(g, joined.op)
+    stage.reads.map(r => r.op -> r.cut.map(_.column)) shouldBe List(big.op -> Some("k"))
+    val ranged = read(g, stage)
+    ranged.map(e => e.kind -> e.keys) shouldBe
+      List(ExchangeKind.Range -> List(ExchangeKey(big3.cols(1), "BIGINT")))
+    ranged.head.partitions shouldBe stage.tasks
+    ranged.head.cut.map(_.ranges.size) shouldBe Some(stage.tasks)
+    // The moved rows meet big's only when the exchange sends by the very ranges big is read by.
+    ranged.head.cut.map(_.ranges) shouldBe
+      stage.reads.find(_.op == big.op).flatMap(_.cut).map(_.ranges)
+    g.stage(ranged.head.from).ops.map(_.op) should contain(big3.op)
+
+  it should "keep a later join on the same key in the ranges a range move joined" in:
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val big3   = b.get("big3", Big3Cols, BigRows)
+    val first  = b.join("inner", big, big3, List(big.cols(0) -> big3.cols(1)), BigRows)
+    val big2   = b.get("big2", Big2Cols, BigRows)
+    val second = b.join("inner", first, big2, List(big3.cols(1) -> big2.cols(0)), BigRows)
+    val g      = graph(b.build(summed(b, second, big2.cols(1))))
+    holding(g, second.op) shouldBe holding(g, first.op)
+    holding(g, second.op).reads.map(_.op).toSet shouldBe Set(big.op, big2.op)
+
   it should "read a small table whole in every task of a join" in:
     val b      = new FactsBuilder
     val big    = b.get("big", BigCols, BigRows)
@@ -33,7 +64,28 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     val g      = graph(b.build(summed(b, joined, big.cols(2))))
     val stage  = holding(g, joined.op)
     stage.tasks shouldBe 8
-    stage.reads.find(_.op == small.op).flatMap(_.cut) shouldBe None
+    stage.reads.exists(r => r.op == small.op && r.cut.isEmpty) shouldBe true
+    read(g, stage).exists(e =>
+      e.kind == ExchangeKind.Broadcast && g.stage(e.from).ops.exists(_.op == small.op)
+    ) shouldBe false
+
+  it should "broadcast a small table's needed columns rather than read its files in every task" in:
+    // big and big3 join on columns neither is cut on: both are hashed into more partitions than
+    // nodes, so a table read whole in every task is read several times per node. wide's files
+    // hold 800 MiB; the join needs 8 MB of them.
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val big3   = b.get("big3", Big3Cols, BigRows)
+    val first  = b.join("inner", big, big3, List(big.cols(1) -> big3.cols(1)), BigRows)
+    val wide   = b.get("wide", List("id" -> "BIGINT"), WideRows)
+    val joined = b.join("inner", first, wide, List(big.cols(3) -> wide.cols(0)), BigRows)
+    val g      = graph(b.build(summed(b, joined, big.cols(2))))
+    val stage  = holding(g, joined.op)
+    stage.tasks should be > 8
+    stage.reads.find(_.op == wide.op) shouldBe None
+    read(g, stage).exists(e =>
+      e.kind == ExchangeKind.Broadcast && g.stage(e.from).ops.exists(_.op == wide.op)
+    ) shouldBe true
 
   it should "never put the side an outer join keeps whole in every task" in:
     def joinStage(joinType: String): (StageGraph, Stage, Node) =
@@ -548,15 +600,17 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     stage.tasks should be > 1
     keyed(one, stage) shouldBe List(ExchangeKind.Hash -> List(big.cols(1)))
 
-  /** big JOIN big3 on two pairs (big.g = big3.k, big.x = big3.j), both hashed on both. */
+  /** big JOIN big on two pairs (g = g, x = x), both hashed on both: neither side is cut on a joined
+    * column, so neither can be moved into the other's ranges.
+    */
   def joinedOnTwo(b: FactsBuilder): (Node, Node) =
-    val big  = b.get("big", BigCols, BigRows)
-    val big3 = b.get("big3", Big3Cols, BigRows)
+    val big   = b.get("big", BigCols, BigRows)
+    val other = b.get("big", BigCols, BigRows)
     big -> b.join(
       "inner",
       big,
-      big3,
-      List(big.cols(1) -> big3.cols(1), big.cols(3) -> big3.cols(0)),
+      other,
+      List(big.cols(1) -> other.cols(1), big.cols(3) -> other.cols(3)),
       BigRows
     )
 
@@ -697,6 +751,21 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
         )
       }
     }
+
+  it should "never move by range on a cast pair" in:
+    val b      = new FactsBuilder
+    val big4   = b.get("big4", Big4Cols, BigRows)
+    val big    = b.get("big", BigCols, BigRows)
+    val joined =
+      b.joinOn(
+        "inner",
+        big,
+        big4,
+        List(castPair(big4.cols(0), big.cols(0), intLeft = false)),
+        BigRows
+      )
+    val g = graph(b.build(summed(b, joined, big.cols(2))))
+    read(g, holding(g, joined.op)).map(_.kind) should not contain ExchangeKind.Range
 
   it should "never hash on a collated column" in:
     // Inputs of 640 MB (20M rows of 32 bytes): hashed were the key hashable, gathered as it is not.
@@ -1098,6 +1167,7 @@ object EnginePlannerSpec:
 
   val BigRows   = 200000000L
   val SmallRows = 100000L
+  val WideRows  = 1000000L
 
   val BigCols   = List("k" -> "BIGINT", "g" -> "BIGINT", "v" -> "DECIMAL(15,2)", "x" -> "BIGINT")
   val Big2Cols  = List("k" -> "BIGINT", "w" -> "DECIMAL(15,2)")
@@ -1113,7 +1183,8 @@ object EnginePlannerSpec:
     * 10 MiB in one file; then a small table of numbers (a DOUBLE and a DECIMAL), a table of 8 GiB
     * with an INTEGER key written in order of another column, two tables of 8 GiB with a collated
     * text column, written in order of their number, and two of 8 GiB with a DOUBLE and a VARCHAR
-    * column (orders written in order of its key, lineitem in no order).
+    * column (orders written in order of its key, lineitem in no order), and a table of 800 MiB in
+    * one file whose one BIGINT column a join needs (`wide`).
     */
   val Catalog: FakeCatalog = new FakeCatalog(
     List(
@@ -1206,6 +1277,15 @@ object EnginePlannerSpec:
         List("s" -> "varchar", "q" -> "decimal(15,2)"),
         None,
         BigRows
+      ),
+      FakeCatalog.Table(
+        "wide",
+        WideRows,
+        1,
+        800 * Mib,
+        List("id" -> "int64", "blob" -> "varchar"),
+        Some("id"),
+        WideRows
       )
     )
   )

@@ -18,6 +18,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,7 @@ const std::string kPlainRun = "00000000000000000000000000000002";
 const std::string kPreparedRun = "00000000000000000000000000000003";
 const std::string kFlushRun = "00000000000000000000000000000004";
 const std::string kSendersRun = "00000000000000000000000000000005";
+const std::string kCodecRun = "00000000000000000000000000000006";
 const std::string kOtherNode = "quack--acme--db--bi--2";
 
 std::string HandleOn(const std::string &principal_id, bool superuser = false, bool system = false,
@@ -85,12 +87,14 @@ qod::StageTarget Target(const std::string &node, const std::vector<int64_t> &par
 }
 
 std::string Producer(const std::string &run, int64_t exchange, int64_t partitions,
-                     const std::vector<qod::StageTarget> &to, const std::string &principal_id = "u-1") {
+                     const std::vector<qod::StageTarget> &to, const std::string &principal_id = "u-1",
+                     const std::string &compression = "lz4") {
 	qod::StageSend send;
 	send.exchange = exchange;
 	send.partitions = partitions;
 	send.targets = to;
-	return HandleOn(principal_id, false, false, "stage", qod_test::StageDirectiveWithTargets(run, {send}, {}));
+	return HandleOn(principal_id, false, false, "stage",
+	                qod_test::StageDirectiveWithTargets(run, {send}, {}, qod_test::DefaultStageClock(), compression));
 }
 
 //! A consumer of partition `partition` of `exchange`, counting each sender's rows as `senders` says.
@@ -107,7 +111,8 @@ std::string Consumer(const std::string &run, int64_t exchange, int64_t partition
 }
 
 std::string Send(const std::string &run, int64_t exchange, int64_t partitions, int64_t rows) {
-	return "SELECT exchange, \"partition\", sum(rows)::BIGINT FROM system.main.qod_exchange_send((SELECT i::BIGINT AS "
+	return "SELECT exchange, \"partition\", sum(rows)::BIGINT, sum(wire)::BIGINT FROM "
+	       "system.main.qod_exchange_send((SELECT i::BIGINT AS "
 	       "c0, 'v' || i::VARCHAR AS c1, (i % " +
 	       std::to_string(partitions) + ")::BIGINT AS p FROM range(" + std::to_string(rows) + ") t(i)), " +
 	       Quoted(run) + ", [" + std::to_string(exchange) + "]) GROUP BY ALL ORDER BY ALL";
@@ -155,31 +160,40 @@ std::vector<std::pair<std::string, std::string>> ReadHashGolden(const std::strin
 	return cases;
 }
 
-//! Records every stream a sender hands it, per partition, and acknowledges it.
+//! Records every stream a sender hands it, per partition, and the codecs it was asked to compress them with, and
+//! acknowledges it, saying it put one byte on the wire per row.
 class RecordingTransport : public qod::ExchangeTransport {
 public:
-	void Send(duckdb::ClientContext &, const std::string &, const std::string &, int64_t partition,
-	          duckdb::ColumnDataCollection &rows) override {
+	int64_t Send(duckdb::ClientContext &, const std::string &, const std::string &, int64_t partition,
+	             duckdb::ColumnDataCollection &rows, qod::ExchangeCodec codec) override {
 		std::lock_guard<std::mutex> lock(mutex_);
 		streams_[partition].push_back(static_cast<int64_t>(rows.Count()));
+		codecs_.insert(codec);
+		return static_cast<int64_t>(rows.Count());
 	}
 	std::map<int64_t, std::vector<int64_t>> Streams() {
 		std::lock_guard<std::mutex> lock(mutex_);
 		return streams_;
 	}
+	std::set<qod::ExchangeCodec> Codecs() {
+		std::lock_guard<std::mutex> lock(mutex_);
+		return codecs_;
+	}
 
 private:
 	std::mutex mutex_;
 	std::map<int64_t, std::vector<int64_t>> streams_;
+	std::set<qod::ExchangeCodec> codecs_;
 };
 
 //! Fails every stream with the exception `Throw` makes.
 class ThrowingTransport : public qod::ExchangeTransport {
 public:
 	std::function<void()> Throw;
-	void Send(duckdb::ClientContext &, const std::string &, const std::string &, int64_t,
-	          duckdb::ColumnDataCollection &) override {
+	int64_t Send(duckdb::ClientContext &, const std::string &, const std::string &, int64_t,
+	             duckdb::ColumnDataCollection &, qod::ExchangeCodec) override {
 		Throw();
+		throw std::logic_error("Throw returned");
 	}
 };
 
@@ -337,6 +351,8 @@ int main(int argc, char **argv) {
 	auto sent = ExpectOk(user, Send(kRun, 1, 2, 1000), "a send to its own node");
 	Expect(sent.rows.size() == 2 && sent.rows[0][2] == "500" && sent.rows[1][2] == "500",
 	       "the send answers each partition's rows");
+	Expect(sent.rows.size() == 2 && sent.rows[0][3] == "0" && sent.rows[1][3] == "0",
+	       "rows a node delivers to itself put nothing on the wire");
 	Expect(Held(system) == "1 2", "the run holds the two partitions its send filled: " + Held(system));
 	auto send_failed = std::string(qod::kExchangeSendFailed) + ": " + kNodeA + ": QoD: exchange credential refused: ";
 	Install(user,
@@ -512,12 +528,17 @@ int main(int argc, char **argv) {
 	ExpectOk(plain, "SET threads = 1", "one sending thread");
 	Install(user, Producer(kFlushRun, 1, 256, {Target(kOtherNode, all, unchecked)}), "a producer of 256 partitions");
 	auto flushed = ExpectOk(user,
-	                        "SELECT sum(rows)::BIGINT, count(*) FROM system.main.qod_exchange_send((SELECT i::BIGINT "
-	                        "AS c0, repeat('v', 40) AS c1, (i % 256)::BIGINT AS p FROM range(1572864) t(i)), " +
+	                        "SELECT sum(rows)::BIGINT, count(*), sum(wire)::BIGINT FROM system.main.qod_exchange_send(("
+	                        "SELECT i::BIGINT AS c0, repeat('v', 40) AS c1, (i % 256)::BIGINT AS p FROM "
+	                        "range(1572864) t(i)), " +
 	                            Quoted(kFlushRun) + ", [1])",
 	                        "a send of 6144 rows to each of 256 partitions");
 	Expect(flushed.rows.size() == 1 && flushed.rows[0][0] == "1572864" && flushed.rows[0][1] == "256",
 	       "one sending thread answers every partition once with its rows");
+	// The transport says one byte per row: every stream of every flush counts.
+	Expect(flushed.rows.size() == 1 && flushed.rows[0][2] == "1572864",
+	       "the send answers the wire bytes of every stream it made: " +
+	           (flushed.rows.empty() ? std::string("no row") : flushed.rows[0][2]));
 	ExpectOk(plain, "RESET threads", "the node's threads again");
 	auto streams = transport->Streams();
 	bool bounded = streams.size() == 256;
@@ -535,6 +556,33 @@ int main(int argc, char **argv) {
 	                    std::to_string(streams.size()) + " partitions streamed" +
 	                    (streams.empty() ? std::string() : ", partition 0 " + std::to_string(streams[0].size()) +
 	                                                           " times"));
+
+	// ---- the directive's codec reaches the transport with every stream to another node; rows a node delivers to
+	// itself never reach the transport, so they are never compressed.
+	ExpectOk(system, Open(OpenText(kCodecRun, now_ms + 120000, {{1, {1}, {kNodeA}}})), "a run receiving partition 1");
+	for (auto &named : std::vector<std::pair<std::string, qod::ExchangeCodec>> {
+	         {"zstd", qod::ExchangeCodec::ZSTD}, {"none", qod::ExchangeCodec::NONE}, {"lz4", qod::ExchangeCodec::LZ4}}) {
+		auto recording = std::make_shared<RecordingTransport>();
+		exchange.SetTransport(recording);
+		auto self = named.second == qod::ExchangeCodec::ZSTD;
+		std::vector<qod::StageTarget> to {Target(kOtherNode, self ? std::vector<int64_t> {0} : std::vector<int64_t> {0, 1},
+		                                         unchecked)};
+		if (self) {
+			to.push_back(Target(kNodeA, {1}, CredentialText(kCodecRun, 1, {1})));
+		}
+		Install(user, Producer(kCodecRun, 1, 2, to, "u-1", named.first), "a producer compressing with " + named.first);
+		auto codec_sent = ExpectOk(user, Send(kCodecRun, 1, 2, 100), "a send compressing with " + named.first);
+		Expect(codec_sent.rows.size() == 2 && codec_sent.rows[0][3] == "50" &&
+		           codec_sent.rows[1][3] == (self ? "0" : "50"),
+		       "a send answers the wire bytes of its streams to another node, none for its own: " + named.first);
+		auto streams = recording->Streams();
+		Expect(recording->Codecs() == std::set<qod::ExchangeCodec> {named.second},
+		       "every stream to another node carries the directive's codec: " + named.first);
+		Expect(streams.count(0) == 1 && streams.count(1) == (self ? 0U : 1U),
+		       "the transport carries the other node's partitions only: " + named.first);
+	}
+	Expect(exchange.Store().Rows(kCodecRun, 1, 1) == 50, "the node delivered its own partition to itself");
+	exchange.SetTransport(nullptr);
 
 	// ---- a transport's failure: a cancel stays a cancel (an InterruptException, never a failed send, which plan 5
 	// would rerun), and a DuckDB exception reads as its own message after the prefix, not as its JSON.

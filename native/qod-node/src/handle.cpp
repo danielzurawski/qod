@@ -128,8 +128,8 @@ std::vector<StageSender> ReadStageSenders(const JsonValue &senders) {
 	return out;
 }
 
-//! The `stage` member of a stage task's handle, checked: a run id of 32 lowercase hex digits, at least one
-//! exchange to feed or partition to read, each exchange fed once and each partition read once.
+//! The `stage` member of a stage task's handle, checked: a run id of 32 lowercase hex digits, a known codec, at
+//! least one exchange to feed or partition to read, each exchange fed once and each partition read once.
 StageDirective ReadStageDirective(const JsonValue &stage) {
 	auto bad = [](const std::string &why) {
 		return std::invalid_argument("bad stage directive: " + why);
@@ -152,6 +152,11 @@ StageDirective ReadStageDirective(const JsonValue &stage) {
 		if (!plain) {
 			throw bad("clock");
 		}
+	}
+	try {
+		out.codec = ExchangeCodecOf(stage.Get("compression", JsonValue::Kind::STRING).string);
+	} catch (std::invalid_argument &) {
+		throw bad("compression");
 	}
 	auto &sends = stage.Get("sends", JsonValue::Kind::ARRAY).array;
 	auto &reads = stage.Get("reads", JsonValue::Kind::ARRAY).array;
@@ -190,6 +195,19 @@ StageDirective ReadStageDirective(const JsonValue &stage) {
 }
 
 } // namespace
+
+ExchangeCodec ExchangeCodecOf(const std::string &name) {
+	if (name == "lz4") {
+		return ExchangeCodec::LZ4;
+	}
+	if (name == "zstd") {
+		return ExchangeCodec::ZSTD;
+	}
+	if (name == "none") {
+		return ExchangeCodec::NONE;
+	}
+	throw std::invalid_argument("unknown exchange codec");
+}
 
 bool IsExchangeNodeId(const std::string &id) {
 	if (id.empty() || id.size() > kMaxExchangeNodeId) {

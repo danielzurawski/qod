@@ -2,6 +2,7 @@ package ai.starlake.quack.split.engine
 
 import ai.starlake.quack.edge.adapter.*
 import ai.starlake.quack.edge.authz.{
+  ExchangeCompression,
   NodeKeys,
   NodePrincipal,
   PolicyVersions,
@@ -147,6 +148,9 @@ class EngineExchangeLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAft
       schedule: Schedule,
       directives: Directives
   ):
+    /** The bytes the producer tasks [[produce]] ran said they put on the wire. */
+    var wire: Long = 0L
+
     /** Every producer task run, in the order [[RunState]] hands them out, the two nodes asked in
       * turn (so both run tasks any node may run), or the first end.
       */
@@ -164,6 +168,7 @@ class EngineExchangeLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAft
         val directive = directives.task(s, t, n, state.start(s, t, n))
         engine.task(live(n).node, Alice.forStage(directive), tasks(s)(t)).unsafeRunSync() match
           case TaskAnswer.Sent(rows) =>
+            wire += rows.map(_.wire).sum
             state = state.start(s, t, n).finish(s, t, n, rows).fold(e => fail(e), identity)
           case TaskAnswer.Ended(reason) => end = Some(reason)
           case TaskAnswer.Interrupted   => end = Some("interrupted")
@@ -213,7 +218,8 @@ class EngineExchangeLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAft
       run,
       StageClock(clock.start, clock.timeZone, clock.calendar),
       System.currentTimeMillis() + 300000L,
-      ExchangeSigner.of(keys)
+      ExchangeSigner.of(keys),
+      ExchangeCompression.Lz4
     )
     directives.receiving.foreach { n =>
       val sql = "SELECT * FROM system.main.qod_exchange_open(" +
@@ -237,6 +243,8 @@ class EngineExchangeLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     answer shouldBe live.head.query(client, Statement, Alice)
     answer.map(_.size) shouldBe Right(50)
     state.bytes should be > 0L
+    // Each node sends the other its partitions, compressed.
+    p.wire should be > 0L
     p.close()
   }
 

@@ -55,6 +55,7 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
     cfg.engine.broadcastMaxBytes shouldBe 1073741824L
     cfg.engine.targetPartitionBytes shouldBe 536870912L
     cfg.engine.runTimeoutSec shouldBe 3600
+    cfg.engine.exchangeCompression shouldBe "lz4"
 
   it should "honor camelCase overlays" in:
     val cfg = ConfigSource
@@ -73,6 +74,8 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
     an[IllegalArgumentException] should be thrownBy EngineConfig(targetPartitionBytes = 0)
     an[IllegalArgumentException] should be thrownBy EngineConfig(runTimeoutSec = 0)
     an[IllegalArgumentException] should be thrownBy EngineConfig(runTimeoutSec = 86401)
+    an[IllegalArgumentException] should be thrownBy EngineConfig(exchangeCompression = "gzip")
+    an[IllegalArgumentException] should be thrownBy EngineConfig(exchangeCompression = "LZ4")
 
   it should "take each bound itself" in:
     EngineConfig(maxStages = 2).maxStages shouldBe 2
@@ -82,6 +85,13 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
     EngineConfig(targetPartitionBytes = 1).targetPartitionBytes shouldBe 1L
     EngineConfig(runTimeoutSec = 1).runTimeoutSec shouldBe 1
     EngineConfig(runTimeoutSec = 86400).runTimeoutSec shouldBe 86400
+    List("lz4", "zstd", "none").foreach(c =>
+      EngineConfig(exchangeCompression = c).exchangeCompression shouldBe c
+    )
+
+  it should "accept exactly the compressions a stage directive names" in:
+    EngineConfig.Compressions shouldBe
+      ai.starlake.quack.edge.authz.ExchangeCompression.values.map(_.wire).toSet
 
   it should "name each setting's variable as application.conf reads it" in:
     val conf = scala.io.Source.fromResource("application.conf").mkString
@@ -90,7 +100,8 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
       "maxWorkers"           -> "QOD_ENGINE_MAX_WORKERS",
       "broadcastMaxBytes"    -> "QOD_ENGINE_BROADCAST_MAX_BYTES",
       "targetPartitionBytes" -> "QOD_ENGINE_TARGET_PARTITION_BYTES",
-      "runTimeoutSec"        -> "QOD_ENGINE_RUN_TIMEOUT_SEC"
+      "runTimeoutSec"        -> "QOD_ENGINE_RUN_TIMEOUT_SEC",
+      "exchangeCompression"  -> "QOD_ENGINE_EXCHANGE_COMPRESSION"
     ).foreach((key, env) => conf should include(key + " = ${?" + env + "}"))
 
   "EngineSettings.of" should "read the engine block and the two split settings it shares" in:

@@ -65,6 +65,24 @@ class RunProfileSpec extends AnyFlatSpec with Matchers:
     Profile.exchanges(1).keys shouldBe Nil
   }
 
+  it should "sum each exchange's wire bytes apart from its bytes, 0 for one no task sent to" in {
+    val wired = List(
+      task(0, 0, "n0", 0L, 900L, Some(List(SentRows(0, 0, 10L, 1000L, 300L)))),
+      task(0, 1, "n1", 0L, 800L, Some(List(SentRows(0, 1, 10L, 1000L, 200L)))),
+      task(2, 0, "n0", 1300L, 40L, None)
+    )
+    val p = RunProfile.of(Facts, Graph, wired, wallMs = 1400L)
+    p.exchanges.map(e => (e.id, e.bytes, e.wireBytes)) shouldBe
+      List((0, 2000L, Some(500L)), (1, 0L, Some(0L)))
+    val json = RunProfile.json(p)
+    json should include("\"wireBytes\":500")
+    json should include("\"bytes\":2000")
+    RunProfile.json(
+      p.copy(exchanges = p.exchanges.map(_.copy(wireBytes = None)))
+    ) should not include
+      "wireBytes"
+  }
+
   it should "keep each task's start, duration, rows, bytes and status, the final task's rows unknown" in {
     val t = Profile.tasks.find(t => t.stage == 0 && t.task == 0).get
     (t.node, t.startMs, t.durationMs, t.rows, t.bytes, t.status) shouldBe
