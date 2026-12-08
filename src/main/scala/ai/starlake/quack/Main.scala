@@ -3001,8 +3001,9 @@ object Main extends IOApp with LazyLogging:
                   }
                 }
               case Left(t) =>
-                logger.error(s"edge FlightSQL failed to start: ${t.getMessage}", t)
-                IO.never[Unit]
+                // Never parked: the boot fails, so the process exits non-zero, after releasing the
+                // HA leader lock its boot tick may have won (#406).
+                ai.starlake.quack.boot.DataPlaneStart.failed(t, coordinator, backend.cleanup())
             }
           }
         }

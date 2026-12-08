@@ -337,6 +337,12 @@
   leader lock until its whole shutdown ended, so no replica ran reconcile or the other leader
   duties meanwhile. It now releases the lock as soon as its duties stop, and another replica takes
   over within one HA tick (`QOD_LEADER_RETRY_SEC`, 3 s) while it finishes its own statements.
+- **A manager whose FlightSQL edge or Quack front door cannot start exits** (#406). It logged one
+  ERROR and stayed up with REST answering, `/health` and `/ready` at 200, so no probe restarted it;
+  under HA it also kept the leader lock its boot had won, and no replica ran reconcile,
+  maintenance, autoscale, hibernation or the sweeps until it was killed. It now releases the leader
+  lock, stops the nodes it started on the local runtime and exits non-zero, so another replica
+  leads within one HA tick and Kubernetes restarts the pod.
 - **The Helm chart's NetworkPolicies let the manager reach its node pods** (#419). With
   `networkPolicy.enabled`, both policies opened TCP 21900-22500, the local backend's node ports,
   while node pods listen on 8080, so no pool became ready. They now open `quackNode.port` (new,
