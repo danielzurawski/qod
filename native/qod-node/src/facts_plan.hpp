@@ -13,6 +13,7 @@
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -165,7 +166,9 @@ private:
 
 struct FactsPlan {
 	//! Empty, or why the statement has no facts: not_a_lone_select, parameters, session_setting,
-	//! statement_text_function, volatile_function, session_dependent_function.
+	//! statement_text_function, volatile_function, session_dependent_function, eliminable_join (an expression that
+	//! may raise on a join side that nothing reads, or in that join's conditions, which the node's JoinElimination
+	//! may remove with the side, or a column of the kept side those conditions read that is not a table column).
 	std::string refusal;
 	//! The clock the statement was bound under, set on every answer.
 	FactsClock clock;
@@ -188,9 +191,12 @@ enum class FactsOptimizer { INCLUDED, EXCLUDED, UNKNOWN };
 //! adds an optimizer fails facts_plan_test until it is classified here.
 FactsOptimizer FactsOptimizerHandling(duckdb::OptimizerType type);
 
-//! `plan` (bound and decorrelated) through the allowlisted optimizers, in DuckDB 2.0.1's order.
-duckdb::unique_ptr<duckdb::LogicalOperator> OptimizeForFacts(duckdb::Binder &binder, duckdb::ClientContext &context,
-                                                            duckdb::unique_ptr<duckdb::LogicalOperator> plan);
+//! `plan` (bound and decorrelated) through the allowlisted optimizers, in DuckDB 2.0.1's order. `at_join_elimination`
+//! sees the plan where the node runs JOIN_ELIMINATION, which the facts leave out: after JOIN_ORDER, before
+//! UNUSED_COLUMNS.
+duckdb::unique_ptr<duckdb::LogicalOperator>
+OptimizeForFacts(duckdb::Binder &binder, duckdb::ClientContext &context, duckdb::unique_ptr<duckdb::LogicalOperator> plan,
+                 const std::function<void(duckdb::LogicalOperator &)> &at_join_elimination);
 
 //! `sql` planned again for its facts on `context`, inside its current transaction. A statement that is not one
 //! SELECT, or holds a parameter or a function that keeps it on one node, is answered with a refusal and no plan.
