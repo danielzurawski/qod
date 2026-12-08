@@ -61,9 +61,16 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
   they should "all bind, each answering its facts, but the ones to run on one node" in withFacts {
     (_, dir) =>
       val refused = queries.flatMap(q => refusal(dir, q.name).map(r => (q, r)))
+      // The facts refuse an expression that may raise on any join side nothing reads, without
+      // DuckDB's conditions that the side be unique and hold no filter, so a generated query may be
+      // refused so where one node keeps the side; the split floor below bounds how many.
+      val always             = DifferentialQueries.Always.map(_.name).toSet
+      val (fixed, generated) = refused.partition((q, _) => always(q.name))
+      info(s"generated, refused: ${generated.map((q, r) => s"${q.name} $r").mkString(", ")}")
       withClue(refused.map((q, r) => s"${q.name}: $r\n  ${q.sql}").mkString("\n", "\n", "\n")) {
-        refused.map((q, r) => q.name -> r) shouldBe
-          DifferentialQueries.OneNode.map(_.name -> "volatile_function")
+        fixed.map((q, r) => q.name -> r) shouldBe
+          DifferentialQueries.OneNode.map((q, r) => q.name -> r)
+        generated.map(_._2).filterNot(_ == "eliminable_join") shouldBe empty
       }
   }
 

@@ -251,26 +251,35 @@ object DifferentialQueries:
     )
   )
 
-  /** A scalar subquery answering several rows on the inner side of a LEFT JOIN that DuckDB's join
-    * elimination removes on one node (its rows are DISTINCT and nothing above reads its column), so
-    * that one node never raises the guard's error: the node refuses their facts
-    * (`volatile_function`) and they run on one node.
+  /** The inner side of a LEFT JOIN that DuckDB's join elimination removes on one node (its rows are
+    * DISTINCT and nothing above reads its column), holding an expression that raises: one node
+    * never runs it and answers, where the stages would run it and fail. The node refuses their
+    * facts, each with the refusal paired with it here, and they run on one node. `j1` and `j2`'s
+    * side is a scalar subquery answering several rows, whose guard raises (`volatile_function`);
+    * `c2`'s a cast that every nation's name fails (`eliminable_join`).
     */
-  val OneNode: List[DiffQuery] = List(
+  val OneNode: List[(DiffQuery, String)] = List(
     DiffQuery(
       "j1",
       "SELECT count(*) AS a1 FROM customer LEFT JOIN (SELECT DISTINCT (SELECT o_totalprice " +
         "FROM orders WHERE o_custkey = 2) AS x FROM customer) s ON c_acctbal = s.x",
       false,
       "scalar"
-    ),
+    ) -> "volatile_function",
     DiffQuery(
       "j2",
       "SELECT c_custkey AS k1, c_acctbal AS a1 FROM customer LEFT JOIN (SELECT DISTINCT (SELECT " +
         "o_totalprice FROM orders WHERE o_custkey = 2) AS x FROM nation) s ON c_acctbal = s.x",
       false,
       "scalar"
-    )
+    ) -> "volatile_function",
+    DiffQuery(
+      "c2",
+      "SELECT count(*) AS a1 FROM customer LEFT JOIN (SELECT DISTINCT CAST(n_name AS BIGINT) AS x " +
+        "FROM nation) s ON c_custkey = s.x",
+      false,
+      "global"
+    ) -> "eliminable_join"
   )
 
   /** A scalar subquery answering several rows under an INNER join whose condition one node's
@@ -301,7 +310,7 @@ object DifferentialQueries:
   /** Queries every run holds, whatever its seed and count: [[Raising]], [[OneNode]], then
     * [[Reruns]].
     */
-  val Always: List[DiffQuery] = Raising ++ OneNode ++ Reruns
+  val Always: List[DiffQuery] = Raising ++ OneNode.map(_._1) ++ Reruns
 
   /** The queries file `stage_sql_diff_test` reads: `<name>\t<ordered>\t<sql>` per line. */
   def tsv(queries: List[DiffQuery]): String =

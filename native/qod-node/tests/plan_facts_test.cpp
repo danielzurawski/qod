@@ -350,6 +350,43 @@ int main() {
 		auto kept = FactsOf(con, sql);
 		Expect(RefusalOf(kept).empty(), std::string(sql) + ": refusal " + RefusalOf(kept));
 	}
+	// Any expression that may raise (a cast of every name here) on such a side, when nothing above the join reads
+	// the side: one node removes the side and answers, the stages would run it and fail. In a filter pushed into a
+	// scan under a join of the side too, which does not keep the node from removing it, through a CTE, inlined or
+	// materialized, and on a RIGHT join's left side: the binder keeps a join RIGHT only while build_side_probe_side
+	// is disabled, and the facts' own pass, which runs whatever the setting says, keeps it RIGHT only while its right
+	// side is the smaller.
+	con.Query("CREATE TABLE nn AS SELECT range::INTEGER AS k, 'name ' || range AS name FROM range(25)");
+	for (auto sql : {"SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT CAST(name AS INTEGER) AS x FROM nn) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT u.k AS x FROM u JOIN nn ON u.w = nn.k "
+	                 "WHERE CAST(nn.name AS INTEGER) > 3) s ON t.k = s.x",
+	                 "WITH s AS (SELECT DISTINCT CAST(name AS INTEGER) AS x FROM nn) "
+	                 "SELECT count(*) AS c FROM t LEFT JOIN s ON t.k = s.x",
+	                 "WITH s AS MATERIALIZED (SELECT DISTINCT CAST(name AS INTEGER) AS x FROM nn) "
+	                 "SELECT count(*) AS c FROM t LEFT JOIN s ON t.k = s.x"}) {
+		ExpectRefusal(con, sql, "eliminable_join");
+	}
+	con.Query("SET disabled_optimizers = 'build_side_probe_side'");
+	ExpectRefusal(con,
+	              "SELECT count(*) AS c FROM (SELECT DISTINCT CAST(name AS INTEGER) AS x FROM nn) s "
+	              "RIGHT JOIN (SELECT k FROM t WHERE k = 3) o ON o.k = s.x",
+	              "eliminable_join");
+	con.Query("RESET disabled_optimizers");
+	// Judged where the node runs JoinElimination, so before UNUSED_COLUMNS drops a cast that nothing reads.
+	ExpectRefusal(con,
+	              "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM (SELECT k, CAST(name AS INTEGER) "
+	              "AS y FROM nn)) s ON t.k = s.x",
+	              "eliminable_join");
+	// Admitted: the side read above the join, a side of columns only, and the cast under an inner join.
+	for (auto sql : {"SELECT count(s.x) AS c FROM t LEFT JOIN (SELECT DISTINCT CAST(name AS INTEGER) AS x FROM nn) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn) s ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t JOIN (SELECT DISTINCT CAST(name AS INTEGER) AS x FROM nn) s "
+	                 "ON t.k = s.x"}) {
+		auto kept = FactsOf(con, sql);
+		Expect(RefusalOf(kept).empty(), std::string(sql) + ": refusal " + RefusalOf(kept));
+	}
 	// A setting's value can be a secret: refused, so the answer holds no value (only v and refusal).
 	ExpectRefusal(con, "SELECT current_setting('threads') AS s", "session_dependent_function");
 	ExpectRefusal(con, "WITH d AS (DELETE FROM u WHERE k < 0 RETURNING k) SELECT * FROM d", "unknown_operator");

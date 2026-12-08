@@ -29,12 +29,14 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_cte.hpp"
@@ -124,7 +126,8 @@ FactsOptimizer FactsOptimizerHandling(OptimizerType type) {
 	}
 }
 
-unique_ptr<LogicalOperator> OptimizeForFacts(Binder &binder, ClientContext &context, unique_ptr<LogicalOperator> plan) {
+unique_ptr<LogicalOperator> OptimizeForFacts(Binder &binder, ClientContext &context, unique_ptr<LogicalOperator> plan,
+                                             const std::function<void(LogicalOperator &)> &at_join_elimination) {
 	// The optimizer object only holds the context, the binder and the expression rewriter's rules: nothing here
 	// goes through Optimizer::Optimize, whose disabled_optimizers check reads the database's global setting.
 	Optimizer optimizer(binder, context);
@@ -191,6 +194,8 @@ unique_ptr<LogicalOperator> OptimizeForFacts(Binder &binder, ClientContext &cont
 		JoinOrderOptimizer join_order(context);
 		plan = join_order.Optimize(std::move(plan));
 	});
+	// Where the node runs JOIN_ELIMINATION, which the facts leave out: after JOIN_ORDER, before UNUSED_COLUMNS.
+	at_join_elimination(*plan);
 	run(OptimizerType::UNUSED_COLUMNS, [&] {
 		RemoveUnusedColumns unused(optimizer);
 		unused.VisitOperator(plan);
@@ -689,28 +694,74 @@ bool HoldsGroupedExactAverage(LogicalOperator &op) {
 	return false;
 }
 
-//! Whether `expr` or an expression under it calls a VOLATILE function.
-bool CallsVolatile(const Expression &expr) {
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-	    expr.Cast<BoundFunctionExpression>().Function().GetStability() == FunctionStability::VOLATILE) {
+//! What the side walk looks for: whether one expression, its children aside, is of the kind asked.
+using ExpressionTest = std::function<bool(const Expression &)>;
+
+//! Whether `expr` or an expression under it is one `test` answers true for.
+bool Holds(const Expression &expr, const ExpressionTest &test) {
+	if (test(expr)) {
 		return true;
 	}
 	bool found = false;
-	ExpressionIterator::EnumerateChildren(expr,
-	                                      [&](const Expression &child) { found = found || CallsVolatile(child); });
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { found = found || Holds(child, test); });
 	return found;
 }
 
-//! Whether `op`, an operator under it or a CTE they read (by its index, in `ctes`: a materialized CTE's definition, a
-//! recursive CTE's both parts) calls a VOLATILE function. A CTE read whose CTE is not in `ctes` counts as one that
-//! does.
-bool HoldsVolatileCall(LogicalOperator &op, const unordered_map<TableIndex, LogicalOperator *> &ctes,
-                       unordered_set<TableIndex> &read) {
+//! Whether `expr` is a call of a VOLATILE function.
+bool IsVolatileCall(const Expression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	       expr.Cast<BoundFunctionExpression>().Function().GetStability() == FunctionStability::VOLATILE;
+}
+
+//! Whether `expr` may raise when it runs, its children aside: anything but a column reference, a constant and a
+//! TRY_CAST, which answers NULL where its cast fails. Fail closed: every other expression counts, whatever it calls,
+//! a cast that cannot fail and a comparison included.
+bool MayRaise(const Expression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_COLUMN_REF:
+	case ExpressionClass::BOUND_REF:
+	case ExpressionClass::BOUND_CONSTANT:
+		return false;
+	default:
+		return !(BoundCastExpression::IsCast(expr) &&
+		         BoundCastExpression::IsTryCast(expr.Cast<BoundFunctionExpression>()));
+	}
+}
+
+//! Whether an expression of `op` itself, a scan's pushed filters included, holds one `test` answers true for. A
+//! filter of another kind than an expression counts as one that does.
+bool OperatorHolds(LogicalOperator &op, const ExpressionTest &test) {
 	bool found = false;
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
-		found = found || CallsVolatile(**expr);
+		found = found || Holds(**expr, test);
 	});
-	if (found) {
+	if (found || op.type != LogicalOperatorType::LOGICAL_GET) {
+		return found;
+	}
+	auto filter_holds = [&](const TableFilter &filter) {
+		return filter.filter_type != TableFilterType::EXPRESSION_FILTER ||
+		       Holds(*ExpressionFilter::GetExpressionFilter(filter, "plan facts").expr, test);
+	};
+	auto &filters = op.Cast<LogicalGet>().table_filters;
+	for (auto &entry : filters) {
+		if (filter_holds(entry.Filter())) {
+			return true;
+		}
+	}
+	for (auto &filter : filters.GetMultiColumnFilters()) {
+		if (filter_holds(*filter)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Whether `op`, an operator under it or a CTE they read (by its index, in `ctes`: a materialized CTE's definition, a
+//! recursive CTE's both parts) holds an expression `test` answers true for (OperatorHolds). A CTE read whose CTE is
+//! not in `ctes` counts as one that does.
+bool SubtreeHolds(LogicalOperator &op, const unordered_map<TableIndex, LogicalOperator *> &ctes,
+                  unordered_set<TableIndex> &read, const ExpressionTest &test) {
+	if (OperatorHolds(op, test)) {
 		return true;
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
@@ -723,14 +774,36 @@ bool HoldsVolatileCall(LogicalOperator &op, const unordered_map<TableIndex, Logi
 			auto &cte = *definition->second;
 			auto parts = cte.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ? 1 : cte.children.size();
 			for (idx_t i = 0; i < parts; i++) {
-				if (HoldsVolatileCall(*cte.children[i], ctes, read)) {
+				if (SubtreeHolds(*cte.children[i], ctes, read, test)) {
 					return true;
 				}
 			}
 		}
 	}
 	for (auto &child : op.children) {
-		if (HoldsVolatileCall(*child, ctes, read)) {
+		if (SubtreeHolds(*child, ctes, read, test)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Adds to `tables` the table index of every column the expressions of `op` itself read, as DuckDB 2.0.1's
+//! JoinElimination collects its ref_table_ids (VisitOperatorExpressions, children of expressions included).
+void ReadTables(LogicalOperator &op, unordered_set<TableIndex> &tables) {
+	std::function<void(const Expression &)> collect = [&](const Expression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			tables.insert(expr.Cast<BoundColumnRefExpression>().Binding().table_index);
+		}
+		ExpressionIterator::EnumerateChildren(expr, collect);
+	};
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { collect(**expr); });
+}
+
+//! Whether a column `side` answers binds to a table index in `read`.
+bool SideRead(LogicalOperator &side, const unordered_set<TableIndex> &read) {
+	for (auto &binding : side.GetColumnBindings()) {
+		if (read.count(binding.table_index)) {
 			return true;
 		}
 	}
@@ -792,19 +865,42 @@ void CollectCtes(LogicalOperator &op, unordered_map<TableIndex, LogicalOperator 
 	}
 }
 
-bool VolatileOnEliminableSide(LogicalOperator &op, const unordered_map<TableIndex, LogicalOperator *> &ctes) {
+//! Whether a side of a join under `op` (`op` included) that JoinElimination may remove on the node (EliminableSides)
+//! holds, in it or in a CTE read there (SubtreeHolds), an expression `test` answers true for. With `unread_only`,
+//! only a side none of whose columns an operator over its join reads: `above` holds the table indexes the expressions
+//! of every operator over `op` read (ReadTables), as JoinElimination's ref_table_ids, which leaves out the join's own
+//! conditions and counts those of a join over it.
+bool EliminableSideHolds(LogicalOperator &op, const unordered_map<TableIndex, LogicalOperator *> &ctes,
+                         const unordered_set<TableIndex> &above, bool unread_only, const ExpressionTest &test) {
 	for (auto side : EliminableSides(op)) {
+		auto &child = *op.children[side];
+		if (unread_only && SideRead(child, above)) {
+			continue;
+		}
 		unordered_set<TableIndex> read;
-		if (HoldsVolatileCall(*op.children[side], ctes, read)) {
+		if (SubtreeHolds(child, ctes, read, test)) {
 			return true;
 		}
 	}
+	if (op.children.empty()) {
+		return false;
+	}
+	auto below = above;
+	if (unread_only) {
+		ReadTables(op, below);
+	}
 	for (auto &child : op.children) {
-		if (VolatileOnEliminableSide(*child, ctes)) {
+		if (EliminableSideHolds(*child, ctes, below, unread_only, test)) {
 			return true;
 		}
 	}
 	return false;
+}
+
+bool EliminableSideHolds(LogicalOperator &plan, bool unread_only, const ExpressionTest &test) {
+	unordered_map<TableIndex, LogicalOperator *> ctes;
+	CollectCtes(plan, ctes);
+	return EliminableSideHolds(plan, ctes, {}, unread_only, test);
 }
 
 //! Whether `plan` holds a VOLATILE call (in a plan FunctionFacts admits, only DuckDB's scalar-subquery guard) on a
@@ -812,9 +908,16 @@ bool VolatileOnEliminableSide(LogicalOperator &op, const unordered_map<TableInde
 //! do not run JoinElimination, so the stages would run that side, and raise the guard's error, where the node alone
 //! would not.
 bool VolatileOnEliminableSide(LogicalOperator &plan) {
-	unordered_map<TableIndex, LogicalOperator *> ctes;
-	CollectCtes(plan, ctes);
-	return VolatileOnEliminableSide(plan, ctes);
+	return EliminableSideHolds(plan, false, IsVolatileCall);
+}
+
+//! Whether `plan` holds an expression that may raise (MayRaise) on a side of a join JoinElimination may remove on the
+//! node (EliminableSides) that nothing over the join reads, in it or in a CTE read there: the node may then remove
+//! the side and answer, where the stages, which the facts plan without JoinElimination, run it and fail. The rest of
+//! JoinElimination's condition (the side unique on the join's keys, no filter pushed into its scan or onto the join)
+//! is not looked at: it only narrows when the node removes a side, so leaving it out refuses more, never less.
+bool RaisingOnUnreadEliminableSide(LogicalOperator &plan) {
+	return EliminableSideHolds(plan, true, MayRaise);
 }
 
 //! Whether `context` reads `setting` at its default: the session's value, then GLOBAL, then the default.
@@ -979,9 +1082,17 @@ FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 		return facts;
 	}
 	facts.grouped_exact_average = HoldsGroupedExactAverage(*plan);
-	plan = OptimizeForFacts(*facts.binder, context, std::move(plan));
+	// A side the node may remove because nothing reads it is looked for where the node runs JoinElimination, before
+	// UNUSED_COLUMNS drops what reads it, and after the facts optimizers.
+	bool raising_side = false;
+	plan = OptimizeForFacts(*facts.binder, context, std::move(plan),
+	                        [&](LogicalOperator &at) { raising_side = RaisingOnUnreadEliminableSide(at); });
 	if (VolatileOnEliminableSide(*plan)) {
 		facts.refusal = "volatile_function";
+		return facts;
+	}
+	if (raising_side || RaisingOnUnreadEliminableSide(*plan)) {
+		facts.refusal = "eliminable_join";
 		return facts;
 	}
 	facts.time_values = std::move(functions.values);
