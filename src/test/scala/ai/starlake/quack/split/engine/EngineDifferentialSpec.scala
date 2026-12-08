@@ -56,11 +56,13 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
     all(queries.map(_.sql)) should not include "\t"
   }
 
-  they should "all bind, each answering its facts" in withFacts { (_, dir) =>
-    val refused = queries.flatMap(q => refusal(dir, q.name).map(r => s"${q.name}: $r\n  ${q.sql}"))
-    withClue(refused.mkString("\n", "\n", "\n")) {
-      refused shouldBe empty
-    }
+  they should "all bind, each answering its facts, but the ones to run on one node" in withFacts {
+    (_, dir) =>
+      val refused = queries.flatMap(q => refusal(dir, q.name).map(r => (q, r)))
+      withClue(refused.map((q, r) => s"${q.name}: $r\n  ${q.sql}").mkString("\n", "\n", "\n")) {
+        refused.map((q, r) => q.name -> r) shouldBe
+          DifferentialQueries.OneNode.map(_.name -> "volatile_function")
+      }
   }
 
   Profiles.foreach { (profile, settings, cost, kinds) =>
@@ -98,7 +100,7 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         lines.last shouldBe s"stage_sql_diff: composed ${split.size}, differ 0"
         code shouldBe 0
         // Each scalar subquery answering several rows raises DuckDB's guard composed as alone.
-        val guards = DifferentialQueries.Always.map(_.name)
+        val guards = DifferentialQueries.Raising.map(_.name)
         guards.filterNot(g => lines.exists(_.startsWith(s"$g: same error, "))) shouldBe empty
         // The gate is only as good as what it splits: most queries, every exchange kind the profile
         // allows (`eager` broadcasts nothing past 4 KiB) and both halves of an aggregate.

@@ -208,13 +208,13 @@ object DifferentialQueries:
       DiffQuery(f"d$i%04d", sql, ordered, family)
     } ++ Always
 
-  /** Queries every run holds, whatever its seed and count: a scalar subquery that answers several
-    * rows, so that DuckDB's guard (`CASE WHEN count > 1 THEN error(...) ELSE first END` over the
-    * subquery's rows) raises its error alone and composed alike. `guard1`'s two rows are orders'
-    * least and greatest keys, which a cut of orders by key puts in different tasks: only a count
-    * over every row of the subquery sees two. `guard2`'s ten rows are one customer's orders.
+  /** Scalar subqueries that answer several rows, so that DuckDB's guard (`CASE WHEN count > 1 THEN
+    * error(...) ELSE first END` over the subquery's rows) raises its error alone and composed
+    * alike. `guard1`'s two rows are orders' least and greatest keys, which a cut of orders by key
+    * puts in different tasks: only a count over every row of the subquery sees two. `guard2`'s ten
+    * rows are one customer's orders.
     */
-  val Always: List[DiffQuery] = List(
+  val Raising: List[DiffQuery] = List(
     DiffQuery(
       "guard1",
       "SELECT o_custkey AS k1, sum(o_totalprice) AS a1 FROM orders GROUP BY o_custkey HAVING " +
@@ -230,6 +230,31 @@ object DifferentialQueries:
       "scalar"
     )
   )
+
+  /** A scalar subquery answering several rows on the inner side of a LEFT JOIN that DuckDB's join
+    * elimination removes on one node (its rows are DISTINCT and nothing above reads its column), so
+    * that one node never raises the guard's error: the node refuses their facts
+    * (`volatile_function`) and they run on one node.
+    */
+  val OneNode: List[DiffQuery] = List(
+    DiffQuery(
+      "j1",
+      "SELECT count(*) AS a1 FROM customer LEFT JOIN (SELECT DISTINCT (SELECT o_totalprice " +
+        "FROM orders WHERE o_custkey = 2) AS x FROM customer) s ON c_acctbal = s.x",
+      false,
+      "scalar"
+    ),
+    DiffQuery(
+      "j2",
+      "SELECT c_custkey AS k1, c_acctbal AS a1 FROM customer LEFT JOIN (SELECT DISTINCT (SELECT " +
+        "o_totalprice FROM orders WHERE o_custkey = 2) AS x FROM nation) s ON c_acctbal = s.x",
+      false,
+      "scalar"
+    )
+  )
+
+  /** Queries every run holds, whatever its seed and count: [[Raising]], then [[OneNode]]. */
+  val Always: List[DiffQuery] = Raising ++ OneNode
 
   /** The queries file `stage_sql_diff_test` reads: `<name>\t<ordered>\t<sql>` per line. */
   def tsv(queries: List[DiffQuery]): String =
