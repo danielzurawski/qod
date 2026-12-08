@@ -1,5 +1,6 @@
 package ai.starlake.quack.split.engine
 
+import ai.starlake.quack.edge.adapter.EngineCell.Num
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -38,6 +39,18 @@ class EngineReasonsSpec extends AnyFlatSpec with Matchers:
     EngineReasons.ofTask(
       "Conversion Error: could not convert 'QoD: exchange_send_failed: x' to INT32"
     ) shouldBe EngineReasons.TaskFailed
+  }
+
+  "EngineReasons.sent" should "read a producer's five integers, wire bytes last, and refuse four" in {
+    EngineReasons.sent(List(List(Num(1), Num(2), Num(10), Num(4000), Num(900)))) shouldBe
+      Some(List(SentRows(1, 2, 10L, 4000L, 900L)))
+    EngineReasons.sent(Nil) shouldBe Some(Nil)
+    EngineReasons.sent(List(List(Num(1), Num(2), Num(10), Num(4000)))) shouldBe None
+    EngineReasons.sent(
+      List(List(Num(1), Num(2), Num(10), Num(4000), Num(900)), List(Num(1), Num(3), Num(10)))
+    ) shouldBe None
+    EngineReasons.sent(List(List(Num(1L << 40), Num(2), Num(10), Num(4000), Num(900)))) shouldBe
+      None
   }
 
   "EngineReasons.interrupted" should "read DuckDB's interrupt, and nothing else" in {

@@ -192,8 +192,8 @@ again: a statement's success (`served`) clears a probe's failure but never admit
 inconclusive canary (a timeout, a 5xx: `ProbeVerdict.Unverified`, healthy) admits nothing and
 withdraws nothing, so a serving node does not flap. A node started before session handles does not
 know `qod_session` and is never routed to either. Nor is a node of an earlier node protocol, on any backend: the handle's
-`v` is 11 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 13), and such a node
-refuses every handle of another version, the probe's included (and a protocol 13 node refuses theirs).
+`v` is 12 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 14), and such a node
+refuses every handle of another version, the probe's included (and a protocol 14 node refuses theirs).
 The handle carries a required `task` (`NodeTask`): `""` for an ordinary statement, and `"facts"` for
 the facts call of the distributed engine ("Distributed queries" below), which qod-node answers with the
 statement's plan facts v2 (`plan_facts.hpp`: the statement planned again without the node's policy insertion,
@@ -202,15 +202,17 @@ statement, one row under the column `plan_facts`; a facts call does not run the 
 naming `"plan"`, the earlier splitter's planning call, is refused: that call went with its `split_*`
 code and the `__qod_split` catalog every node attached at start (node protocol 13).
 `split.engine.PlanFacts` reads a facts answer and `split.engine.EnginePlanner` plans it into a
-`StageGraph` (format version 1: stages, the gets each reads whole or by range, hash, broadcast and
-gather exchanges) or a reason to stay on one node, reading the `engine` block (`QOD_ENGINE_*`) plus
-`QOD_SPLIT_SMALL_TABLE_BYTES` and `QOD_SPLIT_MAX_OVERLAP` ("Distributed queries" below).
+`StageGraph` (format version 1: stages, the gets each reads whole or by range, hash, broadcast,
+gather and range exchanges) or a reason to stay on one node, reading the `engine` block
+(`QOD_ENGINE_*`) plus `QOD_SPLIT_SMALL_TABLE_BYTES` and `QOD_SPLIT_MAX_OVERLAP` ("Distributed
+queries" below).
 `"stage"` runs one task of a distributed run under the handle's `stage` directive (`StageDirective`: the
 run, the exchanges it sends with their partitions, the partitions it reads with the rows each holds, and
-the facts call's `clock`), every statement of the task under that clock (`ClockPin`) and with the
-bind-time settings that could change its rows held at DuckDB's defaults (`SettingsPin`,
-`default_collation` included; a facts call made while another of them differs is refused
-`session_setting`, and one that reads a string under a `default_collation` is refused `collated_column`):
+the facts call's `clock`, and the `compression` of the streams it sends), every statement of the
+task under that clock (`ClockPin`) and with the bind-time settings that could change its rows held at
+DuckDB's defaults (`SettingsPin`, `default_collation` included; a facts call made while another of
+them differs is refused `session_setting`, and one that reads a string under a
+`default_collation` is refused `collated_column`):
 only such a session binds `qod_input` and `qod_exchange_send` (`stage_functions.hpp`, over the node's
 in-process `ExchangeStore`), and `qod_plan_write(spec)`, the system principal's, renders every task's
 statement from a stage graph (`stage_sql.hpp`). Each pin sets a setting only where it differs from what
@@ -277,7 +279,7 @@ lost answer a COMMIT still in flight can land; it says `retryable` and "nothing 
 node itself refused the COMMIT because DuckLake gave up on its retries. A restore answers that refusal `409
 concurrent_write`, like the fence's (`MergeDecision.retriesExhausted`).
 
-**Node-side authorization (node protocol 13).** A non-superuser statement is decided on what
+**Node-side authorization (node protocol 14).** A non-superuser statement is decided on what
 DuckDB resolved for it, on the node, before it runs, and nowhere else. The parse screen re-parses every PREPARE with
 DuckDB's own parser and refuses what binding would already do outside the node (IMPORT, CONNECT,
 DESCRIBE / SHOW / SUMMARIZE of a table or query (the listing forms such as SHOW TABLES stay), PRAGMAs
@@ -1122,7 +1124,12 @@ holds (default true; every replica must agree). Every node of the pool that may 
 exchange (`exchange=true`, Linux and macOS builds), else every statement runs on one node with
 `no_exchange`: a Windows pool never distributes. Config: the `split` block (`QOD_SPLIT_*`: the gate,
 the rule and the cooldown) and the `engine` block (`QOD_ENGINE_*`: the planner's stages, workers,
-broadcast and partition sizes, and `QOD_ENGINE_RUN_TIMEOUT_SEC`). Design:
+broadcast and partition sizes, and `QOD_ENGINE_RUN_TIMEOUT_SEC`).
+`QOD_ENGINE_EXCHANGE_COMPRESSION` (`lz4` by default, `zstd` or `none`) compresses exchange streams; a
+profile's exchange carries `wireBytes`, the bytes on the wire, beside `bytes`. `wireBytes` is summed
+over every stream: a partition sent to several nodes counts once per node, so `wireBytes` can exceed
+`bytes`. A join may move its other side into the cut ranges of a range-cut side (`range` exchange),
+and the planner prices a broadcast against a small table's whole read in every task. Design:
 docs/superpowers/specs/2026-12-03-distributed-select-engine-design.md.
 
 **The decision** (`split.SplitDecider`, before any node is claimed). The gate: a lone SELECT outside a

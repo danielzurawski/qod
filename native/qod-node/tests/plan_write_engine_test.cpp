@@ -71,7 +71,8 @@ std::string SplitGraph(const Facts &facts, const std::string &column, const std:
 	}
 	auto cut = "{\"column\":\"" + column + "\",\"ranges\":[{\"hi\":\"" + bound +
 	           "\",\"lo\":null,\"nulls\":true},{\"hi\":null,\"lo\":\"" + bound + "\",\"nulls\":false}],\"type\":\"BIGINT\"}";
-	return "{\"exchanges\":[{\"from\":0,\"id\":0,\"keys\":[],\"kind\":\"gather\",\"partitions\":1,\"readers\":[1]}],"
+	return "{\"exchanges\":[{\"cut\":null,\"from\":0,\"id\":0,\"keys\":[],\"kind\":\"gather\",\"partitions\":1,"
+	       "\"readers\":[1]}],"
 	       "\"final\":1,\"stages\":[{\"id\":0,\"inputs\":[],\"ops\":[" +
 	       below + "{\"mode\":\"partial\",\"op\":" + std::to_string(aggregate) +
 	       "}],\"outputs\":[0],\"reads\":[{\"cut\":" + cut + ",\"op\":" + std::to_string(get) +

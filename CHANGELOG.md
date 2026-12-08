@@ -4,8 +4,8 @@
 
 ### Upgrading
 
-- **Restart every node after upgrading: this release speaks node protocol 13** (session handle
-  version 11). A node an earlier release started refuses this manager's handles, the health probe's
+- **Restart every node after upgrading: this release speaks node protocol 14** (session handle
+  version 12). A node an earlier release started refuses this manager's handles, the health probe's
   included, so it is never routed to until it restarts; on Kubernetes pull this release's node
   image, and fleet servers need this release's `qod fleet join`. Only a node of this protocol reads
   the task a handle now carries, which is why an older one may not serve.
@@ -113,6 +113,19 @@
   shown only once, when it was created. A new token is no longer named `<db> · <date>` for you:
   Create token needs a name, and refuses one that any of your listed tokens already holds (ignoring
   case and surrounding spaces, a revoked or expired one included until it is deleted).
+- **Distributed queries compress their exchange streams.** `QOD_ENGINE_EXCHANGE_COMPRESSION`
+  (`quack-on-demand.engine.exchangeCompression`) is `lz4` by default, `zstd` or `none`; boot refuses
+  any other value. A run's profile reports each exchange's bytes on the wire (`wireBytes`, summed over
+  every stream, so a partition sent to several nodes counts once per node) beside the bytes its
+  producers sent, and the console's stage graph shows both.
+- **A distributed join can move its other side by range.** When one side of a join is read in cut
+  ranges, the planner may send the other side's rows to the task reading the matching range (a `range`
+  exchange, NULL keys going to the first range's task) instead of hashing both sides; the console's
+  stage graph labels such an exchange.
+- **The planner prices a broadcast against a whole read.** A small table under the broadcast limit is
+  either read whole in every task of a join stage or broadcast, whichever costs less, since a stage of
+  more tasks than nodes reads a whole table several times per node.
+- Restart every node after upgrading: node protocol 14.
 
 ### Fixed
 

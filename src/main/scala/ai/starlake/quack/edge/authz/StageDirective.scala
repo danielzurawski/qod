@@ -33,15 +33,28 @@ final case class StageSender(node: String, rows: Long)
   */
 final case class StageReceive(exchange: Int, partition: Int, senders: List[StageSender])
 
+/** How a stage task compresses the streams it sends to other nodes (qod-node `ExchangeCodec`):
+  * Arrow IPC body compression, LZ4 frame or ZSTD at its default level, or none. A receiver reads
+  * any of them; rows a node delivers to itself are never compressed.
+  */
+enum ExchangeCompression(val wire: String):
+  case Lz4  extends ExchangeCompression("lz4")
+  case Zstd extends ExchangeCompression("zstd")
+  case Off  extends ExchangeCompression("none")
+
+object ExchangeCompression:
+  def of(wire: String): Option[ExchangeCompression] = values.find(_.wire == wire)
+
 /** The `stage` member of a stage task's session handle (qod-node `ReadStageDirective`): the clock,
-  * the run, what the task sends and what it reads. A handle whose `task` is `"stage"` carries it,
-  * and only such a handle.
+  * the run, what the task sends and what it reads, and how its sends are compressed. A handle whose
+  * `task` is `"stage"` carries it, and only such a handle.
   */
 final case class StageDirective(
     clock: StageClock,
     run: String,
     sends: List[StageSend],
-    reads: List[StageReceive]
+    reads: List[StageReceive],
+    compression: ExchangeCompression
 ):
 
   /** The member as the handle carries it. */
@@ -52,7 +65,8 @@ final case class StageDirective(
         "start"    -> Json.fromLong(clock.start),
         "timeZone" -> Json.fromString(clock.timeZone)
       ),
-      "reads" -> Json.arr(reads.map { r =>
+      "compression" -> Json.fromString(compression.wire),
+      "reads"       -> Json.arr(reads.map { r =>
         Json.obj(
           "exchange"  -> Json.fromInt(r.exchange),
           "partition" -> Json.fromInt(r.partition),

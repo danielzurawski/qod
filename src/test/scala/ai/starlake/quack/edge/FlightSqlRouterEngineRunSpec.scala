@@ -21,6 +21,7 @@ import ai.starlake.quack.ondemand.telemetry.{
 }
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import ai.starlake.quack.edge.authz.{
+  ExchangeCompression,
   NodePrincipal,
   StageClock,
   StageDirective,
@@ -76,7 +77,8 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     StageClock(1761200000000000L, "UTC", "gregorian"),
     "00112233445566778899aabbccddeeff",
     Nil,
-    List(StageReceive(0, 0, List(StageSender("n-1", 1L))))
+    List(StageReceive(0, 0, List(StageSender("n-1", 1L)))),
+    ExchangeCompression.Lz4
   )
   private val Decision = SplitDecision(
     SplitDecision.Split,

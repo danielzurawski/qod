@@ -14,7 +14,9 @@
 #include <arrow/flight/client.h>
 #include <arrow/flight/server.h>
 #include <arrow/flight/server_middleware.h>
+#include <arrow/ipc/writer.h>
 #include <arrow/record_batch.h>
+#include <arrow/util/compression.h>
 #include <grpc/impl/channel_arg_names.h>
 #include <grpcpp/client_context.h>
 #include <grpcpp/server_builder.h>
@@ -414,8 +416,8 @@ private:
 
 class FlightTransport : public ExchangeTransport {
 public:
-	void Send(duckdb::ClientContext &context, const std::string &address, const std::string &credential,
-	          int64_t partition, duckdb::ColumnDataCollection &rows) override {
+	int64_t Send(duckdb::ClientContext &context, const std::string &address, const std::string &credential,
+	             int64_t partition, duckdb::ColumnDataCollection &rows, ExchangeCodec codec) override {
 		auto client = ClientFor(address);
 		ArrowRowWriter writer(context, rows.Types());
 		SchemaGuard exported;
@@ -427,6 +429,11 @@ public:
 		flight::FlightCallOptions call;
 		call.headers.emplace_back(kExchangeCredentialHeader, credential);
 		call.headers.emplace_back(kExchangePartitionHeader, std::to_string(partition));
+		// Arrow IPC body compression of every record batch; the receiver's reader decompresses whatever it reads.
+		if (codec != ExchangeCodec::NONE) {
+			auto compression = codec == ExchangeCodec::ZSTD ? arrow::Compression::ZSTD : arrow::Compression::LZ4_FRAME;
+			call.write_options.codec = std::shared_ptr<arrow::util::Codec>(Check(arrow::util::Codec::Create(compression)));
+		}
 		// The stream ends by the credential's expiry (the run's) at the latest, whatever the receiver does.
 		auto expires = CredentialExpiry(credential);
 		auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -496,6 +503,8 @@ public:
 		}
 		std::shared_ptr<arrow::Buffer> ack;
 		auto read = put.reader->ReadMetadata(&ack);
+		// The record batches' IPC bodies as written, after compression (the schema and metadata messages left out).
+		auto wire = put.writer->stats().total_serialized_body_size;
 		auto closed = put.writer->Close();
 		if (!closed.ok() || !read.ok()) {
 			throw failed(closed.ok() ? read : closed);
@@ -504,13 +513,27 @@ public:
 			context.BlockingInterruptCheck();
 			throw std::runtime_error("the receiver did not acknowledge the stream's rows");
 		}
+		return wire;
 	}
 
 private:
-	//! Writes `batch`, in halves while a half is past the client's write limit. A single row past it is not
-	//! written: `past` is then its message's size.
+	//! Writes `batch`, in halves while a half is past the client's write limit, on its uncompressed IPC message
+	//! (which the receiver allocates whatever the codec) or on its wire message. A single row past either is not
+	//! written: `past` is then that message's size.
 	static arrow::Status WriteBounded(flight::FlightStreamWriter &writer, const arrow::RecordBatch &batch,
 	                                  int64_t &past) {
+		int64_t uncompressed = 0;
+		auto sized = arrow::ipc::GetRecordBatchSize(batch, &uncompressed);
+		if (!sized.ok()) {
+			return sized;
+		}
+		if (uncompressed > kMaxExchangeMessageBytes - kFlightDataFramingBytes) {
+			if (batch.num_rows() <= 1) {
+				past = uncompressed;
+				return arrow::Status::Invalid("a row past the exchange's message bound");
+			}
+			return WriteHalves(writer, batch, past);
+		}
 		auto status = writer.WriteRecordBatch(batch);
 		auto too_large = flight::FlightWriteSizeStatusDetail::UnwrapStatus(status);
 		if (!too_large) {
@@ -520,6 +543,11 @@ private:
 			past = too_large->actual();
 			return status;
 		}
+		return WriteHalves(writer, batch, past);
+	}
+
+	static arrow::Status WriteHalves(flight::FlightStreamWriter &writer, const arrow::RecordBatch &batch,
+	                                 int64_t &past) {
 		auto half = batch.num_rows() / 2;
 		auto first = WriteBounded(writer, *batch.Slice(0, half), past);
 		if (!first.ok()) {

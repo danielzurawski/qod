@@ -141,7 +141,7 @@ def test_probe_version_refuses_a_qod_node_without_the_exchange():
 def test_probe_version_refuses_a_qod_node_of_another_protocol():
     # A node one protocol behind enforces nothing in the engine; the manager's handles keep it
     # unroutable, and the join refuses to start it at all.
-    for other in (qod_node.NODE_PROTOCOL - 1, qod_node.NODE_PROTOCOL + 1, 14):
+    for other in (qod_node.NODE_PROTOCOL - 1, qod_node.NODE_PROTOCOL + 1, 2):
         out = MARKER.replace(f"protocol={qod_node.NODE_PROTOCOL};", f"protocol={other};")
         with pytest.raises(qod_node.WrongProtocol, match=f"node protocol {other}"):
             qod_node.probe_version(Path("q"), run=lambda *a, **kw: _Done(out + "\n"))

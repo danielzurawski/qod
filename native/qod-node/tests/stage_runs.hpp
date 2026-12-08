@@ -37,7 +37,7 @@ inline Answer RunStages(duckdb::Connection &con, const qod::StageGraph &graph, c
 		std::vector<std::vector<int64_t>> reads;
 		for (auto &input : stage.inputs) {
 			auto &exchange = graph.exchanges[static_cast<size_t>(input.exchange)];
-			auto partition = exchange.kind == qod::ExchangeKind::HASH ? task.task : 0;
+			auto partition = qod::Partitioned(exchange.kind) ? task.task : 0;
 			if (seen.insert({input.exchange, partition}).second) {
 				reads.push_back({input.exchange, partition, sent[{input.exchange, partition}]});
 			}

@@ -1,6 +1,7 @@
 package ai.starlake.quack.split.engine
 
 import ai.starlake.quack.edge.authz.{
+  ExchangeCompression,
   ExchangeOpening,
   NodeKeys,
   StageClock,
@@ -52,7 +53,8 @@ object RunNode:
 /** The texts of one run over its [[Schedule]]: each receiving node's open directive and each task's
   * stage directive, every credential signed for the receiving node it is presented to. `nodes` is
   * the claimed nodes in the schedule's order, the coordinator first; `expires` the instant (ms
-  * since the epoch) every text stops being honored.
+  * since the epoch) every text stops being honored; `compression` how every task compresses its
+  * sends.
   */
 final class Directives(
     schedule: Schedule,
@@ -60,7 +62,8 @@ final class Directives(
     run: String,
     clock: StageClock,
     expires: Long,
-    signer: ExchangeSigner
+    signer: ExchangeSigner,
+    compression: ExchangeCompression
 ):
   require(nodes.size == schedule.nodes, "a node for each place of the schedule")
 
@@ -105,4 +108,4 @@ final class Directives(
     val reads = state.reads(s, t).map { (e, p, senders) =>
       StageReceive(e, p, senders.map((m, rows) => StageSender(nodes(m).id, rows)))
     }
-    StageDirective(clock, run, sends, reads)
+    StageDirective(clock, run, sends, reads, compression)

@@ -27,9 +27,13 @@
 // Refusals travel as the stream's error status, "QoD: ..." text, never quoting the credential.
 //
 // A message is at most kMaxExchangeMessageBytes, the server's gRPC receive limit, which binds a sender the
-// middleware admitted. A sender splits a batch that would pass it into smaller ones and refuses a row that
-// alone would, before writing it: the send fails (exchange_send_failed) and the receiver appends nothing of
-// the stream.
+// middleware admitted. A sender may compress its record batches (the directive's codec) and holds each record batch
+// to the bound both on the wire and uncompressed: it splits a batch that would pass it into smaller ones and
+// refuses a row that alone would, before writing it: the send fails (exchange_send_failed) and the receiver appends
+// nothing of the stream. A dictionary message (an ENUM column's values) is bounded on the wire only. Residual:
+// Arrow 26's Flight server gives a DoPut reader no IpcReadOptions or memory pool, so a crafted compressed body from
+// a sender holding a valid credential can still declare a large uncompressed buffer, which the receiver allocates
+// outside DuckDB's memory_limit; honest senders stay within the bound.
 
 #include "exchange_node.hpp"
 

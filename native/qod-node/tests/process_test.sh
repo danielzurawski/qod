@@ -112,7 +112,7 @@ new_node_dirs shared
 
 # --- build marker ---------------------------------------------------------------------------------
 marker="$("$node_bin" --build-info)"
-if [[ ! "$marker" =~ ^qod-node-build-info:protocol=13\;duckdb=v[0-9]+\.[0-9]+\.[0-9]+\;duckdb_source=[0-9a-f]+\;exchange=(true|false)$ ]]; then
+if [[ ! "$marker" =~ ^qod-node-build-info:protocol=14\;duckdb=v[0-9]+\.[0-9]+\.[0-9]+\;duckdb_source=[0-9a-f]+\;exchange=(true|false)$ ]]; then
   fail "unexpected build marker: $marker"
 fi
 # Whether this build serves the distributed engine's exchange (QOD_NODE_EXCHANGE).

@@ -35,7 +35,8 @@ std::string Directive(const std::string &run, const std::vector<std::pair<int64_
 }
 
 std::string Send(const std::string &run, const std::string &rows, const std::string &exchanges) {
-	return "SELECT exchange, \"partition\", sum(rows)::BIGINT, sum(bytes) > 0 FROM system.main.qod_exchange_send((" +
+	return "SELECT exchange, \"partition\", sum(rows)::BIGINT, sum(bytes) > 0, sum(wire)::BIGINT FROM "
+	       "system.main.qod_exchange_send((" +
 	       rows + "), " + Quoted(run) + ", " + exchanges + ") GROUP BY ALL ORDER BY ALL";
 }
 
@@ -775,7 +776,9 @@ int main() {
 	Expect(answer.rows.size() == 3, "one answer per partition");
 	int64_t total = 0;
 	for (size_t p = 0; p < answer.rows.size(); p++) {
-		Expect(answer.rows[p][0] == "4" && answer.rows[p][1] == std::to_string(p) && answer.rows[p][3] == "true",
+		// The rows stay in this node's store: nothing went on the wire.
+		Expect(answer.rows[p][0] == "4" && answer.rows[p][1] == std::to_string(p) && answer.rows[p][3] == "true" &&
+		           answer.rows[p][4] == "0",
 		       "partition " + std::to_string(p) + "'s answer");
 		total += std::stoll(answer.rows[p][2]);
 	}

@@ -172,6 +172,8 @@ struct ExchangeSpec {
 	std::vector<std::pair<int64_t, std::string>> keys;
 	int64_t partitions = 1;
 	std::vector<int64_t> readers;
+	//! A range exchange's cut, as raw JSON; empty writes null.
+	std::string cut;
 };
 
 std::string GraphJson(const std::vector<StageSpec> &stages, const std::vector<ExchangeSpec> &exchanges) {
@@ -183,9 +185,10 @@ std::string GraphJson(const std::vector<StageSpec> &stages, const std::vector<Ex
 			keys += (k ? "," : "") + std::string("{\"col\":") + std::to_string(x.keys[k].first) + ",\"type\":\"" +
 			        x.keys[k].second + "\"}";
 		}
-		out += (e ? "," : "") + std::string("{\"from\":") + std::to_string(x.from) + ",\"id\":" + std::to_string(e) +
-		       ",\"keys\":[" + keys + "],\"kind\":\"" + x.kind + "\",\"partitions\":" +
-		       std::to_string(x.partitions) + ",\"readers\":" + Ints(x.readers) + "}";
+		out += (e ? "," : "") + std::string("{\"cut\":") + (x.cut.empty() ? std::string("null") : x.cut) +
+		       ",\"from\":" + std::to_string(x.from) + ",\"id\":" + std::to_string(e) + ",\"keys\":[" + keys +
+		       "],\"kind\":\"" + x.kind + "\",\"partitions\":" + std::to_string(x.partitions) +
+		       ",\"readers\":" + Ints(x.readers) + "}";
 	}
 	out += "],\"final\":" + std::to_string(stages.size() - 1) + ",\"stages\":[";
 	for (size_t s = 0; s < stages.size(); s++) {
@@ -217,10 +220,8 @@ std::string Whole(int64_t op) {
 	return "{\"cut\":null,\"op\":" + std::to_string(op) + "}";
 }
 
-//! A read of `op` cut on `column` of `type` into ranges at the bounds given (as text): (-inf, b0) with the NULLs,
-//! [b0, b1), ..., [bn, +inf).
-std::string CutText(int64_t op, const std::string &column, const std::string &type,
-                    const std::vector<std::string> &bounds) {
+//! The ranges of a cut at the bounds given (as text): (-inf, b0) with the NULLs, [b0, b1), ..., [bn, +inf).
+std::string RangesText(const std::vector<std::string> &bounds) {
 	std::string ranges;
 	for (size_t i = 0; i <= bounds.size(); i++) {
 		auto lo = i == 0 ? std::string("null") : "\"" + bounds[i - 1] + "\"";
@@ -228,8 +229,19 @@ std::string CutText(int64_t op, const std::string &column, const std::string &ty
 		ranges += (i ? "," : "") + std::string("{\"hi\":") + hi + ",\"lo\":" + lo +
 		          ",\"nulls\":" + (i == 0 ? "true" : "false") + "}";
 	}
-	return "{\"cut\":{\"column\":\"" + column + "\",\"ranges\":[" + ranges + "],\"type\":\"" + type +
+	return "[" + ranges + "]";
+}
+
+//! A read of `op` cut on `column` of `type` into ranges at the bounds given (as text).
+std::string CutText(int64_t op, const std::string &column, const std::string &type,
+                    const std::vector<std::string> &bounds) {
+	return "{\"cut\":{\"column\":\"" + column + "\",\"ranges\":" + RangesText(bounds) + ",\"type\":\"" + type +
 	       "\"},\"op\":" + std::to_string(op) + "}";
+}
+
+//! A range exchange's cut: `type` and the ranges at `bounds`, as a cut read of the same family has them.
+std::string RangeCutText(const std::string &type, const std::vector<std::string> &bounds) {
+	return "{\"ranges\":" + RangesText(bounds) + ",\"type\":\"" + type + "\"}";
 }
 
 //! A read of `op` cut on `column` (BIGINT) at the bounds given.
@@ -674,6 +686,50 @@ int main() {
 		                      {"gather", 2, {}, 1, {3}}});
 	    },
 	    true);
+	// t stays in its cut ranges on k; u is moved by range into them on its own k (Search.join's range move). u's k are
+	// the multiples of 3, so the bounds 300 and 699 are values u and t both hold: the cut read and the CASE must
+	// place a key equal to a bound in the same task.
+	auto range_join = [](const Planned &p, const std::string &key_type) {
+		auto join = p.Of("comparison_join")[0];
+		auto aggregate = p.Of("aggregate")[0];
+		auto t_slot = p.SlotOf(join, p.Get("t"));
+		auto u_slot = 1 - t_slot;
+		auto u_side = p.Op(join).children[static_cast<size_t>(u_slot)];
+		StageSpec right {u_side, 1, p.Under(u_side, {}), {}, {Whole(p.Get("u"))}, {}, {0}};
+		StageSpec joined {aggregate, 3, p.Under(aggregate, {{join, u_slot}}), {{aggregate, "partial"}},
+		                  {Cut(p.Get("t"), "k", {300, 699})}, {{0, join, u_slot}}, {1}};
+		StageSpec last {p.root, 1, p.Under(p.root, {{aggregate, 0}}), {{aggregate, "final"}}, {}, {{1, aggregate, 0}},
+		                {}};
+		ExchangeSpec moved {"range", 0, {{p.Column(u_side, "k"), key_type}}, 3, {1},
+		                    RangeCutText("BIGINT", {"300", "699"})};
+		return GraphJson({right, joined, last}, {moved, {"gather", 1, {}, 1, {2}}});
+	};
+	Composes(node, "a range join", join_sql, [range_join](const Planned &p) { return range_join(p, "BIGINT"); }, true);
+	Refused(node, "a range exchange keyed on another type than its cut's", join_sql,
+	        [range_join](const Planned &p) { return range_join(p, "INTEGER"); },
+	        "bad stage graph: a range exchange's key not of its cut's type");
+
+	// A LEFT join whose preserved side is moved by range on a key holding NULLs: each of its rows, the NULL-keyed ones
+	// included, lands in exactly one task (the NULLs in task 0), so every unmatched row is kept once. t's n holds 0 to
+	// 12 and NULLs, u's k holds 9 but not 4: the bound 9 matches on both sides, the bound 4 only on t's.
+	Composes(
+	    node, "a left join whose preserved side moves by range with NULL keys",
+	    "SELECT count(*) AS c, count(u.k) AS m, sum(t.v) AS s FROM t LEFT JOIN u ON t.n = u.k",
+	    [](const Planned &p) {
+		    auto join = p.Of("comparison_join")[0];
+		    auto aggregate = p.Of("aggregate")[0];
+		    auto t_slot = p.SlotOf(join, p.Get("t"));
+		    auto t_side = p.Op(join).children[static_cast<size_t>(t_slot)];
+		    StageSpec left {t_side, 1, p.Under(t_side, {}), {}, {Whole(p.Get("t"))}, {}, {0}};
+		    StageSpec joined {aggregate, 3, p.Under(aggregate, {{join, t_slot}}), {{aggregate, "partial"}},
+		                      {Cut(p.Get("u"), "k", {4, 9})}, {{0, join, t_slot}}, {1}};
+		    StageSpec last {p.root, 1, p.Under(p.root, {{aggregate, 0}}), {{aggregate, "final"}}, {},
+		                    {{1, aggregate, 0}}, {}};
+		    ExchangeSpec moved {"range", 0, {{p.Column(t_side, "n"), "BIGINT"}}, 3, {1},
+		                        RangeCutText("BIGINT", {"4", "9"})};
+		    return GraphJson({left, joined, last}, {moved, {"gather", 1, {}, 1, {2}}});
+	    },
+	    false);
 	Composes(
 	    node, "a semi join", "SELECT count(*) AS c, sum(v) AS s FROM t WHERE k IN (SELECT k FROM u WHERE k > 100)",
 	    [](const Planned &p) { return Broadcast(p, p.Of("comparison_join")[0], "u", "t", p.Of("aggregate")[0]); },
@@ -1242,6 +1298,39 @@ int main() {
 	};
 	Expect(read(fake(same)).empty(), "the fake graph reads (" + read(fake(same)) + ")");
 	Expect(read(fake_hashed(same)).empty(), "the hashed fake graph reads (" + read(fake_hashed(same)) + ")");
+	// Stage 0 reads get 0 whole, moved by range into stage 1's two tasks, gathered into the final stage.
+	auto fake_ranged = [](const std::function<void(std::vector<StageSpec> &, std::vector<ExchangeSpec> &)> &change) {
+		std::vector<StageSpec> stages {{0, 1, {0}, {}, {Whole(0)}, {}, {0}},
+		                               {1, 2, {1}, {}, {}, {{0, 1, 0}}, {1}},
+		                               {2, 1, {2}, {}, {}, {{1, 2, 0}}, {}}};
+		std::vector<ExchangeSpec> exchanges {{"range", 0, {{0, "BIGINT"}}, 2, {1}, RangeCutText("BIGINT", {"5"})},
+		                                     {"gather", 1, {}, 1, {2}}};
+		change(stages, exchanges);
+		return GraphJson(stages, exchanges);
+	};
+	Expect(read(fake_ranged(same)).empty(), "the ranged fake graph reads (" + read(fake_ranged(same)) + ")");
+	read_refused("a range exchange without a cut", fake_ranged([](auto &, auto &e) { e[0].cut = ""; }),
+	             "bad stage graph: a range exchange's cut");
+	read_refused("a range exchange on two keys",
+	             fake_ranged([](auto &, auto &e) { e[0].keys = {{0, "BIGINT"}, {0, "BIGINT"}}; }),
+	             "bad stage graph: a range exchange's keys");
+	read_refused("a range exchange with a range per partition missing",
+	             fake_ranged([](auto &, auto &e) { e[0].cut = RangeCutText("BIGINT", {"5", "9"}); }),
+	             "bad stage graph: a range exchange's ranges");
+	read_refused("a range exchange whose ranges leave a gap",
+	             fake_ranged([](auto &, auto &e) {
+		             e[0].cut = "{\"ranges\":[{\"hi\":\"5\",\"lo\":null,\"nulls\":true},{\"hi\":null,\"lo\":\"6\","
+		                        "\"nulls\":false}],\"type\":\"BIGINT\"}";
+	             }),
+	             "bad stage graph: a cut's ranges not contiguous");
+	read_refused("a cut on a gather", fake_ranged([](auto &, auto &e) { e[1].cut = RangeCutText("BIGINT", {}); }),
+	             "bad stage graph: a cut on an exchange that does not range");
+	// A partial never sends by range: its final regroups whatever it reads, so it reads one gathered or hashed stream.
+	read_refused("a partial's exchange ranged",
+	             fake([](auto &, auto &e) {
+		             e[0] = {"range", 0, {{0, "BIGINT"}}, 1, {1}, RangeCutText("BIGINT", {})};
+	             }),
+	             "bad stage graph: a partial's exchange that neither gathers nor hashes");
 	std::vector<std::pair<std::string, std::string>> existing {
 	    {"a reader twice", fake([](auto &, auto &e) { e[0].readers = {1, 1}; })},
 	    {"an input slot twice", fake([](auto &s, auto &) { s[1].inputs = {{0, 1, 0}, {0, 1, 0}}; })},

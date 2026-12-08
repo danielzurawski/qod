@@ -126,7 +126,7 @@ object EngineDifferentialSpec:
         smallTableBytes = 4096
       ),
       CostModel(1000000),
-      Set(ExchangeKind.Hash, ExchangeKind.Gather)
+      Set(ExchangeKind.Hash, ExchangeKind.Gather, ExchangeKind.Range)
     )
   )
 
