@@ -260,6 +260,26 @@ std::string SplitInTwo(const Planned &p, int64_t inner, int64_t tasks, const std
 	return GraphJson({scan, last}, {{"gather", 0, {}, 1, {1}}});
 }
 
+//! `aggregate` partial in a stage of three tasks reading `read`, hashed on its first output column (typed `type`)
+//! into a final stage of two tasks, gathered into a last stage holding what sits above it.
+std::string SplitHashed(const Planned &p, int64_t aggregate, const std::string &read, const std::string &type) {
+	int64_t parent = -1;
+	for (auto &op : p.ops) {
+		for (auto child : op.children) {
+			if (child == aggregate) {
+				parent = op.id;
+			}
+		}
+	}
+	auto slot = p.SlotOf(parent, aggregate);
+	StageSpec scan {aggregate, 3, p.Under(aggregate, {}), {{aggregate, "partial"}}, {read}, {}, {0}};
+	StageSpec merge {aggregate, 2, p.Under(aggregate, {{aggregate, 0}}), {{aggregate, "final"}}, {}, {{0, aggregate, 0}},
+	                 {1}};
+	StageSpec last {p.root, 1, p.Under(p.root, {{parent, slot}}), {}, {}, {{1, parent, slot}}, {}};
+	return GraphJson({scan, merge, last},
+	                 {{"hash", 0, {{p.Op(aggregate).output[0], type}}, 2, {1}}, {"gather", 1, {}, 1, {2}}});
+}
+
 //! The subtree of `op`'s child `slot` that reads `small` whole in one task, broadcast into a stage of three
 //! tasks cut on `big`'s k that runs `op` and everything up to `aggregate` (partial); gathered into the final.
 std::string Broadcast(const Planned &p, int64_t op, const std::string &small, const std::string &big, int64_t aggregate) {
@@ -525,6 +545,59 @@ int main() {
 		                            {CutText(p.Get("a3"), "x", "DECIMAL(15,2)", {"1.00", "2.00"})});
 	    },
 	    false);
+	// A grouping-sets aggregate runs whole (Search.rolledUp): with a native average, the writer's own SQL renders
+	// its sets and its GROUPING() calls; without one, DuckDB's exporter does.
+	ComposesExactly(node, "a whole rollup holding a native average and GROUPING()",
+	                "SELECT g, k % 2 AS p, avg(n) AS a, count(*) AS c, GROUPING(g, k % 2) AS gr FROM avn "
+	                "GROUP BY ROLLUP (g, k % 2)",
+	                whole_avn, false);
+	ComposesExactly(node, "a whole cube holding a native average of a DECIMAL",
+	                "SELECT g, k % 2 AS p, avg(x) AS a FROM avn GROUP BY CUBE (g, k % 2)", whole_avn, false);
+	Composes(node, "whole grouping sets with no average",
+	         "SELECT g, k % 3 AS p, count(*) AS c, GROUPING(k % 3) AS gr FROM avn GROUP BY GROUPING SETS ((g), (k % 3), ())",
+	         whole_avn, false);
+	// Split at the finest grouping: each task's partial groups by every group, the gathered final makes the sets.
+	ComposesExactly(node, "a split rollup holding a native average and GROUPING()",
+	                "SELECT g, k % 2 AS p, avg(n) AS a, count(*) AS c, GROUPING(g, k % 2) AS gr FROM avn "
+	                "GROUP BY ROLLUP (g, k % 2)",
+	                split_avn, false);
+	ComposesExactly(node, "a split cube of DECIMAL sums and extremes",
+	                "SELECT g, k % 2 AS p, sum(x) AS s, min(x) AS lo, max(x) AS hi FROM avn GROUP BY CUBE (g, k % 2)",
+	                split_avn, false);
+	ComposesExactly(node, "a split rollup over no rows answers its grand total",
+	                "SELECT g, count(*) AS c, sum(n) AS s, GROUPING(g) AS gr FROM avn WHERE k < 0 GROUP BY ROLLUP (g)",
+	                split_avn, false);
+	Refused(
+	    node, "a split grouping-sets aggregate hashed into its final", "SELECT g, count(*) AS c FROM avn GROUP BY ROLLUP (g)",
+	    [](const Planned &p) {
+		    return SplitHashed(p, p.Of("aggregate")[0], Cut(p.Get("avn"), "k", {3, 6}), "VARCHAR");
+	    },
+	    "a split grouping-sets aggregate that does not gather");
+	// Whole in a stage of several tasks, a grouping-sets aggregate needs every row under it in every task: over a
+	// table each task reads whole (the planner's replicated input) it composes, each task's sets joined to its own
+	// range of the cut side; over rows the tasks split it is refused, whichever renders it (the writer's own SQL for a
+	// native average, DuckDB's exporter otherwise) and whether a cut or a hash exchange splits them.
+	Composes(node, "a whole rollup read whole in every task of a cut join",
+	         "SELECT r.p, r.gr, sum(r.c) AS s, count(*) AS n FROM t JOIN (SELECT k % 5 AS p, count(*) AS c, "
+	         "GROUPING(k % 5) AS gr FROM avn GROUP BY ROLLUP (k % 5)) r ON t.k % 6 = COALESCE(r.p, 5) GROUP BY r.p, r.gr",
+	         [](const Planned &p) {
+		         return WholeUnderGather(p, p.Of("comparison_join")[0], 3,
+		                                 {Cut(p.Get("t"), "k", {300, 700}), Whole(p.Get("avn"))});
+	         },
+	         false);
+	auto whole_rollup_cut = [](const Planned &p) {
+		return WholeUnderGather(p, p.Of("aggregate")[0], 3, {Cut(p.Get("avn"), "k", {3, 6})});
+	};
+	Refused(node, "a whole rollup over a cut read", "SELECT g, count(*) AS c FROM avn GROUP BY ROLLUP (g)",
+	        whole_rollup_cut, "a whole grouping-sets aggregate over rows its tasks split");
+	Refused(node, "a whole rollup holding a native average over a cut read",
+	        "SELECT g, avg(n) AS a, GROUPING(g) AS gr FROM avn GROUP BY ROLLUP (g)", whole_rollup_cut,
+	        "a whole grouping-sets aggregate over rows its tasks split");
+	Refused(
+	    node, "a whole rollup over a hash exchange's partitions",
+	    "SELECT g, count(*) AS c FROM avn GROUP BY ROLLUP (g) ORDER BY g",
+	    [](const Planned &p) { return HashedUnder(p, p.Of("aggregate")[0], "g", "VARCHAR", "avn", "k"); },
+	    "a whole grouping-sets aggregate over rows its tasks split");
 
 	// A node whose trusted init SQL turned DuckDB's rewrite off keeps every average native, even one with no group.
 	{

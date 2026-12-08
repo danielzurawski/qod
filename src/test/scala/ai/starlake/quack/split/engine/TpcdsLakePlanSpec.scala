@@ -85,14 +85,13 @@ class TpcdsLakePlanSpec extends AnyFlatSpec with Matchers:
 object TpcdsLakePlanSpec:
 
   /** The queries qod-node does not describe, so the defaults keep them on one node, by its reason:
-    * grouping sets (a `ROLLUP`); no volatile function, as the `error()` DuckDB adds to a scalar
-    * subquery that may return more than one row (q06, q14, q44, q54, q58) is described; and no join
-    * side that nothing reads holding an expression that may raise (`eliminable_join`).
+    * none. No volatile function, as the `error()` DuckDB adds to a scalar subquery that may return
+    * more than one row (q06, q14, q44, q54, q58) is described; and no join side that nothing reads
+    * holding an expression that may raise (`eliminable_join`).
     */
   val Refused: List[(String, List[String])] = List(
     "volatile_function" -> Nil,
-    "eliminable_join"   -> Nil,
-    "grouping_sets"     -> List("q05", "q14", "q18", "q22", "q67", "q70", "q77", "q80", "q86")
+    "eliminable_join"   -> Nil
   )
 
   /** The stage graph of a decision to split, indented with its keys sorted, or the reason it keeps

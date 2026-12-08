@@ -1913,99 +1913,99 @@
       "files" : [
         {
           "id" : 0,
-          "pathHash" : -910206811836832976,
+          "pathHash" : -4707509565493816750,
           "recordCount" : 374749,
           "sizeBytes" : 12876251
         },
         {
           "id" : 1,
-          "pathHash" : -5580793579023047278,
+          "pathHash" : 2222572608471222883,
           "recordCount" : 375859,
-          "sizeBytes" : 12917321
+          "sizeBytes" : 12917731
         },
         {
           "id" : 2,
-          "pathHash" : -4790447773590555144,
+          "pathHash" : -8432048042539670085,
           "recordCount" : 374308,
           "sizeBytes" : 12853719
         },
         {
           "id" : 3,
-          "pathHash" : -3715631140908765851,
+          "pathHash" : -1342656117298118661,
           "recordCount" : 374663,
-          "sizeBytes" : 12867735
+          "sizeBytes" : 12867890
         },
         {
           "id" : 4,
-          "pathHash" : 1749054809475303965,
+          "pathHash" : 3737216161842079161,
           "recordCount" : 375880,
-          "sizeBytes" : 12911717
+          "sizeBytes" : 12911912
         },
         {
           "id" : 5,
-          "pathHash" : -6842894680944401589,
+          "pathHash" : 2241767215647284598,
           "recordCount" : 374577,
-          "sizeBytes" : 12862331
+          "sizeBytes" : 12862547
         },
         {
           "id" : 6,
-          "pathHash" : -3415696034285034647,
+          "pathHash" : 3979588024559914599,
           "recordCount" : 374480,
-          "sizeBytes" : 12863950
+          "sizeBytes" : 12864205
         },
         {
           "id" : 7,
-          "pathHash" : 6978929437568545926,
+          "pathHash" : 6047624430558794013,
           "recordCount" : 375155,
-          "sizeBytes" : 12889888
+          "sizeBytes" : 12889898
         },
         {
           "id" : 8,
-          "pathHash" : -488518971616580740,
+          "pathHash" : 1544281142187336301,
           "recordCount" : 375453,
           "sizeBytes" : 12895434
         },
         {
           "id" : 9,
-          "pathHash" : -3418796972948738324,
+          "pathHash" : 5018127811326436774,
           "recordCount" : 375684,
-          "sizeBytes" : 12904406
+          "sizeBytes" : 12904410
         },
         {
           "id" : 10,
-          "pathHash" : 6151832836977198935,
+          "pathHash" : 8307180516233450684,
           "recordCount" : 374732,
           "sizeBytes" : 12871943
         },
         {
           "id" : 11,
-          "pathHash" : 5482908677199556354,
+          "pathHash" : 9220058169966431736,
           "recordCount" : 375043,
-          "sizeBytes" : 12882661
+          "sizeBytes" : 12882276
         },
         {
           "id" : 12,
-          "pathHash" : -4544010648887677223,
+          "pathHash" : 3892175433212807506,
           "recordCount" : 375388,
-          "sizeBytes" : 12900454
+          "sizeBytes" : 12900451
         },
         {
           "id" : 13,
-          "pathHash" : -705450271429556739,
+          "pathHash" : 2515936546863266035,
           "recordCount" : 374518,
-          "sizeBytes" : 12862583
+          "sizeBytes" : 12862579
         },
         {
           "id" : 14,
-          "pathHash" : -4585006298025479830,
+          "pathHash" : -6554441437273344483,
           "recordCount" : 374623,
-          "sizeBytes" : 12870375
+          "sizeBytes" : 12869915
         },
         {
           "id" : 15,
-          "pathHash" : -8216395482720108088,
+          "pathHash" : -7884221619550236652,
           "recordCount" : 376103,
-          "sizeBytes" : 12925062
+          "sizeBytes" : 12925059
         }
       ],
       "id" : 1,
@@ -2017,7 +2017,7 @@
         "l_orderkey"
       ],
       "stats" : {
-        "fileSizeBytes" : 206155830,
+        "fileSizeBytes" : 206156220,
         "recordCount" : 6001215
       }
     },
@@ -3100,97 +3100,97 @@
       "files" : [
         {
           "id" : 16,
-          "pathHash" : -5015974067827797615,
+          "pathHash" : 7623663163634875158,
           "recordCount" : 93751,
           "sizeBytes" : 3511953
         },
         {
           "id" : 17,
-          "pathHash" : 4349148006258031757,
+          "pathHash" : -5628455737681873795,
           "recordCount" : 93752,
           "sizeBytes" : 3512479
         },
         {
           "id" : 18,
-          "pathHash" : -4203753715804109895,
+          "pathHash" : 1959911518246410312,
           "recordCount" : 93752,
           "sizeBytes" : 3511557
         },
         {
           "id" : 19,
-          "pathHash" : 4107063659072876069,
+          "pathHash" : 5460907242494548810,
           "recordCount" : 93745,
           "sizeBytes" : 3511687
         },
         {
           "id" : 20,
-          "pathHash" : -5057524043294855494,
+          "pathHash" : 5612069749128293102,
           "recordCount" : 93751,
           "sizeBytes" : 3514662
         },
         {
           "id" : 21,
-          "pathHash" : -5590554919059630681,
+          "pathHash" : -2988100921118701732,
           "recordCount" : 93752,
           "sizeBytes" : 3512560
         },
         {
           "id" : 22,
-          "pathHash" : -6925075093896631836,
+          "pathHash" : -2915342704395445098,
           "recordCount" : 93752,
           "sizeBytes" : 3511348
         },
         {
           "id" : 23,
-          "pathHash" : 3967526979475475185,
+          "pathHash" : 395882629242254882,
           "recordCount" : 93745,
           "sizeBytes" : 3512027
         },
         {
           "id" : 24,
-          "pathHash" : 6831781724341628871,
+          "pathHash" : 7448236695204458195,
           "recordCount" : 93751,
           "sizeBytes" : 3511856
         },
         {
           "id" : 25,
-          "pathHash" : 7102269566282342824,
+          "pathHash" : 618618896414852080,
           "recordCount" : 93752,
           "sizeBytes" : 3509229
         },
         {
           "id" : 26,
-          "pathHash" : -1614218554833410659,
+          "pathHash" : 4725100292170380062,
           "recordCount" : 93752,
           "sizeBytes" : 3511410
         },
         {
           "id" : 27,
-          "pathHash" : 4859524655915419921,
+          "pathHash" : -7489184864963488565,
           "recordCount" : 93745,
           "sizeBytes" : 3510852
         },
         {
           "id" : 28,
-          "pathHash" : 7018162025618299439,
+          "pathHash" : 3715244177257372461,
           "recordCount" : 93751,
           "sizeBytes" : 3511760
         },
         {
           "id" : 29,
-          "pathHash" : -1329082324380193377,
+          "pathHash" : 1896723521199601184,
           "recordCount" : 93752,
           "sizeBytes" : 3509286
         },
         {
           "id" : 30,
-          "pathHash" : 6352871877144067949,
+          "pathHash" : -3108172194159079734,
           "recordCount" : 93752,
           "sizeBytes" : 3511948
         },
         {
           "id" : 31,
-          "pathHash" : 7175277223497577122,
+          "pathHash" : 413876766766078542,
           "recordCount" : 93745,
           "sizeBytes" : 3510364
         }
@@ -3531,49 +3531,49 @@
       "files" : [
         {
           "id" : 32,
-          "pathHash" : 2226884563444963983,
+          "pathHash" : 613713430162835120,
           "recordCount" : 100000,
           "sizeBytes" : 5308810
         },
         {
           "id" : 33,
-          "pathHash" : -2076333326929429780,
+          "pathHash" : 7551787404362558027,
           "recordCount" : 100000,
           "sizeBytes" : 5310113
         },
         {
           "id" : 34,
-          "pathHash" : -1344162181410519822,
+          "pathHash" : -5662647661263724077,
           "recordCount" : 100000,
           "sizeBytes" : 5311679
         },
         {
           "id" : 35,
-          "pathHash" : -7428048994895866110,
+          "pathHash" : -9090099019958125156,
           "recordCount" : 100000,
           "sizeBytes" : 5313322
         },
         {
           "id" : 36,
-          "pathHash" : 8561928044290646685,
+          "pathHash" : 6940844267170433725,
           "recordCount" : 100000,
           "sizeBytes" : 5310937
         },
         {
           "id" : 37,
-          "pathHash" : 7844130201392016243,
+          "pathHash" : -5282344917582086057,
           "recordCount" : 100000,
           "sizeBytes" : 5312573
         },
         {
           "id" : 38,
-          "pathHash" : 1087290985016223690,
+          "pathHash" : 8206278349478685455,
           "recordCount" : 100000,
           "sizeBytes" : 5316290
         },
         {
           "id" : 39,
-          "pathHash" : 7128295232534740583,
+          "pathHash" : 8549119066873241144,
           "recordCount" : 100000,
           "sizeBytes" : 5310502
         }
@@ -4166,49 +4166,49 @@
       "files" : [
         {
           "id" : 40,
-          "pathHash" : 8655413169352667746,
+          "pathHash" : 4313353334975554775,
           "recordCount" : 25000,
           "sizeBytes" : 797163
         },
         {
           "id" : 41,
-          "pathHash" : 7192959292353370209,
+          "pathHash" : -1032744820001040150,
           "recordCount" : 25000,
           "sizeBytes" : 795698
         },
         {
           "id" : 42,
-          "pathHash" : -3000466129926674665,
+          "pathHash" : 7551240452256254841,
           "recordCount" : 25000,
           "sizeBytes" : 796096
         },
         {
           "id" : 43,
-          "pathHash" : -2990338395924815964,
+          "pathHash" : 3650902410653838084,
           "recordCount" : 25000,
           "sizeBytes" : 795396
         },
         {
           "id" : 44,
-          "pathHash" : -5616350126873051002,
+          "pathHash" : -6468183647306499539,
           "recordCount" : 25000,
           "sizeBytes" : 795602
         },
         {
           "id" : 45,
-          "pathHash" : -4372426947124247332,
+          "pathHash" : 1562745060753391051,
           "recordCount" : 25000,
           "sizeBytes" : 797035
         },
         {
           "id" : 46,
-          "pathHash" : 2505695076546460547,
+          "pathHash" : 3541437450773542324,
           "recordCount" : 25000,
           "sizeBytes" : 796091
         },
         {
           "id" : 47,
-          "pathHash" : -409719301248101472,
+          "pathHash" : -2926265182226709972,
           "recordCount" : 25000,
           "sizeBytes" : 796205
         }
@@ -4738,49 +4738,49 @@
       "files" : [
         {
           "id" : 48,
-          "pathHash" : -8807444505325140735,
+          "pathHash" : -6819160911195498942,
           "recordCount" : 18750,
           "sizeBytes" : 1548478
         },
         {
           "id" : 49,
-          "pathHash" : -2208758666998006651,
+          "pathHash" : 8499288940174265269,
           "recordCount" : 18750,
           "sizeBytes" : 1546731
         },
         {
           "id" : 50,
-          "pathHash" : 7138726328836078118,
+          "pathHash" : 6321416118505440631,
           "recordCount" : 18750,
           "sizeBytes" : 1540817
         },
         {
           "id" : 51,
-          "pathHash" : 1168155025922465588,
+          "pathHash" : -6267900338222094591,
           "recordCount" : 18750,
           "sizeBytes" : 1542760
         },
         {
           "id" : 52,
-          "pathHash" : 8444575600272187580,
+          "pathHash" : -2616967816294291974,
           "recordCount" : 18750,
           "sizeBytes" : 1543632
         },
         {
           "id" : 53,
-          "pathHash" : 2908589222776662066,
+          "pathHash" : -8618766599848034761,
           "recordCount" : 18750,
           "sizeBytes" : 1543042
         },
         {
           "id" : 54,
-          "pathHash" : -7351859711121132998,
+          "pathHash" : 8460979554043872091,
           "recordCount" : 18750,
           "sizeBytes" : 1542197
         },
         {
           "id" : 55,
-          "pathHash" : 722622833403697299,
+          "pathHash" : -2459959449766297429,
           "recordCount" : 18750,
           "sizeBytes" : 1547618
         }
@@ -5051,25 +5051,25 @@
       "files" : [
         {
           "id" : 56,
-          "pathHash" : -7964102756626835038,
+          "pathHash" : 4358687979714071798,
           "recordCount" : 2500,
           "sizeBytes" : 201087
         },
         {
           "id" : 57,
-          "pathHash" : 851508553191680731,
+          "pathHash" : -9033716061234349310,
           "recordCount" : 2500,
           "sizeBytes" : 199534
         },
         {
           "id" : 58,
-          "pathHash" : 5305549583129437050,
+          "pathHash" : -5949763513809963503,
           "recordCount" : 2500,
           "sizeBytes" : 199052
         },
         {
           "id" : 59,
-          "pathHash" : 9008596032428125680,
+          "pathHash" : -4074088692850566795,
           "recordCount" : 2500,
           "sizeBytes" : 198648
         }
@@ -5151,7 +5151,7 @@
       "files" : [
         {
           "id" : 60,
-          "pathHash" : -2892453963105215943,
+          "pathHash" : 8758809536885054392,
           "recordCount" : 25,
           "sizeBytes" : 2489
         }

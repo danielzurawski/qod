@@ -274,6 +274,104 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     val v = d.get("big", BigCols, BigRows, catalog = "other")
     plan(d.build(d.projection(v, v.cols))).outcome shouldBe Left("unknown_size")
 
+  it should "run a rollup whole in one task over a split aggregate, as TPC-DS q05 does" in:
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, BigRows)
+    val inner = b.aggregate(
+      big,
+      List(big.cols(1), big.cols(3)),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows / 1000
+    )
+    val rolled = b.aggregate(
+      inner,
+      List(inner.cols(0), inner.cols(1)),
+      List(("sum", Some(inner.cols(2)), false)),
+      BigRows / 1000,
+      sets = Some(List(List(0, 1), List(0), Nil)),
+      grouping = true
+    )
+    val g = graph(b.build(b.projection(rolled, rolled.cols)))
+    holding(g, rolled.op).tasks shouldBe 1
+    g.stages.flatMap(_.ops.filter(_.op == rolled.op).map(_.mode)) shouldBe List(OpMode.Whole)
+    holding(g, big.op).tasks should be > 1
+
+  it should "never run a rollup whole in every task of an input hashed on its groups" in:
+    // The inner aggregate is hashed on its groups, which are exactly the rollup's: each task holds
+    // every row of its finest groups, but a coarser set needs every task's rows. Run whole there,
+    // each task would answer the grand total of its own rows; the sum above keeps the rollup's own
+    // rows off the gather, so whole in every hashed task would be the cheapest placement.
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, BigRows)
+    val inner = b.aggregate(
+      big,
+      List(big.cols(1), big.cols(3)),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows / 4
+    )
+    val rolled = b.aggregate(
+      inner,
+      List(inner.cols(0), inner.cols(1)),
+      List(("sum", Some(inner.cols(2)), false)),
+      BigRows / 4,
+      sets = Some(List(List(0, 1), List(0), Nil)),
+      grouping = true
+    )
+    val g = graph(b.build(summed(b, rolled, rolled.cols(2))))
+    // The rollup's input is spread on a hash of exactly its groups.
+    val hashedInner = runs(g, inner.op).filter(_._2 != OpMode.Partial)
+    hashedInner.map(_._3).forall(_ > 1) shouldBe true
+    val innerKeys = read(g, g.stage(hashedInner.head._1)).collect {
+      case e if e.kind == ExchangeKind.Hash => e.keys.map(_.col)
+    }
+    innerKeys.exists(k =>
+      k == List(big.cols(1), big.cols(3)) || k == List(inner.cols(0), inner.cols(1))
+    ) shouldBe true
+    // One task holds the rolled op, fed by a gather: of its partial results, or of its input.
+    val placed = runs(g, rolled.op).filter(_._2 != OpMode.Partial)
+    placed.map(r => (r._2, r._3)) should (equal(List((OpMode.Final, 1))) or equal(
+      List((OpMode.Whole, 1))
+    ))
+    read(g, g.stage(placed.head._1)).map(_.kind).distinct shouldBe List(ExchangeKind.Gather)
+    runs(g, rolled.op).map(_._2) should (equal(List(OpMode.Partial, OpMode.Final)) or equal(
+      List(OpMode.Whole)
+    ))
+
+  it should "split a rollup over a large input at its finest grouping, the sets made in one final task" in:
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val rolled = b.aggregate(
+      big,
+      List(big.cols(1)),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows / 1000,
+      sets = Some(List(List(0), Nil)),
+      grouping = true
+    )
+    val g = graph(b.build(b.projection(rolled, rolled.cols)))
+    g.stages.flatMap(_.ops.filter(_.op == rolled.op).map(_.mode)) shouldBe List(
+      OpMode.Partial,
+      OpMode.Final
+    )
+    g.exchanges.map(_.kind) shouldBe List(ExchangeKind.Gather)
+
+  it should "never split a rollup whose calls do not decompose" in:
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val median = b.aggregate(
+      big,
+      List(big.cols(1)),
+      List(("median", Some(big.cols(2)), false)),
+      BigRows / 1000,
+      sets = Some(List(List(0), Nil))
+    )
+    plan(b.build(b.projection(median, median.cols))).outcome match
+      case Left(reason) => reason shouldBe "one_node_cheaper"
+      case Right(p)     =>
+        p.graph.stages.flatMap(_.ops.filter(_.op == median.op).map(_.mode)) shouldBe List(
+          OpMode.Whole
+        )
+
   it should "refuse gets of several catalogs" in:
     val b      = new FactsBuilder
     val big    = b.get("big", BigCols, BigRows)

@@ -8,7 +8,9 @@
   version 12). A node an earlier release started refuses this manager's handles, the health probe's
   included, so it is never routed to until it restarts; on Kubernetes pull this release's node
   image, and fleet servers need this release's `qod fleet join`. Only a node of this protocol reads
-  the task a handle now carries, which is why an older one may not serve.
+  the task a handle now carries, which is why an older one may not serve. A protocol 14 node started
+  before grouping sets were distributed (a snapshot build) answers plan facts format 2, so its
+  statements run on one node (`facts_unreadable`) until it restarts.
 - **Liquibase 0062 names every stored row policy and is one way.** Each policy becomes `<role>_all`
   (the role name lowercased, cut to 50 characters; `_2`, `_3` on a clash within a table). Rolling
   back needs a restore, so back up the control-plane database first.
@@ -125,6 +127,9 @@
 - **The planner prices a broadcast against a whole read.** A small table under the broadcast limit is
   either read whole in every task of a join stage or broadcast, whichever costs less, since a stage of
   more tasks than nodes reads a whole table several times per node.
+- **ROLLUP, CUBE and GROUPING SETS queries distribute.** A grouping-sets aggregate runs whole in one
+  task above a distributed input, or is split at its finest grouping, each task's partial gathered
+  into one final task that makes the sets.
 - Restart every node after upgrading: node protocol 14.
 
 ### Fixed

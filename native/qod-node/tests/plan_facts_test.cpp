@@ -157,7 +157,7 @@ int main() {
 
 	// ---- the envelope
 	auto constant = FactsOf(con, "SELECT 42 AS answer");
-	Expect(constant.object.at("v").integer == qod::kPlanFactsVersion, "version 2");
+	Expect(constant.object.at("v").integer == qod::kPlanFactsVersion, "version 3");
 	Expect(RefusalOf(constant).empty(), "no refusal");
 	Expect(Text(constant.object.at("schema")) == R"([{"name":"answer","type":"INTEGER"}])", "the schema");
 	Expect(constant.object.at("result").array.size() == 1, "one result column");
@@ -300,7 +300,48 @@ int main() {
 	              "recursive_cte");
 	ExpectRefusal(con, "SELECT * FROM t POSITIONAL JOIN u", "positional_join");
 	ExpectRefusal(con, "SELECT * FROM t ASOF JOIN u ON t.g = u.w AND t.k >= u.k", "asof_join");
-	ExpectRefusal(con, "SELECT g, k, count(*) AS c FROM t GROUP BY ROLLUP (g, k)", "grouping_sets");
+	// ---- grouping sets: described; the group columns of a rolled-up aggregate pass nothing through
+	{
+		auto facts = FactsOf(con, "SELECT g, k, count(*) AS c, GROUPING(g, k) AS gr FROM t GROUP BY ROLLUP (g, k)");
+		auto aggregates = Ops(facts, "aggregate");
+		Expect(aggregates.size() == 1, "a rollup is one aggregate");
+		if (aggregates.size() == 1) {
+			auto &op = aggregates[0]->object;
+			// DuckDB lists a rollup's sets from the coarsest one.
+			Expect(Text(op.at("sets")) == "[[],[0],[0,1]]", "rollup sets (), (g), (g, k): " + Text(op.at("sets")));
+			auto &calls = op.at("groupingCalls").array;
+			Expect(calls.size() == 1 && calls[0].object.at("groups").array.size() == 2, "one GROUPING(g, k) call");
+			auto &output = op.at("output").array;
+			Expect(calls.size() == 1 && output.back().integer == calls[0].object.at("column").integer,
+			       "the GROUPING() column is the aggregate's last");
+			for (auto &group : op.at("groups").array) {
+				auto &column = Column(facts, group.object.at("column").integer);
+				Expect(column.object.find("from") == column.object.end(), "a rolled-up group passes nothing through");
+			}
+		}
+	}
+	{
+		auto facts = FactsOf(con, "SELECT g, k, sum(k) AS s FROM t GROUP BY CUBE (g, k)");
+		auto aggregates = Ops(facts, "aggregate");
+		Expect(aggregates.size() == 1 && aggregates[0]->object.at("sets").array.size() == 4, "a cube of two has four sets");
+		Expect(aggregates.size() == 1 && aggregates[0]->object.at("groupingCalls").array.empty(), "no GROUPING call");
+	}
+	{
+		auto facts = FactsOf(con, "SELECT g, k, count(*) AS c FROM t GROUP BY GROUPING SETS ((g), (k))");
+		auto aggregates = Ops(facts, "aggregate");
+		Expect(aggregates.size() == 1 && aggregates[0]->object.at("sets").array.size() == 2, "two grouping sets");
+	}
+	{
+		// A plain GROUP BY keeps the format it had: no sets, no calls, its groups passed through.
+		auto facts = FactsOf(con, "SELECT g, count(*) AS c FROM t GROUP BY g");
+		auto aggregates = Ops(facts, "aggregate");
+		Expect(aggregates.size() == 1 && aggregates[0]->object.find("sets") == aggregates[0]->object.end(),
+		       "a plain aggregate has no sets member");
+		if (aggregates.size() == 1) {
+			auto group = aggregates[0]->object.at("groups").array.at(0).object.at("column").integer;
+			Expect(Column(facts, group).object.count("from") == 1, "a plain group passes its column through");
+		}
+	}
 	ExpectRefusal(con, "SELECT k FROM t LIMIT 10%", "limit_expression");
 	ExpectRefusal(con, "SELECT * FROM (VALUES (1), (2)) AS v(x)", "unknown_operator");
 	ExpectRefusal(con, "SELECT unnest([1, 2, 3]) AS x", "unknown_operator");
@@ -851,7 +892,7 @@ int main() {
 		    [&] { text = qod::AnswerPlanFacts(*con.context, "SELECT 42 AS answer", {}, {}); });
 		return text;
 	}());
-	Expect(answer.object.at("v").integer == 2, "the answer text parses back");
+	Expect(answer.object.at("v").integer == 3, "the answer text parses back");
 
 	// ---- DuckLake: the kind, and time travel
 	auto loaded = con.Query("LOAD ducklake");

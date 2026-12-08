@@ -331,10 +331,10 @@ final class Search(
       o.body match
         case OpBody.Join(_, conditions, _, _) =>
           conditions.filter(_.equality).flatMap(c => c.left.flatMap(col) ++ c.right.flatMap(col))
-        case OpBody.Aggregate(groups, _) => groups.flatMap(g => col(g.key))
-        case OpBody.Window(windows)      => windows.flatMap(_.partitions.flatMap(col))
-        case OpBody.Distinct(_, on, _)   => on.flatMap(col)
-        case _                           => Nil
+        case OpBody.Aggregate(groups, _, _, _) => groups.flatMap(g => col(g.key))
+        case OpBody.Window(windows)            => windows.flatMap(_.partitions.flatMap(col))
+        case OpBody.Distinct(_, on, _)         => on.flatMap(col)
+        case _                                 => Nil
     }.toSet
     def ancestors(c: Int): List[Int] = c :: facts.column(c).from.toList.flatMap(ancestors)
     direct.flatMap(ancestors)
@@ -343,9 +343,9 @@ final class Search(
 
   private def alternatives(op: FactOp): Either[String, List[Alt]] =
     op.body match
-      case _: OpBody.Get                        => Right(get(op))
-      case OpBody.Filter | OpBody.Projection    => Right(passThrough(op))
-      case OpBody.Aggregate(groups, aggregates) => Right(aggregate(op, groups, aggregates))
+      case _: OpBody.Get                                   => Right(get(op))
+      case OpBody.Filter | OpBody.Projection               => Right(passThrough(op))
+      case a: OpBody.Aggregate                             => Right(aggregate(op, a))
       case OpBody.Join(joinType, conditions, _, nullAware) =>
         val pairs = if nullAware || !KnownJoins(joinType) then Nil else pairsOf(conditions)
         Right(join(op, joinType, pairs))
@@ -382,7 +382,7 @@ final class Search(
     op.body match
       case _: OpBody.TopN | _: OpBody.Limit | _: OpBody.Window => false
       case OpBody.Distinct(distinctType, _, _)                 => distinctType == "distinct"
-      case OpBody.Aggregate(_, calls)                          =>
+      case OpBody.Aggregate(_, calls, _, _)                    =>
         calls.forall { call =>
           Stable(call.function) || (Exact(call.function) && call.args.forall {
             case FactKey.Col(col, cast) => !Inexact(cast.getOrElse(typeOf(col)))
@@ -549,12 +549,36 @@ final class Search(
       case _                  => Nil
     direct ++ hashedBoth ++ oneSided ++ broadcastRight ++ broadcastLeft ++ gathered
 
+  private def aggregate(op: FactOp, agg: OpBody.Aggregate): List[Alt] =
+    if agg.rolled then rolledUp(op, agg) else grouped(op, agg.groups, agg.aggregates)
+
+  /** A grouping-sets aggregate. A set that leaves a group out sums the rows of every value of that
+    * group, so no task holding part of the rows can make its rows: it runs whole, over rows one
+    * task holds or every task holds (kept replicated only when [[stable]]), else gathered; or, when
+    * its calls decompose, split at its finest grouping, every task's partial results gathered into
+    * one final task that makes the sets (never hashed: a coarser set needs every task's rows). The
+    * split is priced as any GROUP BY at its finest grouping: DuckDB estimates a rolled aggregate at
+    * about its input rows, so usually [[CostModel.AssumedGroups]] per task. The final's work over
+    * every set is not priced, so a rollup over a nearly unique key tuple (TPC-DS q67) gathers about
+    * every row into one task and may be slower than one node.
+    */
+  private def rolledUp(op: FactOp, agg: OpBody.Aggregate): List[Alt] =
+    val c          = facts.op(op.children.head)
+    val decomposes = agg.aggregates.forall(a => decomposable(a) && !a.distinct && !a.orderBy)
+    val fromInput  = table(c.id).flatMap { a =>
+      a.dist match
+        case Dist.Single | Dist.Replicated => List(whole(op, a, a.dist))
+        case Dist.Spread(t, _)             =>
+          if decomposes then split(op, c, agg.groups, a, t, hashedToo = false) else Nil
+    }
+    fromInput ++ single(c).map(whole(op, _, Dist.Single)).toList
+
   /** An aggregate: whole where its input already keeps each group in one task; partial per task,
     * then hashed on the groups or gathered, then final, when every call decomposes; the input
     * hashed on the group keys; a lone `count(DISTINCT x)` with no group hashed on x, its counts
     * summed on the gather; else gathered.
     */
-  private def aggregate(op: FactOp, groups: List[GroupKey], calls: List[AggregateCall]): List[Alt] =
+  private def grouped(op: FactOp, groups: List[GroupKey], calls: List[AggregateCall]): List[Alt] =
     val c          = facts.op(op.children.head)
     val plainInput = groups.collect {
       // One guard with the filters in covers and partitioned (no collated column): keep all three.
@@ -562,29 +586,18 @@ final class Search(
     }.toSet
     val edges      = groups.collect { case GroupKey(out, FactKey.Col(col, None)) => col -> out }
     val inputKeys  = keysOf(groups.map(_.key))
-    val outputKeys = groups.map(g => ExchangeKey(g.column, typeOf(g.column)))
     val decomposes = calls.forall(a => decomposable(a) && !a.distinct && !a.orderBy)
-    def within(p: Placement): Boolean        = covers(p, plainInput)
-    def split(a: Alt, tasks: Int): List[Alt] =
-      val partialBytes         = CostModel.partialRows(rows(op), rows(c), tasks) * width(op.output)
-      val partial              = a.copy(plan = PNode.Op(op.id, OpMode.Partial, List(a.plan)))
-      def finalOf(m: Alt): Alt = m.copy(plan = PNode.Op(op.id, OpMode.Final, List(m.plan)))
-      val gathered             = finalOf(move(partial, partialBytes, ExchangeKind.Gather, Nil, 1))
-      val hashedOut            =
-        Option.when(groups.nonEmpty && outputKeys.forall(k => Placement.hashable(k.typeName)))(
-          finalOf(
-            move(partial, partialBytes, ExchangeKind.Hash, outputKeys, partitions(partialBytes))
-          )
-        )
-      gathered :: hashedOut.toList
-    val fromInput = table(c.id).flatMap { a =>
+    def within(p: Placement): Boolean = covers(p, plainInput)
+    val fromInput                     = table(c.id).flatMap { a =>
       a.dist match
         case Dist.Single | Dist.Replicated => List(whole(op, a, a.dist))
         case Dist.Spread(t, p)             =>
           val kept = Option.when(groups.nonEmpty && within(p))(
             whole(op, a, Dist.Spread(t, Placement.carry(p, op.output.toSet, edges)))
           )
-          kept.toList ++ (if decomposes && kept.isEmpty then split(a, t) else Nil)
+          kept.toList ++
+            (if decomposes && kept.isEmpty then split(op, c, groups, a, t, hashedToo = true)
+             else Nil)
     }
     val rehashed = inputKeys.filter(_ => groups.nonEmpty).toList.flatMap { keys =>
       hashed(c, keys, partitions(bytes(c))).map { a =>
@@ -605,6 +618,32 @@ final class Search(
         }
       case _ => Nil
     fromInput ++ rehashed ++ countDistinct ++ single(c).map(whole(op, _, Dist.Single)).toList
+
+  /** `op` split over `a`'s `tasks` tasks: partial results gathered into one final task and, when
+    * `hashedToo` and every group hashes, partial results hashed on the groups into final tasks.
+    */
+  private def split(
+      op: FactOp,
+      c: FactOp,
+      groups: List[GroupKey],
+      a: Alt,
+      tasks: Int,
+      hashedToo: Boolean
+  ): List[Alt] =
+    val outputKeys           = groups.map(g => ExchangeKey(g.column, typeOf(g.column)))
+    val partialBytes         = CostModel.partialRows(rows(op), rows(c), tasks) * width(op.output)
+    val partial              = a.copy(plan = PNode.Op(op.id, OpMode.Partial, List(a.plan)))
+    def finalOf(m: Alt): Alt = m.copy(plan = PNode.Op(op.id, OpMode.Final, List(m.plan)))
+    val gathered             = finalOf(move(partial, partialBytes, ExchangeKind.Gather, Nil, 1))
+    val hashedOut            =
+      Option.when(
+        hashedToo && groups.nonEmpty && outputKeys.forall(k => Placement.hashable(k.typeName))
+      )(
+        finalOf(
+          move(partial, partialBytes, ExchangeKind.Hash, outputKeys, partitions(partialBytes))
+        )
+      )
+    gathered :: hashedOut.toList
 
   /** The keys as exchange keys (each column cast to the key's type), when every key is a column
     * hashed as a type with no collation.

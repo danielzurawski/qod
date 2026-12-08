@@ -270,6 +270,54 @@ object DifferentialQueries:
     )
   )
 
+  /** Grouping sets above distributed inputs, each run whole or split at its finest grouping into
+    * one gathered final task: a rollup, a cube with GROUPING() and native averages of an integer
+    * and of a DECIMAL (the stage writer's own SQL), sets over a left join whose NULL keys
+    * GROUPING() tells from rolled-up rows, a rollup over a join of four tables, and a rollup over a
+    * union of small aggregates (TPC-DS q05's shape).
+    */
+  val Rollups: List[DiffQuery] = List(
+    DiffQuery(
+      "rollup1",
+      "SELECT o_orderstatus AS k1, o_orderpriority AS k2, count(*) AS a1, sum(o_totalprice) AS a2 " +
+        "FROM orders GROUP BY ROLLUP (o_orderstatus, o_orderpriority)",
+      false,
+      "rollup"
+    ),
+    DiffQuery(
+      "rollup2",
+      "SELECT l_returnflag AS k1, l_linestatus AS k2, GROUPING(l_returnflag, l_linestatus) AS a1, " +
+        "avg(l_quantity) AS a2, avg(l_linenumber) AS a3 FROM lineitem GROUP BY CUBE (l_returnflag, l_linestatus)",
+      false,
+      "rollup"
+    ),
+    DiffQuery(
+      "rollup3",
+      "SELECT c_mktsegment AS k1, o_orderstatus AS k2, GROUPING(o_orderstatus) AS a1, count(o_orderkey) AS a2 " +
+        "FROM customer LEFT JOIN orders ON c_custkey = o_custkey AND o_totalprice > 400000 " +
+        "GROUP BY GROUPING SETS ((c_mktsegment, o_orderstatus), (o_orderstatus), ())",
+      false,
+      "rollup"
+    ),
+    DiffQuery(
+      "rollup4",
+      "SELECT n_name AS k1, o_orderpriority AS k2, sum(l_extendedprice) AS a1, max(l_shipdate) AS a2 " +
+        "FROM lineitem JOIN orders ON l_orderkey = o_orderkey JOIN customer ON o_custkey = c_custkey " +
+        "JOIN nation ON c_nationkey = n_nationkey GROUP BY ROLLUP (n_name, o_orderpriority)",
+      false,
+      "rollup"
+    ),
+    DiffQuery(
+      "rollup5",
+      "SELECT ch AS k1, id AS k2, sum(s) AS a1, GROUPING(ch, id) AS a2 FROM (" +
+        "SELECT 'o' AS ch, o_custkey % 50 AS id, sum(o_totalprice) AS s FROM orders GROUP BY 2 " +
+        "UNION ALL SELECT 'l' AS ch, l_suppkey % 50 AS id, sum(l_extendedprice) AS s FROM lineitem GROUP BY 2" +
+        ") x GROUP BY ROLLUP (ch, id)",
+      false,
+      "rollup"
+    )
+  )
+
   /** The inner side of a LEFT JOIN that DuckDB's join elimination removes on one node (its rows are
     * DISTINCT and nothing above reads its column), holding an expression that raises: one node
     * never runs it and answers, where the stages would run it and fail. The node refuses their
@@ -395,10 +443,10 @@ object DifferentialQueries:
       "source column c0")
   )
 
-  /** Queries every run holds, whatever its seed and count: [[Raising]], [[OneNode]], then
-    * [[Reruns]].
+  /** Queries every run holds, whatever its seed and count: [[Raising]], [[Rollups]], [[OneNode]],
+    * then [[Reruns]].
     */
-  val Always: List[DiffQuery] = Raising ++ OneNode.map(_._1) ++ Reruns.map(_._1)
+  val Always: List[DiffQuery] = Raising ++ Rollups ++ OneNode.map(_._1) ++ Reruns.map(_._1)
 
   /** The queries file `stage_sql_diff_test` reads: `<name>\t<ordered>\t<sql>` per line. */
   def tsv(queries: List[DiffQuery]): String =

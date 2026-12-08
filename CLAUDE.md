@@ -196,7 +196,7 @@ know `qod_session` and is never routed to either. Nor is a node of an earlier no
 refuses every handle of another version, the probe's included (and a protocol 14 node refuses theirs).
 The handle carries a required `task` (`NodeTask`): `""` for an ordinary statement, and `"facts"` for
 the facts call of the distributed engine ("Distributed queries" below), which qod-node answers with the
-statement's plan facts v2 (`plan_facts.hpp`: the statement planned again without the node's policy insertion,
+statement's plan facts (format 3, `kPlanFactsVersion`; `plan_facts.hpp`: the statement planned again without the node's policy insertion,
 DuckDB's optimizer restricted to `FactsOptimizerHandling`'s allowlist) once it was decided like any
 statement, one row under the column `plan_facts`; a facts call does not run the statement. A handle
 naming `"plan"`, the earlier splitter's planning call, is refused: that call went with its `split_*`
@@ -1129,7 +1129,11 @@ broadcast and partition sizes, and `QOD_ENGINE_RUN_TIMEOUT_SEC`).
 profile's exchange carries `wireBytes`, the bytes on the wire, beside `bytes`. `wireBytes` is summed
 over every stream: a partition sent to several nodes counts once per node, so `wireBytes` can exceed
 `bytes`. A join may move its other side into the cut ranges of a range-cut side (`range` exchange),
-and the planner prices a broadcast against a small table's whole read in every task. Design:
+and the planner prices a broadcast against a small table's whole read in every task. A grouping-sets
+aggregate (ROLLUP, CUBE, GROUPING SETS: `Search.rolledUp`) runs whole over one task's rows or over rows
+every task holds, or, when its calls decompose, is split at its finest grouping, each task's partial
+gathered into one final task that makes the sets; it is never hashed, as a coarser set needs every
+task's rows, and the stage writer refuses a whole one over rows a stage's tasks split. Design:
 docs/superpowers/specs/2026-12-03-distributed-select-engine-design.md.
 
 **The decision** (`split.SplitDecider`, before any node is claimed). The gate: a lone SELECT outside a
@@ -1184,8 +1188,11 @@ input, the half rounded down, reads as unknown (`CostModel.groupsUnknown`): each
 then priced at no more than its rows and `CostModel.AssumedGroups` (100,000), and the exchange and
 the final stage from that; a lower estimate is used as it is. No setting changes it. The risk: a
 GROUP BY on a nearly unique key, an id over a large table, is distributed and shuffles every row,
-which may take longer than one node would. A cut whose every file holds NULLs saves nothing, so such
-a statement stays on one node (`one_node_cheaper`).
+which may take longer than one node would. A split grouping-sets aggregate is priced as a GROUP BY at
+its finest grouping and its final's work over the sets is not, so a rollup over a nearly unique key
+tuple (TPC-DS q67) gathers about every row into its one final task, which may take longer than one
+node would. A cut whose every file holds NULLs saves nothing, so such a statement stays on one node
+(`one_node_cheaper`).
 
 **The run** (`split.engine.EngineRunner`, its node calls `edge.quack.QuackEngineNodes`). In order:
 the coordinator and idle nodes that exchange are claimed (`held`, which routing ignores; fewer than 2

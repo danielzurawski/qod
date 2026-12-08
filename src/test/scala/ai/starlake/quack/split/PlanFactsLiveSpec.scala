@@ -9,6 +9,7 @@ import ai.starlake.quack.edge.authz.{
   ReadOnlyCatalogs
 }
 import ai.starlake.quack.ondemand.runtime.{LiveQodNode, QodNodeTestBinary, StubDecideServer}
+import ai.starlake.quack.split.engine.PlanFacts
 import cats.effect.unsafe.IORuntime
 import io.circe.Json
 import io.circe.parser.parse
@@ -21,8 +22,8 @@ import java.nio.file.{Files, Path}
 
 /** The facts call of the distributed engine (plan 1) end to end on a real qod-node, through the
   * manager's own handle mint and native client: a tenant user's statement under a `facts` handle
-  * answers its plan facts v2 instead of its rows, and the next statement under an ordinary handle
-  * runs. Cancelled without a qod-node build.
+  * answers its plan facts, in the format the manager reads (`PlanFacts.Version`), instead of its
+  * rows, and the next statement under an ordinary handle runs. Cancelled without a qod-node build.
   */
 class PlanFactsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
 
@@ -111,9 +112,9 @@ class PlanFactsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       case Right(List(List(text))) => parse(text).fold(e => fail(s"not JSON: $text ($e)"), identity)
       case other                   => fail(s"a facts call answered $other")
 
-  "a facts call" should "answer plan facts v2 instead of the rows" in {
+  "a facts call" should "answer plan facts in the manager's format instead of the rows" in {
     val answer = withConnection(conn => facts(conn, Statement))
-    answer.hcursor.get[Int]("v") shouldBe Right(2)
+    answer.hcursor.get[Int]("v") shouldBe Right(PlanFacts.Version)
     answer.hcursor.get[String]("refusal") shouldBe Right("")
     answer.hcursor.get[String]("hash").map(_.matches("[0-9a-f]{64}")) shouldBe Right(true)
     val operators =
@@ -169,7 +170,7 @@ class PlanFactsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
   it should "answer a refusal for a write, which does not run" in
     withConnection { conn =>
       val answer = facts(conn, "INSERT INTO t VALUES (9999, 1, 1.0)")
-      answer.hcursor.get[Int]("v") shouldBe Right(2)
+      answer.hcursor.get[Int]("v") shouldBe Right(PlanFacts.Version)
       answer.hcursor.get[String]("refusal") shouldBe Right("not_a_lone_select")
       answer.asObject.map(_.size) shouldBe Some(2)
       as(conn, "SELECT count(*) AS c FROM t", NodeTask.Statement) shouldBe Right(List(List("3000")))
