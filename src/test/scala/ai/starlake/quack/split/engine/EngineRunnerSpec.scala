@@ -69,17 +69,22 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       )
     )
 
-  /** What a task answers by default: one row of 1 MiB to every partition of each exchange its
-    * directive sends to, 256 KiB of it on the wire.
+  /** What a task answers when it sends one row of `bytes` bytes to every partition of each exchange
+    * its directive sends to, a quarter of them on the wire.
     */
-  private def sentAll(p: NodePrincipal): TaskAnswer =
+  private def sending(p: NodePrincipal, bytes: Long): TaskAnswer =
     TaskAnswer.Sent(
       p.stage.toList
         .flatMap(_.sends)
         .flatMap(s =>
-          (0 until s.partitions).map(part => SentRows(s.exchange, part, 1L, 1L << 20, 1L << 18))
+          (0 until s.partitions).map(part => SentRows(s.exchange, part, 1L, bytes, bytes / 4))
         )
     )
+
+  /** What a task answers by default: one row of 1 MiB to every partition of each exchange its
+    * directive sends to, 256 KiB of it on the wire.
+    */
+  private def sentAll(p: NodePrincipal): TaskAnswer = sending(p, 1L << 20)
 
   /** Names each text, and keeps every expiry it was asked to sign. */
   private final class Signer(expiries: ConcurrentLinkedQueue[java.lang.Long])
@@ -135,7 +140,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       engine: EngineConfig = EngineConfig(),
       snapshot: Option[Long] = Some(7L),
       plannedNodes: Option[Int] = None,
-      shapeShown: Boolean = true
+      shapeShown: Boolean = true,
+      plannedBytes: Map[Int, Double] = Map.empty,
+      bytesRead: Option[Long] = Some(4L << 30)
   ):
     val tracker       = new NodeLoadTracker
     val nodes         = new Nodes(tracker, writer, open, task)
@@ -188,10 +195,10 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
             Some("USE lake.main"),
             Some("shape"),
             Sql,
-            Decision,
+            Decision.copy(bytesRead = bytesRead),
             EnginePlanned(
               Facts,
-              EnginePlan(Graph, 1.0, Map.empty),
+              EnginePlan(Graph, 1.0, plannedBytes),
               snapshot,
               plannedNodes.getOrElse(nodeCount)
             ),
@@ -474,6 +481,52 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     h.nodes.calls("qod_exchange_close").sorted shouldBe List("n0", "n1", "n2")
     h.allReleased shouldBe true
     h.cooled shouldBe true
+  }
+
+  it should "end with gather_overrun, cooling the shape, at the first answer taking a gather past its limit" in {
+    // e1, the gather into the final stage, priced at 1 MB in a statement reading 4 GiB: its limit
+    // is the 1 GiB floor. Stage 1's tasks start together, task t on node t % 3: S1T0 sends e1
+    // 2 GiB, S1T1 and S1T2 never answer. e0, a hash exchange, is never judged.
+    val h = new Harness(
+      task = (_, p, sql) =>
+        if sql.startsWith("S0") then IO.pure(sentAll(p))
+        else if sql == "S1T0" then IO.pure(sending(p, 2L << 30))
+        else IO.never,
+      plannedBytes = Map(0 -> 1.0e6, 1 -> 1.0e6)
+    )
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.GatherOverrun, record) =>
+        record.tasks.count(_.status == StatementTask.Ok) shouldBe 9
+        record.tasks.count(_.status == StatementTask.Cancelled) shouldBe 2
+        record.tasks.map(_.mode).distinct shouldBe List(EngineRun.StageTask)
+      case other => fail(s"not a gather overrun: $other")
+    h.finalSent shouldBe empty
+    h.nodes.calls("qod_exchange_close").sorted shouldBe List("n0", "n1", "n2")
+    h.allReleased shouldBe true
+    h.callers.busy("acme", "alice") shouldBe false
+    h.cooled shouldBe true
+  }
+
+  it should "answer when every gather stays within its limit, however far past its plan" in {
+    // e1 receives eight answers of 1 MiB: 8 MiB, far past 8 x 1 byte, within the 1 GiB floor.
+    val h = new Harness(plannedBytes = Map(0 -> 1.0, 1 -> 1.0))
+    h.run() shouldBe a[SplitRunResult.Answered[?]]
+    h.finalSent.size shouldBe 1
+  }
+
+  it should "answer when a gather holds less than a quarter of the bytes the statement reads" in {
+    // 8 x 2 GiB = 16 GiB into e1 against 128 GiB read: within its 32 GiB limit.
+    val h = new Harness(
+      task = (_, p, _) => IO.pure(sending(p, 2L << 30)),
+      plannedBytes = Map(1 -> 1.0e6),
+      bytesRead = Some(128L << 30)
+    )
+    h.run() shouldBe a[SplitRunResult.Answered[?]]
+  }
+
+  it should "never judge a gather the plan holds no figure for" in {
+    val h = new Harness(task = (_, p, _) => IO.pure(sending(p, 2L << 30)))
+    h.run() shouldBe a[SplitRunResult.Answered[?]]
   }
 
   it should "read a send that fails at the run's limit as run_timeout, and one well before it as itself" in {
