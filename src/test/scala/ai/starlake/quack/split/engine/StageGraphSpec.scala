@@ -97,6 +97,18 @@ class StageGraphSpec extends AnyFlatSpec with Matchers:
   "StageGraph.check" should "accept a graph keeping every rule" in:
     StageGraph.check(graph) shouldBe None
 
+  it should "refuse a graph of one stage and a final stage that is not the last, as qod-node does" in:
+    // qod-node reads no graph of fewer than two stages, nor one whose final stage is not the last
+    // (stage_sql.cpp, ReadStageGraph).
+    val one = StageGraph(
+      List(Stage(0, 0, 1, List(StageOp(0, OpMode.Whole)), List(StageRead(0, None)), Nil, Nil)),
+      Nil,
+      0
+    )
+    StageGraph.check(one) shouldBe Some("a graph of fewer than two stages")
+    StageGraph.check(one.copy(stages = Nil)) shouldBe Some("a graph of fewer than two stages")
+    StageGraph.check(graph.copy(finalStage = 1)) shouldBe Some("the final stage is not the last")
+
   it should "refuse a final stage of several tasks" in:
     val bad = graph.copy(stages = graph.stages.updated(2, graph.stages(2).copy(tasks = 2)))
     StageGraph.check(bad) shouldBe Some("the final stage has more than one task")

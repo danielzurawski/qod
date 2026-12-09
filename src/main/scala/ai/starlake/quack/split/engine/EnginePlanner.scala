@@ -195,8 +195,11 @@ object EnginePlanner:
       p.settings
     )
 
-  /** What follows assembly, in this order: too many stages, a graph that does not run the facts
-    * whole or breaks the graph's own rules, a plan no cheaper than one node.
+  /** What follows assembly, in this order: too many stages; a graph qod-node refuses for its size
+    * ([[StageGraph.tooSmall]]: fewer than two stages, or the final stage not the last), which is
+    * `one_node_cheaper` whatever it costs (a plan of one stage is one node's own plan, and it can
+    * cost less than one node only when a key range narrowed its fact); a graph that does not run
+    * the facts whole or breaks the graph's own rules; a plan no cheaper than one node.
     */
   private[engine] def judge(
       facts: PlanFacts,
@@ -208,6 +211,7 @@ object EnginePlanner:
       readBytes: Long
   ): Either[String, EnginePlan] =
     if graph.stages.size > settings.maxStages then Left("too_many_stages")
+    else if StageGraph.tooSmall(graph) then Left("one_node_cheaper")
     else if StageGraph.check(graph).isDefined || runsWhole(facts, graph).isDefined then
       Left("invalid_graph")
     else if predictedSec >= oneNodeSec then Left("one_node_cheaper")
