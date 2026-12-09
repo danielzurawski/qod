@@ -44,10 +44,10 @@ RUN --mount=type=cache,sharing=locked,target=/root/.sbt \
     (cd /src/ui && npm ci)
 
 COPY . /src/
-# UiBuild.scala skips `npm ci` when ui/node_modules already exists - and the
-# cache-mount target above is always an existing (possibly empty) directory,
-# so we re-run `npm ci` here to guarantee the tsc/vite binaries are present
-# before `sbt assembly` invokes `npm run build`.
+# UiBuild.scala skips `npm ci` when ui/node_modules holds an install newer
+# than ui/package-lock.json, and the cache mount above can hold one from an
+# earlier build, so we re-run `npm ci` here to guarantee the tsc/vite
+# binaries match the lock file before `sbt assembly` invokes `npm run build`.
 RUN --mount=type=cache,sharing=locked,target=/root/.sbt \
     --mount=type=cache,sharing=locked,target=/root/.ivy2/cache \
     --mount=type=cache,sharing=locked,target=/root/.cache/coursier \
