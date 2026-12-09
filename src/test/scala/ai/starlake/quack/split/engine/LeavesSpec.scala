@@ -269,7 +269,6 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
       leaves,
       Map(0 -> List(ColumnRange(sDay, int64, range))),
       Catalog,
-      1L,
       8,
       Settings
     )
@@ -298,7 +297,6 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
         )
       ),
       Catalog,
-      1L,
       8,
       Settings
     )
@@ -310,4 +308,60 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
     import KeyRangeFixture.*
     val facts  = joined()
     val leaves = KeyRangeFixture.measure(facts)
-    (Leaves.narrowed(facts, leaves, Map.empty, Catalog, 1L, 8, Settings) eq leaves) shouldBe true
+    (Leaves.narrowed(facts, leaves, Map.empty, Catalog, 8, Settings) eq leaves) shouldBe true
+
+  it should "read no partition column nor sort expression of the catalog again, as measure read them" in:
+    import KeyRangeFixture.*
+    // The fixture's catalog, counting the two reads measure makes of each get and narrowing used to
+    // repeat for every get, narrowed or not: two catalog round trips per get, after the key range
+    // read and within the same planning deadline.
+    final class Counting(c: SplitCatalogReads) extends SplitCatalogReads:
+      val partitions = new java.util.concurrent.atomic.AtomicInteger()
+      val sorts      = new java.util.concurrent.atomic.AtomicInteger()
+      def tableId(schema: String, table: String, snapshot: Long): Option[Long] =
+        c.tableId(schema, table, snapshot)
+      def tableStats(tableId: Long): Option[TableStats]               = c.tableStats(tableId)
+      def columns(tableId: Long, snapshot: Long): List[CatalogColumn] = c.columns(tableId, snapshot)
+      def files(tableId: Long, snapshot: Long): List[DataFileInfo]    = c.files(tableId, snapshot)
+      def columnStats(
+          tableId: Long,
+          columnIds: List[Long],
+          files: List[DataFileInfo]
+      ): Map[Long, List[FileStat]] = c.columnStats(tableId, columnIds, files)
+      def partitionColumns(tableId: Long, snapshot: Long): List[Long] =
+        partitions.incrementAndGet()
+        c.partitionColumns(tableId, snapshot)
+      def sortExpressions(tableId: Long, snapshot: Long): List[String] =
+        sorts.incrementAndGet()
+        c.sortExpressions(tableId, snapshot)
+    val counting = new Counting(Catalog)
+    val facts    = joined()
+    val leaves   = Leaves.measure(facts, counting, "memory", 1L, 8, Settings).toOption.get
+    (counting.partitions.get(), counting.sorts.get()) shouldBe (2, 2)
+    val range    = KeyRange.Within(Bound(BigDecimal(1001), "1001"), Bound(BigDecimal(1365), "1365"))
+    val narrowed = Leaves.narrowed(
+      facts,
+      leaves,
+      Map(
+        0 -> List(
+          ColumnRange(CatalogColumn(100, "s_day", "int64"), SplitType.of("int64").get, range)
+        )
+      ),
+      counting,
+      8,
+      Settings
+    )
+    (counting.partitions.get(), counting.sorts.get()) shouldBe (2, 2)
+    // The same leaves and cuts as over the plain catalog.
+    narrowed shouldBe Leaves.narrowed(
+      facts,
+      KeyRangeFixture.measure(facts),
+      Map(
+        0 -> List(
+          ColumnRange(CatalogColumn(100, "s_day", "int64"), SplitType.of("int64").get, range)
+        )
+      ),
+      Catalog,
+      8,
+      Settings
+    )

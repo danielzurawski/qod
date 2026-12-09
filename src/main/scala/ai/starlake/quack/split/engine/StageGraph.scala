@@ -231,11 +231,11 @@ object StageGraph:
   def parse(text: String): Either[String, StageGraph] =
     io.circe.parser.decode[StageGraph](text).left.map(_.getMessage)
 
-  /** Whether qod-node refuses `g` for its size before anything else (stage_sql.cpp,
-    * ReadStageGraph): fewer than two stages, or the final stage not the last. A graph of one stage
-    * is one node's own plan; [[check]] refuses both shapes too.
+  /** Whether `g` holds fewer than two stages, which qod-node refuses before anything else
+    * (stage_sql.cpp, ReadStageGraph): a graph of one stage is one node's own plan. [[check]]
+    * refuses it, as it refuses a final stage that is not the last, which the node refuses with it.
     */
-  def tooSmall(g: StageGraph): Boolean = g.stages.size < 2 || g.finalStage != g.stages.size - 1
+  def tooFewStages(g: StageGraph): Boolean = g.stages.size < 2
 
   /** The structural rules every graph keeps (the format's invariants), as the first one broken;
     * None when it keeps them all. Among them, a read's keep with both bounds or none, at most
@@ -258,7 +258,7 @@ object StageGraph:
         Option.when(g.exchanges.zipWithIndex.exists((e, i) => e.id != i))(
           "exchange ids are not 0..n-1"
         ),
-      () => Option.when(n < 2)("a graph of fewer than two stages"),
+      () => Option.when(tooFewStages(g))("a graph of fewer than two stages"),
       () => Option.when(g.finalStage != n - 1)("the final stage is not the last"),
       () =>
         Option.when(n > 0 && g.stages.last.tasks != 1)("the final stage has more than one task"),

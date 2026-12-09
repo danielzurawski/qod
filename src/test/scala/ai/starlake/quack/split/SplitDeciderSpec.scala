@@ -19,6 +19,7 @@ import ai.starlake.quack.split.engine.{
   GetColumn,
   KeyAsk,
   KeyRange,
+  Leaf,
   Leaves,
   PlanFacts,
   Prepared,
@@ -199,7 +200,14 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
           EngineStep.Measured(
             Prepared(
               Facts,
-              Leaves(Map.empty, Map.empty),
+              // One get of the bytes the planning answers: one node's seconds as finish prices
+              // them, which the decider reads before the key range read.
+              Leaves(
+                bytes.fold(Map.empty[Int, Leaf])(b =>
+                  Map(0 -> Leaf(0, 1L, Nil, Nil, 0L, b, Nil, Nil))
+                ),
+                Map.empty
+              ),
               List(Ask),
               catalog,
               snapshot,
@@ -844,14 +852,14 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     val (log, out) = recording("test.split.failurelog.note")
     var now        = 1000L
     val failures   = new SplitDecider.FailureLog(log, () => now, 60000L)
-    failures.note("planner", "invalid_graph")
-    failures.note("planner", "invalid_graph")
+    failures.note("planner", "invalid_graph", SplitDecider.InvalidGraphMeaning)
+    failures.note("planner", "invalid_graph", SplitDecider.InvalidGraphMeaning)
     out.list.size shouldBe 1
     now += 60000L
-    failures.note("planner", "invalid_graph")
+    failures.note("planner", "invalid_graph", SplitDecider.InvalidGraphMeaning)
     out.list.size shouldBe 2
     out.list.get(0).getFormattedMessage shouldBe
-      "split decision: planner answered invalid_graph, a bug of the manager's; the statement runs on one node"
+      "split decision: planner answered invalid_graph (a bug of the manager's); the statement runs on one node"
   }
 
   it should "never throw" in {
@@ -957,8 +965,73 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
       )
     ).decide()
     out.list.asScala.map(_.getFormattedMessage) shouldBe List(
-      "key range read: key_ranges answered refused, a bug of the manager's; the planner plans without key ranges"
+      "key range read: key_ranges answered refused (the manager's own SQL refused, or the node failed to run it); the planner plans without key ranges"
     )
+  }
+
+  it should "not read the key ranges of a cooling shape, and answer cooling_down as it did with them" in {
+    val h = new Harness(
+      measured = true,
+      rangeSql = Some(RangeSql),
+      keyRows = IO.pure(Answered10To20)
+    )
+    h.stats.coolDown(Key, "s1", System.currentTimeMillis() + 60000L)
+    h.decide() shouldBe
+      Some(oneNode("cooling_down", Some("cooling_down"), Some(3 * Gib), pipelineBreaker = true))
+    h.keyRangeArgs shouldBe None
+    h.finishedWith.asScala.toList shouldBe List(Map.empty)
+  }
+
+  it should "not read the key ranges when one node reads the facts under QOD_SPLIT_MIN_SECONDS, and answer not_worth_it as it did with them" in {
+    // 1 GiB at 2.5 s a GiB: 2.5 s, under the 5 s minimum, whatever the ranges would narrow.
+    val h = new Harness(
+      bytes = Some(Gib),
+      measured = true,
+      rangeSql = Some(RangeSql),
+      keyRows = IO.pure(Answered10To20)
+    )
+    h.decide() shouldBe
+      Some(oneNode("not_worth_it", Some("default_rate"), Some(Gib), pipelineBreaker = true))
+    h.keyRangeArgs shouldBe None
+    h.finishedWith.asScala.toList shouldBe List(Map.empty)
+    // At the minimum, the read runs.
+    val at = new Harness(
+      cfg = SplitConfig(minSeconds = 2.5),
+      bytes = Some(Gib),
+      measured = true,
+      rangeSql = Some(RangeSql),
+      keyRows = IO.pure(Answered10To20)
+    )
+    at.decide()
+    at.keyRangeArgs.map(_._3) shouldBe Some(RangeSql)
+  }
+
+  it should "note at ERROR a ranged plan refused invalid_graph, though the plan with no range answers" in {
+    def ranged(refusal: String): (Harness, ListAppender[ILoggingEvent]) =
+      val (log, out) = recording(s"test.split.ranges.fallback.$refusal")
+      val h          = new Harness(
+        measured = true,
+        rangeSql = Some(RangeSql),
+        keyRows = IO.pure(Answered10To20),
+        planned = Some(
+          EnginePlanning(Some(3 * 2.5), Right(Plan), Some(3 * Gib), rangedRefusal = Some(refusal))
+        ),
+        failureLog = new SplitDecider.FailureLog(log, () => System.currentTimeMillis(), 60000L)
+      )
+      (h, out)
+    val (h, out) = ranged("invalid_graph")
+    // The answer is the plan with no range's, as before.
+    h.decide().map(_.reason) shouldBe Some("would_split")
+    h.decide().map(_.reason) shouldBe Some("would_split")
+    out.list.asScala.map(e => (e.getLevel, e.getFormattedMessage)).toList shouldBe List(
+      ch.qos.logback.classic.Level.ERROR ->
+        ("split decision: planner with key ranges answered invalid_graph (a bug of the manager's); " +
+          "the plan with no key range answers")
+    )
+    // A ranged plan refused for another reason is the planner's own answer: nothing to note.
+    val (quiet, nothing) = ranged("one_node_cheaper")
+    quiet.decide().map(_.reason) shouldBe Some("would_split")
+    nothing.list.asScala shouldBe empty
   }
 
   it should "give a slow read half the planning bound, then plan without it" in {
@@ -990,7 +1063,9 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     )
     h.decide().map(_.reason) shouldBe Some("would_split")
     val bound = h.keyRangeArgs.get._4
-    bound should be > Duration.Zero
+    // Half of the 1.2 s left, less what ran between the facts call and the read: never the 1 s
+    // half of the bound, never a fraction of what was left.
+    bound should be >= 400.millis
     bound should be <= 600.millis
     h.finishedWith.asScala.toList shouldBe List(Map.empty)
   }

@@ -577,12 +577,12 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     h.finalSent.size shouldBe 1
   }
 
-  it should "answer when a gather holds less than a quarter of the bytes the statement reads" in {
-    // 8 x 2 GiB = 16 GiB into e1 against 128 GiB read: within its 32 GiB limit.
+  it should "answer when a gather holds less than a quarter of the bytes the plan reads" in {
+    // 8 x 2 GiB = 16 GiB into e1 against the 128 GiB the plan reads: within its 32 GiB limit.
     val h = partials(
       task = (_, p, _) => IO.pure(sending(p, 2L << 30)),
       plannedBytes = Map(1 -> 1.0e6),
-      bytesRead = Some(128L << 30)
+      readBytes = Some(128L << 30)
     )
     h.run() shouldBe a[SplitRunResult.Answered[?]]
   }

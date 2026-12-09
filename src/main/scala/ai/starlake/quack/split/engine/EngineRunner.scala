@@ -589,7 +589,7 @@ final class EngineRunner(
                             GatherGuard.overrun(
                               graph,
                               r.planned.plan.plannedBytes,
-                              Some(r.planned.plan.readBytes),
+                              r.planned.plan.readBytes,
                               next.exchangeBytes
                             ) match
                               case Some(o) =>

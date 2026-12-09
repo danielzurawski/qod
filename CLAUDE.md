@@ -1210,12 +1210,15 @@ principal (`QuackHttpAdapter.systemRows`) within half of what is left of `QOD_SP
 and never more than half of it. The answer narrows the fact's files (`>= lo`, `<= hi` on the
 column's statistics) before the search, the cuts are found again on what remains, and every read of
 the fact in the stage graph carries `keep` (`col >= lo AND col <= hi`, `false` when the read found
-no key), which qod-node's stage writer adds to every task. A read that fails, is refused (logged: it
-is the manager's own SQL) or times out plans the statement without ranges; so does a busy catalog
-permit at the second step. A ranged plan the planner would refuse while the plan without ranges
-splits answers the plan without ranges (`finish`: a range never makes a plan worse than none). A
-graph of fewer than two stages, or whose final stage is not last, is `one_node_cheaper`
-(`StageGraph.tooSmall`, the node's own rule). One node's predicted seconds and the bytes read stay
+no key), which qod-node's stage writer adds to every task. The decider skips the read when the
+shape is cooling down or one node's predicted seconds are under `QOD_SPLIT_MIN_SECONDS`, as no range
+changes that decision. A read that fails, is refused (logged at ERROR: the manager's own SQL refused,
+or the node failed to run it) or times out plans the statement without ranges; so does a busy
+catalog permit at the second step. A ranged plan the planner would refuse while the plan without
+ranges splits answers the plan without ranges (`finish`: a range never makes a plan worse than
+none), and a ranged `invalid_graph` is still logged at ERROR. A graph of fewer than two stages is
+`one_node_cheaper` (`StageGraph.tooFewStages`, which the node refuses); a final stage that is not
+last is `invalid_graph`. One node's predicted seconds and the bytes read stay
 those of the whole fact, which favours splitting a narrowed statement; the gather guard judges the
 narrowed bytes (`EnginePlan.readBytes`). The search prices exchanges and the work after a narrowed
 read on DuckDB's estimates, which a range does not narrow, so a narrowed fact may be read whole by

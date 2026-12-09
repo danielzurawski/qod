@@ -25,12 +25,15 @@ final case class EnginePlan(
   * [[PlanFacts.MaxJoinConditions]] conditions), `nodes_busy`, `unknown_size`, `multi_catalog`,
   * `delim_join`, `no_plan`, `too_many_stages`, `invalid_graph` (a graph breaking the format's rules
   * or not running the facts whole) or `one_node_cheaper`. Each is a refusal: the statement stays on
-  * one node.
+  * one node. `rangedRefusal`: when the answer is the plan with no key range because the plan its
+  * ranges narrowed was refused ([[EnginePlanner.finish]]), that refusal, so that an `invalid_graph`
+  * only a range's keeps bring is still reported.
   */
 final case class EnginePlanning(
     oneNodeSec: Option[Double],
     outcome: Either[String, EnginePlan],
-    bytesRead: Option[Long] = None
+    bytesRead: Option[Long] = None,
+    rangedRefusal: Option[String] = None
 )
 
 /** What the planner measured before the key range read: the checked facts, their gets measured at
@@ -102,8 +105,10 @@ object EnginePlanner:
     )
 
   /** [[prepare]], the read naming its tables by `naming` (the differential test reads bare names).
+    * Not for the decider: a read that does not name its tables `Pinned` reads past the snapshot the
+    * run pins.
     */
-  def prepareNamed(
+  private[engine] def prepareNamed(
       answer: Either[String, FactsAnswer],
       catalog: SplitCatalogReads,
       catalogAlias: String,
@@ -159,24 +164,33 @@ object EnginePlanner:
     * plan with no range, exactly as `finish(prepared, Map.empty)` answers it (no read keeping
     * anything, its `readBytes` unnarrowed), since the search prices the work after a narrowed read
     * on DuckDB's unnarrowed estimates and can then find one task cheapest, a graph no node runs.
-    * When both are refused it answers the narrowed plan's refusal. A failure of the catalog while
-    * narrowing is not an answer: it throws out of [[Leaves.narrowed]], for the caller to map.
+    * That answer carries the narrowed plan's refusal as its `rangedRefusal`, so that the caller
+    * still reports an `invalid_graph` only the ranges' keeps bring. When both are refused it
+    * answers the narrowed plan's refusal. A failure of the catalog while narrowing is not an
+    * answer: it throws out of [[Leaves.narrowed]], for the caller to map.
     */
   def finish(prepared: Prepared, ranges: Map[Int, KeyRange]): EnginePlanning =
     val ranged = finishWith(prepared, ranges)
     if ranges.isEmpty || ranged.outcome.isRight then ranged
     else
       val unranged = finishWith(prepared, Map.empty)
-      if unranged.outcome.isRight then unranged else ranged
+      if unranged.outcome.isRight then unranged.copy(rangedRefusal = ranged.outcome.left.toOption)
+      else ranged
+
+  /** The predicted seconds on one node: the whole facts as measured, before any key range, at the
+    * pool's rate. Every answer of [[finish]] for `prepared` carries it, whatever the ranges.
+    */
+  def oneNodeSec(prepared: Prepared): Double =
+    prepared.leaves.bytesRead / ShapeStats.Gib * prepared.cost.secPerGib
 
   /** [[finish]] over exactly `ranges`, with no fallback. */
   private def finishWith(prepared: Prepared, ranges: Map[Int, KeyRange]): EnginePlanning =
     val p       = prepared
-    val oneNode = p.leaves.bytesRead / ShapeStats.Gib * p.cost.secPerGib
+    val oneNode = oneNodeSec(p)
     val byFact  = KeyRanges.byFact(p.asks, ranges)
     val keeps   = KeyRanges.keepsOf(byFact)
     val leaves  =
-      Leaves.narrowed(p.facts, p.leaves, byFact, p.catalog, p.snapshot, p.nodes, p.settings)
+      Leaves.narrowed(p.facts, p.leaves, byFact, p.catalog, p.nodes, p.settings)
     val search  = new Search(p.facts, leaves, p.settings, p.cost, p.nodes)
     val outcome = search.run().flatMap { (best, ctes) =>
       val graph     = Assembly.graph(best.plan, ctes, keeps)
@@ -203,16 +217,16 @@ object EnginePlanner:
       p.leaves,
       KeyRanges.byFact(p.asks, ranges),
       p.catalog,
-      p.snapshot,
       p.nodes,
       p.settings
     )
 
-  /** What follows assembly, in this order: too many stages; a graph qod-node refuses for its size
-    * ([[StageGraph.tooSmall]]: fewer than two stages, or the final stage not the last), which is
-    * `one_node_cheaper` whatever it costs (a plan of one stage is one node's own plan, and it can
-    * cost less than one node only when a key range narrowed its fact); a graph that does not run
-    * the facts whole or breaks the graph's own rules; a plan no cheaper than one node.
+  /** What follows assembly, in this order: too many stages; a graph of fewer than two stages
+    * ([[StageGraph.tooFewStages]], which qod-node refuses), `one_node_cheaper` whatever it costs (a
+    * plan of one stage is one node's own plan, and it can cost less than one node only when a key
+    * range narrowed its fact); a graph that does not run the facts whole or breaks the graph's own
+    * rules (a final stage that is not the last among them), `invalid_graph`; a plan no cheaper than
+    * one node.
     */
   private[engine] def judge(
       facts: PlanFacts,
@@ -224,7 +238,7 @@ object EnginePlanner:
       readBytes: Long
   ): Either[String, EnginePlan] =
     if graph.stages.size > settings.maxStages then Left("too_many_stages")
-    else if StageGraph.tooSmall(graph) then Left("one_node_cheaper")
+    else if StageGraph.tooFewStages(graph) then Left("one_node_cheaper")
     else if StageGraph.check(graph).isDefined || runsWhole(facts, graph).isDefined then
       Left("invalid_graph")
     else if predictedSec >= oneNodeSec then Left("one_node_cheaper")

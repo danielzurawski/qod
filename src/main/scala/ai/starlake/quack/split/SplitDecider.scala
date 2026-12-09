@@ -33,11 +33,12 @@ import scala.util.control.NonFatal
 /** One statement's distributed-query decision (spec: "Deciding: one node or several"): `one_node`
   * with the reason it does not split, or `split` (reason `would_split`) with the engine's plan,
   * which the engine runs ([[engine.EngineRunner]]). `basis` is the rate it was judged by, for
-  * `qod_split_decisions_total`; `bytesRead` the bytes the planner measured after pruning, which
-  * history keeps and the shape learns from. `pipelineBreaker`: the node answers the statement only
-  * once it has read every row it reads ([[SplitDecider.pipelineBreaker]]), so its latency to the
-  * first answer is the run's duration; only such a decision teaches a rate (owner, 2026-12-02).
-  * False for every decision made before the facts.
+  * `qod_split_decisions_total`; `bytesRead` the bytes the planner measured after pruning and before
+  * any key range (the whole facts one node reads), which history keeps and the shape learns from.
+  * `pipelineBreaker`: the node answers the statement only once it has read every row it reads
+  * ([[SplitDecider.pipelineBreaker]]), so its latency to the first answer is the run's duration;
+  * only such a decision teaches a rate (owner, 2026-12-02). False for every decision made before
+  * the facts.
   */
 final case class SplitDecision(
     decision: String,
@@ -372,8 +373,10 @@ final class SplitDecider(
           case Some(snapshot) =>
             Right(snapshot -> deep {
               planner(answer, cat, alias, snapshot, idle, settings, cost) match
-                case EngineStep.Done(planning)         => Left(planning)
-                case EngineStep.Measured(p, None)      => Left(finisher(p, Map.empty))
+                case EngineStep.Done(planning)    => Left(planning)
+                case EngineStep.Measured(p, None) => Left(finisher(p, Map.empty))
+                case EngineStep.Measured(p, Some(_)) if rangesMoot(r, p) =>
+                  Left(finisher(p, Map.empty))
                 case EngineStep.Measured(p, Some(sql)) => Right(p -> sql)
             }(Left(EnginePlanning(None, Left(PlanFacts.TooDeep)))))
       }.getOrElse(Left(PlannerBusy))
@@ -393,13 +396,23 @@ final class SplitDecider(
         rule(r, rate, facts, snapshot, idle, plan, pipelineBreaker(facts))
     }
 
+  /** Whether [[rule]] answers one node whatever key ranges the read would find, so the read is not
+    * worth its round trip: the shape is cooling down (the rule's first answer), or one node reads
+    * the facts under `QOD_SPLIT_MIN_SECONDS` (a range narrows what the distributed run reads, never
+    * the one-node seconds the rule weighs, so a plan the ranges would find is `not_worth_it`).
+    */
+  private def rangesMoot(r: SplitRequest, p: Prepared): Boolean =
+    r.shape.exists(stats.coolingDown(r.poolKey, _)) ||
+      EnginePlanner.oneNodeSec(p) < cfg.minSeconds
+
   /** `body` inside [[TooDeep.orElse]], `tooDeep` past the depth bound. */
   private def deep[A](body: => A)(tooDeep: => A): A = TooDeep.orElse(tooDeep)(body)
 
   /** The key range read on the coordinator as the system principal, within half of what is left of
     * the planning deadline and never more than half of `QOD_SPLIT_PLAN_TIMEOUT_MS`: the ranges it
-    * answers by ask. A read that fails, is refused (noted: the read is the manager's own SQL),
-    * times out or answers rows it cannot read gives no range. Never fails.
+    * answers by ask. A read that fails, is refused (noted at ERROR: the manager's own SQL refused,
+    * or the node failed to run it), times out or answers rows it cannot read gives no range. Never
+    * fails.
     */
   private def ranges(
       r: SplitRequest,
@@ -416,7 +429,7 @@ final class SplitDecider(
           .map {
             case SystemRows.Answered(rows) => KeyRangeSql.read(rows, p.asks)
             case SystemRows.Refused(_)     =>
-              rangeLog.note("key_ranges", "refused")
+              rangeLog.note("key_ranges", "refused", RefusedReadMeaning)
               Map.empty[Int, KeyRange]
             case _ => Map.empty[Int, KeyRange]
           }
@@ -465,9 +478,19 @@ final class SplitDecider(
     if r.shape.exists(stats.coolingDown(r.poolKey, _)) then
       oneNode(CoolingDown, Some(CoolingDown), bytes, breaker)
     else
+      // The plan the key ranges narrowed was refused invalid_graph and the plan with none answers:
+      // the bug is the same, though the statement does not pay for it.
+      if p.rangedRefusal.contains(InvalidGraph) then
+        failureLog.note(
+          "planner with key ranges",
+          InvalidGraph,
+          InvalidGraphMeaning,
+          "the plan with no key range answers"
+        )
       p.outcome match
         case Left(reason) =>
-          if reason == InvalidGraph then failureLog.note("planner", InvalidGraph)
+          if reason == InvalidGraph then
+            failureLog.note("planner", InvalidGraph, InvalidGraphMeaning)
           oneNode(reason, bytesRead = bytes, pipelineBreaker = breaker)
         case Right(plan) =>
           val oneNodeSec = p.oneNodeSec.getOrElse(0.0)
@@ -542,14 +565,19 @@ object SplitDecider:
           )
       catch case NonFatal(_) => ()
 
-    /** Logs that `step` answered `what` (a fixed code, never text of the statement's), at ERROR, at
-      * most once per `everyMs` for each step and code: an answer that means a bug of the manager's
-      * (the planner's `invalid_graph`). Never throws.
+    /** Logs that `step` answered `what` (a fixed code, never text of the statement's) and what such
+      * an answer means (`meaning`, a fixed text), at ERROR, at most once per `everyMs` for each
+      * step and code: an answer that should not occur, a bug of the manager's (the planner's
+      * `invalid_graph`) or a key range read the node refused. Never throws.
       */
-    def note(step: String, what: String): Unit =
+    def note(step: String, what: String, meaning: String): Unit =
+      note(step, what, meaning, consequence)
+
+    /** [[note]], with what follows this answer in place of the log's own consequence. */
+    def note(step: String, what: String, meaning: String, otherwise: String): Unit =
       try
         if due((step, what)) then
-          log.error(s"$subject: $step answered $what, a bug of the manager's; $consequence")
+          log.error(s"$subject: $step answered $what ($meaning); $otherwise")
       catch case NonFatal(_) => ()
 
     /** Whether `key` was not logged within `everyMs`, marking it logged now when so. */
@@ -671,9 +699,16 @@ object SplitDecider:
   val FactsUnreadable = "facts_unreadable"
 
   /** The planner's graph broke its own rules: a bug of the manager's, logged at ERROR. */
-  val InvalidGraph = "invalid_graph"
-  val NoExchange   = EngineReasons.NoExchange
-  val ExchangeType = EngineReasons.ExchangeType
+  val InvalidGraph        = "invalid_graph"
+  val InvalidGraphMeaning = "a bug of the manager's"
+
+  /** What a refused key range read means, logged at ERROR: the read is the manager's own SQL, but
+    * the node also answers refused when it fails to run it (out of memory, its catalog
+    * unreachable).
+    */
+  val RefusedReadMeaning = "the manager's own SQL refused, or the node failed to run it"
+  val NoExchange         = EngineReasons.NoExchange
+  val ExchangeType       = EngineReasons.ExchangeType
 
   /** The basis of a `not_worth_it` the decider remembered from the rule ([[ShapeStats.quiet]]). */
   val Remembered   = "remembered"

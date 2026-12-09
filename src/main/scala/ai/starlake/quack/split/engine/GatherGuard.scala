@@ -33,10 +33,10 @@ object GatherGuard:
   val ReadShare: Double = 0.25
 
   /** The most bytes (as DuckDB holds them) a gather planned at `planned` bytes may receive, in a
-    * plan that reads `bytesRead` bytes of files (after pruning and after its key ranges).
+    * plan that reads `readBytes` bytes of files (after pruning and after its key ranges).
     */
-  def limit(planned: Double, bytesRead: Long): Double =
-    math.max(FloorBytes.toDouble, math.max(planned * Slack, bytesRead * ReadShare))
+  def limit(planned: Double, readBytes: Long): Double =
+    math.max(FloorBytes.toDouble, math.max(planned * Slack, readBytes * ReadShare))
 
   /** A gather past its limit: what its producers sent so far against the limit they passed. */
   final case class Overrun(exchange: Int, sent: Long, limit: Double)
@@ -45,25 +45,22 @@ object GatherGuard:
     * [[limit]], with what they sent and that limit: `sent` is what they reported so far, by
     * exchange ([[RunState.exchangeBytes]]). Only a gather whose producing stage's root runs in
     * [[OpMode.Partial]] is judged: never one whose producer's root runs whole, nor one `planned`
-    * holds no figure for (one a CTE definition feeds), nor any gather when the bytes read are
-    * unknown, nor a hash, range or broadcast exchange. `bytesRead` is what the plan reads, after
-    * its key ranges ([[EnginePlan.readBytes]]).
+    * holds no figure for (one a CTE definition feeds), nor a hash, range or broadcast exchange.
+    * `readBytes` is what the plan reads, after its key ranges ([[EnginePlan.readBytes]]).
     */
   def overrun(
       graph: StageGraph,
       planned: Map[Int, Double],
-      bytesRead: Option[Long],
+      readBytes: Long,
       sent: Map[Int, Long]
   ): Option[Overrun] =
-    bytesRead.flatMap { read =>
-      graph
-        .exchangesOf(ExchangeKind.Gather)
-        .filter(closesPartial(graph, _))
-        .flatMap(e =>
-          planned.get(e.id).map(p => Overrun(e.id, sent.getOrElse(e.id, 0L), limit(p, read)))
-        )
-        .find(o => o.sent.toDouble > o.limit)
-    }
+    graph
+      .exchangesOf(ExchangeKind.Gather)
+      .filter(closesPartial(graph, _))
+      .flatMap(e =>
+        planned.get(e.id).map(p => Overrun(e.id, sent.getOrElse(e.id, 0L), limit(p, readBytes)))
+      )
+      .find(o => o.sent.toDouble > o.limit)
 
   /** Whether `e`'s producing stage runs its root as an aggregate's partial. */
   private def closesPartial(graph: StageGraph, e: Exchange): Boolean =

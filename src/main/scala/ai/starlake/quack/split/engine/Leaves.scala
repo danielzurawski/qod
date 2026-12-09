@@ -4,7 +4,9 @@ import ai.starlake.quack.split.*
 import ai.starlake.sql.IdentifierFold
 
 /** A get measured at the snapshot: its table, columns, the files its filters leave, the bytes of
-  * its rows inlined in the catalog and the bytes it reads (the files left and the inlined rows).
+  * its rows inlined in the catalog, the bytes it reads (the files left and the inlined rows), and
+  * its table's partition columns (by id) and sort expressions, read once with the rest so that
+  * finding its cuts again ([[Leaves.narrowed]]) reads no catalog row twice.
   */
 final case class Leaf(
     op: Int,
@@ -12,7 +14,9 @@ final case class Leaf(
     columns: List[CatalogColumn],
     kept: List[DataFileInfo],
     inlinedBytes: Long,
-    bytes: Long
+    bytes: Long,
+    partitionColumns: List[Long],
+    sortExpressions: List[String]
 )
 
 /** One way to cut a get by range: the cut column, its type, the bounds (shared by every get of the
@@ -77,20 +81,21 @@ object Leaves:
         }
         .map { measured =>
           val byOp = measured.map(l => l.op -> l).toMap
-          Leaves(byOp, cutsOf(facts, byOp, catalog, snapshot, nodes, settings))
+          Leaves(byOp, cutsOf(facts, byOp, catalog, nodes, settings))
         }
 
   /** `leaves` with each fact of `byFact` kept to its key ranges: no file at all when one range
     * holds no key, else the files whose statistics may hold a key in every range (a file with no
     * statistics on a range's column stays, as do the rows inlined in the catalog); every cut found
-    * again over the files left. With no range, `leaves` itself.
+    * again over the files left, from each table's partition columns and sort expressions as
+    * [[measure]] read them, so only the narrowed facts' column statistics are read. With no range,
+    * `leaves` itself.
     */
   def narrowed(
       facts: PlanFacts,
       leaves: Leaves,
       byFact: Map[Int, List[ColumnRange]],
       catalog: SplitCatalogReads,
-      snapshot: Long,
       nodes: Int,
       settings: EngineSettings
   ): Leaves =
@@ -98,7 +103,7 @@ object Leaves:
     else
       val byOp =
         leaves.byOp.map((op, leaf) => op -> byFact.get(op).fold(leaf)(narrow(leaf, _, catalog)))
-      Leaves(byOp, cutsOf(facts, byOp, catalog, snapshot, nodes, settings))
+      Leaves(byOp, cutsOf(facts, byOp, catalog, nodes, settings))
 
   private def narrow(leaf: Leaf, ranges: List[ColumnRange], catalog: SplitCatalogReads): Leaf =
     if ranges.exists(_.range == KeyRange.NoKeys) then
@@ -152,7 +157,16 @@ object Leaves:
     }
     val kept    = Pruning.prune(files, filters)
     val inlined = Pruning.inlinedBytes(files, catalog.tableStats(tableId), columns.size)
-    Leaf(op, tableId, columns, kept, inlined, kept.map(_.sizeBytes).sum + inlined)
+    Leaf(
+      op,
+      tableId,
+      columns,
+      kept,
+      inlined,
+      kept.map(_.sizeBytes).sum + inlined,
+      catalog.partitionColumns(tableId, snapshot),
+      catalog.sortExpressions(tableId, snapshot)
+    )
 
   /** A get's column, by the name the facts give it. */
   private final case class Member(op: Int, name: String)
@@ -161,7 +175,6 @@ object Leaves:
       facts: PlanFacts,
       leaves: Map[Int, Leaf],
       catalog: SplitCatalogReads,
-      snapshot: Long,
       nodes: Int,
       settings: EngineSettings
   ): Map[Int, List[LeafCut]] =
@@ -230,9 +243,9 @@ object Leaves:
             }
     }
     val ownCuts = leaves.values.toList.flatMap { leaf =>
-      val get        = getOf(facts.op(leaf.op))
-      val partitions = catalog.partitionColumns(leaf.tableId, snapshot).toSet
-      val sortNames  = catalog.sortExpressions(leaf.tableId, snapshot).map(unquote)
+      val get                                             = getOf(facts.op(leaf.op))
+      val partitions                                      = leaf.partitionColumns.toSet
+      val sortNames                                       = leaf.sortExpressions.map(unquote)
       def named(names: List[String]): List[CatalogColumn] =
         names.flatMap(n => leaf.columns.find(c => IdentifierFold.same(c.name, n)))
       val chosen =

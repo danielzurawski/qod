@@ -1214,11 +1214,11 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       "invalid_graph"
     )
 
-  it should "judge a graph qod-node would refuse as too small one_node_cheaper, whatever it costs" in:
-    // Fewer than two stages, or the final stage not the last: no node reads such a graph
-    // (stage_sql.cpp, ReadStageGraph), and one of a single stage is one node's own plan. The
-    // answer comes before the graph's rules, so a plan that was refused one_node_cheaper for its
-    // cost stays so.
+  it should "judge a graph of fewer than two stages one_node_cheaper, whatever it costs, and a misplaced final stage invalid_graph" in:
+    // No node reads a graph of fewer than two stages (stage_sql.cpp, ReadStageGraph), and one of a
+    // single stage is one node's own plan. The answer comes before the graph's rules, so a plan
+    // that was refused one_node_cheaper for its cost stays so. A final stage that is not the last,
+    // which the node refuses too, is the assembly's bug: invalid_graph, as before key ranges.
     val facts = TpchFacts.load("q17", 10000L)
     val g     = EnginePlanner
       .plan(
@@ -1253,6 +1253,7 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     EnginePlanner.judge(facts, one, 1.0, 100.0, EngineSettings.Default, Map.empty, 5L) shouldBe
       Left("one_node_cheaper")
     val misplaced = g.copy(finalStage = 0)
+    StageGraph.check(misplaced) shouldBe Some("the final stage is not the last")
     EnginePlanner.judge(
       facts,
       misplaced,
@@ -1262,7 +1263,7 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       Map.empty,
       5L
     ) shouldBe
-      Left("one_node_cheaper")
+      Left("invalid_graph")
 
   it should "refuse a graph that drops an operator, runs one the statement does not reach, or reads a CTE from another stage" in:
     val facts = TpchFacts.load("q17", 10000L)
@@ -1432,9 +1433,12 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     reads should not be empty
     reads.foreach(_.keep shouldBe List(KeepSpec("s_day", "BIGINT", Some("1001"), Some("4200"))))
     graph.stages.flatMap(_.reads).filter(_.op != 0).foreach(_.keep shouldBe Nil)
-    // The narrowed fact's 32 files cut over the eight nodes, none of them empty by its range.
+    // The narrowed fact's 32 files cut over the eight nodes: every inner bound of the cut inside
+    // the kept range, so no task's range lies wholly outside it (and reads nothing).
     reads.flatMap(_.cut) should not be empty
-    reads.flatMap(_.cut).foreach(_.ranges.size should be <= 8)
+    val inner = reads.flatMap(_.cut).flatMap(_.ranges.flatMap(r => r.lo.toList ++ r.hi.toList))
+    inner should not be empty
+    inner.map(BigDecimal(_)).foreach(b => (b >= 1001 && b <= 4200) shouldBe true)
     EnginePlanner.narrowedLeaves(prepared, Map(0 -> range)).byOp(0).kept.size shouldBe 32
 
   it should "answer the bytes its plan reads: the narrowed leaves' with a range, the measured ones' with none" in:
@@ -1480,7 +1484,10 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     reads should not be empty
     reads.foreach(_.keep shouldBe List(KeepSpec("s_day", "BIGINT", None, None)))
     val planning = EnginePlanner.finish(prepared, Map(0 -> KeyRange.NoKeys))
-    planning shouldBe EnginePlanner.finish(prepared, Map.empty)
+    val unranged = EnginePlanner.finish(prepared, Map.empty)
+    unranged.rangedRefusal shouldBe None
+    // The narrowed plan's refusal rides the answer, which is otherwise the plan with no range's.
+    planning shouldBe unranged.copy(rangedRefusal = Some("one_node_cheaper"))
     val graph = planning.outcome.fold(r => fail(s"refused: $r"), _.graph)
     graph.stages.size should be >= 2
     graph.stages.flatMap(_.reads).foreach(_.keep shouldBe Nil)
@@ -1515,7 +1522,7 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     // answers it whole, the bytes it reads unnarrowed and no read keeping anything.
     val unranged = EnginePlanner.finish(prepared, Map.empty)
     val planning = EnginePlanner.finish(prepared, ranges)
-    planning shouldBe unranged
+    planning shouldBe unranged.copy(rangedRefusal = Some("one_node_cheaper"))
     val plan = planning.outcome.fold(r => fail(s"refused: $r"), identity)
     plan.graph.stages.size should be >= 2
     plan.graph.stages.flatMap(_.reads).foreach(_.keep shouldBe Nil)
@@ -1543,6 +1550,7 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     reads should not be empty
     reads.foreach(_.keep shouldBe List(KeepSpec("s_day", "BIGINT", Some("1001"), Some("4200"))))
     EnginePlanner.finish(prepared, ranges) should not be EnginePlanner.finish(prepared, Map.empty)
+    EnginePlanner.finish(prepared, ranges).rangedRefusal shouldBe None
 
   it should "answer the narrowed plan's refusal when the plan with no range is refused too" in:
     val answer   = Right(FactsAnswer.Described(KeyRangeFixture.joined()))
@@ -1558,6 +1566,8 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     val planning = EnginePlanner.finish(prepared, Map(0 -> KeyRange.NoKeys))
     planning.outcome shouldBe Left("one_node_cheaper")
     planning.bytesRead shouldBe Some(prepared.leaves.bytesRead)
+    // The narrowed plan's refusal is the answer itself, not a refusal it fell back from.
+    planning.rangedRefusal shouldBe None
 
   it should "keep only the get its range is keyed by, never another get of the same table" in:
     // sales (op 0) joins the days of 2000; a second get of sales joins it on s_order, which no
