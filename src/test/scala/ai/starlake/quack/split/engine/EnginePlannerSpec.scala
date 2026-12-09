@@ -1323,7 +1323,14 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
   private def bestOf(prepared: Prepared, ranges: Map[Int, KeyRange]): (StageGraph, Double) =
     val p      = prepared
     val search =
-      new Search(p.facts, EnginePlanner.narrowedLeaves(p, ranges), p.settings, p.cost, p.nodes)
+      new Search(
+        p.facts,
+        EnginePlanner.narrowedLeaves(p, ranges),
+        p.settings,
+        p.cost,
+        p.nodes,
+        Set.empty
+      )
     val keeps = KeyRanges.keepsOf(KeyRanges.byFact(p.asks, ranges))
     search.run() match
       case Right((best, ctes)) => (Assembly.graph(best.plan, ctes, keeps), search.total(best))
@@ -1636,8 +1643,9 @@ object EnginePlannerSpec:
     * 10 MiB in one file; then a small table of numbers (a DOUBLE and a DECIMAL), a table of 8 GiB
     * with an INTEGER key written in order of another column, two tables of 8 GiB with a collated
     * text column, written in order of their number, and two of 8 GiB with a DOUBLE and a VARCHAR
-    * column (orders written in order of its key, lineitem in no order), and a table of 800 MiB in
-    * one file whose one BIGINT column a join needs (`wide`).
+    * column (orders written in order of its key, lineitem in no order), a table of 800 MiB in one
+    * file whose one BIGINT column a join needs (`wide`), and a table of 10 MiB in one file with
+    * big's columns (`small_sums`, for shared scans of a small table).
     */
   val Catalog: FakeCatalog = new FakeCatalog(
     List(
@@ -1739,6 +1747,15 @@ object EnginePlannerSpec:
         List("id" -> "int64", "blob" -> "varchar"),
         Some("id"),
         WideRows
+      ),
+      FakeCatalog.Table(
+        "small_sums",
+        SmallRows,
+        1,
+        10 * Mib,
+        List("k" -> "int64", "g" -> "int64", "v" -> "decimal(15,2)", "x" -> "int64"),
+        Some("k"),
+        SmallRows
       )
     )
   )

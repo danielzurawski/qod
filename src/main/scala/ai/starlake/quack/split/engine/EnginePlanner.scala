@@ -191,7 +191,7 @@ object EnginePlanner:
     val keeps   = KeyRanges.keepsOf(byFact)
     val leaves  =
       Leaves.narrowed(p.facts, p.leaves, byFact, p.catalog, p.nodes, p.settings)
-    val search  = new Search(p.facts, leaves, p.settings, p.cost, p.nodes)
+    val search  = new Search(p.facts, leaves, p.settings, p.cost, p.nodes, Set.empty)
     val outcome = search.run().flatMap { (best, ctes) =>
       val graph     = Assembly.graph(best.plan, ctes, keeps)
       val predicted = search.total(best)

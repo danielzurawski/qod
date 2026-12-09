@@ -392,5 +392,12 @@ object TpchLakePlans:
   private def searched(prepared: Prepared, found: Map[Int, KeyRange]): Option[Double] =
     val leaves = EnginePlanner.narrowedLeaves(prepared, found)
     val search =
-      new Search(prepared.facts, leaves, prepared.settings, prepared.cost, prepared.nodes)
+      new Search(
+        prepared.facts,
+        leaves,
+        prepared.settings,
+        prepared.cost,
+        prepared.nodes,
+        Set.empty
+      )
     search.run().toOption.map((best, _) => search.total(best))
