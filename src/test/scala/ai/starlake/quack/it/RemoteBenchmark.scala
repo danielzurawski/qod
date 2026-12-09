@@ -351,16 +351,22 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
       val keep  = keeps(name)
       var known = history(sql).flatMap(historyId).toSet
       (1 to r.warmups).foreach(_ => query(sql, keep = false, r.splitBoundSec))
-      // The warm-ups' rows, set aside so that none is read as a measured run's.
-      known ++= awaitArrived(sql, known, r.warmups).flatMap(historyId)
+      // The warm-ups' rows, set aside so that none is read as a measured run's. A row still owed
+      // (a short wait, or a measured run that read none) may land in any later run's wait, so every
+      // later run of the statement fails its label instead of taking it.
+      val warmedUp = awaitArrived(sql, known, r.warmups)
+      known ++= warmedUp.flatMap(historyId)
+      var owed   = owes(false, r.warmups, warmedUp.size)
       val before = meters()
       val runs   = (1 to r.runs).toList.flatMap { run =>
         val outcome = query(sql, keep, r.splitBoundSec)
         val fresh   = awaitArrived(sql, known, 1)
         known ++= fresh.flatMap(historyId)
+        val label = measuredRow(owed, fresh)
+        owed = owes(owed, 1, fresh.size)
         outcome match
           case Outcome.Done(t) =>
-            runRow(fresh) match
+            label match
               case Right(row) => Some(Split(row, t))
               case Left(why)  =>
                 failure += s"$name run $run distributed: $why"

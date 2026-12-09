@@ -480,6 +480,23 @@ object EngineBenchmark:
       case row :: Nil => Right(row)
       case rows       => Left(s"${rows.size} new history rows, expected 1")
 
+  /** Why a measured run's label fails while its statement owes a history row. */
+  val RowOwed =
+    "an earlier run's history row has not arrived, so this run's row cannot be told from it"
+
+  /** Whether a statement owes a history row after a step that expected `expected` new rows and read
+    * `seen`: a warm-up wait that came back short, or a measured run that read none. Once owed, a
+    * row stays owed, since it may land in any later run's wait.
+    */
+  def owes(owed: Boolean, expected: Int, seen: Int): Boolean = owed || seen < expected
+
+  /** A measured run's history row, `fresh` the rows that arrived with it, while its statement
+    * `owed` one: never taken then, as its one new row may be the late one ([[RowOwed]]), so the
+    * run's label fails and its time is not compared; else [[runRow]].
+    */
+  def measuredRow(owed: Boolean, fresh: List[Json]): Either[String, Json] =
+    if owed then Left(RowOwed) else runRow(fresh)
+
   /** How the measured runs of each of `queries` (the suite's, [[queriesOf]]) miss `expect`, by
     * query: a run that was not distributed when it should have been, or one distributed, or on one
     * node for another reason, when it is pinned to one node. Other statements are not judged.
