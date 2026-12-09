@@ -99,7 +99,68 @@ bool RaiseFreeAt(LogicalOperator &op) {
 	return true;
 }
 
+//! Whether `target` is `from` or under it.
+bool Reaches(LogicalOperator &from, const LogicalOperator *target) {
+	if (&from == target) {
+		return true;
+	}
+	for (auto &child : from.children) {
+		if (Reaches(*child, target)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Every get under `op` (`op` included), by table index.
+void CollectGets(LogicalOperator &op, std::map<idx_t, LogicalGet *> &out) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		out[op.Cast<LogicalGet>().table_index.index] = &op.Cast<LogicalGet>();
+	}
+	for (auto &child : op.children) {
+		CollectGets(*child, out);
+	}
+}
+
+//! The table indexes of the gets under `block`, sorted.
+std::vector<idx_t> GetsUnder(LogicalOperator &block) {
+	std::map<idx_t, LogicalGet *> gets;
+	CollectGets(block, gets);
+	std::vector<idx_t> out;
+	for (auto &entry : gets) {
+		out.push_back(entry.first);
+	}
+	return out;
+}
+
+//! `signature` with every `?<n>` token (share_signature's Unique) read as `?`: what two plans of one statement print
+//! alike once the tokens no two calls share are set aside.
+std::string UniquesAlike(const std::string &signature) {
+	std::string out;
+	for (idx_t i = 0; i < signature.size(); i++) {
+		out += signature[i];
+		if (signature[i] == '?') {
+			while (i + 1 < signature.size() && signature[i + 1] >= '0' && signature[i + 1] <= '9') {
+				i++;
+			}
+		}
+	}
+	return out;
+}
+
 } // namespace
+
+std::map<idx_t, ScanOf> PlanGets(LogicalOperator &root) {
+	std::map<idx_t, LogicalGet *> gets;
+	CollectGets(root, gets);
+	std::map<idx_t, ScanOf> out;
+	for (auto &entry : gets) {
+		auto table = entry.second->GetTable();
+		out[entry.first] = {entry.second->function.GetQualifiedName().Name().GetIdentifierName(),
+		                    table ? static_cast<const void *>(table.get()) : nullptr};
+	}
+	return out;
+}
 
 //! The operators of the block at `block` itself: an aggregate block's aggregate, then its SPJ region; an SPJ block's
 //! region. An operator outside the SPJ list under the region is an opaque leaf and not listed.
@@ -180,20 +241,6 @@ std::vector<ShareGroup> FindShareGroups(ClientContext &context, LogicalOperator 
 		};
 		return count(*block);
 	};
-	auto inside = [](LogicalOperator *outer, LogicalOperator *inner) {
-		std::function<bool(LogicalOperator &)> find = [&](LogicalOperator &op) {
-			if (&op == inner) {
-				return true;
-			}
-			for (auto &child : op.children) {
-				if (find(*child)) {
-					return true;
-				}
-			}
-			return false;
-		};
-		return find(*outer);
-	};
 	std::stable_sort(groups.begin(), groups.end(), [&](const ShareGroup &a, const ShareGroup &b) {
 		return size_of(a.blocks[0]) > size_of(b.blocks[0]);
 	});
@@ -203,7 +250,7 @@ std::vector<ShareGroup> FindShareGroups(ClientContext &context, LogicalOperator 
 		for (auto &other : outermost) {
 			for (auto *a : group.blocks) {
 				for (auto *b : other.blocks) {
-					clashes = clashes || inside(a, b) || inside(b, a);
+					clashes = clashes || Reaches(*a, b) || Reaches(*b, a);
 				}
 			}
 		}
@@ -277,12 +324,20 @@ std::vector<ShareGroup> FindShareGroups(ClientContext &context, LogicalOperator 
 	if (kept.size() > kMaxShareGroups) {
 		kept.resize(kMaxShareGroups);
 	}
+	for (auto &group : kept) {
+		for (auto *block : group.blocks) {
+			group.gets.push_back(GetsUnder(*block));
+			group.fulls.push_back(UniquesAlike(BlockSignature(*block, SignatureForm::FULL)));
+		}
+	}
 	return kept;
 }
 
 
 // ---------------------------------------------------------------------------------------------------------------
 // Covers and compensations (plan B). Shared scans design, "Cover (on plan B)": the rules are numbered as there.
+// Every group is prepared (rules 1 to 7 and 10's reads: validated, nothing moved) before any group is applied
+// (rules 4 to 10's writes), so no estimate is read off an operator another group already rewrote.
 // ---------------------------------------------------------------------------------------------------------------
 
 namespace {
@@ -332,6 +387,31 @@ bool IsTableFilterCall(const Expression &expr) {
 	       TableFilterFunctions::IsTableFilterFunction(expr.Cast<BoundFunctionExpression>().Function().GetName());
 }
 
+//! `expr` copied with every column reference rebound by `map`: the one rebinding walk of the builder (a block's
+//! expression onto the cover, a predicate lifted through a projection, a cover expression onto a CTE reference).
+//! What binds columns of its own or reads another query level (a lambda, a subquery, a correlated reference) is
+//! refused, since `map` would not read it right.
+unique_ptr<Expression> Rebound(const Expression &expr,
+                               const std::function<ColumnBinding(const BoundColumnRefExpression &)> &map) {
+	auto out = expr.Copy();
+	std::function<void(unique_ptr<Expression> &)> walk = [&](unique_ptr<Expression> &e) {
+		if (e->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA ||
+		    e->GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
+			throw ShareRefusal("an expression whose references are not rebound");
+		}
+		if (e->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			auto &ref = e->Cast<BoundColumnRefExpression>();
+			if (ref.Depth() != 0) {
+				throw ShareRefusal("a correlated reference");
+			}
+			ref.BindingMutable() = map(ref);
+		}
+		ExpressionIterator::EnumerateChildren(*e, walk);
+	};
+	walk(out);
+	return out;
+}
+
 //! A predicate conjunct of a block, at one region operator.
 struct Conjunct {
 	//! Over the block's bindings (a get's table filter: over the get's column binding).
@@ -347,7 +427,7 @@ struct Conjunct {
 
 //! The predicate conjuncts at one region operator of `block`: a get's table filters or a filter's expressions.
 //! A get's filter key is a position of its column ids, so the column is `#get.table_index.<key>`, typed as the column
-//! the get reads there (LogicalGet::GetColumnBindings, no projection ids yet: checked by Prepare). An optional filter
+//! the get reads there (LogicalGet::GetColumnBindings, no projection ids: checked by Regions). An optional filter
 //! is left out: DuckDB pushes one only beside a predicate that stays in the plan (FilterCombiner answers
 //! PUSHED_DOWN_PARTIALLY for it, so FilterPushdown keeps the predicate in the filter above), and it only prunes.
 //! A multi-column filter is left out for the same reason (FilterCombiner::TryPushdownGenericExpression).
@@ -372,9 +452,12 @@ vector<Conjunct> PredicatesAt(LogicalOperator &op, LogicalOperator &block) {
 				throw ShareRefusal("a legacy table filter");
 			}
 			auto &filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "shared scans");
+			if (!filter.column_indexes.empty()) {
+				throw ShareRefusal("a column filter whose expression reads several columns");
+			}
 			auto at = entry.GetIndex();
-			if (!filter.column_indexes.empty() || !at.IsValid() || at.GetIndex() >= ids.size()) {
-				throw ShareRefusal("a table filter on no column the get reads");
+			if (!at.IsValid() || at.GetIndex() >= ids.size()) {
+				throw ShareRefusal("a column filter keyed past the get's column ids");
 			}
 			BoundColumnRefExpression column(get.GetColumnType(ids[at.GetIndex()]), ColumnBinding(get.table_index, at));
 			vector<unique_ptr<Expression>> raws;
@@ -421,15 +504,6 @@ Region RegionOf(LogicalOperator &block) {
 	};
 	walk(block, optional_idx());
 	return region;
-}
-
-void CollectGets(LogicalOperator &op, std::map<idx_t, LogicalGet *> &out) {
-	if (op.type == LogicalOperatorType::LOGICAL_GET) {
-		out[op.Cast<LogicalGet>().table_index.index] = &op.Cast<LogicalGet>();
-	}
-	for (auto &child : op.children) {
-		CollectGets(*child, out);
-	}
 }
 
 //! Where a block's bindings land in the cover's: a table index by its place in the canonical order (CanonicalTables:
@@ -485,23 +559,7 @@ public:
 	}
 
 	unique_ptr<Expression> Rewrite(const Expression &expr) const {
-		auto out = expr.Copy();
-		std::function<void(unique_ptr<Expression> &)> walk = [&](unique_ptr<Expression> &e) {
-			if (e->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA ||
-			    e->GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
-				throw ShareRefusal("an expression whose references the rebinder does not walk");
-			}
-			if (e->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-				auto &ref = e->Cast<BoundColumnRefExpression>();
-				if (ref.Depth() != 0) {
-					throw ShareRefusal("a correlated reference");
-				}
-				ref.BindingMutable() = Map(ref.Binding());
-			}
-			ExpressionIterator::EnumerateChildren(*e, walk);
-		};
-		walk(out);
-		return out;
+		return Rebound(expr, [&](const BoundColumnRefExpression &ref) { return Map(ref.Binding()); });
 	}
 
 private:
@@ -518,15 +576,10 @@ public:
 	//! first), over the bindings of the last one.
 	unique_ptr<Expression> Lift(unique_ptr<Expression> expr, const std::vector<LogicalProjection *> &path) {
 		for (auto *projection : path) {
-			std::function<void(unique_ptr<Expression> &)> walk = [&](unique_ptr<Expression> &e) {
-				if (e->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-					auto &ref = e->Cast<BoundColumnRefExpression>();
-					auto at = Find(*projection, ref.Binding(), ref.GetReturnType());
-					ref.BindingMutable() = ColumnBinding(projection->table_index, ProjectionIndex(at));
-				}
-				ExpressionIterator::EnumerateChildren(*e, walk);
-			};
-			walk(expr);
+			expr = Rebound(*expr, [&](const BoundColumnRefExpression &ref) {
+				return ColumnBinding(projection->table_index,
+				                     ProjectionIndex(Find(*projection, ref.Binding(), ref.GetReturnType())));
+			});
 		}
 		return expr;
 	}
@@ -574,8 +627,8 @@ struct Prepared {
 	std::vector<vector<ColumnBinding>> old_bindings;
 	bool aggregate = false;
 	bool grouped = false;
-	//! Rule 4: block 0's region gets' column union (the table's own columns to append), the table filters each keeps
-	//! (key, conjunct as the filter holds it), the conjuncts each filter keeps, and the OR put at a position.
+	//! Rule 4: the table columns appended to block 0's gets, the table filters each keeps (key, conjunct as the filter
+	//! holds it), the conjuncts each filter keeps, and the OR put at a position.
 	std::map<LogicalGet *, std::vector<column_t>> appended_columns;
 	std::map<idx_t, std::vector<std::pair<ProjectionIndex, unique_ptr<Expression>>>> kept_filters;
 	std::map<idx_t, vector<unique_ptr<Expression>>> common_conjuncts;
@@ -609,218 +662,252 @@ unique_ptr<LogicalOperator> *SlotOf(unique_ptr<LogicalOperator> &at, LogicalOper
 	return nullptr;
 }
 
-//! Rules 1 to 7 and 10, read-only: answers nullptr, plan B untouched, when a rule cannot be met.
-unique_ptr<Prepared> Prepare(ClientContext &context, unique_ptr<LogicalOperator> &root, const ShareGroup &group) {
-	auto out = make_uniq<Prepared>();
-	auto &p = *out;
-	p.group = &group;
-	auto &blocks = group.blocks;
-	auto n = blocks.size();
-	try {
-		// Rule 1: regions, of equal length and operator types (the skeletons are equal). Every binding below the top
-		// is read as the operator answers it: no projection map, no projection ids, no input operator under a get.
-		for (auto *block : blocks) {
-			p.regions.push_back(RegionOf(*block));
+//! Rule 1, regions: every block's region, of one length and one operator type at each position (the skeletons are
+//! equal), each operator read as it answers: no projection map, no projection ids, no input operator under a get.
+void Regions(Prepared &p) {
+	for (auto *block : p.group->blocks) {
+		p.regions.push_back(RegionOf(*block));
+	}
+	auto &region0 = p.regions[0];
+	for (auto &region : p.regions) {
+		if (region.ops.size() != region0.ops.size()) {
+			throw ShareRefusal("regions of other lengths");
 		}
-		auto &region0 = p.regions[0];
-		auto width = region0.ops.size();
-		for (auto &region : p.regions) {
-			if (region.ops.size() != width) {
-				throw ShareRefusal("regions of other lengths");
+		for (idx_t j = 0; j < region.ops.size(); j++) {
+			auto &op = *region.ops[j];
+			if (op.type != region0.ops[j]->type || op.HasProjectionMap() ||
+			    (op.type == LogicalOperatorType::LOGICAL_GET &&
+			     (!op.Cast<LogicalGet>().projection_ids.empty() || !op.children.empty()))) {
+				throw ShareRefusal("a region operator the builder does not read");
 			}
-			for (idx_t j = 0; j < width; j++) {
-				auto &op = *region.ops[j];
-				if (op.type != region0.ops[j]->type || op.HasProjectionMap() ||
-				    (op.type == LogicalOperatorType::LOGICAL_GET &&
-				     (!op.Cast<LogicalGet>().projection_ids.empty() || !op.children.empty()))) {
-					throw ShareRefusal("a region operator the builder does not read");
+		}
+	}
+	auto &top = *p.group->blocks[0];
+	p.aggregate = top.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+	p.grouped = p.aggregate && !top.Cast<LogicalAggregate>().groups.empty();
+}
+
+//! Rule 4's slots, read ahead: each block's slot in plan B (DetachSlot takes block 0 out of it, Compensation fills
+//! them all) and the output bindings its parent reads. A block that is plan B's root has no slot of its own.
+void Slots(unique_ptr<LogicalOperator> &root, Prepared &p) {
+	for (auto *block : p.group->blocks) {
+		auto slot = SlotOf(root, block);
+		if (!slot || slot == &root) {
+			throw ShareRefusal("a block with no slot of its own");
+		}
+		p.slots.push_back(slot);
+		p.old_bindings.push_back(block->GetColumnBindings());
+	}
+}
+
+//! Rule 10's reads, before anything is rewritten (correction 4): a cover operator answers at most the sum of the
+//! blocks' rows at its place; a get at most its table, an ungrouped aggregate one row. Each block's own estimate is
+//! its compensation's.
+void ReadEstimates(ClientContext &context, Prepared &p) {
+	auto &region0 = p.regions[0].ops;
+	p.cover_estimates.assign(region0.size(), 0);
+	for (idx_t i = 0; i < p.regions.size(); i++) {
+		for (idx_t j = 0; j < region0.size(); j++) {
+			p.cover_estimates[j] += p.regions[i].ops[j]->EstimateCardinality(context);
+		}
+		p.block_estimates.push_back(p.group->blocks[i]->EstimateCardinality(context));
+	}
+	for (idx_t j = 0; j < region0.size(); j++) {
+		auto &op = *region0[j];
+		if (op.type == LogicalOperatorType::LOGICAL_GET) {
+			p.cover_estimates[j] =
+			    std::min(p.cover_estimates[j], op.Cast<LogicalGet>().EstimateSourceCardinality(context));
+		} else if (j == 0 && p.aggregate && !p.grouped) {
+			p.cover_estimates[j] = 1;
+		}
+	}
+}
+
+//! Rule 2: each block's conjuncts at each region position (`at[i][j]`) and the texts common to every block there.
+struct Predicates {
+	std::vector<std::vector<vector<Conjunct>>> at;
+	std::vector<std::set<std::string>> common;
+};
+
+Predicates CommonAndResidual(Prepared &p) {
+	Predicates preds;
+	auto width = p.regions[0].ops.size();
+	for (idx_t i = 0; i < p.regions.size(); i++) {
+		preds.at.emplace_back();
+		for (idx_t j = 0; j < width; j++) {
+			preds.at[i].push_back(PredicatesAt(*p.regions[i].ops[j], *p.group->blocks[i]));
+		}
+	}
+	preds.common.resize(width);
+	for (idx_t j = 0; j < width; j++) {
+		for (auto &conjunct : preds.at[0][j]) {
+			preds.common[j].insert(conjunct.text);
+		}
+		for (idx_t i = 1; i < p.regions.size(); i++) {
+			std::set<std::string> here;
+			for (auto &conjunct : preds.at[i][j]) {
+				if (preds.common[j].count(conjunct.text)) {
+					here.insert(conjunct.text);
+				}
+			}
+			preds.common[j] = std::move(here);
+		}
+	}
+	return preds;
+}
+
+//! Rule 4, column union: every table column a block's get reads at a position, block 0's get reads too (appended, so
+//! block 0's own positions stay). Answers what the cover's gets read once it is applied, by table index.
+std::map<idx_t, std::vector<column_t>> UnionColumns(Prepared &p) {
+	std::map<idx_t, std::vector<column_t>> cover_columns;
+	std::map<idx_t, LogicalGet *> gets;
+	CollectGets(*p.group->blocks[0], gets);
+	for (auto &entry : gets) {
+		for (auto &id : entry.second->GetColumnIds()) {
+			cover_columns[entry.first].push_back(id.GetPrimaryIndex());
+		}
+	}
+	auto &region0 = p.regions[0].ops;
+	for (idx_t j = 0; j < region0.size(); j++) {
+		if (region0[j]->type != LogicalOperatorType::LOGICAL_GET) {
+			continue;
+		}
+		auto &get0 = region0[j]->Cast<LogicalGet>();
+		auto &columns = cover_columns[get0.table_index.index];
+		for (idx_t i = 1; i < p.regions.size(); i++) {
+			for (auto &id : p.regions[i].ops[j]->Cast<LogicalGet>().GetColumnIds()) {
+				if (std::find(columns.begin(), columns.end(), id.GetPrimaryIndex()) == columns.end()) {
+					columns.push_back(id.GetPrimaryIndex());
+					p.appended_columns[&get0].push_back(id.GetPrimaryIndex());
 				}
 			}
 		}
-		p.aggregate = blocks[0]->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
-		p.grouped = p.aggregate && !blocks[0]->Cast<LogicalAggregate>().groups.empty();
+	}
+	return cover_columns;
+}
 
-		// Each block's slot in plan B; a block that is plan B's root is never one of several.
-		for (auto *block : blocks) {
-			auto slot = SlotOf(root, block);
-			if (!slot || slot == &root) {
-				throw ShareRefusal("a block with no slot of its own");
-			}
-			p.slots.push_back(slot);
-			p.old_bindings.push_back(block->GetColumnBindings());
-		}
-
-		// Rule 10 and the compensations' estimates, read before anything is rewritten (correction 4). A cover
-		// operator answers at most the sum of the blocks' rows at its place; a get at most its table, an ungrouped
-		// aggregate one row.
-		p.cover_estimates.assign(width, 0);
-		for (idx_t i = 0; i < n; i++) {
-			for (idx_t j = 0; j < width; j++) {
-				p.cover_estimates[j] += p.regions[i].ops[j]->EstimateCardinality(context);
-			}
-			p.block_estimates.push_back(blocks[i]->EstimateCardinality(context));
-		}
-		for (idx_t j = 0; j < width; j++) {
-			auto &op = *region0.ops[j];
-			if (op.type == LogicalOperatorType::LOGICAL_GET) {
-				p.cover_estimates[j] =
-				    std::min(p.cover_estimates[j], op.Cast<LogicalGet>().EstimateSourceCardinality(context));
-			} else if (j == 0 && p.aggregate && !p.grouped) {
-				p.cover_estimates[j] = 1;
+//! Rules 3, 4 and 5: what block 0's gets and filters keep (the common conjuncts), the OR of the residuals put at a
+//! position where every block has one, and each block's compensation predicate, its residuals rewritten onto the
+//! cover. Rule 3 as the design states it ("the cover outputs every column a K_i reads"): a residual under a
+//! projection of the region is lifted through it, the projection outputting the columns the residual reads; an
+//! aggregate's calls read its input, so an aggregate top is not on the way.
+void CoverPredicates(Prepared &p, Predicates &preds, const std::vector<unique_ptr<Rebinder>> &rebind) {
+	auto &region0 = p.regions[0];
+	auto width = region0.ops.size();
+	auto n = p.regions.size();
+	std::vector<vector<unique_ptr<Expression>>> compensation_parts(n);
+	for (idx_t j = 0; j < width; j++) {
+		std::vector<LogicalProjection *> path;
+		for (auto up = region0.parent[j]; up.IsValid(); up = region0.parent[up.GetIndex()]) {
+			auto *op = region0.ops[up.GetIndex()];
+			if (op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+				path.push_back(&op->Cast<LogicalProjection>());
 			}
 		}
-
-		// Rule 2: the conjuncts at each position, common to every block or residual to one.
-		std::vector<std::vector<vector<Conjunct>>> preds(n);
-		for (idx_t i = 0; i < n; i++) {
-			for (idx_t j = 0; j < width; j++) {
-				preds[i].push_back(PredicatesAt(*p.regions[i].ops[j], *blocks[i]));
-			}
-		}
-		std::vector<std::set<std::string>> common(width);
-		for (idx_t j = 0; j < width; j++) {
-			for (auto &conjunct : preds[0][j]) {
-				common[j].insert(conjunct.text);
-			}
-			for (idx_t i = 1; i < n; i++) {
-				std::set<std::string> here;
-				for (auto &conjunct : preds[i][j]) {
-					if (common[j].count(conjunct.text)) {
-						here.insert(conjunct.text);
-					}
-				}
-				common[j] = std::move(here);
-			}
-		}
-
-		// Rule 4, column union: every table column a block's get reads at a position, block 0's get reads too
-		// (appended, so block 0's own positions stay). What the cover's gets read once it is applied.
-		std::map<LogicalGet *, std::vector<column_t>> reads;
-		std::map<idx_t, std::vector<column_t>> cover_columns;
-		{
-			std::map<idx_t, LogicalGet *> gets;
-			CollectGets(*blocks[0], gets);
-			for (auto &entry : gets) {
-				for (auto &id : entry.second->GetColumnIds()) {
-					cover_columns[entry.first].push_back(id.GetPrimaryIndex());
-				}
-			}
-		}
-		for (idx_t j = 0; j < width; j++) {
-			if (region0.ops[j]->type != LogicalOperatorType::LOGICAL_GET) {
+		auto &common = preds.common[j];
+		for (auto &conjunct : preds.at[0][j]) {
+			if (!common.count(conjunct.text)) {
 				continue;
 			}
-			auto &get0 = region0.ops[j]->Cast<LogicalGet>();
-			auto &columns = cover_columns[get0.table_index.index];
-			for (idx_t i = 1; i < n; i++) {
-				for (auto &id : p.regions[i].ops[j]->Cast<LogicalGet>().GetColumnIds()) {
-					if (std::find(columns.begin(), columns.end(), id.GetPrimaryIndex()) == columns.end()) {
-						columns.push_back(id.GetPrimaryIndex());
-						p.appended_columns[&get0].push_back(id.GetPrimaryIndex());
-					}
-				}
+			if (region0.ops[j]->type == LogicalOperatorType::LOGICAL_GET) {
+				p.kept_filters[j].emplace_back(conjunct.entry, std::move(conjunct.raw));
+			} else {
+				p.common_conjuncts[j].push_back(conjunct.expr->Copy());
 			}
 		}
+		vector<unique_ptr<Expression>> per_block;
+		bool every_block_differs = true;
+		for (idx_t i = 0; i < n; i++) {
+			vector<unique_ptr<Expression>> residual;
+			for (auto &conjunct : preds.at[i][j]) {
+				if (!common.count(conjunct.text)) {
+					residual.push_back(rebind[i]->Rewrite(*conjunct.expr));
+				}
+			}
+			every_block_differs = every_block_differs && !residual.empty();
+			for (auto &part : residual) {
+				compensation_parts[i].push_back(p.lifter.Lift(part->Copy(), path));
+			}
+			per_block.push_back(AndOf(std::move(residual)));
+		}
+		// When one block's residual is empty, the OR is true: nothing is put at this position.
+		if (every_block_differs) {
+			p.ors[j] = OrOf(std::move(per_block));
+		}
+	}
+	for (idx_t i = 0; i < n; i++) {
+		p.compensation.push_back(AndOf(std::move(compensation_parts[i])));
+	}
+}
+
+//! Rule 6, read ahead: every block's calls over the cover, each with its compensation predicate ANDed into its FILTER,
+//! and a grouped block's presence count, `count_star() FILTER (WHERE K_i)`. CoverAggregate keeps each once.
+void CoverCalls(ClientContext &context, Prepared &p, const std::vector<unique_ptr<Rebinder>> &rebind) {
+	for (idx_t i = 0; i < p.regions.size(); i++) {
+		std::vector<unique_ptr<Expression>> calls;
+		for (auto &call : p.group->blocks[i]->Cast<LogicalAggregate>().expressions) {
+			auto rewritten = rebind[i]->Rewrite(*call);
+			if (rewritten->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+				throw ShareRefusal("an aggregate expression that is not a call");
+			}
+			if (p.compensation[i]) {
+				auto &aggregate = rewritten->Cast<BoundAggregateExpression>();
+				vector<unique_ptr<Expression>> filter;
+				if (aggregate.GetFilter()) {
+					filter.push_back(std::move(aggregate.GetFilterMutable()));
+				}
+				filter.push_back(p.compensation[i]->Copy());
+				aggregate.GetFilterMutable() = AndOf(std::move(filter));
+			}
+			calls.push_back(std::move(rewritten));
+		}
+		p.calls.push_back(std::move(calls));
+		unique_ptr<Expression> presence;
+		if (p.grouped && p.compensation[i]) {
+			auto count_star = GetBuiltinAggregateFunction(context, CountStarFun::Name, {});
+			presence = FunctionBinder(context).BindAggregateFunction(std::move(count_star), {},
+			                                                         p.compensation[i]->Copy(),
+			                                                         AggregateType::NON_DISTINCT);
+		}
+		p.presence.push_back(std::move(presence));
+	}
+}
+
+//! Rule 7: each SPJ block's outputs, as the cover's bindings.
+void Outputs(Prepared &p, const std::vector<unique_ptr<Rebinder>> &rebind) {
+	for (idx_t i = 0; i < p.regions.size(); i++) {
+		std::vector<ColumnBinding> outputs;
+		for (auto &binding : p.old_bindings[i]) {
+			outputs.push_back(rebind[i]->Map(binding));
+		}
+		p.outputs.push_back(std::move(outputs));
+	}
+}
+
+//! Rules 1 to 7 and 10's reads, read-only: answers nullptr, plan B untouched, when a rule cannot be met.
+unique_ptr<Prepared> Prepare(ClientContext &context, unique_ptr<LogicalOperator> &root, const ShareGroup &group) {
+	auto p = make_uniq<Prepared>();
+	p->group = &group;
+	try {
+		Regions(*p);
+		Slots(root, *p);
+		ReadEstimates(context, *p);
+		auto preds = CommonAndResidual(*p);
+		auto cover_columns = UnionColumns(*p);
 		std::vector<unique_ptr<Rebinder>> rebind;
-		for (idx_t i = 0; i < n; i++) {
-			rebind.push_back(make_uniq<Rebinder>(*blocks[i], *blocks[0], cover_columns));
+		for (auto *block : group.blocks) {
+			rebind.push_back(make_uniq<Rebinder>(*block, *group.blocks[0], cover_columns));
 		}
-
-		// Rule 3 (as the design states it: the cover outputs every column a compensation predicate reads): a
-		// residual under a projection of the region is lifted through it, the projection outputting the columns
-		// the residual reads. The projections from each position up to the top, lowest first; an aggregate's own
-		// calls read its input, so an aggregate top is not on a path.
-		std::vector<std::vector<LogicalProjection *>> paths(width);
-		for (idx_t j = 0; j < width; j++) {
-			for (auto up = region0.parent[j]; up.IsValid(); up = region0.parent[up.GetIndex()]) {
-				auto *op = region0.ops[up.GetIndex()];
-				if (op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-					paths[j].push_back(&op->Cast<LogicalProjection>());
-				}
-			}
-		}
-
-		// Rules 4 (gets, filters, ORs) and 5: the residuals rewritten onto the cover.
-		std::vector<vector<unique_ptr<Expression>>> compensation_parts(n);
-		for (idx_t j = 0; j < width; j++) {
-			for (auto &conjunct : preds[0][j]) {
-				if (!common[j].count(conjunct.text)) {
-					continue;
-				}
-				if (region0.ops[j]->type == LogicalOperatorType::LOGICAL_GET) {
-					p.kept_filters[j].emplace_back(conjunct.entry, std::move(conjunct.raw));
-				} else {
-					p.common_conjuncts[j].push_back(conjunct.expr->Copy());
-				}
-			}
-			vector<unique_ptr<Expression>> per_block;
-			bool every_block_differs = true;
-			for (idx_t i = 0; i < n; i++) {
-				vector<unique_ptr<Expression>> residual;
-				for (auto &conjunct : preds[i][j]) {
-					if (!common[j].count(conjunct.text)) {
-						residual.push_back(rebind[i]->Rewrite(*conjunct.expr));
-					}
-				}
-				every_block_differs = every_block_differs && !residual.empty();
-				for (auto &part : residual) {
-					compensation_parts[i].push_back(p.lifter.Lift(part->Copy(), paths[j]));
-				}
-				per_block.push_back(AndOf(std::move(residual)));
-			}
-			// When one block's residual is empty, the OR is true: nothing is put at this position.
-			if (every_block_differs) {
-				p.ors[j] = OrOf(std::move(per_block));
-			}
-		}
-		for (idx_t i = 0; i < n; i++) {
-			p.compensation.push_back(AndOf(std::move(compensation_parts[i])));
-		}
-
-		// Rule 6: every block's calls over the cover, each with its compensation predicate ANDed into its FILTER, and a
-		// grouped block's presence count. Kept once by canonical text when applied.
-		if (p.aggregate) {
-			for (idx_t i = 0; i < n; i++) {
-				std::vector<unique_ptr<Expression>> calls;
-				for (auto &call : blocks[i]->Cast<LogicalAggregate>().expressions) {
-					auto rewritten = rebind[i]->Rewrite(*call);
-					if (rewritten->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
-						throw ShareRefusal("an aggregate expression that is not a call");
-					}
-					if (p.compensation[i]) {
-						auto &aggregate = rewritten->Cast<BoundAggregateExpression>();
-						vector<unique_ptr<Expression>> filter;
-						if (aggregate.GetFilter()) {
-							filter.push_back(std::move(aggregate.GetFilterMutable()));
-						}
-						filter.push_back(p.compensation[i]->Copy());
-						aggregate.GetFilterMutable() = AndOf(std::move(filter));
-					}
-					calls.push_back(std::move(rewritten));
-				}
-				p.calls.push_back(std::move(calls));
-				unique_ptr<Expression> presence;
-				if (p.grouped && p.compensation[i]) {
-					auto count_star = GetBuiltinAggregateFunction(context, CountStarFun::Name, {});
-					presence = FunctionBinder(context).BindAggregateFunction(
-					    std::move(count_star), {}, p.compensation[i]->Copy(), AggregateType::NON_DISTINCT);
-				}
-				p.presence.push_back(std::move(presence));
-			}
+		CoverPredicates(*p, preds, rebind);
+		if (p->aggregate) {
+			CoverCalls(context, *p, rebind);
 		} else {
-			// Rule 7: each SPJ block's outputs, as the cover's bindings.
-			for (idx_t i = 0; i < n; i++) {
-				std::vector<ColumnBinding> outputs;
-				for (auto &binding : p.old_bindings[i]) {
-					outputs.push_back(rebind[i]->Map(binding));
-				}
-				p.outputs.push_back(std::move(outputs));
-			}
+			Outputs(*p, rebind);
 		}
 	} catch (ShareRefusal &) {
 		return nullptr;
 	}
-	return out;
+	return p;
 }
 
 //! Where `binding` is among `bindings`.
@@ -833,37 +920,23 @@ idx_t PositionOf(const vector<ColumnBinding> &bindings, const ColumnBinding &bin
 	throw std::logic_error("shared scans: a binding the cover does not answer");
 }
 
-//! What one group's application built.
-struct Built {
-	idx_t group = 0;
-	TableIndex cte_index;
-	idx_t width = 0;
-	unique_ptr<LogicalOperator> cover;
-	//! In block order.
-	std::vector<LogicalOperator *> replacements;
-};
+//! Rule 4: block 0 leaves its slot (Compensation fills it again) and is the cover's base.
+unique_ptr<LogicalOperator> DetachSlot(unique_ptr<LogicalOperator> &slot) {
+	return std::move(slot);
+}
 
-//! Rules 4 to 9 applied to plan B: block 0 leaves its slot and becomes the cover, every block's slot takes its
-//! compensation over a reference of the cover's CTE, and the blocks' parents read the compensations' columns.
-Built Apply(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &root, Prepared &p) {
-	auto &blocks = p.group->blocks;
-	auto n = blocks.size();
+//! Rule 4 applied to block 0, then rule 10's estimates: the column union, the gets' table filters and the filters'
+//! conjuncts cut to the common ones, the ORs, the lifted columns, a filter left with nothing removed. Correction 2: a
+//! multi-column filter (and an optional one) is a pruning copy of a predicate the filter above holds; block 0's would
+//! skip row groups another block reads, so the cover's gets hold none, losing only pruning.
+void CoverBase(unique_ptr<LogicalOperator> &cover, Prepared &p) {
 	auto &region0 = p.regions[0].ops;
-	auto width = region0.size();
-	Built built;
-
-	// Rule 4: block 0 is the cover's base.
-	auto cover = std::move(*p.slots[0]);
 	for (auto &entry : p.appended_columns) {
 		for (auto column : entry.second) {
 			entry.first->AddColumnId(column);
 		}
 	}
-	// Gets keep their common table filters only. Correction 2: a multi-column filter (and an optional one) is a
-	// pruning copy of a predicate the filter above holds; block 0's would skip row groups another block reads, so the
-	// cover's gets hold none. The cover's own predicates are all in its filters, so nothing is lost but pruning.
-	std::vector<std::pair<idx_t, LogicalFilter *>> inserted;
-	for (idx_t j = 0; j < width; j++) {
+	for (idx_t j = 0; j < region0.size(); j++) {
 		if (region0[j]->type == LogicalOperatorType::LOGICAL_GET) {
 			TableFilterSet kept;
 			for (auto &entry : p.kept_filters[j]) {
@@ -873,6 +946,7 @@ Built Apply(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> 
 		} else if (region0[j]->type == LogicalOperatorType::LOGICAL_FILTER) {
 			region0[j]->expressions = std::move(p.common_conjuncts[j]);
 		}
+		region0[j]->SetEstimatedCardinality(p.cover_estimates[j]);
 	}
 	for (auto &entry : p.ors) {
 		auto j = entry.first;
@@ -880,156 +954,171 @@ Built Apply(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> 
 			region0[j]->expressions.push_back(std::move(entry.second));
 			continue;
 		}
+		// An OR over a get answers at most what the get's position answers.
 		auto slot = SlotOf(cover, region0[j]);
 		auto filter = make_uniq<LogicalFilter>(std::move(entry.second));
+		filter->SetEstimatedCardinality(p.cover_estimates[j]);
 		filter->children.push_back(std::move(*slot));
-		inserted.emplace_back(j, filter.get());
 		*slot = std::move(filter);
 	}
 	p.lifter.Apply();
-
-	// Rule 6: the cover aggregate's calls, each kept once by its canonical text under the cover's input.
-	std::vector<std::vector<idx_t>> calls(n);
-	std::vector<optional_idx> presence(n);
-	if (p.aggregate) {
-		auto &aggregate = cover->Cast<LogicalAggregate>();
-		vector<unique_ptr<Expression>> expressions;
-		std::map<std::string, idx_t> kept;
-		auto keep = [&](unique_ptr<Expression> call) -> idx_t {
-			auto text = CanonicalExpression(*call, *aggregate.children[0]);
-			auto found = kept.find(text);
-			if (found != kept.end()) {
-				return found->second;
-			}
-			expressions.push_back(std::move(call));
-			kept.emplace(text, expressions.size() - 1);
-			return expressions.size() - 1;
-		};
-		for (idx_t i = 0; i < n; i++) {
-			for (auto &call : p.calls[i]) {
-				calls[i].push_back(keep(std::move(call)));
-			}
-			if (p.presence[i]) {
-				presence[i] = keep(std::move(p.presence[i]));
-			}
-		}
-		aggregate.expressions = std::move(expressions);
-	}
-
-	// Rule 10: the cover's estimates; an OR filter put over a get answers what the get's position answers.
-	for (idx_t j = 0; j < width; j++) {
-		region0[j]->SetEstimatedCardinality(p.cover_estimates[j]);
-	}
-	for (auto &entry : inserted) {
-		entry.second->SetEstimatedCardinality(p.cover_estimates[entry.first]);
-	}
-	// A filter left with no expression is replaced by its input.
-	for (idx_t j = 0; j < width; j++) {
-		if (region0[j]->type == LogicalOperatorType::LOGICAL_FILTER && region0[j]->expressions.empty()) {
-			auto slot = SlotOf(cover, region0[j]);
+	for (auto *op : region0) {
+		if (op->type == LogicalOperatorType::LOGICAL_FILTER && op->expressions.empty()) {
+			auto slot = SlotOf(cover, op);
 			auto input = std::move((*slot)->children[0]);
 			*slot = std::move(input);
 		}
 	}
+}
 
-	// Rule 8: the CTE.
-	cover->ResolveOperatorTypes();
-	auto cover_bindings = cover->GetColumnBindings();
-	auto &cover_types = cover->types;
-	built.cte_index = binder.GenerateTableIndex();
-	built.width = cover_types.size();
-	vector<Identifier> names;
-	for (idx_t c = 0; c < cover_types.size(); c++) {
-		names.emplace_back(Identifier("c" + std::to_string(c)));
-	}
-	auto cover_estimate = p.cover_estimates[0];
+//! Where each block's columns are in the cover aggregate: its calls' positions among the aggregate's expressions, and
+//! its presence count's.
+struct CallPositions {
+	std::vector<std::vector<idx_t>> calls;
+	std::vector<optional_idx> presence;
+};
 
-	// Rule 9: the compensations, and the blocks' parents rebound to them (D3: a compensation answers its block's
-	// columns, in order).
-	ColumnBindingReplacer replacer;
-	for (idx_t i = 0; i < n; i++) {
-		auto ref = make_uniq<LogicalCTERef>(binder.GenerateTableIndex(), built.cte_index, cover_types, names);
-		ref->SetEstimatedCardinality(cover_estimate);
-		auto ref_index = ref->table_index;
-		auto column = [&](idx_t position) {
-			return make_uniq<BoundColumnRefExpression>(cover_types[position],
-			                                           ColumnBinding(ref_index, ProjectionIndex(position)));
-		};
-		auto onto_ref = [&](const Expression &expr) {
-			auto out = expr.Copy();
-			std::function<void(unique_ptr<Expression> &)> walk = [&](unique_ptr<Expression> &e) {
-				if (e->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-					auto &ref_expr = e->Cast<BoundColumnRefExpression>();
-					ref_expr.BindingMutable() =
-					    ColumnBinding(ref_index, ProjectionIndex(PositionOf(cover_bindings, ref_expr.Binding())));
-				}
-				ExpressionIterator::EnumerateChildren(*e, walk);
-			};
-			walk(out);
-			return out;
-		};
-		unique_ptr<LogicalOperator> below = std::move(ref);
-		auto filter_by = [&](unique_ptr<Expression> predicate) {
-			auto filter = make_uniq<LogicalFilter>(std::move(predicate));
-			filter->children.push_back(std::move(below));
-			filter->SetEstimatedCardinality(p.block_estimates[i]);
-			below = std::move(filter);
-		};
-		vector<unique_ptr<Expression>> select;
-		if (p.aggregate) {
-			auto &aggregate = cover->Cast<LogicalAggregate>();
-			if (presence[i].IsValid()) {
-				auto count = column(PositionOf(
-				    cover_bindings, ColumnBinding(aggregate.aggregate_index, ProjectionIndex(presence[i].GetIndex()))));
-				filter_by(BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN, std::move(count),
-				                                            make_uniq<BoundConstantExpression>(Value::BIGINT(0))));
-			}
-			for (idx_t g = 0; g < aggregate.groups.size(); g++) {
-				select.push_back(
-				    column(PositionOf(cover_bindings, ColumnBinding(aggregate.group_index, ProjectionIndex(g)))));
-			}
-			for (auto call : calls[i]) {
-				select.push_back(
-				    column(PositionOf(cover_bindings, ColumnBinding(aggregate.aggregate_index, ProjectionIndex(call)))));
-			}
-		} else {
-			if (p.compensation[i]) {
-				filter_by(onto_ref(*p.compensation[i]));
-			}
-			for (auto &binding : p.outputs[i]) {
-				select.push_back(column(PositionOf(cover_bindings, binding)));
-			}
+//! Rule 6: the cover aggregate's calls, every block's, each kept once by its canonical text under the cover's input
+//! (correction 1: the block overload, read once the column union and the predicates are applied).
+CallPositions CoverAggregate(LogicalAggregate &aggregate, Prepared &p) {
+	CallPositions out;
+	vector<unique_ptr<Expression>> expressions;
+	std::map<std::string, idx_t> kept;
+	auto keep = [&](unique_ptr<Expression> call) -> idx_t {
+		auto text = CanonicalExpression(*call, *aggregate.children[0]);
+		auto found = kept.find(text);
+		if (found != kept.end()) {
+			return found->second;
 		}
-		auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(select));
-		projection->children.push_back(std::move(below));
-		projection->SetEstimatedCardinality(p.block_estimates[i]);
-		projection->ResolveOperatorTypes();
-		auto new_bindings = projection->GetColumnBindings();
+		expressions.push_back(std::move(call));
+		kept.emplace(text, expressions.size() - 1);
+		return expressions.size() - 1;
+	};
+	for (idx_t i = 0; i < p.calls.size(); i++) {
+		out.calls.emplace_back();
+		for (auto &call : p.calls[i]) {
+			out.calls[i].push_back(keep(std::move(call)));
+		}
+		out.presence.push_back(p.presence[i] ? optional_idx(keep(std::move(p.presence[i]))) : optional_idx());
+	}
+	aggregate.expressions = std::move(expressions);
+	return out;
+}
+
+//! The cover as its compensations read it: the CTE's index, columns and estimate, and its bindings.
+struct CoverShape {
+	TableIndex cte_index;
+	vector<LogicalType> types;
+	vector<Identifier> names;
+	vector<ColumnBinding> bindings;
+	idx_t estimate = 0;
+	LogicalAggregate *aggregate = nullptr;
+	CallPositions positions;
+};
+
+//! Rule 9: block i's compensation, over a fresh reference of the cover's CTE (D3: it answers the block's columns, in
+//! order). Grouped with a compensation predicate: the groups having a row of the block's own (presence > 0), then the
+//! groups and its calls; ungrouped: its calls; SPJ: the rows of its own (K_i), then its outputs.
+unique_ptr<LogicalOperator> Compensation(Binder &binder, Prepared &p, const CoverShape &cover, idx_t i) {
+	auto ref = make_uniq<LogicalCTERef>(binder.GenerateTableIndex(), cover.cte_index, cover.types, cover.names);
+	ref->SetEstimatedCardinality(cover.estimate);
+	auto ref_index = ref->table_index;
+	auto column = [&](const ColumnBinding &binding) {
+		auto position = PositionOf(cover.bindings, binding);
+		return make_uniq<BoundColumnRefExpression>(cover.types[position],
+		                                           ColumnBinding(ref_index, ProjectionIndex(position)));
+	};
+	unique_ptr<LogicalOperator> below = std::move(ref);
+	auto filter_by = [&](unique_ptr<Expression> predicate) {
+		auto filter = make_uniq<LogicalFilter>(std::move(predicate));
+		filter->children.push_back(std::move(below));
+		filter->SetEstimatedCardinality(p.block_estimates[i]);
+		below = std::move(filter);
+	};
+	vector<unique_ptr<Expression>> select;
+	if (cover.aggregate) {
+		auto &aggregate = *cover.aggregate;
+		auto calls = [&](idx_t at) { return ColumnBinding(aggregate.aggregate_index, ProjectionIndex(at)); };
+		if (cover.positions.presence[i].IsValid()) {
+			filter_by(BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN,
+			                                            column(calls(cover.positions.presence[i].GetIndex())),
+			                                            make_uniq<BoundConstantExpression>(Value::BIGINT(0))));
+		}
+		for (idx_t g = 0; g < aggregate.groups.size(); g++) {
+			select.push_back(column(ColumnBinding(aggregate.group_index, ProjectionIndex(g))));
+		}
+		for (auto at : cover.positions.calls[i]) {
+			select.push_back(column(calls(at)));
+		}
+	} else {
+		if (p.compensation[i]) {
+			filter_by(Rebound(*p.compensation[i], [&](const BoundColumnRefExpression &ref_expr) {
+				return ColumnBinding(ref_index, ProjectionIndex(PositionOf(cover.bindings, ref_expr.Binding())));
+			}));
+		}
+		for (auto &binding : p.outputs[i]) {
+			select.push_back(column(binding));
+		}
+	}
+	auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(select));
+	projection->children.push_back(std::move(below));
+	projection->SetEstimatedCardinality(p.block_estimates[i]);
+	projection->ResolveOperatorTypes();
+	return std::move(projection);
+}
+
+//! What one group's application built.
+struct Built {
+	//! The group's place in plan B's (and plan A's) groups.
+	idx_t group = 0;
+	TableIndex cte_index;
+	idx_t width = 0;
+	unique_ptr<LogicalOperator> cover;
+	//! The cover's top once `cover` moved into its CTE.
+	LogicalOperator *cover_top = nullptr;
+	//! In block order.
+	std::vector<LogicalOperator *> replacements;
+};
+
+//! Rules 4 to 10 applied to plan B: block 0 leaves its slot and becomes the cover, every block's slot takes its
+//! compensation over a reference of the cover's CTE (rule 8), and the blocks' parents read the compensations' columns.
+Built Apply(Binder &binder, unique_ptr<LogicalOperator> &root, Prepared &p) {
+	Built built;
+	auto cover = DetachSlot(*p.slots[0]);
+	CoverBase(cover, p);
+	CoverShape shape;
+	if (p.aggregate) {
+		shape.aggregate = &cover->Cast<LogicalAggregate>();
+		shape.positions = CoverAggregate(*shape.aggregate, p);
+	}
+	// Rule 8: the CTE. Its references answer what the cover's top answers, once CoverBase removed a filter left empty.
+	cover->ResolveOperatorTypes();
+	shape.cte_index = binder.GenerateTableIndex();
+	shape.types = cover->types;
+	shape.bindings = cover->GetColumnBindings();
+	shape.estimate = cover->estimated_cardinality;
+	for (idx_t c = 0; c < shape.types.size(); c++) {
+		shape.names.emplace_back(Identifier("c" + std::to_string(c)));
+	}
+	ColumnBindingReplacer replacer;
+	for (idx_t i = 0; i < p.slots.size(); i++) {
+		auto compensation = Compensation(binder, p, shape, i);
+		auto new_bindings = compensation->GetColumnBindings();
 		if (new_bindings.size() != p.old_bindings[i].size()) {
 			throw std::logic_error("shared scans: a compensation of another width than its block");
 		}
 		for (idx_t k = 0; k < new_bindings.size(); k++) {
 			replacer.replacement_bindings.emplace_back(p.old_bindings[i][k], new_bindings[k]);
 		}
-		built.replacements.push_back(projection.get());
-		*p.slots[i] = std::move(projection);
+		built.replacements.push_back(compensation.get());
+		*p.slots[i] = std::move(compensation);
 	}
 	replacer.VisitOperator(*root);
+	built.cte_index = shape.cte_index;
+	built.width = shape.types.size();
+	built.cover_top = cover.get();
 	built.cover = std::move(cover);
 	return built;
-}
-
-//! Whether `target` is `from` or under it.
-bool Reaches(LogicalOperator &from, LogicalOperator *target) {
-	if (&from == target) {
-		return true;
-	}
-	for (auto &child : from.children) {
-		if (Reaches(*child, target)) {
-			return true;
-		}
-	}
-	return false;
 }
 
 //! The CTE references of `cte_index` under `op`.
@@ -1042,58 +1131,97 @@ void RefsOf(LogicalOperator &op, TableIndex cte_index, std::vector<LogicalCTERef
 	}
 }
 
+//! Whether plan B's groups are plan A's: the same skeletons, block counts and `identical`, in the same order.
+bool SameGroups(const std::vector<ShareGroup> &b, const std::vector<ShareGroup> &a) {
+	if (b.size() != a.size()) {
+		return false;
+	}
+	for (idx_t g = 0; g < a.size(); g++) {
+		if (b[g].skeleton != a[g].skeleton || b[g].blocks.size() != a[g].blocks.size() ||
+		    b[g].identical != a[g].identical) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Whether plan B's gets are plan A's, each index shifted by `offset`, each scanning what A's scans.
+bool SameGets(const std::map<idx_t, ScanOf> &b, const std::map<idx_t, ScanOf> &a, idx_t offset) {
+	if (b.size() != a.size()) {
+		return false;
+	}
+	for (auto &entry : a) {
+		auto found = b.find(entry.first + offset);
+		if (found == b.end() || !(found->second == entry.second)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Whether plan B's block i of a group is plan A's block i: the same table references of the statement (its gets,
+//! shifted by `offset`) and the same FULL signature (each `?` token read alike). Place alone does not pair them: with
+//! consumers of one type, a block order of plan B's own would splice one block's compensation at another's slot.
+bool SameBlocks(const ShareGroup &b, const ShareGroup &a, idx_t offset) {
+	for (idx_t i = 0; i < a.blocks.size(); i++) {
+		if (b.gets[i].size() != a.gets[i].size() || b.fulls[i] != a.fulls[i]) {
+			return false;
+		}
+		for (idx_t k = 0; k < a.gets[i].size(); k++) {
+			if (b.gets[i][k] != a.gets[i][k] + offset) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 constexpr const char *kShareCtePrefix = "qod_share_";
 
 void PlanSharesOnce(ClientContext &context, const std::string &sql, FactsPlan &facts,
-                    const std::vector<ShareGroup> &groups) {
+                    const std::vector<ShareGroup> &groups, const std::map<idx_t, ScanOf> &gets) {
 	Parser parser(context);
 	parser.ParseQuery(sql);
-	// A child binder of plan A's: it shares its table index counter, so no index of plan B is one of plan A's.
+	// A child binder of plan A's: it shares its table index counter (Binder::Binder shares the parent's
+	// GlobalBinderState, and Binder::GenerateTableIndex, its one reader, takes the next value), so no index of plan B
+	// is one of plan A's. Plan A's binder is a root binder (PlanForFacts), its counter started at 0; plan B's first
+	// index is this probe's plus one. Binding the same statement the same way then gives every table reference of
+	// plan B plan A's index plus `offset`, and no pass before the hook rewrites a get's index (late materialization,
+	// which does, runs after it). SameGets and SameBlocks check that rather than assume it.
 	auto binder = Binder::CreateBinder(context, facts.binder.get());
+	auto offset = binder->GenerateTableIndex().index + 1;
 	auto bound = binder->Bind(*parser.statements[0]);
 	auto plan = std::move(bound.plan);
 	RecursiveDependentJoinPlanner::Plan(*binder, plan);
 	plan = FlattenDependentJoins::DecorrelateIndependent(*binder, std::move(plan));
-	struct Share {
-		idx_t group;
-		TableIndex cte_index;
-		idx_t width;
-		LogicalOperator *cover;
-		std::vector<LogicalOperator *> replacements;
-	};
-	std::vector<Share> built;
+	std::vector<Built> built;
 	plan = OptimizeForFacts(*binder, context, std::move(plan), [](LogicalOperator &) {},
 	                        [&](unique_ptr<LogicalOperator> &root) {
 		                        auto here = FindShareGroups(context, *root);
-		                        if (here.size() != groups.size()) {
+		                        if (!SameGroups(here, groups) || !SameGets(PlanGets(*root), gets, offset)) {
 			                        return;
 		                        }
-		                        for (idx_t g = 0; g < groups.size(); g++) {
-			                        if (here[g].skeleton != groups[g].skeleton ||
-			                            here[g].blocks.size() != groups[g].blocks.size() ||
-			                            here[g].identical != groups[g].identical) {
-				                        return;
-			                        }
-		                        }
-		                        // Every estimate is read before anything moves (correction 4): the statement's, then
-		                        // each group's.
+		                        // Every estimate is read before anything moves (correction 4): the statement's,
+		                        // then each group's.
 		                        auto root_estimate = root->EstimateCardinality(context);
 		                        std::vector<unique_ptr<Prepared>> prepared;
-		                        for (auto &group : here) {
-			                        prepared.push_back(Prepare(context, root, group));
+		                        for (idx_t g = 0; g < here.size(); g++) {
+			                        prepared.push_back(SameBlocks(here[g], groups[g], offset)
+			                                               ? Prepare(context, root, here[g])
+			                                               : nullptr);
 		                        }
 		                        for (idx_t g = 0; g < here.size(); g++) {
 			                        if (!prepared[g]) {
 				                        continue;
 			                        }
-			                        auto one = Apply(context, *binder, root, *prepared[g]);
-			                        auto *cover = one.cover.get();
+			                        auto one = Apply(*binder, root, *prepared[g]);
+			                        one.group = g;
 			                        root = make_uniq<LogicalMaterializedCTE>(
 			                            Identifier(kShareCtePrefix + std::to_string(built.size())), one.cte_index,
 			                            one.width, std::move(one.cover), std::move(root),
 			                            CTEMaterialize::CTE_MATERIALIZE_ALWAYS);
 			                        root->SetEstimatedCardinality(root_estimate);
-			                        built.push_back({g, one.cte_index, one.width, cover, std::move(one.replacements)});
+			                        built.push_back(std::move(one));
 		                        }
 	                        });
 	if (built.empty()) {
@@ -1119,7 +1247,7 @@ void PlanSharesOnce(ClientContext &context, const std::string &sql, FactsPlan &f
 		// without its references', DUPLICATE_GROUPS on a cover aggregate say, drops the share).
 		std::vector<LogicalCTERef *> refs;
 		RefsOf(*plan, one.cte_index, refs);
-		bool keep = Reaches(*covers[b], one.cover) && refs.size() == group.blocks.size();
+		bool keep = Reaches(*covers[b], one.cover_top) && refs.size() == group.blocks.size();
 		for (auto *ref : refs) {
 			keep = keep && ref->chunk_types == covers[b]->types;
 		}
@@ -1145,16 +1273,19 @@ void PlanSharesOnce(ClientContext &context, const std::string &sql, FactsPlan &f
 
 } // namespace
 
-void PlanShares(ClientContext &context, const std::string &sql, FactsPlan &facts, const std::vector<ShareGroup> &groups) {
+void PlanShares(ClientContext &context, const std::string &sql, FactsPlan &facts, const std::vector<ShareGroup> &groups,
+                const std::map<idx_t, ScanOf> &gets) {
 	try {
-		PlanSharesOnce(context, sql, facts, groups);
+		PlanSharesOnce(context, sql, facts, groups, gets);
 	} catch (std::exception &error) {
 		// Plan B is planned again from the statement plan A came from: what fails there costs the shares, never plan
-		// A's facts. Only an interrupt, a fatal error, running out of memory or a fault of this code is not plan B's.
+		// A's facts. An interrupt, a fatal error, running out of memory, an internal error (a fault of the rewrite, or a
+		// later pass's over it) and anything that is not DuckDB's are not plan B's to answer: thrown on, as Refusable
+		// (facts_plan.cpp) and IsPlanFailure (plan_write.cpp) do.
 		ErrorData data(error);
 		auto type = data.Type();
 		if (!dynamic_cast<Exception *>(&error) || type == ExceptionType::INTERRUPT || type == ExceptionType::FATAL ||
-		    type == ExceptionType::OUT_OF_MEMORY) {
+		    type == ExceptionType::OUT_OF_MEMORY || type == ExceptionType::INTERNAL) {
 			throw;
 		}
 		facts.shares.clear();

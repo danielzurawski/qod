@@ -10,6 +10,7 @@
 #include "duckdb.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,24 @@ struct ShareGroup {
 	//! Every block's full signature is the same: no predicate, call or column read differs.
 	bool identical = false;
 	std::vector<duckdb::LogicalOperator *> blocks;
+	//! Each block's identity, read where the group was found (later passes prune what a block reads): the table indexes
+	//! of the gets under it, sorted, and its FULL signature with every `?` token read alike. PlanShares pairs plan B's
+	//! blocks with plan A's by these, not by place alone.
+	std::vector<std::vector<duckdb::idx_t>> gets;
+	std::vector<std::string> fulls;
 };
+
+//! What one get scans: its table function and its table entry (null for a table function over no table).
+struct ScanOf {
+	std::string function;
+	const void *table = nullptr;
+	bool operator==(const ScanOf &other) const {
+		return function == other.function && table == other.table;
+	}
+};
+
+//! Every get of the plan at `root`, by table index.
+std::map<duckdb::idx_t, ScanOf> PlanGets(duckdb::LogicalOperator &root);
 
 //! The operators of the block at `block` itself: an aggregate block's aggregate, then its SPJ region; an SPJ block's
 //! region, in pre-order. An operator outside the SPJ list under the region is an opaque leaf and not listed.
@@ -39,9 +57,12 @@ std::vector<ShareGroup> FindShareGroups(duckdb::ClientContext &context, duckdb::
 //! there where plan A found `groups` (the same skeletons, block counts and `identical`, in the same order: else no
 //! share at all), builds each group's cover and compensations (shared scans design, "Cover (on plan B)"), and keeps a
 //! share only when every block of plan A is still in `facts.plan` and each compensation answers its block's types.
+//! `gets` is PlanGets of plan A where `groups` were found. Plan B's block i of a group is plan A's block i only when
+//! it is the same block of the statement: plan B's gets are plan A's shifted by one constant, the block's gets are A's
+//! block's shifted, and their FULL signatures agree; a group that cannot be paired so gets no share.
 //! Fills facts.shares, facts.shared_binder and facts.shared_plan; plan A is never touched. A plan B that cannot be
-//! planned leaves no share (an interrupt is thrown on).
+//! planned leaves no share (an interrupt, a fault or an internal error is thrown on).
 void PlanShares(duckdb::ClientContext &context, const std::string &sql, FactsPlan &facts,
-                const std::vector<ShareGroup> &groups);
+                const std::vector<ShareGroup> &groups, const std::map<duckdb::idx_t, ScanOf> &gets);
 
 } // namespace qod

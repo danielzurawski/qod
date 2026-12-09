@@ -209,8 +209,9 @@ struct FactsPlan {
 	//! The binder that bound `shared_plan`, a child of `binder` (their table indexes never collide): kept as long as
 	//! the plan.
 	duckdb::shared_ptr<duckdb::Binder> shared_binder;
-	//! Plan B rewritten: a chain of materialized CTEs, one per share, over the statement, every block of a share
-	//! replaced by its compensation. Owns every cover and compensation; null when `shares` is empty.
+	//! Plan B rewritten: a chain of materialized CTEs, one per cover built, over the statement, every block of a cover
+	//! replaced by its compensation. Owns every cover and compensation, those of covers dropped after the passes too
+	//! (which `shares` does not list); null when `shares` is empty.
 	duckdb::unique_ptr<duckdb::LogicalOperator> shared_plan;
 	//! Blocks the writer spliced out of `plan` (Task 6).
 	std::vector<duckdb::unique_ptr<duckdb::LogicalOperator>> detached;

@@ -1088,10 +1088,16 @@ FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 	bool raising_side = false;
 	// Plan A's groups, found where plan B builds their covers (PlanShares): plan A itself is only read.
 	std::vector<ShareGroup> groups;
+	std::map<idx_t, ScanOf> gets;
 	plan = OptimizeForFacts(
 	    *facts.binder, context, std::move(plan),
 	    [&](LogicalOperator &at) { raising_side = RaisingOnUnreadEliminableSide(at); },
-	    [&](unique_ptr<LogicalOperator> &at) { groups = FindShareGroups(context, *at); });
+	    [&](unique_ptr<LogicalOperator> &at) {
+		    groups = FindShareGroups(context, *at);
+		    if (!groups.empty()) {
+			    gets = PlanGets(*at);
+		    }
+	    });
 	if (VolatileOnEliminableSide(*plan)) {
 		facts.refusal = "volatile_function";
 		return facts;
@@ -1104,7 +1110,7 @@ FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 	facts.plan = std::move(plan);
 	facts.plan->ResolveOperatorTypes();
 	if (!groups.empty()) {
-		PlanShares(context, sql, facts, groups);
+		PlanShares(context, sql, facts, groups, gets);
 	}
 	return facts;
 }
