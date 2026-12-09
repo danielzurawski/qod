@@ -80,6 +80,11 @@ object Leaves:
           Leaves(byOp, cutsOf(facts, byOp, catalog, snapshot, nodes, settings))
         }
 
+  /** The most tasks a cut of `leaf` may have on `nodes` nodes: no more than its files, nor than a
+    * stage may hold.
+    */
+  def tasksFor(leaf: Leaf, nodes: Int): Int = List(nodes, leaf.kept.size, StageGraph.MaxTasks).min
+
   private def getOf(o: FactOp): OpBody.Get = o.body.asInstanceOf[OpBody.Get]
 
   private def measureOne(
@@ -160,8 +165,6 @@ object Leaves:
         Cutting.ranges(bounds).map(r => Cutting.bytesIn(spans, r) + leaf.inlinedBytes),
         outputOf(member.op, column.name)
       )
-    def tasksFor(leaf: Leaf): Int = List(nodes, leaf.kept.size, StageGraph.MaxTasks).min
-
     val familyCuts = families.flatMap { members =>
       val measured = members.flatMap(m => through(m).map(m -> _))
       val types    = measured.map(_._2._2.duckdb).distinct
@@ -169,7 +172,11 @@ object Leaves:
       else
         val (anchor, (column, splitType, spans)) = measured.maxBy(m => leaves(m._1.op).bytes)
         val candidate = Candidate(column, splitType, spans, false, false, false)
-        ColumnChoice.choose(List(candidate), tasksFor(leaves(anchor.op)), settings.maxOverlap) match
+        ColumnChoice.choose(
+          List(candidate),
+          tasksFor(leaves(anchor.op), nodes),
+          settings.maxOverlap
+        ) match
           case None      => Nil
           case Some(cut) =>
             val f = family()
@@ -204,7 +211,7 @@ object Leaves:
           groupKey = false
         )
       }
-      ColumnChoice.choose(candidates, tasksFor(leaf), settings.maxOverlap).toList.map { cut =>
+      ColumnChoice.choose(candidates, tasksFor(leaf, nodes), settings.maxOverlap).toList.map { cut =>
         leaf.op -> cutOf(
           family(),
           Member(leaf.op, cut.column.name),
