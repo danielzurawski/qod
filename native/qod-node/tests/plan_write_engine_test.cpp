@@ -284,11 +284,14 @@ int main() {
 	// Shared scans under a row policy and a mask: the facts are planned without them, every task applies them, the
 	// cover's scan included, so the shared run answers what the statement answers under them, and that differs from
 	// what it answers without them. One part's predicate reads the masked column: the cover's OR of the predicates and
-	// that part's compensation read the masked value, as the statement does (k = 0 passes `v > 0` masked, not raw).
+	// that part's compensation read the masked value, as the statement does. `v < 2` holds for every row masked (v
+	// reads 1) and, of the rows the row policy keeps, only for k = 0 raw, so the rows only that part keeps (k from 300
+	// to 599, k % 5 <> 1) reach the cover through that predicate alone: a cover filtering on raw values would leave
+	// them out, and that part's count with them.
 	{
 		auto shared_sql = std::string("SELECT (SELECT count(*) FROM t WHERE k < 300) AS a, (SELECT sum(v) FROM t WHERE "
 		                              "k >= 600) AS b, (SELECT max(v) FROM t WHERE g = 'g1') AS c, (SELECT count(*) "
-		                              "FROM t WHERE v > 0) AS d");
+		                              "FROM t WHERE v < 2) AS d");
 		qod_test::MintSpec policed;
 		policed.principal_id = "u-1";
 		policed.exp = now_ms + 60000;
@@ -302,6 +305,10 @@ int main() {
 		Expect(offered.size() == 1,
 		       "the facts offer one share under a policy (" + std::to_string(offered.size()) + " offered)");
 		if (!offered.empty()) {
+			// Every part is a consumer, so none can drop out of the share unseen.
+			auto consumers = offered.at(0).Get("consumers", qod::JsonValue::Kind::ARRAY).array.size();
+			Expect(consumers == 4, "the share under a policy has the four parts as consumers (" +
+			                           std::to_string(consumers) + ")");
 			auto shared_spec = SpecFor(shared_sql, shared_facts, SharedGraph(shared_facts));
 			shared_spec.policies = "[{\"catalog\":\"memory\",\"column\":\"v\",\"schema\":\"main\",\"table\":\"t\"}]";
 			Install(system, HandleFor("system", false, true), "the shared writer's handle");

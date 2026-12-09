@@ -1077,6 +1077,9 @@ FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 	if (!facts.refusal.empty()) {
 		return facts;
 	}
+	// tests/shared_scans_engine_test.cpp's PlanAOf copies the steps from here to the OptimizeForFacts call below (the
+	// decorrelation, the optimizers and the three hooks) to hand PlanShares groups and gets it alters: keep it in step
+	// with any change to them.
 	auto plan = std::move(bound.plan);
 	// As Planner::CreatePlan does after its post-bind extensions, which this bind never ran.
 	RecursiveDependentJoinPlanner::Plan(*facts.binder, plan);
