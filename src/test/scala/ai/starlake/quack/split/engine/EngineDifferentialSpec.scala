@@ -148,17 +148,24 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
               lines.exists(_.startsWith(s"${q.name}: same, ")) shouldBe true
             }
           )
-          // Whether sh11's counts of distinct values split above their compensations is the cost
-          // model's choice (Search's freshlyHashed offers it), so it is told, not asserted.
-          info(
-            "shared: sh11's count of distinct values " +
-              (if graphs.get("sh11").exists(countDistinctSplit) then "split" else "not split")
-          )
           val cases = planned.map((q, p) =>
             val facts     = Files.readString(dir.resolve(s"${q.name}.facts"))
             val byDefault =
               plan(facts, defaultChoice(settings), cost, TpchStageGraphsSpec.catalog, TpchScale)
             ShareCase(q.name, sharesOffered(dir, q.name), p, byDefault)
+          )
+          // sh12's count of distinct values reads a compensation: how it ran, under share-all and
+          // under the default choice, is told, not asserted (DifferentialQueries.Shared says why).
+          def countRun(p: Option[Planned]) = p.map(_.outcome) match
+            case Some(Right((_, g))) =>
+              (if g.shared.isEmpty then "no share" else "shared") + ", the count " +
+                (if countDistinctSplit(g) then "split" else "whole")
+            case Some(Left(r)) => s"not split, $r"
+            case None          => "not planned"
+          val sh12 = cases.find(_.name == "sh12")
+          info(
+            s"shared: sh12 ${countRun(sh12.map(_.planned))}; the default choice " +
+              countRun(sh12.map(_.byDefault))
           )
           val generated = queries.filter(_.family == "shared").map(_.name).toSet
           sharesRun("shared, generated", cases.filter(c => generated(c.name)), floor = true)
