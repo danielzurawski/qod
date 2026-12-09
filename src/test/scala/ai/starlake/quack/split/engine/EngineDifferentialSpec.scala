@@ -34,10 +34,12 @@ import scala.sys.process.{Process, ProcessLogger}
   * one node) is listed with its reason, not failed. An ordered query is compared in order, but for
   * the ones in [[TpcdsTies]], compared on what they determine.
   *
-  * The same families are generated over [[EventsData]], a data set unlike TPC's (a hot key, NULL
-  * keys, UUID and case-sensitive VARCHAR join keys, a `NOT IN` list holding a NULL), built by
-  * `--setup` and planned over each of its two layouts ([[EventsData.Layouts]]: files in key order,
-  * and in arrival order, where no join key cuts), under both profiles.
+  * The ten families of [[DifferentialQueries.Families]] are generated over [[EventsData]] too, a
+  * data set unlike TPC's (a hot key, NULL keys, UUID and case-sensitive VARCHAR join keys, a `NOT
+  * IN` list holding a NULL), built by `--setup` and planned over each of its two layouts
+  * ([[EventsData.Layouts]]: files in key order, and in arrival order, where no join key cuts),
+  * under each profile; the `shared` family draws none there, and under `shared` the share rules
+  * hold for whatever the events' facts offer.
   *
   * `QOD_DIFF_SEED` (default 1) and `QOD_DIFF_COUNT` (default 160) pick the generated queries, over
   * TPC-H and over the events alike (every run also holds [[DifferentialQueries.Always]], and
@@ -389,6 +391,17 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         lines.last shouldBe s"stage_sql_diff: composed ${split.size}, differ 0"
         lines.filter(l => l.startsWith("FAIL: ") || l.endsWith(" failure(s)")) shouldBe empty
         code shouldBe 0
+        // Under share-all, the share rules ([[sharesRun]], [[sharesRefused]]) over every query, as
+        // over TPC-DS: the events draw no shared family, so a share is whatever their facts offer,
+        // and none may be offered (no floor).
+        if profile == "shared" then
+          val cases = planned.map((q, p) =>
+            val facts     = Files.readString(dir.resolve(s"${q.name}.facts"))
+            val byDefault = plan(facts, defaultChoice(settings), cost, catalog, EventsData.Scale)
+            ShareCase(q.name, sharesOffered(dir, q.name), p, byDefault)
+          )
+          sharesRun(s"$layout, shared", cases, floor = false)
+          sharesRefused(s"$layout, shared", cases)
         // The gate is only as good as what it splits: three fifths of the queries, fewer than
         // over TPC-H, as in `clustered` half of events' files hold one user, so the range holding
         // it makes one task read half the table and the planner keeps more queries on one node (a
