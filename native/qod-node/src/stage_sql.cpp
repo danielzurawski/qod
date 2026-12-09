@@ -550,6 +550,10 @@ private:
 		if (!mode) {
 			throw StageRefusal("unrenderable", "an operator outside its stage");
 		}
+		if (*mode == StageOpMode::WHOLE && op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+		    Rolled(op.Cast<LogicalAggregate>()) && stage_->tasks > 1 && task_ == 0) {
+			CheckWholeRolled(op);
+		}
 		if (*mode == StageOpMode::FINAL && op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 			return FinalAggregate(op.Cast<LogicalAggregate>(), id);
 		}
@@ -886,7 +890,47 @@ private:
 		       !call.GetOrderBys() && children.size() == 1 && KeyColumn(*children[0]);
 	}
 
-	//! Grouping sets never reach here: the facts call refuses them (grouping_sets).
+	//! More than one grouping set, or a GROUPING() call (Search.rolledUp).
+	static bool Rolled(const LogicalAggregate &aggregate) {
+		return aggregate.grouping_sets.size() > 1 || !aggregate.grouping_functions.empty();
+	}
+
+	//! A whole grouping-sets aggregate makes each set from the rows its task holds (Search.rolledUp). In a stage of
+	//! more than one task, every task must then hold every row under it: read whole, or from a broadcast or a gather
+	//! (the planner's Dist.Replicated). Over rows its tasks split (a cut read, a hash or range exchange's partitions),
+	//! each task would answer the coarser sets and the grand total of its own rows only. Both of a whole aggregate's
+	//! renderings pass through Edge, which calls this before either.
+	void CheckWholeRolled(LogicalOperator &aggregate) const {
+		std::function<void(LogicalOperator &)> walk = [&](LogicalOperator &op) {
+			if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+				// In no stage: its definition feeds exchanges from a stage of its own, its body runs here.
+				walk(*op.children[1]);
+				return;
+			}
+			auto id = IdOf(op);
+			if (op.type == LogicalOperatorType::LOGICAL_GET) {
+				auto read = ReadOf(id);
+				if (read && read->cut) {
+					BadGraph("a whole grouping-sets aggregate over rows its tasks split");
+				}
+			}
+			// A cte_ref's rows are its input at slot 0.
+			auto slots = op.type == LogicalOperatorType::LOGICAL_CTE_REF ? idx_t(1) : op.children.size();
+			for (idx_t slot = 0; slot < slots; slot++) {
+				if (auto input = InputAt(id, static_cast<int64_t>(slot))) {
+					if (Partitioned(ExchangeOf(*input).kind)) {
+						BadGraph("a whole grouping-sets aggregate over rows its tasks split");
+					}
+				} else if (slot < op.children.size()) {
+					walk(*op.children[slot]);
+				}
+			}
+		};
+		walk(aggregate);
+	}
+
+	//! A split grouping-sets aggregate groups its partial half by every group and makes its sets in one final task
+	//! (Search.rolledUp): its partials must gather (CheckPartialAggregate, FinalAggregate).
 	static void CheckSplittable(const LogicalAggregate &aggregate) {
 		auto distinct = false;
 		for (auto &expression : aggregate.expressions) {
@@ -908,10 +952,14 @@ private:
 	}
 
 	//! Where an aggregate's partial results go, as the planner sends them (Search.aggregate): a count of distinct
-	//! values over rows hashed on exactly its value (as keysOf casts it) into one stage, its counts gathered;
-	//! any other partial gathered, or hashed on exactly its groups in their order, typed as outputKeys types them.
+	//! values over rows hashed on exactly its value (as keysOf casts it) into one stage, its counts gathered; a
+	//! grouping-sets aggregate's gathered only (Search.rolledUp: a coarser set needs every task's rows); any other
+	//! partial gathered, or hashed on exactly its groups in their order, typed as outputKeys types them.
 	void CheckPartialAggregate(LogicalAggregate &aggregate) {
 		auto &exchange = PartialExchange();
+		if (Rolled(aggregate) && exchange.kind != ExchangeKind::GATHER) {
+			BadGraph("a split grouping-sets aggregate that does not gather");
+		}
 		if (LoneCountDistinct(aggregate)) {
 			if (exchange.kind != ExchangeKind::GATHER) {
 				BadGraph("a split count of distinct values that does not gather");
@@ -958,9 +1006,35 @@ private:
 	using CallItems = std::function<void(idx_t, BoundAggregateExpression &, ParsedExpression &, const std::string &,
 	                                     std::vector<std::string> &)>;
 
+	//! ` GROUP BY GROUPING SETS (...)` over the select list's first items, by position; no set listed is one set of
+	//! every group, as DuckDB reads it.
+	static std::string GroupingSetsClause(const LogicalAggregate &aggregate) {
+		auto sets = aggregate.grouping_sets;
+		if (sets.empty()) {
+			GroupingSet every;
+			for (idx_t i = 0; i < aggregate.groups.size(); i++) {
+				every.insert(ProjectionIndex(i));
+			}
+			sets.push_back(std::move(every));
+		}
+		std::string clause = " GROUP BY GROUPING SETS (";
+		for (size_t s = 0; s < sets.size(); s++) {
+			clause += s ? ", (" : "(";
+			size_t n = 0;
+			for (auto &position : sets[s]) {
+				clause += (n++ ? ", " : "") + std::to_string(position.GetIndex() + 1);
+			}
+			clause += ")";
+		}
+		return clause + ")";
+	}
+
 	//! `aggregate` as SQL of its own over its child, read as q: the child's rows from the stage's input when it has
-	//! one, else the child exported; then each group, then each call's items as `call_items` renders them.
-	std::string AggregateSql(LogicalAggregate &aggregate, const CallItems &call_items) {
+	//! one, else the child exported; then each group, then each call's items as `call_items` renders them. With
+	//! `sets`, a grouping-sets aggregate (Rolled) adds each GROUPING() call and is grouped by position over its
+	//! grouping sets; without, it is grouped by every group alone, as any other aggregate is (a split one's partial
+	//! half, whose final half makes the sets).
+	std::string AggregateSql(LogicalAggregate &aggregate, const CallItems &call_items, bool sets) {
 		auto &child = *aggregate.children[0];
 		auto input = InputAt(IdOf(aggregate), 0);
 		auto child_sql = input ? InputSql(*input, child) : Export(child, NamesOf(child));
@@ -977,12 +1051,11 @@ private:
 			return {};
 		};
 		std::vector<std::string> items;
-		std::string group_by;
+		std::vector<std::string> group_sql;
 		for (idx_t i = 0; i < aggregate.groups.size(); i++) {
-			auto group = Exported(BoundExpressionSQLExporter::Export(*aggregate.groups[i], names));
+			group_sql.push_back(Exported(BoundExpressionSQLExporter::Export(*aggregate.groups[i], names))->ToString());
 			auto name = Col(ColumnId(ColumnBinding(aggregate.group_index, ProjectionIndex(i))));
-			items.push_back(group->ToString() + " AS " + Ident(name));
-			group_by += (i ? ", " : " GROUP BY ") + std::to_string(i + 1);
+			items.push_back(group_sql.back() + " AS " + Ident(name));
 		}
 		for (idx_t i = 0; i < aggregate.expressions.size(); i++) {
 			auto &call = aggregate.expressions[i]->Cast<BoundAggregateExpression>();
@@ -990,6 +1063,30 @@ private:
 			    call, names, LogicalPlanVerificationPath()));
 			auto name = Col(ColumnId(ColumnBinding(aggregate.aggregate_index, ProjectionIndex(i))));
 			call_items(i, call, *exported, name, items);
+		}
+		// The partial half of a split grouping-sets aggregate groups by every group: its final half makes the sets.
+		auto rolled = sets && Rolled(aggregate);
+		if (rolled && std::set<std::string>(group_sql.begin(), group_sql.end()).size() != group_sql.size()) {
+			// GROUPING() names a group by its expression: two equal ones would leave it ambiguous.
+			throw StageRefusal("unrenderable", "grouping sets over equal groups");
+		}
+		if (rolled) {
+			for (idx_t i = 0; i < aggregate.grouping_functions.size(); i++) {
+				std::string arguments;
+				for (auto &position : aggregate.grouping_functions[i]) {
+					arguments += (arguments.empty() ? "" : ", ") + group_sql[position.GetIndex()];
+				}
+				auto name = Col(ColumnId(ColumnBinding(aggregate.groupings_index, ProjectionIndex(i))));
+				items.push_back("GROUPING(" + arguments + ") AS " + Ident(name));
+			}
+		}
+		std::string group_by;
+		if (rolled) {
+			group_by = GroupingSetsClause(aggregate);
+		} else {
+			for (idx_t i = 0; i < aggregate.groups.size(); i++) {
+				group_by += (i ? ", " : " GROUP BY ") + std::to_string(i + 1);
+			}
 		}
 		std::string select;
 		for (size_t i = 0; i < items.size(); i++) {
@@ -1006,7 +1103,8 @@ private:
 		return copy->ToString();
 	}
 
-	//! An aggregate's partial half: per group, each aggregate's partial result (an avg as a sum and a count).
+	//! An aggregate's partial half: per group (every group of a grouping-sets aggregate, its finest grouping), each
+	//! aggregate's partial result (an avg as a sum and a count).
 	std::string PartialAggregate(LogicalAggregate &aggregate) {
 		CheckSplittable(aggregate);
 		if (task_ == 0) {
@@ -1020,7 +1118,7 @@ private:
 			} else {
 				items.push_back(exported.ToString() + " AS " + Ident(name));
 			}
-		});
+		}, false);
 	}
 
 	//! The physical width of an average's argument when it is an integer or a DECIMAL, which avg.cpp sums exactly (16,
@@ -1073,7 +1171,7 @@ private:
 			} else {
 				items.push_back(exported.ToString() + " AS " + Ident(name));
 			}
-		});
+		}, true);
 		// Relation trusts the columns to be the aggregate's own types: a group or a call DuckDB binds otherwise from
 		// this SQL is refused, never passed on mistyped.
 		if (BindSql(context_, sql).types != aggregate.types) {
@@ -1082,7 +1180,10 @@ private:
 		return Relation(sql, aggregate);
 	}
 
-	//! An aggregate's final half: its partial results regrouped, cast to the aggregate's own types.
+	//! An aggregate's final half: its partial results regrouped, cast to the aggregate's own types. A grouping-sets
+	//! aggregate's are regrouped over its sets, with its GROUPING() calls over the partial's group columns, in the one
+	//! task its partials gather into: the merge is associative, so grouping the merged partials by any set gives that
+	//! set's rows.
 	LogicalPlanSQLExportRelation FinalAggregate(LogicalAggregate &aggregate, int64_t id) {
 		CheckSplittable(aggregate);
 		auto input = InputAt(id, 0);
@@ -1091,12 +1192,18 @@ private:
 		}
 		reached_inputs_.insert({input->op, input->slot});
 		auto &schema = SchemaOf(*input);
+		auto rolled = Rolled(aggregate);
+		if (rolled && ExchangeOf(*input).kind != ExchangeKind::GATHER) {
+			BadGraph("a split grouping-sets aggregate that does not gather");
+		}
 		std::vector<std::string> items;
 		std::string group_by;
 		for (idx_t i = 0; i < aggregate.groups.size(); i++) {
 			auto name = Col(ColumnId(ColumnBinding(aggregate.group_index, ProjectionIndex(i))));
 			items.push_back("q." + Ident(name));
-			group_by += (i ? ", " : " GROUP BY ") + std::to_string(i + 1);
+			if (!rolled) {
+				group_by += (i ? ", " : " GROUP BY ") + std::to_string(i + 1);
+			}
 		}
 		auto groups = aggregate.groups.size();
 		for (idx_t i = 0; i < aggregate.expressions.size(); i++) {
@@ -1130,6 +1237,18 @@ private:
 				item = Builtin(function) + "(" + column + ")";
 			}
 			items.push_back(item);
+		}
+		if (rolled) {
+			for (idx_t i = 0; i < aggregate.grouping_functions.size(); i++) {
+				std::string arguments;
+				for (auto &position : aggregate.grouping_functions[i]) {
+					auto group = Col(ColumnId(ColumnBinding(aggregate.group_index, position)));
+					arguments += (arguments.empty() ? "" : ", ") + ("q." + Ident(group));
+				}
+				auto name = Col(ColumnId(ColumnBinding(aggregate.groupings_index, ProjectionIndex(i))));
+				items.push_back("GROUPING(" + arguments + ") AS " + Ident(name));
+			}
+			group_by = GroupingSetsClause(aggregate);
 		}
 		std::string select;
 		for (size_t i = 0; i < items.size(); i++) {

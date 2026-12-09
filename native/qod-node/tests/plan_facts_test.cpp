@@ -157,7 +157,7 @@ int main() {
 
 	// ---- the envelope
 	auto constant = FactsOf(con, "SELECT 42 AS answer");
-	Expect(constant.object.at("v").integer == qod::kPlanFactsVersion, "version 2");
+	Expect(constant.object.at("v").integer == qod::kPlanFactsVersion, "version 3");
 	Expect(RefusalOf(constant).empty(), "no refusal");
 	Expect(Text(constant.object.at("schema")) == R"([{"name":"answer","type":"INTEGER"}])", "the schema");
 	Expect(constant.object.at("result").array.size() == 1, "one result column");
@@ -300,11 +300,236 @@ int main() {
 	              "recursive_cte");
 	ExpectRefusal(con, "SELECT * FROM t POSITIONAL JOIN u", "positional_join");
 	ExpectRefusal(con, "SELECT * FROM t ASOF JOIN u ON t.g = u.w AND t.k >= u.k", "asof_join");
-	ExpectRefusal(con, "SELECT g, k, count(*) AS c FROM t GROUP BY ROLLUP (g, k)", "grouping_sets");
+	// ---- grouping sets: described; the group columns of a rolled-up aggregate pass nothing through
+	{
+		auto facts = FactsOf(con, "SELECT g, k, count(*) AS c, GROUPING(g, k) AS gr FROM t GROUP BY ROLLUP (g, k)");
+		auto aggregates = Ops(facts, "aggregate");
+		Expect(aggregates.size() == 1, "a rollup is one aggregate");
+		if (aggregates.size() == 1) {
+			auto &op = aggregates[0]->object;
+			// DuckDB lists a rollup's sets from the coarsest one.
+			Expect(Text(op.at("sets")) == "[[],[0],[0,1]]", "rollup sets (), (g), (g, k): " + Text(op.at("sets")));
+			auto &calls = op.at("groupingCalls").array;
+			Expect(calls.size() == 1 && calls[0].object.at("groups").array.size() == 2, "one GROUPING(g, k) call");
+			auto &output = op.at("output").array;
+			Expect(calls.size() == 1 && output.back().integer == calls[0].object.at("column").integer,
+			       "the GROUPING() column is the aggregate's last");
+			for (auto &group : op.at("groups").array) {
+				auto &column = Column(facts, group.object.at("column").integer);
+				Expect(column.object.find("from") == column.object.end(), "a rolled-up group passes nothing through");
+			}
+		}
+	}
+	{
+		auto facts = FactsOf(con, "SELECT g, k, sum(k) AS s FROM t GROUP BY CUBE (g, k)");
+		auto aggregates = Ops(facts, "aggregate");
+		Expect(aggregates.size() == 1 && aggregates[0]->object.at("sets").array.size() == 4, "a cube of two has four sets");
+		Expect(aggregates.size() == 1 && aggregates[0]->object.at("groupingCalls").array.empty(), "no GROUPING call");
+	}
+	{
+		auto facts = FactsOf(con, "SELECT g, k, count(*) AS c FROM t GROUP BY GROUPING SETS ((g), (k))");
+		auto aggregates = Ops(facts, "aggregate");
+		Expect(aggregates.size() == 1 && aggregates[0]->object.at("sets").array.size() == 2, "two grouping sets");
+	}
+	{
+		// A plain GROUP BY keeps the format it had: no sets, no calls, its groups passed through.
+		auto facts = FactsOf(con, "SELECT g, count(*) AS c FROM t GROUP BY g");
+		auto aggregates = Ops(facts, "aggregate");
+		Expect(aggregates.size() == 1 && aggregates[0]->object.find("sets") == aggregates[0]->object.end(),
+		       "a plain aggregate has no sets member");
+		if (aggregates.size() == 1) {
+			auto group = aggregates[0]->object.at("groups").array.at(0).object.at("column").integer;
+			Expect(Column(facts, group).object.count("from") == 1, "a plain group passes its column through");
+		}
+	}
 	ExpectRefusal(con, "SELECT k FROM t LIMIT 10%", "limit_expression");
 	ExpectRefusal(con, "SELECT * FROM (VALUES (1), (2)) AS v(x)", "unknown_operator");
 	ExpectRefusal(con, "SELECT unnest([1, 2, 3]) AS x", "unknown_operator");
 	ExpectRefusal(con, "SELECT random() AS r", "volatile_function");
+	// ---- DuckDB's scalar-subquery guard (CASE WHEN count > 1 THEN error(...) ELSE first END) is admitted
+	auto guarded = FactsOf(con, "SELECT k FROM t WHERE k = (SELECT w FROM u WHERE k = 3)");
+	Expect(RefusalOf(guarded).empty(), "an uncorrelated scalar subquery has facts: " + RefusalOf(guarded));
+	Expect(Ops(guarded, "aggregate").size() == 1, "the guard's aggregate is described");
+	auto guarded_twice =
+	    FactsOf(con, "SELECT (SELECT w FROM u WHERE k = 3) AS a, (SELECT w FROM u WHERE k = 4) AS b FROM t");
+	Expect(RefusalOf(guarded_twice).empty(), "two guarded subqueries have facts: " + RefusalOf(guarded_twice));
+	// A CASE of the user's own over first and count calling error() stays refused: SQL cannot build the guard's
+	// exact shape (DuckDB binds the CASE's WHEN, so count, before first, and casts the user's error() under THEN).
+	// So do a volatile call beside the guard and a bare error().
+	ExpectRefusal(con,
+	              "SELECT CASE WHEN c > 1 THEN error('boom') ELSE f END AS x "
+	              "FROM (SELECT first(w) AS f, count(*) AS c FROM u)",
+	              "volatile_function");
+	ExpectRefusal(con, "SELECT k FROM t WHERE k = (SELECT w + (random() * 0)::INTEGER FROM u WHERE k = 3)",
+	              "volatile_function");
+	ExpectRefusal(con, "SELECT k FROM t WHERE k = 1 OR error('boom') IS NULL", "volatile_function");
+	// A guard on a side of a join that DuckDB's JoinElimination, which the facts do not run, may remove on one node
+	// (the inner side of a LEFT or SINGLE join, of a RIGHT join, either side of a FULL join, which may become
+	// either): one node would then never raise where the stages do. Through a CTE, inlined or materialized, and in
+	// a correlated scalar subquery's body (a SINGLE join) too.
+	for (auto sql : {"SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT (SELECT w FROM u WHERE k < 5) AS x "
+	                 "FROM t) s ON t.k = s.x",
+	                 "SELECT t.k, t.v FROM t LEFT JOIN (SELECT DISTINCT (SELECT w FROM u WHERE k < 5) AS x FROM u) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM (SELECT DISTINCT (SELECT w FROM u WHERE k < 5) AS x FROM t) s "
+	                 "RIGHT JOIN t ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t FULL JOIN (SELECT DISTINCT (SELECT w FROM u WHERE k < 5) AS x "
+	                 "FROM t) s ON t.k = s.x",
+	                 "WITH c AS (SELECT DISTINCT (SELECT w FROM u WHERE k < 5) AS x FROM t) "
+	                 "SELECT count(*) AS n FROM t LEFT JOIN c ON t.k = c.x",
+	                 "WITH c AS MATERIALIZED (SELECT DISTINCT (SELECT w FROM u WHERE k < 5) AS x FROM t) "
+	                 "SELECT count(*) AS n FROM t LEFT JOIN c ON t.k = c.x",
+	                 "SELECT k, (SELECT max(w) FROM u WHERE u.k = t.k AND u.w <> (SELECT w FROM u WHERE k = 3)) AS m "
+	                 "FROM t"}) {
+		ExpectRefusal(con, sql, "volatile_function");
+	}
+	// On a LEFT join's kept side, and under an inner join, the guard is admitted. With the side read above the join:
+	// over a side nothing reads, a condition reading the kept side's computed column refuses the statement as
+	// eliminable_join, whether or not the node could remove the side (t is not unique on k here). Over a side nothing
+	// reads, a guard in a kept-side column the condition does not read is admitted: the kept side stays.
+	ExpectRefusal(con,
+	              "SELECT count(*) AS c FROM (SELECT DISTINCT (SELECT w FROM u WHERE k = 3) AS x FROM t) s "
+	              "LEFT JOIN t ON t.k = s.x",
+	              "eliminable_join");
+	for (auto sql : {"SELECT count(t.v) AS c FROM (SELECT DISTINCT (SELECT w FROM u WHERE k = 3) AS x FROM t) s "
+	                 "LEFT JOIN t ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t JOIN (SELECT DISTINCT (SELECT w FROM u WHERE k = 3) AS x FROM t) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM (SELECT k AS x, (SELECT w FROM u WHERE k = 3) AS g FROM t) s "
+	                 "LEFT JOIN t t2 ON t2.k = s.x"}) {
+		auto kept = FactsOf(con, sql);
+		Expect(RefusalOf(kept).empty(), std::string(sql) + ": refusal " + RefusalOf(kept));
+	}
+	// Any expression that may raise (a cast of every name here) on such a side, when nothing above the join reads
+	// the side: one node removes the side and answers, the stages would run it and fail. In a filter pushed into a
+	// scan under a join of the side too, which does not keep the node from removing it, through a CTE, inlined or
+	// materialized, and on a RIGHT join's left side: the binder keeps a join RIGHT only while build_side_probe_side
+	// is disabled, and the facts' own pass, which runs whatever the setting says, keeps it RIGHT only while its right
+	// side is the smaller.
+	con.Query("CREATE TABLE nn AS SELECT range::INTEGER AS k, 'name ' || range AS name FROM range(25)");
+	for (auto sql : {"SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT CAST(name AS INTEGER) AS x FROM nn) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT u.k AS x FROM u JOIN nn ON u.w = nn.k "
+	                 "WHERE CAST(nn.name AS INTEGER) > 3) s ON t.k = s.x",
+	                 "WITH s AS (SELECT DISTINCT CAST(name AS INTEGER) AS x FROM nn) "
+	                 "SELECT count(*) AS c FROM t LEFT JOIN s ON t.k = s.x",
+	                 "WITH s AS MATERIALIZED (SELECT DISTINCT CAST(name AS INTEGER) AS x FROM nn) "
+	                 "SELECT count(*) AS c FROM t LEFT JOIN s ON t.k = s.x"}) {
+		ExpectRefusal(con, sql, "eliminable_join");
+	}
+	con.Query("SET disabled_optimizers = 'build_side_probe_side'");
+	ExpectRefusal(con,
+	              "SELECT count(*) AS c FROM (SELECT DISTINCT CAST(name AS INTEGER) AS x FROM nn) s "
+	              "RIGHT JOIN (SELECT k FROM t WHERE k = 3) o ON o.k = s.x",
+	              "eliminable_join");
+	con.Query("RESET disabled_optimizers");
+	// Judged where the node runs JoinElimination, so before UNUSED_COLUMNS drops a cast that nothing reads.
+	ExpectRefusal(con,
+	              "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM (SELECT k, CAST(name AS INTEGER) "
+	              "AS y FROM nn)) s ON t.k = s.x",
+	              "eliminable_join");
+	// A test that cannot raise itself still counts with a cast under it, an implicit one (a VARCHAR column compared
+	// with a number) and a TRY_CAST included, and a function call counts wherever it is.
+	for (auto sql : {"SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE CAST(name AS INTEGER) "
+	                 "> 0) s ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE TRY_CAST(name AS "
+	                 "INTEGER) > 0) s ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE name = 3) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE upper(name) = 'NAME 3') s "
+	                 "ON t.k = s.x"}) {
+		ExpectRefusal(con, sql, "eliminable_join");
+	}
+	// Admitted: the side read above the join, a side of columns only, the cast under an inner join, and a side whose
+	// only expressions are comparisons, BETWEEN, AND, OR, NOT and IS [NOT] NULL over columns and constants, in a filter
+	// (pushed into the scan, as a LEFT join's ON clause filter is) or projected. A BETWEEN whose input is a column
+	// binds as two comparisons; one whose input is a constant stays a BETWEEN.
+	for (auto sql : {"SELECT count(s.x) AS c FROM t LEFT JOIN (SELECT DISTINCT CAST(name AS INTEGER) AS x FROM nn) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn) s ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t JOIN (SELECT DISTINCT CAST(name AS INTEGER) AS x FROM nn) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN u ON t.k = u.k AND u.w > 3",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE k > 3 AND (k < 20 OR "
+	                 "name IS NULL)) s ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x, k BETWEEN 2 AND 9 AS b, NOT (k <> 4) "
+	                 "AS n, name IS NOT DISTINCT FROM 'name 1' AS d FROM nn) s ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x, 3 BETWEEN k AND w AS b FROM u) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM u WHERE 3 BETWEEN k AND w) s "
+	                 "ON t.k = s.x"}) {
+		auto kept = FactsOf(con, sql);
+		Expect(RefusalOf(kept).empty(), std::string(sql) + ": refusal " + RefusalOf(kept));
+	}
+	// On TPC-H's customer and nation, with dbgen's types. JoinElimination drops the join with the side, its own
+	// conditions included, which need not be column equalities when a DISTINCT over the join covers the kept side, and
+	// a side needs no DISTINCT of its own under such a DISTINCT: an expression that may raise in a condition counts as
+	// one on the side. One node answers each, and raises with join_elimination disabled.
+	con.Query("CREATE TABLE nation AS SELECT range::INTEGER AS n_nationkey, 'NATION ' || range AS n_name "
+	          "FROM range(25)");
+	con.Query("CREATE TABLE customer AS SELECT (range + 1)::BIGINT AS c_custkey, 'Customer#' || "
+	          "lpad((range + 1)::VARCHAR, 9, '0') AS c_name, (range % 25)::INTEGER AS c_nationkey FROM range(1500)");
+	for (auto sql : {"SELECT DISTINCT c_nationkey FROM customer LEFT JOIN (SELECT CAST(n_name AS BIGINT) AS x "
+	                 "FROM nation) s ON c_custkey = s.x",
+	                 "SELECT DISTINCT c_custkey AS k1 FROM customer LEFT JOIN nation ON c_nationkey = n_nationkey AND "
+	                 "CAST(c_name AS BIGINT) > 0",
+	                 "SELECT DISTINCT c_nationkey AS k1 FROM customer LEFT JOIN (SELECT DISTINCT n_name AS n "
+	                 "FROM nation) s ON c_custkey = CAST(s.n AS BIGINT)"}) {
+		ExpectRefusal(con, sql, "eliminable_join");
+		Expect(!con.Query(sql)->HasError(), std::string(sql) + ": one node answers");
+		con.Query("SET disabled_optimizers = 'join_elimination'");
+		Expect(con.Query(sql)->HasError(), std::string(sql) + ": one node raises without join_elimination");
+		con.Query("RESET disabled_optimizers");
+	}
+	// A side read only by a column that UNUSED_COLUMNS drops is judged after the facts optimizers: one node, which
+	// runs JoinElimination before UNUSED_COLUMNS, keeps the side and raises, where the stages, rendered without the
+	// column, would let their own JoinElimination drop it and answer.
+	auto unused = "SELECT c_custkey AS k1 FROM (SELECT c_custkey, s.x + 1 AS y FROM customer LEFT JOIN "
+	              "(SELECT DISTINCT CAST(n_name AS BIGINT) AS x FROM nation) s ON c_custkey = s.x)";
+	ExpectRefusal(con, unused, "eliminable_join");
+	Expect(con.Query(unused)->HasError(), "one node keeps the side a column UNUSED_COLUMNS drops reads, and raises");
+	Expect(!con.Query("SELECT c_custkey AS k1 FROM customer LEFT JOIN (SELECT DISTINCT CAST(n_name AS BIGINT) AS x "
+	                  "FROM nation) s ON c_custkey = s.x")
+	            ->HasError(),
+	       "without the column, one node drops the side and answers");
+	// A condition of a join whose side is unread that reads a column of the kept side other than a table column:
+	// once JoinElimination drops the join, UNUSED_COLUMNS prunes what computes that column, whatever it is, so it
+	// runs on neither one node nor stages that drop the join. Refused, fail closed: a column is a table column only
+	// through bare column references of projections, joins and filters down to a scan. In the first two, a column
+	// over the join reads the side where one node runs JoinElimination, so one node keeps the join and raises in the
+	// computed column, and UNUSED_COLUMNS then drops that column; without it, as the stages run the statement, one
+	// node drops the join and answers. The third pins the check after the facts optimizers on a side of its own that
+	// raises: one node raises, and without the column answers.
+	for (auto [with_column, without_column] : std::vector<std::pair<const char *, const char *>> {
+	         {"SELECT c_custkey AS k1 FROM (SELECT c.c_custkey, s.x + 1 AS y FROM (SELECT *, CAST(c_name AS INTEGER) "
+	          "AS zz FROM customer) c LEFT JOIN (SELECT n_nationkey AS x FROM nation GROUP BY n_nationkey) s "
+	          "ON c.zz = s.x)",
+	          "SELECT c.c_custkey AS k1 FROM (SELECT *, CAST(c_name AS INTEGER) AS zz FROM customer) c LEFT JOIN "
+	          "(SELECT n_nationkey AS x FROM nation GROUP BY n_nationkey) s ON c.zz = s.x"},
+	         {"SELECT DISTINCT c_custkey AS k1 FROM (SELECT c.c_custkey, n_name AS y FROM (SELECT *, CAST(c_name AS "
+	          "BIGINT) AS z FROM customer) c LEFT JOIN nation ON c_nationkey = n_nationkey AND z > 0)",
+	          "SELECT DISTINCT c_custkey AS k1 FROM (SELECT *, CAST(c_name AS BIGINT) AS z FROM customer) c "
+	          "LEFT JOIN nation ON c_nationkey = n_nationkey AND z > 0"},
+	         {"SELECT c_custkey AS k1 FROM (SELECT c_custkey, s.x + 1 AS y FROM customer LEFT JOIN (SELECT "
+	          "CAST(n_name AS INTEGER) AS x FROM nation GROUP BY 1) s ON c_nationkey = s.x)",
+	          "SELECT c_custkey AS k1 FROM customer LEFT JOIN (SELECT CAST(n_name AS INTEGER) AS x FROM nation "
+	          "GROUP BY 1) s ON c_nationkey = s.x"}}) {
+		ExpectRefusal(con, with_column, "eliminable_join");
+		ExpectRefusal(con, without_column, "eliminable_join");
+		Expect(con.Query(with_column)->HasError(), std::string(with_column) + ": one node keeps the join and raises");
+		Expect(!con.Query(without_column)->HasError(),
+		       std::string(without_column) + ": one node drops the join and answers");
+	}
+	// Admitted: conditions of column equalities and of tests over columns and constants, a kept-side column renamed
+	// by a projection of a bare column included.
+	for (auto sql : {"SELECT DISTINCT c_custkey AS k1 FROM customer LEFT JOIN nation ON c_nationkey = n_nationkey",
+	                 "SELECT DISTINCT c_custkey AS k1 FROM customer LEFT JOIN nation ON c_nationkey = n_nationkey AND "
+	                 "c_custkey > 3",
+	                 "SELECT DISTINCT k AS k1 FROM (SELECT c_custkey AS k, c_nationkey AS nk FROM customer) c "
+	                 "LEFT JOIN nation ON c.nk = n_nationkey"}) {
+		auto kept = FactsOf(con, sql);
+		Expect(RefusalOf(kept).empty(), std::string(sql) + ": refusal " + RefusalOf(kept));
+	}
 	// A setting's value can be a secret: refused, so the answer holds no value (only v and refusal).
 	ExpectRefusal(con, "SELECT current_setting('threads') AS s", "session_dependent_function");
 	ExpectRefusal(con, "WITH d AS (DELETE FROM u WHERE k < 0 RETURNING k) SELECT * FROM d", "unknown_operator");
@@ -667,7 +892,7 @@ int main() {
 		    [&] { text = qod::AnswerPlanFacts(*con.context, "SELECT 42 AS answer", {}, {}); });
 		return text;
 	}());
-	Expect(answer.object.at("v").integer == 2, "the answer text parses back");
+	Expect(answer.object.at("v").integer == 3, "the answer text parses back");
 
 	// ---- DuckLake: the kind, and time travel
 	auto loaded = con.Query("LOAD ducklake");

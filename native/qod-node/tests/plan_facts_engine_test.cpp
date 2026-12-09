@@ -204,7 +204,7 @@ int main() {
 	                     "a table's facts call");
 	Expect(decide_calls == before + 1, "a facts call is decided once, not again for its answer");
 	if (facts.kind == qod::JsonValue::Kind::OBJECT) {
-		Expect(facts.object.at("v").integer == qod::kPlanFactsVersion, "version 2");
+		Expect(facts.object.at("v").integer == qod::kPlanFactsVersion, "version 3");
 		Expect(facts.object.at("refusal").string.empty(), "no refusal");
 		Expect(Ops(facts, "get").size() == 1 && Ops(facts, "aggregate").size() == 1, "a get and an aggregate");
 	}

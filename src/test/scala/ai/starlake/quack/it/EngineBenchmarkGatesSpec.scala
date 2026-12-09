@@ -101,7 +101,9 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
           warmups = 1,
           boundSec = 3600,
           statements = None,
-          out = Paths.get("target/engine-benchmark-remote.csv")
+          out = Paths.get("target/engine-benchmark-remote.csv"),
+          suite = Suite.Tpch,
+          splitBoundSec = None
         )
       )
     )
@@ -114,12 +116,14 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
         "QOD_BENCH_FLIGHT_TLS"         -> "false",
         "QOD_BENCH_FLIGHT_VERIFY"      -> "false",
         "QOD_BENCH_SCHEMA"             -> "by_date",
+        "QOD_BENCH_SUITE"              -> "tpcds",
         "QOD_BENCH_EXPECT"             -> "distribute",
         "QOD_BENCH_PASS"               -> "learn-on",
         "QOD_BENCH_SF"                 -> "0.1",
         "QOD_BENCH_RUNS"               -> "1",
         "QOD_BENCH_WARMUPS"            -> "0",
         "QOD_BENCH_ONE_NODE_BOUND_SEC" -> "60",
+        "QOD_BENCH_SPLIT_BOUND_SEC"    -> "600",
         "QOD_BENCH_STATEMENTS"         -> "q01,q14",
         "QOD_BENCH_OUT"                -> "/tmp/r.csv"
       )
@@ -142,7 +146,9 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
           0,
           60,
           Some(List("q01", "q14")),
-          Paths.get("/tmp/r.csv")
+          Paths.get("/tmp/r.csv"),
+          Suite.Tpcds,
+          Some(600)
         )
       )
     )
@@ -153,12 +159,14 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
       "QOD_BENCH_URL"                -> "ftp://10.0.0.5",
       "QOD_BENCH_FLIGHT"             -> "10.0.0.6",
       "QOD_BENCH_FLIGHT_TLS"         -> "maybe",
+      "QOD_BENCH_SUITE"              -> "tpcc",
       "QOD_BENCH_EXPECT"             -> "all",
       "QOD_BENCH_SCHEMA"             -> "main",
       "QOD_BENCH_PASS"               -> "a,b",
       "QOD_BENCH_RUNS"               -> "0",
       "QOD_BENCH_WARMUPS"            -> "-1",
       "QOD_BENCH_ONE_NODE_BOUND_SEC" -> "0",
+      "QOD_BENCH_SPLIT_BOUND_SEC"    -> "0",
       "QOD_BENCH_STATEMENTS"         -> "q23"
     ).foreach { (name, value) =>
       withClue(s"$name=$value: ") {
@@ -171,6 +179,35 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
     List("QOD_BENCH_TENANT", "QOD_BENCH_DATABASE", "QOD_BENCH_POOL").foreach { name =>
       remote(pool - name).flatMap(_.left.toOption).getOrElse(fail("accepted")) should include(name)
     }
+
+  they should "take the TPC-DS names under tpcds, and refuse the pinned decisions it has none of" in {
+    val tpcds = pool + ("QOD_BENCH_SUITE" -> "tpcds")
+    val read  = remote(tpcds + ("QOD_BENCH_EXPECT" -> "report") + ("QOD_BENCH_STATEMENTS" -> "q23"))
+      .getOrElse(fail("off"))
+      .fold(e => fail(e), identity)
+    (read.suite, read.expect, read.statements) shouldBe
+      ((Suite.Tpcds, Expect.Report, Some(List("q23"))))
+    List(tpcds, tpcds + ("QOD_BENCH_EXPECT" -> "pinned")).foreach { env =>
+      remote(env).flatMap(_.left.toOption).getOrElse(fail("accepted")) should
+        include("QOD_BENCH_SUITE=tpcds has no pinned decisions")
+    }
+    remote(tpcds + ("QOD_BENCH_EXPECT" -> "distribute") + ("QOD_BENCH_SCHEMA" -> "main"))
+      .flatMap(_.toOption)
+      .map(_.schema) shouldBe Some("main")
+  }
+
+  "the TPC-DS suite" should "be the 99 queries, each opened by the comment naming it" in {
+    TpcdsStatements.map(_._1) shouldBe TpcdsQueries
+    TpcdsQueries.size shouldBe 99
+    TpcdsQueries.take(2) shouldBe List("q01", "q02")
+    TpcdsQueries.last shouldBe "q99"
+    TpcdsStatements.foreach { (name, sql) =>
+      sql.linesIterator.next() shouldBe s"-- tpcds $name"
+    }
+    statementsOf(Suite.Tpcds) shouldBe TpcdsStatements
+    queriesOf(Suite.Tpcds) shouldBe TpcdsQueries.toSet
+    queriesOf(Suite.Tpch) shouldBe TpchLake.Queries.toSet
+  }
 
   "the latency gate" should "keep a median within 10 % or 25 ms of one node's" in {
     latencyKept(split = List(110L, 109L, 500L), one = List(100L, 100L, 100L)) shouldBe true
@@ -198,6 +235,13 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
     fileCounts(listing) shouldBe Map("lineitem" -> 900, "orders" -> 320, "region" -> 0)
     fileLine(Map("lineitem" -> 5, "orders" -> 2, "partsupp" -> 1)) shouldBe
       "files: lineitem 5, orders 2, partsupp 1, part 0, customer 0, supplier 0, nation 0, region 0"
+  }
+
+  they should "be listed in the order given, TPC-DS's facts first" in {
+    fileLineOf(Map("store_sales" -> 9, "date_dim" -> 1, "lineitem" -> 5), TpcdsTables) shouldBe
+      "files: store_sales 9, catalog_sales 0, web_sales 0, inventory 0, store_returns 0, " +
+      "catalog_returns 0, web_returns 0, customer 0, customer_address 0, " +
+      "customer_demographics 0, item 0, date_dim 1"
   }
 
   "a median" should "be the middle run, or the lower middle of an even count" in {
@@ -335,19 +379,52 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
       row("q14", 1, 100, Some(200), "engine", None),
       row("count", 1, 100, Some(200), "one_node", Some("not_worth_it"))
     )
-    decisionMisses(Expect.Report, Map.empty, rows) shouldBe Map.empty
-    decisionMisses(Expect.Distribute, Map.empty, rows) shouldBe Map(
+    val tpch = queriesOf(Suite.Tpch)
+    decisionMisses(Expect.Report, Map.empty, rows, tpch) shouldBe Map.empty
+    decisionMisses(Expect.Distribute, Map.empty, rows, tpch) shouldBe Map(
       "q01" -> List("run 2: one_node plan_drift, expected distributed"),
       "q05" -> List("run 1: one_node not_worth_it, expected distributed")
     )
     val pinned =
       Map("q01" -> None, "q05" -> Some("not_worth_it"), "q14" -> Some("one_node_cheaper"))
-    decisionMisses(Expect.Pinned, pinned, rows) shouldBe Map(
+    decisionMisses(Expect.Pinned, pinned, rows, tpch) shouldBe Map(
       "q01" -> List("run 2: one_node plan_drift, pinned distributed"),
       "q14" -> List("run 1: engine, pinned one node one_node_cheaper")
     )
-    decisionMisses(Expect.Pinned, Map.empty, rows.take(1)) shouldBe
+    decisionMisses(Expect.Pinned, Map.empty, rows.take(1), tpch) shouldBe
       Map("q01" -> List("run 1: engine, no pin"))
+  }
+
+  they should "judge every query of a TPC-DS run, past TPC-H's 22" in {
+    val rows = List(
+      row("q01", 1, 100, Some(200), "engine", None),
+      row("q23", 1, 100, Some(200), "one_node", Some("not_worth_it")),
+      row("q99", 1, 100, Some(200), "one_node", Some("plan_drift"))
+    )
+    decisionMisses(Expect.Distribute, Map.empty, rows, queriesOf(Suite.Tpcds)) shouldBe Map(
+      "q23" -> List("run 1: one_node not_worth_it, expected distributed"),
+      "q99" -> List("run 1: one_node plan_drift, expected distributed")
+    )
+    decisionMisses(Expect.Distribute, Map.empty, rows, queriesOf(Suite.Tpch)) shouldBe Map.empty
+  }
+
+  "an answer" should "differ from one node's in its rows, and under TPC-H in their order too" in {
+    val one = List("a,1", "b,2", "c,3")
+    compared(Suite.Tpch, one, one) shouldBe Comparison.Same
+    compared(Suite.Tpcds, one, one) shouldBe Comparison.Same
+    compared(Suite.Tpch, one.reverse, one) shouldBe Comparison.Differs("c,3 vs a,1")
+    compared(Suite.Tpcds, one.reverse, one) shouldBe Comparison.OrderOnly
+    compared(Suite.Tpcds, List("a,1", "a,1", "b,2"), List("a,1", "b,2", "b,2")) shouldBe
+      Comparison.Differs("a,1 vs b,2")
+    compared(Suite.Tpcds, List("a,1", "d,1"), List("a,1", "b,1")) shouldBe
+      Comparison.Differs("d,1 vs b,1")
+    compared(Suite.Tpcds, List("c,3"), one) shouldBe Comparison.Differs("1 rows against 3")
+  }
+
+  it should "be noted by query and run when only the order differs" in {
+    orderOnlyLine(Nil) shouldBe "order only: none"
+    orderOnlyLine(List("q34" -> List(1, 2), "q98" -> List(3))) shouldBe
+      "order only (one node's rows in another order; check the ORDER BY): q34 runs 1, 2; q98 run 3"
   }
 
   "the verdicts" should "fail a miss or a different answer, and never pass a statement no one-node run compared" in {

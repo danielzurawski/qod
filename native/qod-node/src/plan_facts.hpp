@@ -18,7 +18,7 @@
 
 namespace qod {
 
-constexpr int64_t kPlanFactsVersion = 2;
+constexpr int64_t kPlanFactsVersion = 3;
 
 //! The one column a facts call answers under.
 constexpr const char *kPlanFactsColumn = "plan_facts";

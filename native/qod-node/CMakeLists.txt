@@ -418,8 +418,11 @@ if(QOD_NODE_TESTS)
     qod_node_test(stage_sql_tpch_test)
     add_test(NAME stage_sql_tpch COMMAND stage_sql_tpch_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/stage-sql)
     set_tests_properties(stage_sql_tpch PROPERTIES SKIP_RETURN_CODE 77)
-    # Driven by the manager's EngineDifferentialSpec, which writes its inputs: no test of its own here.
+    # Driven by the manager's EngineDifferentialSpec, which writes its inputs: no test of its own here, but
+    # stage_sql_compare tests the comparisons it makes beyond SameRows (stage_diff.hpp).
     qod_node_test(stage_sql_diff_test)
+    qod_node_test(stage_sql_compare_test)
+    add_test(NAME stage_sql_compare COMMAND stage_sql_compare_test)
     qod_node_test(facts_plan_test)
     add_test(NAME facts_plan COMMAND facts_plan_test)
     qod_node_test(plan_facts_test)

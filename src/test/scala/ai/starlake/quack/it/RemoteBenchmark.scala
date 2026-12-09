@@ -1,7 +1,7 @@
 package ai.starlake.quack.it
 
 import ai.starlake.quack.it.EngineBenchmark.*
-import ai.starlake.quack.it.EngineTpchWorld.{coordinatorOf, difference, Timed}
+import ai.starlake.quack.it.EngineTpchWorld.{coordinatorOf, Timed}
 import ai.starlake.quack.split.engine.{TpchLake, TpchLakePlans}
 import io.circe.Json
 import io.circe.parser.parse
@@ -36,13 +36,14 @@ import scala.util.Try
   * `/metrics` around its measured runs; then, with the pool's split turned off (`POST
   * /api/pool/setSplit`) and back on whatever happens, the same runs on one node, each held to
   * `boundSec`: past it the statement is killed (`POST /api/statement/kill`) and its runs are not
-  * compared. Answers are compared run by run ([[EngineTpchWorld.difference]]); the decisions are
-  * judged by `expect` ([[EngineBenchmark.decisionMisses]]). Before the runs it checks the
-  * database's default schema is `schema`, that the pool's split is on and, for the pinned
-  * decisions, that the pool runs the nodes they were planned on ([[TpchLakePlans.BenchmarkNodes]]),
-  * lists the schema's data files and times a TCP connect to each node's exchange port (the node's
-  * port + 1) that is not on this host, the round trip the streams are held to. It changes nothing
-  * on the manager but the pool's split flag.
+  * compared. Answers are compared run by run ([[EngineBenchmark.compared]]), a TPC-DS answer in
+  * another order only noted; the decisions are judged by `expect`
+  * ([[EngineBenchmark.decisionMisses]]). Before the runs it checks the database's default schema is
+  * `schema`, that the pool's split is on and, for the pinned decisions, that the pool runs the
+  * nodes they were planned on ([[TpchLakePlans.BenchmarkNodes]]), lists the schema's data files and
+  * times a TCP connect to each node's exchange port (the node's port + 1) that is not on this host,
+  * the round trip the streams are held to. It changes nothing on the manager but the pool's split
+  * flag.
   */
 final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) extends AutoCloseable:
 
@@ -296,10 +297,15 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
   )
 
   def run(): Report =
-    val chosen  = Statements.filter((name, _) => r.statements.forall(_.contains(name)))
-    val tpch    = TpchLake.Queries.toSet
-    val pool    = nodes()
-    val failure = ListBuffer.empty[String]
+    val chosen =
+      statementsOf(r.suite).filter((name, _) => r.statements.forall(_.contains(name)))
+    val tpch = TpchLake.Queries.toSet
+    // Every TPC-DS query's answer is kept in memory to be compared: most end in LIMIT 100, but
+    // those that do not can be thousands of rows at scale factor 1 (q02 2513, q71 1018, q98 2516),
+    // and some grow with the data (q34, q98).
+    def keeps(name: String): Boolean = r.suite == Suite.Tpcds || tpch.contains(name)
+    val pool                         = nodes()
+    val failure                      = ListBuffer.empty[String]
     defaultSchema() match
       case Some(s) if s == r.schema => ()
       case other                    =>
@@ -326,7 +332,10 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
       s"pool ${r.pool}: ${pool.size} nodes; ${rtt.fold("every node on this host")(ms =>
           f"round trip $ms%.3f ms to the nodes"
         )}",
-      s"schema ${r.schema}, ${fileLine(files)}"
+      s"schema ${r.schema}, ${r.suite match
+          case Suite.Tpch  => fileLine(files)
+          case Suite.Tpcds => fileLineOf(files, TpcdsTables)
+        }"
     )
     lines.foreach(log)
 
@@ -336,12 +345,12 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
     val meterOf = scala.collection.mutable.Map.empty[String, StatementMeters]
     var bases   = Map.empty[String, Double]
     chosen.foreach { (name, sql) =>
-      val keep = tpch.contains(name)
-      (1 to r.warmups).foreach(_ => query(sql, keep = false))
+      val keep = keeps(name)
+      (1 to r.warmups).foreach(_ => query(sql, keep = false, r.splitBoundSec))
       val before = meters()
       val runs   = (1 to r.runs).toList.flatMap { run =>
         val seen = history(sql).size
-        query(sql, keep) match
+        query(sql, keep, r.splitBoundSec) match
           case Outcome.Done(t) => Some(Split(newRow(sql, seen), t))
           case other           =>
             failure += s"$name run $run distributed: $other"
@@ -361,7 +370,7 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
     setSplit(false)
     try
       chosen.foreach { (name, sql) =>
-        val keep = tpch.contains(name)
+        val keep = keeps(name)
         var past = false
         one(name) = (1 to r.runs).toList.map { run =>
           if past then None
@@ -379,16 +388,25 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
       }
     finally setSplit(true)
 
-    val answers = scala.collection.mutable.Map.empty[String, List[String]]
-    val rows    = chosen.flatMap { (name, _) =>
+    val answers   = scala.collection.mutable.Map.empty[String, List[String]]
+    val orderOnly = scala.collection.mutable.LinkedHashMap.empty[String, List[Int]]
+    val rows      = chosen.flatMap { (name, _) =>
       split.getOrElse(name, Nil).zipWithIndex.map { (s, i) =>
         val o = one.getOrElse(name, Nil).lift(i).flatten
         o.foreach { t =>
           if s.t.rows != t.rows then
             answers(name) = answers.getOrElse(name, Nil) :+
               s"run ${i + 1}: ${s.t.rows} rows against ${t.rows}"
-          for a <- s.t.answer; b <- t.answer; d <- difference(a, b) do
-            answers(name) = answers.getOrElse(name, Nil) :+ s"run ${i + 1}: $d"
+          // A difference in the rows fails the run; under TPC-DS, the same rows in another order
+          // (ties an ORDER BY leaves) are noted by query and run, never failed (see compared).
+          for a <- s.t.answer; b <- t.answer do
+            compared(r.suite, a, b) match
+              case Comparison.Same      => ()
+              case Comparison.OrderOnly =>
+                orderOnly(name) = orderOnly.getOrElse(name, Nil) :+ (i + 1)
+                log(s"$name run ${i + 1}: one node's rows in another order")
+              case Comparison.Differs(d) =>
+                answers(name) = answers.getOrElse(name, Nil) :+ s"run ${i + 1}: $d"
         }
         Row(
           "remote",
@@ -419,7 +437,7 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
     val pinned   = if r.expect == Expect.Pinned then pins(r.schema) else Map.empty
     val verdicts = EngineBenchmark.verdicts(
       chosen.map(_._1),
-      decisionMisses(r.expect, pinned, rows),
+      decisionMisses(r.expect, pinned, rows, queriesOf(r.suite)),
       answers.toMap,
       rows
     )
@@ -427,7 +445,11 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
       failure += s"decisions used learned rates (${learned(bases).mkString(", ")}): run a pinned " +
         "pass on a manager started with QOD_SPLIT_LEARN=false"
     verdicts.collect { case (n, Verdict.Fail(why)) => failure += s"$n: ${why.mkString("; ")}" }
-    val out = lines.toList ++ summary(rows, bases) :+ acceptanceLine(verdicts) :+ s"CSV: ${r.out}"
+    val noted = r.suite match
+      case Suite.Tpch  => Nil
+      case Suite.Tpcds => List(orderOnlyLine(orderOnly.toList))
+    val out = lines.toList ++ summary(rows, bases) ++ noted :+ acceptanceLine(verdicts) :+
+      s"CSV: ${r.out}"
     Report(files, rows, verdicts, failure.toList, out)
 
   private def write(rows: List[Row]): Unit =

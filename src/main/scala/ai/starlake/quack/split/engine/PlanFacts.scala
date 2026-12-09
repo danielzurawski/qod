@@ -49,6 +49,11 @@ final case class AggregateCall(
 
 final case class GroupKey(column: Int, key: FactKey)
 
+/** A `GROUPING()` call of a grouping-sets aggregate: its output column and the positions, in the
+  * aggregate's groups, of its arguments.
+  */
+final case class GroupingCall(column: Int, groups: List[Int])
+
 final case class FactOrder(key: FactKey, order: String, nulls: String)
 
 final case class WindowCall(
@@ -78,7 +83,16 @@ enum OpBody:
   )
   case Filter
   case Projection
-  case Aggregate(groups: List[GroupKey], aggregates: List[AggregateCall])
+
+  /** An aggregate: its groups, its calls, its grouping sets (positions in `groups`; one set of
+    * every group for a plain GROUP BY) and its `GROUPING()` calls.
+    */
+  case Aggregate(
+      groups: List[GroupKey],
+      aggregates: List[AggregateCall],
+      sets: List[List[Int]],
+      groupingCalls: List[GroupingCall]
+  )
   case Join(joinType: String, conditions: List[Condition], mark: Option[Int], nullAware: Boolean)
   case DelimJoin(
       joinType: String,
@@ -100,6 +114,12 @@ enum OpBody:
   case CteRef(cteId: Int)
   case EmptyResult
   case DummyScan
+
+extension (a: OpBody.Aggregate)
+  /** More than one grouping set, or a `GROUPING()` call: a set's rows hold NULL for the groups it
+    * leaves out, and a coarser set's row sums every task's rows.
+    */
+  def rolled: Boolean = a.sets.size > 1 || a.groupingCalls.nonEmpty
 
 /** One operator: its post-order id, its children (a join's `children(1)` is its build side),
   * DuckDB's cardinality estimate and its output columns.
@@ -140,7 +160,7 @@ enum FactsAnswer:
 object PlanFacts:
 
   /** The plan facts version this manager reads (qod-node's kPlanFactsVersion). */
-  val Version = 2
+  val Version = 3
 
   /** How deep the facts' JSON may nest. The deepest member of the format (a window's order key that
     * is an expression: document, operators, operator, windows, window, orders, order, key, cols) is
@@ -216,9 +236,9 @@ object PlanFacts:
         i += 1
       bytes > limit
 
-  /** The answer in `json`, or why it cannot be read: a version other than 2, a member missing or of
-    * the wrong type, an operator type outside the closed list, or facts that break the format's
-    * invariants ([[check]]). Facts past [[MaxDepth]] read as the refusal [[TooDeep]].
+  /** The answer in `json`, or why it cannot be read: a version other than [[Version]], a member
+    * missing or of the wrong type, an operator type outside the closed list, or facts that break
+    * the format's invariants ([[check]]). Facts past [[MaxDepth]] read as the refusal [[TooDeep]].
     */
   def read(json: Json): Either[String, FactsAnswer] =
     val c      = json.hcursor
@@ -341,9 +361,10 @@ object PlanFacts:
     Decoder.forProduct6("column", "function", "distinct", "filter", "orderBy", "args")(
       AggregateCall.apply
     )
-  given Decoder[GroupKey]   = Decoder.forProduct2("column", "key")(GroupKey.apply)
-  given Decoder[FactOrder]  = Decoder.forProduct3("key", "order", "nulls")(FactOrder.apply)
-  given Decoder[WindowCall] =
+  given Decoder[GroupKey]     = Decoder.forProduct2("column", "key")(GroupKey.apply)
+  given Decoder[GroupingCall] = Decoder.forProduct2("column", "groups")(GroupingCall.apply)
+  given Decoder[FactOrder]    = Decoder.forProduct3("key", "order", "nulls")(FactOrder.apply)
+  given Decoder[WindowCall]   =
     Decoder.forProduct6("column", "function", "partitions", "orders", "distinct", "filter")(
       WindowCall.apply
     )
@@ -377,9 +398,11 @@ object PlanFacts:
       case "projection" => Right(OpBody.Projection)
       case "aggregate"  =>
         for
-          groups     <- c.get[List[GroupKey]]("groups")
-          aggregates <- c.get[List[AggregateCall]]("aggregates")
-        yield OpBody.Aggregate(groups, aggregates)
+          groups        <- c.get[List[GroupKey]]("groups")
+          aggregates    <- c.get[List[AggregateCall]]("aggregates")
+          sets          <- c.getOrElse[List[List[Int]]]("sets")(List(groups.indices.toList))
+          groupingCalls <- c.getOrElse[List[GroupingCall]]("groupingCalls")(Nil)
+        yield OpBody.Aggregate(groups, aggregates, sets, groupingCalls)
       case "comparison_join" =>
         for
           joinType   <- c.get[String]("joinType")
@@ -458,9 +481,9 @@ object PlanFacts:
     def condition(c: Condition): List[Int] =
       c.left.toList.flatMap(key) ++ c.right.toList.flatMap(key) ++ c.cols
     body match
-      case OpBody.Aggregate(groups, aggregates) =>
+      case OpBody.Aggregate(groups, aggregates, _, groupingCalls) =>
         groups.flatMap(g => g.column :: key(g.key)) ++
-          aggregates.flatMap(a => a.column :: a.args.flatMap(key))
+          aggregates.flatMap(a => a.column :: a.args.flatMap(key)) ++ groupingCalls.map(_.column)
       case OpBody.Join(_, conditions, mark, _)           => conditions.flatMap(condition) ++ mark
       case OpBody.DelimJoin(_, conditions, _, _, delims) =>
         conditions.flatMap(condition) ++ delims.flatMap(key)
@@ -481,8 +504,9 @@ object PlanFacts:
     * whose definition has as many output columns and comes before the reference, each CTE id
     * materialized once, a join condition's left key reading its left child's output and its right
     * key its right child's (an expression condition either), a key's type the condition's hash type
-    * (a cast's target, else its column's), and every input of a set operation as wide as its
-    * output. Then the plan's depth: past [[MaxDepth]], [[TooDeep]].
+    * (a cast's target, else its column's), every input of a set operation as wide as its output,
+    * and an aggregate's grouping sets and `GROUPING()` calls naming positions in its groups, each
+    * call's column among its output. Then the plan's depth: past [[MaxDepth]], [[TooDeep]].
     */
   def check(f: PlanFacts): Option[String] =
     val ops            = f.operators
@@ -562,9 +586,31 @@ object PlanFacts:
               if children.exists(c => ops(c).output.size != output.size) =>
             s"set operation ${o.id} has an input whose width is not its own"
         },
+      () =>
+        ops.iterator
+          .collect { case FactOp(id, _, _, output, a: OpBody.Aggregate) =>
+            groupingProblem(a, output).map(p => s"aggregate $id $p")
+          }
+          .collectFirst { case Some(p) => p },
       () => Option.when(tooDeep(f))(TooDeep)
     )
     checks.iterator.map(_()).collectFirst { case Some(p) => p }
+
+  /** What breaks an aggregate's grouping sets or `GROUPING()` calls: no set (qod-node writes one
+    * set of every group when DuckDB lists none), a position outside its groups, or a call's column
+    * outside its output.
+    */
+  private def groupingProblem(a: OpBody.Aggregate, output: List[Int]): Option[String] =
+    def inGroups(positions: List[Int]): Boolean =
+      positions.forall(p => p >= 0 && p < a.groups.size)
+    if a.sets.isEmpty then Some("has no grouping set")
+    else if !a.sets.forall(inGroups) then Some("has a grouping set naming no group")
+    else if !a.groupingCalls.forall(c => inGroups(c.groups)) then
+      Some("has a GROUPING() call naming no group")
+    else
+      a.groupingCalls.collectFirst {
+        case c if !output.contains(c.column) => s"does not output its GROUPING() column ${c.column}"
+      }
 
   private def conditionsOf(body: OpBody): List[Condition] =
     body match

@@ -216,14 +216,237 @@ object DifferentialQueries:
     LineitemOrdersCustomer
   )
 
-  /** `count` queries from `seed`: the families in turn, every draw from one generator. */
+  /** `count` queries from `seed`, the families in turn, every draw from one generator, then
+    * [[Always]].
+    */
   def generate(seed: Long, count: Int): List[DiffQuery] =
     val rnd = new Random(seed)
     (1 to count).toList.map { i =>
       val family         = Families((i - 1) % Families.size)
       val (sql, ordered) = query(family, rnd)
       DiffQuery(f"d$i%04d", sql, ordered, family)
-    }
+    } ++ Always
+
+  /** Scalar subqueries that answer several rows, so that DuckDB's guard (`CASE WHEN count > 1 THEN
+    * error(...) ELSE first END` over the subquery's rows) raises its error alone and composed
+    * alike. `guard1`'s two rows are orders' least and greatest keys, which a cut of orders by key
+    * puts in different tasks: only a count over every row of the subquery sees two. `guard2`'s ten
+    * rows are one customer's orders. `guard3` and `guard4` put the guard beside a join no row
+    * passes: in the guard's own task, over orders gathered there (`o_orderkey % 7 = 100`, which no
+    * statistics prove false), and in the tasks of another stage, over orders and lineitem cut alike
+    * by key (a square below zero, which bounds narrowed to a cut ending at 7501 could prove false
+    * where the whole table's do not). The guard's aggregate does not decompose, so it and its CASE
+    * run once, in one task, over every row, and raise whatever the join's tasks find.
+    */
+  val Raising: List[DiffQuery] = List(
+    DiffQuery(
+      "guard1",
+      "SELECT o_custkey AS k1, sum(o_totalprice) AS a1 FROM orders GROUP BY o_custkey HAVING " +
+        "sum(o_totalprice) > (SELECT o_totalprice FROM orders WHERE o_orderkey IN (1, 60000)) * 3",
+      false,
+      "scalar"
+    ),
+    DiffQuery(
+      "guard2",
+      "SELECT l_orderkey AS k1, l_linenumber AS k2, l_extendedprice AS a1 FROM lineitem " +
+        "WHERE l_extendedprice > (SELECT o_totalprice FROM orders WHERE o_custkey = 2)",
+      false,
+      "scalar"
+    ),
+    DiffQuery(
+      "guard3",
+      "SELECT count(*) AS a1 FROM orders WHERE o_orderkey % 7 = 100 AND " +
+        "o_totalprice > (SELECT o_totalprice FROM orders WHERE o_custkey = 2)",
+      false,
+      "scalar"
+    ),
+    DiffQuery(
+      "guard4",
+      "SELECT count(*) AS a1 FROM orders JOIN lineitem ON l_orderkey = o_orderkey WHERE " +
+        "(o_orderkey - 7501) * (o_orderkey - 7501) < 0 AND " +
+        "o_totalprice > (SELECT o_totalprice FROM orders WHERE o_custkey = 2)",
+      false,
+      "scalar"
+    )
+  )
+
+  /** Grouping sets above distributed inputs, each run whole or split at its finest grouping into
+    * one gathered final task: a rollup, a cube with GROUPING() and native averages of an integer
+    * and of a DECIMAL (the stage writer's own SQL), sets over a left join whose NULL keys
+    * GROUPING() tells from rolled-up rows, a rollup over a join of four tables, and a rollup over a
+    * union of small aggregates (TPC-DS q05's shape).
+    */
+  val Rollups: List[DiffQuery] = List(
+    DiffQuery(
+      "rollup1",
+      "SELECT o_orderstatus AS k1, o_orderpriority AS k2, count(*) AS a1, sum(o_totalprice) AS a2 " +
+        "FROM orders GROUP BY ROLLUP (o_orderstatus, o_orderpriority)",
+      false,
+      "rollup"
+    ),
+    DiffQuery(
+      "rollup2",
+      "SELECT l_returnflag AS k1, l_linestatus AS k2, GROUPING(l_returnflag, l_linestatus) AS a1, " +
+        "avg(l_quantity) AS a2, avg(l_linenumber) AS a3 FROM lineitem GROUP BY CUBE (l_returnflag, l_linestatus)",
+      false,
+      "rollup"
+    ),
+    DiffQuery(
+      "rollup3",
+      "SELECT c_mktsegment AS k1, o_orderstatus AS k2, GROUPING(o_orderstatus) AS a1, count(o_orderkey) AS a2 " +
+        "FROM customer LEFT JOIN orders ON c_custkey = o_custkey AND o_totalprice > 400000 " +
+        "GROUP BY GROUPING SETS ((c_mktsegment, o_orderstatus), (o_orderstatus), ())",
+      false,
+      "rollup"
+    ),
+    DiffQuery(
+      "rollup4",
+      "SELECT n_name AS k1, o_orderpriority AS k2, sum(l_extendedprice) AS a1, max(l_shipdate) AS a2 " +
+        "FROM lineitem JOIN orders ON l_orderkey = o_orderkey JOIN customer ON o_custkey = c_custkey " +
+        "JOIN nation ON c_nationkey = n_nationkey GROUP BY ROLLUP (n_name, o_orderpriority)",
+      false,
+      "rollup"
+    ),
+    DiffQuery(
+      "rollup5",
+      "SELECT ch AS k1, id AS k2, sum(s) AS a1, GROUPING(ch, id) AS a2 FROM (" +
+        "SELECT 'o' AS ch, o_custkey % 50 AS id, sum(o_totalprice) AS s FROM orders GROUP BY 2 " +
+        "UNION ALL SELECT 'l' AS ch, l_suppkey % 50 AS id, sum(l_extendedprice) AS s FROM lineitem GROUP BY 2" +
+        ") x GROUP BY ROLLUP (ch, id)",
+      false,
+      "rollup"
+    )
+  )
+
+  /** The inner side of a LEFT JOIN that DuckDB's join elimination removes on one node (its rows are
+    * DISTINCT and nothing above reads its column), holding an expression that raises: one node
+    * never runs it and answers, where the stages would run it and fail. The node refuses their
+    * facts, each with the refusal paired with it here, and they run on one node. `j1` and `j2`'s
+    * side is a scalar subquery answering several rows, whose guard raises (`volatile_function`);
+    * `c2`'s a cast that every nation's name fails (`eliminable_join`). `c3` and `c4` hold the
+    * failing cast in the join's own condition, which join elimination drops with the side (a
+    * DISTINCT over the join covers the kept side, so the condition need not be a column equality):
+    * a customer's name in `c3`, a nation's in `c4`. `c5` goes the other way: one node eliminates
+    * nothing, as a column reads the side when join elimination runs, and raises, where the stages,
+    * planned once the unused column is gone, would drop the side and answer. So do `kc11`, `kc5`
+    * and `c5g`: in `kc11` (where the stages answered rows) and `kc5`, a column the join's condition
+    * reads on the kept side is computed by a cast every customer's name fails, which nothing
+    * computes once the join is gone; in `c5g` the side itself holds the cast.
+    */
+  val OneNode: List[(DiffQuery, String)] = List(
+    DiffQuery(
+      "j1",
+      "SELECT count(*) AS a1 FROM customer LEFT JOIN (SELECT DISTINCT (SELECT o_totalprice " +
+        "FROM orders WHERE o_custkey = 2) AS x FROM customer) s ON c_acctbal = s.x",
+      false,
+      "scalar"
+    ) -> "volatile_function",
+    DiffQuery(
+      "j2",
+      "SELECT c_custkey AS k1, c_acctbal AS a1 FROM customer LEFT JOIN (SELECT DISTINCT (SELECT " +
+        "o_totalprice FROM orders WHERE o_custkey = 2) AS x FROM nation) s ON c_acctbal = s.x",
+      false,
+      "scalar"
+    ) -> "volatile_function",
+    DiffQuery(
+      "c2",
+      "SELECT count(*) AS a1 FROM customer LEFT JOIN (SELECT DISTINCT CAST(n_name AS BIGINT) AS x " +
+        "FROM nation) s ON c_custkey = s.x",
+      false,
+      "global"
+    ) -> "eliminable_join",
+    DiffQuery(
+      "c3",
+      "SELECT DISTINCT c_custkey AS k1 FROM customer LEFT JOIN nation ON c_nationkey = n_nationkey " +
+        "AND CAST(c_name AS BIGINT) > 0",
+      false,
+      "distinct"
+    ) -> "eliminable_join",
+    DiffQuery(
+      "c4",
+      "SELECT DISTINCT c_nationkey AS k1 FROM customer LEFT JOIN (SELECT DISTINCT n_name AS n " +
+        "FROM nation) s ON c_custkey = CAST(s.n AS BIGINT)",
+      false,
+      "distinct"
+    ) -> "eliminable_join",
+    DiffQuery(
+      "c5",
+      "SELECT c_custkey AS k1 FROM (SELECT c_custkey, s.x + 1 AS y FROM customer LEFT JOIN " +
+        "(SELECT DISTINCT CAST(n_name AS BIGINT) AS x FROM nation) s ON c_custkey = s.x)",
+      false,
+      "rows"
+    ) -> "eliminable_join",
+    DiffQuery(
+      "kc11",
+      "SELECT c_custkey AS k1 FROM (SELECT c.c_custkey, s.x + 1 AS y FROM (SELECT *, " +
+        "CAST(c_name AS INTEGER) AS zz FROM customer) c LEFT JOIN (SELECT n_nationkey AS x FROM " +
+        "nation GROUP BY n_nationkey) s ON c.zz = s.x)",
+      false,
+      "rows"
+    ) -> "eliminable_join",
+    DiffQuery(
+      "kc5",
+      "SELECT DISTINCT c_custkey AS k1 FROM (SELECT c.c_custkey, n_name AS y FROM (SELECT *, " +
+        "CAST(c_name AS BIGINT) AS z FROM customer) c LEFT JOIN nation ON c_nationkey = n_nationkey " +
+        "AND z > 0)",
+      false,
+      "distinct"
+    ) -> "eliminable_join",
+    DiffQuery(
+      "c5g",
+      "SELECT c_custkey AS k1 FROM (SELECT c_custkey, s.x + 1 AS y FROM customer LEFT JOIN (SELECT " +
+        "CAST(n_name AS INTEGER) AS x FROM nation GROUP BY 1) s ON c_nationkey = s.x)",
+      false,
+      "rows"
+    ) -> "eliminable_join"
+  )
+
+  /** How the error DuckDB's scalar-subquery guard raises reads. */
+  val GuardError: String =
+    "Invalid Input Error: More than one row returned by a subquery used as an expression - " +
+      "scalar subqueries can only return a single row."
+
+  /** Queries one node answers where the stages raise, each with the error its stages raise, as one
+    * node's statistics remove what raises and the facts leave statistics propagation out. `rerun1`
+    * and `rerun2`: a scalar subquery answering several rows under an INNER join whose condition the
+    * statistics prove false (no key matches one shifted past every key), so one node drops the
+    * join, the guard with it. `rerun3`: a cast every nation's name fails on a LEFT join's side that
+    * only a filter reads; the statistics fold the filter to true (every key is positive), so
+    * nothing reads the side and JoinElimination drops it, where the facts keep the filter and admit
+    * the side as read. Accepted for these queries, with these errors, and no other: a run whose
+    * stages fail ends `SplitRunResult.Rerun` and the router runs the statement again on one node,
+    * so the client gets one node's answer, at the cost of the wasted run and the shape cooled down
+    * (a failed task cools it).
+    */
+  val Reruns: List[(DiffQuery, String)] = List(
+    DiffQuery(
+      "rerun1",
+      "SELECT count(*) AS a1 FROM customer JOIN orders ON o_custkey = c_custkey + 1000000 WHERE " +
+        "o_totalprice > (SELECT o_totalprice FROM orders WHERE o_custkey = 2)",
+      false,
+      "scalar"
+    ) -> GuardError,
+    DiffQuery(
+      "rerun2",
+      "SELECT count(*) AS a1 FROM orders JOIN lineitem ON l_orderkey = o_orderkey + 10000000 " +
+        "WHERE o_totalprice > (SELECT o_totalprice FROM orders WHERE o_custkey = 2)",
+      false,
+      "scalar"
+    ) -> GuardError,
+    DiffQuery(
+      "rerun3",
+      "SELECT count(*) AS a1 FROM customer LEFT JOIN (SELECT DISTINCT CAST(n_name AS BIGINT) AS x " +
+        "FROM nation) s ON c_custkey = s.x WHERE s.x IS NULL OR c_custkey > 0",
+      false,
+      "global"
+    ) -> ("Conversion Error: Could not convert string 'ALGERIA' to INT64 when casting from " +
+      "source column c0")
+  )
+
+  /** Queries every run holds, whatever its seed and count: [[Raising]], [[Rollups]], [[OneNode]],
+    * then [[Reruns]].
+    */
+  val Always: List[DiffQuery] = Raising ++ Rollups ++ OneNode.map(_._1) ++ Reruns.map(_._1)
 
   /** The queries file `stage_sql_diff_test` reads: `<name>\t<ordered>\t<sql>` per line. */
   def tsv(queries: List[DiffQuery]): String =
@@ -331,12 +554,16 @@ object DifferentialQueries:
           )
         else (s"$cte SELECT a.g, a.s, b.n FROM t a JOIN t b ON a.g = b.g WHERE a.n > 1", false)
       case _ =>
-        val key   = pick(rnd, s.keys)
-        val value = pick(rnd, s.decs)
-        val other = pick(rnd, Sources.filter(_.decs.nonEmpty))
-        val scale = 2 + rnd.nextInt(50)
+        val key      = pick(rnd, s.keys)
+        val value    = pick(rnd, s.decs)
+        val other    = pick(rnd, Sources.filter(_.decs.nonEmpty))
+        val scale    = 2 + rnd.nextInt(50)
+        val subquery =
+          if rnd.nextBoolean() then
+            s"(SELECT avg(${pick(rnd, other.decs)}) * $scale FROM ${other.from})"
+          else
+            s"(SELECT o_totalprice FROM orders WHERE o_orderkey = ${1 + rnd.nextInt(7)}) * $scale"
         (
-          s"SELECT $key AS k1, sum($value) AS a1 FROM ${s.from} GROUP BY $key " +
-            s"HAVING sum($value) > (SELECT avg(${pick(rnd, other.decs)}) * $scale FROM ${other.from})",
+          s"SELECT $key AS k1, sum($value) AS a1 FROM ${s.from} GROUP BY $key HAVING sum($value) > $subquery",
           false
         )

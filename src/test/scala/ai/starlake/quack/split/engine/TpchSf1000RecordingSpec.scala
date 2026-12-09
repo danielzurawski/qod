@@ -7,7 +7,6 @@ import ai.starlake.quack.edge.adapter.{
   QuackHttpClient
 }
 import ai.starlake.quack.edge.authz.{NodeKeys, NodePrincipal, PolicyVersions, ReadOnlyCatalogs}
-import ai.starlake.quack.ondemand.CatalogPgSecret
 import ai.starlake.quack.ondemand.runtime.{LiveQodNode, QodNodeTestBinary, StubDecideServer}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import ai.starlake.quack.split.SplitCatalog
@@ -60,7 +59,8 @@ class TpchSf1000RecordingSpec extends AnyFlatSpec with Matchers:
     try
       TpchSf1000.restore(dump.get, db)
       TpchSf1000.withoutData(db, dir.resolve("no-data").toString + "/")
-      val node = LiveQodNode.start(dir, init(db), nodeId = "quack--r--sf1000--r--0", keys = keys)
+      val node =
+        LiveQodNode.start(dir, TpchSf1000.init(db), nodeId = "quack--r--sf1000--r--0", keys = keys)
       try
         val adapter = new QuackHttpAdapter(new QuackHttpClient(alloc), new NodeLoadTracker, keys)
         val su      = NodePrincipal("u-0", "admin", None, superuser = true, system = false)
@@ -101,24 +101,3 @@ class TpchSf1000RecordingSpec extends AnyFlatSpec with Matchers:
       alloc.close()
       TestPostgres.dropDatabase(db)
   }
-
-  /** The node's init SQL: the restored catalog attached read-only as `lake` at its stored data path
-    * (moved), its password through a temporary secret, in UTC.
-    */
-  private def init(db: String): String =
-    val path =
-      CatalogPgSecret.connstr(
-        TestPostgres.pgHost,
-        TestPostgres.pgPort.toString,
-        db,
-        TestPostgres.pgUser
-      )
-    List(
-      "SET GLOBAL TimeZone = 'UTC'",
-      "LOAD ducklake",
-      "LOAD postgres",
-      CatalogPgSecret.createSql(CatalogPgSecret.Name, TestPostgres.pgPass),
-      s"ATTACH '${path.replace("'", "''")}' AS lake (READ_ONLY, " +
-        s"${CatalogPgSecret.metadataParameters(CatalogPgSecret.Name)})",
-      CatalogPgSecret.dropSql(CatalogPgSecret.Name)
-    ).map(_ + ";\n").mkString
