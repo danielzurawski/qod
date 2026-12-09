@@ -4,8 +4,9 @@ import ai.starlake.quack.split.*
 
 /** A DuckLake catalog holding TPC-H at about SF100, metadata only: each table's columns, its files
   * (of `fileBytes` bytes each) and their statistics. A table's `sorted` column holds disjoint
-  * ranges in its files, as a table written in key order does; every other column holds, in every
-  * file, the whole range of its values, so no cut on it reads less than everything.
+  * ranges in its files, as a table written in key order does (even ones, or each file's own when
+  * the table gives `bounds`); every other column holds, in every file, the whole range of its
+  * values, so no cut on it reads less than everything.
   */
 final class FakeCatalog(val tables: List[FakeCatalog.Table]) extends SplitCatalogReads:
   import FakeCatalog.*
@@ -46,7 +47,9 @@ final class FakeCatalog(val tables: List[FakeCatalog.Table]) extends SplitCatalo
       id -> files.map { f =>
         val i        = (f.id - tableId * 10000).toInt
         val (lo, hi) =
-          if t.sorted.contains(name) then
+          if t.sorted.contains(name) && t.bounds.nonEmpty then
+            (t.bounds(i)._1.toString, t.bounds(i)._2.toString)
+          else if t.sorted.contains(name) then
             val per = t.keys / t.files
             ((i * per + 1).toString, ((i + 1) * per).toString)
           else
@@ -66,7 +69,9 @@ final class FakeCatalog(val tables: List[FakeCatalog.Table]) extends SplitCatalo
 object FakeCatalog:
 
   /** A table: its rows, its files and their bytes, its columns with their DuckLake types, the
-    * column its files are written in order of and how many values that column takes.
+    * column its files are written in order of and how many values that column takes; and, when not
+    * empty, the least and greatest value of that column in each file, in file order (a skewed key
+    * spans several files), instead of even ranges.
     */
   final case class Table(
       name: String,
@@ -75,8 +80,10 @@ object FakeCatalog:
       fileBytes: Long,
       columns: List[(String, String)],
       sorted: Option[String],
-      keys: Long
-  )
+      keys: Long,
+      bounds: Vector[(Long, Long)] = Vector.empty
+  ):
+    require(bounds.isEmpty || bounds.size == files, s"$name: one pair of bounds per file")
 
   private val Mib = 1024L * 1024
 

@@ -25,8 +25,9 @@
 //                                                     message, DuckDB's excerpt of the failed statement left out
 //                                                     (stage_diff.hpp)
 //
-// Both take `--data tpch|tpcds` (tpch when absent) and `--scale <factor>` (0.01 when absent) after the operands. Each
-// composed query prints `<name>: same, S stages, T tasks` (`same error`, or `same on its determined part` for
+// Both take `--data tpch|tpcds` (tpch when absent) and `--scale <factor>` (0.01 when absent) after the operands, or
+// `--setup <file.sql>` instead of both: the file's statements build the data set (any tables, no extension needed), for
+// data sets other than the TPC ones. Each composed query prints `<name>: same, S stages, T tasks` (`same error`, or `same on its determined part` for
 // `keys:`) or `DIFFERS <name>: ...`; the last line is `stage_sql_diff: composed C, differ D`. Exit 1 on a difference
 // or any other failure, 77 when the data set's extension does not load (a failure under QOD_NODE_REQUIRE_TPCH=1, or
 // QOD_NODE_REQUIRE_TPCDS=1 for tpcds). Built with -DQOD_NODE_TESTS=ON.
@@ -140,6 +141,14 @@ bool Exists(const std::string &path) {
 	return in.good();
 }
 
+//! The whole text of the file at `path`, empty when it cannot be read.
+std::string ReadAll(const std::string &path) {
+	std::ifstream in(path);
+	std::stringstream text;
+	text << in.rdbuf();
+	return text.str();
+}
+
 std::string FirstLine(const std::string &text) {
 	return text.substr(0, text.find('\n'));
 }
@@ -187,20 +196,28 @@ int main(int argc, char **argv) {
 	             (std::string(argv[1]) != "--facts" && std::string(argv[1]) != "--compose");
 	std::string data_name = "tpch";
 	std::string scale = "0.01";
+	std::string setup_path;
+	auto generated = false;
 	for (int i = 4; !usage && i + 1 < argc; i += 2) {
 		std::string option = argv[i];
 		std::string value = argv[i + 1];
 		if (option == "--data" && (value == "tpch" || value == "tpcds")) {
 			data_name = value;
+			generated = true;
 		} else if (option == "--scale" && IsScale(value)) {
 			scale = value;
+			generated = true;
+		} else if (option == "--setup" && !value.empty()) {
+			setup_path = value;
 		} else {
 			usage = true;
 		}
 	}
+	// A setup file builds the whole data set: it names no generator and no scale.
+	usage = usage || (!setup_path.empty() && generated);
 	if (usage) {
 		std::cerr << "usage: stage_sql_diff_test --facts|--compose <queries.tsv> <dir> [--data tpch|tpcds]"
-		             " [--scale <factor>]"
+		             " [--scale <factor>] | [--setup <file.sql>]"
 		          << std::endl;
 		return 2;
 	}
@@ -210,7 +227,19 @@ int main(int argc, char **argv) {
 	auto queries = ReadQueries(argv[2]);
 	Node node;
 	duckdb::Connection setup(node.db);
-	auto loaded = Run(setup, "LOAD " + data.extension);
+	if (!setup_path.empty()) {
+		auto script = ReadAll(setup_path);
+		if (script.empty()) {
+			std::cerr << "FAIL: the setup file " << setup_path << " is missing or empty" << std::endl;
+			return 1;
+		}
+		auto built = Run(setup, script);
+		if (!built.error.empty()) {
+			std::cerr << "FAIL: the setup file " << setup_path << ": " << built.error << std::endl;
+			return 1;
+		}
+	}
+	auto loaded = setup_path.empty() ? Run(setup, "LOAD " + data.extension) : Answer {};
 	if (!loaded.error.empty()) {
 		auto required = std::getenv(data.required.c_str());
 		if (required && std::string(required) == "1") {
@@ -221,7 +250,9 @@ int main(int argc, char **argv) {
 		std::cout << "stage_sql_diff: the " << data.extension << " extension does not load, skipped" << std::endl;
 		return 77;
 	}
-	ExpectOk(setup, "CALL " + data.generator + "(sf = " + scale + ")", data.generator);
+	if (setup_path.empty()) {
+		ExpectOk(setup, "CALL " + data.generator + "(sf = " + scale + ")", data.generator);
+	}
 	duckdb::Connection user(node.db);
 	TagAsQuackSession(user);
 	duckdb::Connection system(node.db);

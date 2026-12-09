@@ -24,7 +24,7 @@ object DifferentialQueries:
     * `unique` columns whose values together are unique in the source, `rare` a predicate that keeps
     * few rows.
     */
-  private final case class Source(
+  final case class Source(
       from: String,
       ints: List[String],
       texts: List[String],
@@ -38,7 +38,7 @@ object DifferentialQueries:
       ints ++ texts ++ dates.flatMap(d => List(s"year($d)", s"date_trunc('month', $d)"))
     def any: List[String] = ints ++ texts ++ decs ++ dates
 
-  private val Lineitem = Source(
+  private[engine] val Lineitem = Source(
     "lineitem",
     List("l_orderkey", "l_suppkey", "l_partkey", "l_linenumber", "l_orderkey % 7"),
     List("l_returnflag", "l_linestatus", "l_shipmode", "l_shipinstruct"),
@@ -56,7 +56,7 @@ object DifferentialQueries:
     "l_quantity = 50 AND l_discount = 0.10"
   )
 
-  private val Orders = Source(
+  private[engine] val Orders = Source(
     "orders",
     List("o_orderkey", "o_custkey", "o_shippriority", "o_custkey % 10"),
     List("o_orderstatus", "o_orderpriority", "o_clerk"),
@@ -72,7 +72,7 @@ object DifferentialQueries:
     "o_totalprice > 400000"
   )
 
-  private val Customer = Source(
+  private[engine] val Customer = Source(
     "customer",
     List("c_custkey", "c_nationkey"),
     List("c_mktsegment"),
@@ -83,7 +83,7 @@ object DifferentialQueries:
     "c_acctbal > 9900"
   )
 
-  private val Partsupp = Source(
+  private[engine] val Partsupp = Source(
     "partsupp",
     List("ps_partkey", "ps_suppkey", "ps_availqty"),
     Nil,
@@ -216,16 +216,32 @@ object DifferentialQueries:
     LineitemOrdersCustomer
   )
 
-  /** `count` queries from `seed`, the families in turn, every draw from one generator, then
-    * [[Always]].
+  /** What the families draw from that a data set defines: its sources; the table the `semi` family
+    * filters and groups and the conditions it may filter by (each given `NOT ` or nothing), whose
+    * first draw is made by the condition itself; the `union` family's `UNION ALL` and `UNION`
+    * queries; the `scalar` family's lookup of one row by a key from 1 to 7; and the queries every
+    * run holds.
     */
-  def generate(seed: Long, count: Int): List[DiffQuery] =
+  final case class Schema(
+      sources: List[Source],
+      semiTable: Source,
+      semi: List[(String, Random) => String],
+      unionAll: Random => String,
+      union: Random => String,
+      lookup: Int => String,
+      always: List[DiffQuery]
+  )
+
+  /** `count` queries from `seed` over `schema` (TPC-H's by default), the families in turn, every
+    * draw from one generator, then the schema's queries every run holds ([[Always]] for TPC-H).
+    */
+  def generate(seed: Long, count: Int, schema: Schema = Tpch): List[DiffQuery] =
     val rnd = new Random(seed)
     (1 to count).toList.map { i =>
       val family         = Families((i - 1) % Families.size)
-      val (sql, ordered) = query(family, rnd)
+      val (sql, ordered) = query(family, rnd, schema)
       DiffQuery(f"d$i%04d", sql, ordered, family)
-    } ++ Always
+    } ++ schema.always
 
   /** Scalar subqueries that answer several rows, so that DuckDB's guard (`CASE WHEN count > 1 THEN
     * error(...) ELSE first END` over the subquery's rows) raises its error alone and composed
@@ -448,11 +464,39 @@ object DifferentialQueries:
     */
   val Always: List[DiffQuery] = Raising ++ Rollups ++ OneNode.map(_._1) ++ Reruns.map(_._1)
 
+  /** TPC-H's tables, as dbgen generates them. */
+  lazy val Tpch: Schema = Schema(
+    Sources,
+    Orders,
+    List(
+      (not, rnd) =>
+        s"${not}EXISTS (SELECT 1 FROM lineitem WHERE l_orderkey = o_orderkey AND ${pick(rnd, Lineitem.preds)})",
+      (not, rnd) =>
+        s"o_custkey ${not}IN (SELECT c_custkey FROM customer WHERE ${pick(rnd, Customer.preds)})",
+      (not, rnd) =>
+        s"${not}EXISTS (SELECT 1 FROM customer WHERE c_custkey = o_custkey AND ${pick(rnd, Customer.preds)})"
+    ),
+    rnd =>
+      val inner =
+        s"SELECT l_suppkey AS k, l_quantity AS v FROM lineitem WHERE ${pick(rnd, Lineitem.preds)} UNION ALL " +
+          s"SELECT ps_suppkey, CAST(ps_availqty AS DECIMAL(15, 2)) FROM partsupp WHERE ${pick(rnd, Partsupp.preds)}"
+      s"SELECT k, count(*) AS a1, sum(v) AS a2 FROM ($inner) u GROUP BY k"
+    ,
+    rnd =>
+      val inner =
+        s"SELECT o_custkey AS k FROM orders WHERE ${pick(rnd, Orders.preds)} UNION " +
+          s"SELECT c_custkey FROM customer WHERE ${pick(rnd, Customer.preds)}"
+      s"SELECT k FROM ($inner) u"
+    ,
+    key => s"SELECT o_totalprice FROM orders WHERE o_orderkey = $key",
+    Always
+  )
+
   /** The queries file `stage_sql_diff_test` reads: `<name>\t<ordered>\t<sql>` per line. */
   def tsv(queries: List[DiffQuery]): String =
     queries.map(q => s"${q.name}\t${if q.ordered then 1 else 0}\t${q.sql}\n").mkString
 
-  private def pick[A](rnd: Random, xs: List[A]): A = xs(rnd.nextInt(xs.size))
+  private[engine] def pick[A](rnd: Random, xs: List[A]): A = xs(rnd.nextInt(xs.size))
 
   /** `n` distinct elements of `xs`, at most all of them, in `xs`'s order. */
   private def some[A](rnd: Random, xs: List[A], n: Int): List[A] =
@@ -486,8 +530,8 @@ object DifferentialQueries:
   private def keyed(keys: List[String]): List[String] =
     keys.zipWithIndex.map((k, i) => s"$k AS k${i + 1}")
 
-  private def query(family: String, rnd: Random): (String, Boolean) =
-    val s = pick(rnd, Sources)
+  private def query(family: String, rnd: Random, schema: Schema): (String, Boolean) =
+    val s = pick(rnd, schema.sources)
     family match
       case "group" =>
         val keys    = some(rnd, s.keys, 1 + rnd.nextInt(2))
@@ -511,17 +555,12 @@ object DifferentialQueries:
         val cols = s.unique ++ some(rnd, s.any.filterNot(s.unique.contains), 2)
         (s"SELECT ${cols.mkString(", ")} FROM ${s.from} WHERE ${s.rare}", false)
       case "semi" =>
-        val key  = pick(rnd, Orders.keys)
-        val not  = if rnd.nextBoolean() then "NOT " else ""
-        val cond = rnd.nextInt(3) match
-          case 0 =>
-            s"${not}EXISTS (SELECT 1 FROM lineitem WHERE l_orderkey = o_orderkey AND ${pick(rnd, Lineitem.preds)})"
-          case 1 =>
-            s"o_custkey ${not}IN (SELECT c_custkey FROM customer WHERE ${pick(rnd, Customer.preds)})"
-          case _ =>
-            s"${not}EXISTS (SELECT 1 FROM customer WHERE c_custkey = o_custkey AND ${pick(rnd, Customer.preds)})"
-        val aggs = aggregates(rnd, Orders).mkString(", ")
-        (s"SELECT $key AS k1, $aggs FROM orders WHERE $cond GROUP BY $key", false)
+        val outer = schema.semiTable
+        val key   = pick(rnd, outer.keys)
+        val not   = if rnd.nextBoolean() then "NOT " else ""
+        val cond  = schema.semi(rnd.nextInt(schema.semi.size))(not, rnd)
+        val aggs  = aggregates(rnd, outer).mkString(", ")
+        (s"SELECT $key AS k1, $aggs FROM ${outer.from} WHERE $cond GROUP BY $key", false)
       case "window" =>
         val key   = pick(rnd, s.keys)
         val value = pick(rnd, s.decs)
@@ -532,16 +571,7 @@ object DifferentialQueries:
         (s"SELECT * FROM ($inner) w WHERE rn <= ${1 + rnd.nextInt(3)}", false)
       case "union" =>
         val all = rnd.nextBoolean()
-        if all then
-          val inner =
-            s"SELECT l_suppkey AS k, l_quantity AS v FROM lineitem WHERE ${pick(rnd, Lineitem.preds)} UNION ALL " +
-              s"SELECT ps_suppkey, CAST(ps_availqty AS DECIMAL(15, 2)) FROM partsupp WHERE ${pick(rnd, Partsupp.preds)}"
-          (s"SELECT k, count(*) AS a1, sum(v) AS a2 FROM ($inner) u GROUP BY k", false)
-        else
-          val inner =
-            s"SELECT o_custkey AS k FROM orders WHERE ${pick(rnd, Orders.preds)} UNION " +
-              s"SELECT c_custkey FROM customer WHERE ${pick(rnd, Customer.preds)}"
-          (s"SELECT k FROM ($inner) u", false)
+        if all then (schema.unionAll(rnd), false) else (schema.union(rnd), false)
       case "cte" =>
         val key   = pick(rnd, s.keys)
         val value = pick(rnd, s.decs)
@@ -556,13 +586,12 @@ object DifferentialQueries:
       case _ =>
         val key      = pick(rnd, s.keys)
         val value    = pick(rnd, s.decs)
-        val other    = pick(rnd, Sources.filter(_.decs.nonEmpty))
+        val other    = pick(rnd, schema.sources.filter(_.decs.nonEmpty))
         val scale    = 2 + rnd.nextInt(50)
         val subquery =
           if rnd.nextBoolean() then
             s"(SELECT avg(${pick(rnd, other.decs)}) * $scale FROM ${other.from})"
-          else
-            s"(SELECT o_totalprice FROM orders WHERE o_orderkey = ${1 + rnd.nextInt(7)}) * $scale"
+          else s"(${schema.lookup(1 + rnd.nextInt(7))}) * $scale"
         (
           s"SELECT $key AS k1, sum($value) AS a1 FROM ${s.from} GROUP BY $key HAVING sum($value) > $subquery",
           false
