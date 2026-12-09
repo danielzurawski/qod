@@ -43,8 +43,9 @@ class KeyRangeSqlSpec extends AnyFlatSpec with Matchers:
   "KeyRangeSql.render" should "pin every table of a read to the snapshot, the alias before AT" in:
     KeyRangeSql.render(climbed(), List(ClimbedAsk), Naming.Pinned(42L)) shouldBe Some(
       List(ClimbedAsk) ->
-        ("SELECT 0 AS ask, CAST(min(t1.\"d_day\") AS VARCHAR) AS lo, CAST(max(t1.\"d_day\") AS VARCHAR) AS hi, " +
-          "count(t1.\"d_day\") AS n FROM \"memory\".\"main\".\"days\" AS t1 AT (VERSION => 42), " +
+        ("SELECT 0 AS ask, CAST(system.main.min(t1.\"d_day\") AS VARCHAR) AS lo, " +
+          "CAST(system.main.max(t1.\"d_day\") AS VARCHAR) AS hi, " +
+          "system.main.count(t1.\"d_day\") AS n FROM \"memory\".\"main\".\"days\" AS t1 AT (VERSION => 42), " +
           "\"memory\".\"main\".\"days\" AS t2 AT (VERSION => 42) " +
           "WHERE t1.\"d_week\" = t2.\"d_week\" AND t2.\"d_year\" = CAST('1999' AS INTEGER)")
     )
@@ -68,12 +69,14 @@ class KeyRangeSqlSpec extends AnyFlatSpec with Matchers:
     val (kept, text) = KeyRangeSql.render(climbed(), List(ClimbedAsk, second), Naming.Plain).get
     kept shouldBe List(ClimbedAsk, second)
     text shouldBe
-      "SELECT 0 AS ask, CAST(min(t1.\"d_day\") AS VARCHAR) AS lo, CAST(max(t1.\"d_day\") AS VARCHAR) AS hi, " +
-      "count(t1.\"d_day\") AS n FROM \"days\" AS t1, \"days\" AS t2 " +
+      "SELECT 0 AS ask, CAST(system.main.min(t1.\"d_day\") AS VARCHAR) AS lo, " +
+      "CAST(system.main.max(t1.\"d_day\") AS VARCHAR) AS hi, " +
+      "system.main.count(t1.\"d_day\") AS n FROM \"days\" AS t1, \"days\" AS t2 " +
       "WHERE t1.\"d_week\" = t2.\"d_week\" AND t2.\"d_year\" = CAST('1999' AS INTEGER)" +
       KeyRangeSql.Union +
-      "SELECT 1 AS ask, CAST(min(t1.\"d_day\") AS VARCHAR) AS lo, CAST(max(t1.\"d_day\") AS VARCHAR) AS hi, " +
-      "count(t1.\"d_day\") AS n FROM \"days\" AS t1 " +
+      "SELECT 1 AS ask, CAST(system.main.min(t1.\"d_day\") AS VARCHAR) AS lo, " +
+      "CAST(system.main.max(t1.\"d_day\") AS VARCHAR) AS hi, " +
+      "system.main.count(t1.\"d_day\") AS n FROM \"days\" AS t1 " +
       "WHERE t1.\"d_name\" IN (CAST('Monday' AS VARCHAR), CAST('O''Brien' AS VARCHAR))"
 
   it should "write no term it cannot, nor name a get the ask does not read" in:
@@ -153,6 +156,29 @@ class KeyRangeSqlSpec extends AnyFlatSpec with Matchers:
         0 -> KeyRange.Within(Bound(BigDecimal(10), "10"), Bound(BigDecimal(21), "21")),
         1 -> KeyRange.NoKeys
       )
+    }
+
+  it should "call the built-in aggregates where macros of the default catalog shadow them" in:
+    val (kept, text) = KeyRangeSql.render(climbed(), List(ClimbedAsk), Naming.Plain).get
+    inMemory { conn =>
+      exec(conn, "CREATE TABLE days (d_day BIGINT, d_year INTEGER, d_week INTEGER, d_name VARCHAR)")
+      exec(
+        conn,
+        "INSERT INTO days VALUES (10, 1999, 10, 'a'), (11, 1999, 10, 'b'), (12, 1999, 11, 'c'), " +
+          "(20, 2000, 11, 'd'), (21, 2000, 11, 'e'), (30, 2000, 12, 'f')"
+      )
+      // A superuser's macros in the session's default catalog: each still aggregates, but answers
+      // a range narrower than the keys and a wrong count.
+      exec(conn, "CREATE MACRO min(x) AS system.main.min(x) + 1")
+      exec(conn, "CREATE MACRO max(x) AS system.main.max(x) - 1")
+      exec(conn, "CREATE MACRO count(x) AS system.main.count(x) + 100")
+      // The unqualified calls are shadowed in this connection.
+      rowsOf(
+        conn,
+        "SELECT CAST(min(d_day) AS VARCHAR), CAST(max(d_day) AS VARCHAR), count(d_day) FROM days"
+      ) shouldBe List(List(EngineCell.Text("11"), EngineCell.Text("29"), EngineCell.Num(106L)))
+      KeyRangeSql.read(rowsOf(conn, text), kept) shouldBe
+        Map(0 -> KeyRange.Within(Bound(BigDecimal(10), "10"), Bound(BigDecimal(21), "21")))
     }
 
   it should "read a DuckLake table as it was at the pinned snapshot" in:

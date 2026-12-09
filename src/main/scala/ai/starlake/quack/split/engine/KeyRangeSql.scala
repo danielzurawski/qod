@@ -7,7 +7,11 @@ import java.nio.charset.StandardCharsets
 
 /** The key range read: one statement the decider runs on the coordinator as the system principal,
   * one `SELECT` per ask joined by `UNION ALL`, each answering the ask's index, the least and the
-  * greatest key as text and how many keys it counted. Every name is quoted; every constant is
+  * greatest key as text and how many keys it counted: `SELECT i AS ask, CAST(system.main.min(k) AS
+  * VARCHAR) AS lo, CAST(system.main.max(k) AS VARCHAR) AS hi, system.main.count(k) AS n FROM <gets>
+  * WHERE <equalities> AND <terms>`. The aggregates are qualified because a macro a superuser
+  * creates in the session's default catalog shadows an unqualified built-in, and a shadowed one
+  * could answer a range that drops rows the run must keep. Every name is quoted; every constant is
   * written `CAST('<text>' AS <type>)`, its quotes doubled and its type one of
   * [[KeyRanges.ReadTypes]]. A DuckLake read names each table `AT (VERSION => N)`, the snapshot the
   * run reads, so the range holds the keys the run's tasks meet.
@@ -66,8 +70,9 @@ object KeyRangeSql:
       val key   = column(ask.key)
       val where =
         ask.equalities.map((a, b) => s"${column(a)} = ${column(b)}") ++ ask.terms.map(term)
-      s"SELECT $index AS ask, CAST(min($key) AS VARCHAR) AS lo, CAST(max($key) AS VARCHAR) AS hi, " +
-        s"count($key) AS n FROM ${tables.flatten.mkString(", ")} " +
+      s"SELECT $index AS ask, CAST(system.main.min($key) AS VARCHAR) AS lo, " +
+        s"CAST(system.main.max($key) AS VARCHAR) AS hi, " +
+        s"system.main.count($key) AS n FROM ${tables.flatten.mkString(", ")} " +
         s"WHERE ${if where.isEmpty then "true" else where.mkString(" AND ")}"
     }
 
