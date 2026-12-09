@@ -39,7 +39,7 @@ import scala.sys.process.{Process, ProcessLogger}
   * IN` list holding a NULL), built by `--setup` and planned over each of its two layouts
   * ([[EventsData.Layouts]]: files in key order, and in arrival order, where no join key cuts),
   * under each profile; the `shared` family draws none there, and under `shared` the share rules
-  * hold for whatever the events' facts offer.
+  * hold for whatever the events' facts offer, [[EventsData.Shared]]'s pinned shares among them.
   *
   * `QOD_DIFF_SEED` (default 1) and `QOD_DIFF_COUNT` (default 160) pick the generated queries, over
   * TPC-H and over the events alike (every run also holds [[DifferentialQueries.Always]], and
@@ -148,17 +148,24 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
               lines.exists(_.startsWith(s"${q.name}: same, ")) shouldBe true
             }
           )
-          // Whether sh11's counts of distinct values split above their compensations is the cost
-          // model's choice (Search's freshlyHashed offers it), so it is told, not asserted.
-          info(
-            "shared: sh11's count of distinct values " +
-              (if graphs.get("sh11").exists(countDistinctSplit) then "split" else "not split")
-          )
           val cases = planned.map((q, p) =>
             val facts     = Files.readString(dir.resolve(s"${q.name}.facts"))
             val byDefault =
               plan(facts, defaultChoice(settings), cost, TpchStageGraphsSpec.catalog, TpchScale)
             ShareCase(q.name, sharesOffered(dir, q.name), p, byDefault)
+          )
+          // sh12's count of distinct values reads a compensation: how it ran, under share-all and
+          // under the default choice, is told, not asserted (DifferentialQueries.Shared says why).
+          def countRun(p: Option[Planned]) = p.map(_.outcome) match
+            case Some(Right((_, g))) =>
+              (if g.shared.isEmpty then "no share" else "shared") + ", the count " +
+                (if countDistinctSplit(g) then "split" else "whole")
+            case Some(Left(r)) => s"not split, $r"
+            case None          => "not planned"
+          val sh12 = cases.find(_.name == "sh12")
+          info(
+            s"shared: sh12 ${countRun(sh12.map(_.planned))}; the default choice " +
+              countRun(sh12.map(_.byDefault))
           )
           val generated = queries.filter(_.family == "shared").map(_.name).toSet
           sharesRun("shared, generated", cases.filter(c => generated(c.name)), floor = true)
@@ -346,6 +353,10 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
     withClue(refused.map((q, r) => s"${q.name}: $r\n  ${q.sql}").mkString("\n", "\n", "\n")) {
       refused shouldBe empty
     }
+    // Each EventsData.Shared query's facts offer its shares, each with its consumers.
+    EventsData.Shared.foreach((q, consumers) =>
+      withClue(q.name)(shareConsumers(dir, q.name) shouldBe consumers)
+    )
   }
 
   for
@@ -398,9 +409,17 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         lines.filter(l => l.startsWith("FAIL: ") || l.endsWith(" failure(s)")) shouldBe empty
         code shouldBe 0
         // Under share-all, the share rules ([[sharesRun]], [[sharesRefused]]) over every query, as
-        // over TPC-DS: the events draw no shared family, so a share is whatever their facts offer,
-        // and none may be offered (no floor).
+        // over TPC-DS: the events draw no shared family, so a share is whatever their facts offer
+        // (no floor); and each EventsData.Shared query's graph runs every share its facts offer and
+        // its answer is the query's own.
         if profile == "shared" then
+          val byName = split.map((q, g) => q.name -> g).toMap
+          EventsData.Shared.foreach((q, consumers) =>
+            withClue(s"$layout: ${q.name}") {
+              byName.get(q.name).map(_.shared.size) shouldBe Some(consumers.size)
+              lines.exists(_.startsWith(s"${q.name}: same, ")) shouldBe true
+            }
+          )
           val cases = planned.map((q, p) =>
             val facts     = Files.readString(dir.resolve(s"${q.name}.facts"))
             val byDefault = plan(facts, defaultChoice(settings), cost, catalog, EventsData.Scale)

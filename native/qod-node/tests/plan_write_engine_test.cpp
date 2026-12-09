@@ -151,6 +151,187 @@ std::string SharedGraph(const Facts &facts) {
 	       stage(1, root, Walk(json, root, swapped), inputs, "[]") + "],\"v\":3}";
 }
 
+//! A statement whose facts offer one share of two consumers, one the child of a lone count of distinct values (the
+//! count's own aggregate a consumer of no share), the other under the root's other input, with the count split over
+//! the first consumer's compensation (Search.aggregate's countDistinct). Stage 0 runs the cover whole in one task,
+//! feeding one exchange per reference; the other part runs whole in one task over its reference gathered. `feed`
+//! says how the count's compensation reads the cover and where the count's partial half runs:
+//! - "gather": the compensation over its reference gathered (1 task), then a hash of its rows on the count's value
+//!   at the count's own input, the partial counts gathered into the final stage;
+//! - "hash": the same over its reference hashed on the cover's column the count reads (`partitions` tasks);
+//! - "reuse": the partial count in the compensation's own stage over its reference hashed on that column, the
+//!   cover's placement reused with no exchange at the count's input, which the writer refuses.
+//! Empty when no count of distinct values reads a consumer of the facts' first share.
+std::string CountOverCompensationGraph(const Facts &facts, const std::string &feed, int64_t partitions) {
+	auto &json = facts.json;
+	auto &operators = json.Get("operators", qod::JsonValue::Kind::ARRAY).array;
+	auto op_of = [&](int64_t id) -> const qod::JsonValue & { return operators.at(static_cast<size_t>(id)); };
+	auto children_of = [&](int64_t id) -> const std::vector<qod::JsonValue> & {
+		return op_of(id).Get("children", qod::JsonValue::Kind::ARRAY).array;
+	};
+	auto output_of = [&](int64_t id) {
+		std::vector<int64_t> out;
+		for (auto &col : op_of(id).Get("output", qod::JsonValue::Kind::ARRAY).array) {
+			out.push_back(col.integer);
+		}
+		return out;
+	};
+	auto type_of_column = [&](int64_t col) {
+		for (auto &column : json.Get("columns", qod::JsonValue::Kind::ARRAY).array) {
+			if (column.Get("id", qod::JsonValue::Kind::INTEGER).integer == col) {
+				return column.Get("type", qod::JsonValue::Kind::STRING).string;
+			}
+		}
+		return std::string();
+	};
+	auto ref_under = [&](int64_t id) {
+		while (op_of(id).Get("type", qod::JsonValue::Kind::STRING).string != "cte_ref") {
+			id = children_of(id).at(0).integer;
+		}
+		return id;
+	};
+	auto &share = json.Get("shares", qod::JsonValue::Kind::ARRAY).array.at(0);
+	auto cover = share.Get("cover", qod::JsonValue::Kind::INTEGER).integer;
+	auto &consumers = share.Get("consumers", qod::JsonValue::Kind::ARRAY).array;
+	// The count: the aggregate whose one call is a count of distinct values and whose child is a consumer.
+	int64_t count = -1;
+	size_t counted = 0;
+	for (auto &op : operators) {
+		if (op.Get("type", qod::JsonValue::Kind::STRING).string != "aggregate") {
+			continue;
+		}
+		auto &calls = op.Get("aggregates", qod::JsonValue::Kind::ARRAY).array;
+		if (calls.size() != 1 || !calls[0].Get("distinct", qod::JsonValue::Kind::BOOLEAN).boolean) {
+			continue;
+		}
+		auto child = op.Get("children", qod::JsonValue::Kind::ARRAY).array.at(0).integer;
+		for (size_t i = 0; i < consumers.size(); i++) {
+			if (consumers[i].Get("op", qod::JsonValue::Kind::INTEGER).integer == child) {
+				count = op.Get("id", qod::JsonValue::Kind::INTEGER).integer;
+				counted = i;
+			}
+		}
+	}
+	if (count < 0) {
+		return std::string();
+	}
+	auto &counted_consumer = consumers.at(counted);
+	auto &other_consumer = consumers.at(1 - counted);
+	auto counted_replacement = counted_consumer.Get("replacement", qod::JsonValue::Kind::INTEGER).integer;
+	auto other_replacement = other_consumer.Get("replacement", qod::JsonValue::Kind::INTEGER).integer;
+	std::map<int64_t, int64_t> swapped {
+	    {counted_consumer.Get("op", qod::JsonValue::Kind::INTEGER).integer, counted_replacement},
+	    {other_consumer.Get("op", qod::JsonValue::Kind::INTEGER).integer, other_replacement}};
+	auto counted_ref = ref_under(counted_replacement);
+	auto other_ref = ref_under(other_replacement);
+	// The count's value, as the facts name it (the consumer's own column), and the cover's column it copies.
+	auto value = op_of(count)
+	                 .Get("aggregates", qod::JsonValue::Kind::ARRAY)
+	                 .array.at(0)
+	                 .Get("args", qod::JsonValue::Kind::ARRAY)
+	                 .array.at(0)
+	                 .Get("col", qod::JsonValue::Kind::INTEGER)
+	                 .integer;
+	auto copied = counted_consumer.Get("from", qod::JsonValue::Kind::ARRAY).array.at(0).integer;
+	auto ref_output = output_of(counted_ref);
+	auto position = std::find(ref_output.begin(), ref_output.end(), copied) - ref_output.begin();
+	if (position == static_cast<std::ptrdiff_t>(ref_output.size())) {
+		return std::string();
+	}
+	auto cover_column = output_of(cover).at(static_cast<size_t>(position));
+	// The root's input holding the other consumer.
+	auto root = json.Get("root", qod::JsonValue::Kind::INTEGER).integer;
+	int64_t other_slot = 0;
+	auto &root_children = children_of(root);
+	for (size_t slot = 0; slot < root_children.size(); slot++) {
+		auto under = Walk(json, root_children[slot].integer, swapped);
+		if (std::find(under.begin(), under.end(), other_replacement) != under.end()) {
+			other_slot = static_cast<int64_t>(slot);
+		}
+	}
+	auto other_part = root_children.at(static_cast<size_t>(other_slot)).integer;
+
+	auto key = [&](int64_t col) {
+		return "{\"col\":" + std::to_string(col) + ",\"type\":\"" + type_of_column(col) + "\"}";
+	};
+	auto exchange = [](int64_t id, int64_t from, const std::string &kind, const std::string &keys, int64_t parts,
+	                   int64_t reader) {
+		return "{\"cut\":null,\"from\":" + std::to_string(from) + ",\"id\":" + std::to_string(id) +
+		       ",\"keys\":[" + keys + "],\"kind\":\"" + kind + "\",\"partitions\":" + std::to_string(parts) +
+		       ",\"readers\":[" + std::to_string(reader) + "]}";
+	};
+	auto input = [](int64_t exchange_id, int64_t op, int64_t slot) {
+		return "{\"exchange\":" + std::to_string(exchange_id) + ",\"op\":" + std::to_string(op) +
+		       ",\"slot\":" + std::to_string(slot) + "}";
+	};
+	// ops: each operator and its mode, in id order.
+	auto stage = [&](int64_t id, int64_t stage_root, const std::map<int64_t, std::string> &ops,
+	                 const std::string &inputs, const std::string &outputs, int64_t tasks) {
+		std::string list;
+		std::string reads;
+		for (auto &op : ops) {
+			list += std::string(list.empty() ? "" : ",") + "{\"mode\":\"" + op.second +
+			        "\",\"op\":" + std::to_string(op.first) + "}";
+			if (op_of(op.first).Get("type", qod::JsonValue::Kind::STRING).string == "get") {
+				reads += std::string(reads.empty() ? "" : ",") + "{\"cut\":null,\"keep\":[],\"op\":" +
+				         std::to_string(op.first) + "}";
+			}
+		}
+		return "{\"id\":" + std::to_string(id) + ",\"inputs\":[" + inputs + "],\"ops\":[" + list +
+		       "],\"outputs\":[" + outputs + "],\"reads\":[" + reads + "],\"root\":" + std::to_string(stage_root) +
+		       ",\"tasks\":" + std::to_string(tasks) + "}";
+	};
+	auto whole = [](const std::vector<int64_t> &ids) {
+		std::map<int64_t, std::string> ops;
+		for (auto id : ids) {
+			ops[id] = "whole";
+		}
+		return ops;
+	};
+	// The final stage: the count's final half and what lies above it and the other part.
+	auto above = whole(Walk(json, root, swapped));
+	for (auto id : Walk(json, count, swapped)) {
+		above.erase(id);
+	}
+	for (auto id : Walk(json, other_part, swapped)) {
+		above.erase(id);
+	}
+	above[count] = "final";
+	auto compensation = whole(Walk(json, counted_replacement));
+	auto hashed_feed = feed != "gather";
+	auto feed_exchange = exchange(0, 0, hashed_feed ? "hash" : "gather", hashed_feed ? key(cover_column) : "",
+	                              hashed_feed ? partitions : 1, 2);
+	auto cover_stage = stage(0, cover, whole(Walk(json, cover)), "", "0,1", 1);
+	auto other_stage =
+	    stage(1, other_part, whole(Walk(json, other_part, swapped)), input(1, other_ref, 0), "2", 1);
+	std::string exchanges;
+	std::string stages;
+	int64_t final_stage;
+	if (feed == "reuse") {
+		auto with_partial = compensation;
+		with_partial[count] = "partial";
+		exchanges = feed_exchange + "," + exchange(1, 0, "gather", "", 1, 1) + "," +
+		            exchange(2, 1, "gather", "", 1, 3) + "," + exchange(3, 2, "gather", "", 1, 3);
+		stages = cover_stage + "," + other_stage + "," +
+		         stage(2, count, with_partial, input(0, counted_ref, 0), "3", partitions) + "," +
+		         stage(3, root, above, input(3, count, 0) + "," + input(2, root, other_slot), "", 1);
+		final_stage = 3;
+	} else {
+		exchanges = feed_exchange + "," + exchange(1, 0, "gather", "", 1, 1) + "," +
+		            exchange(2, 1, "gather", "", 1, 4) + "," + exchange(3, 2, "hash", key(value), partitions, 3) +
+		            "," + exchange(4, 3, "gather", "", 1, 4);
+		stages = cover_stage + "," + other_stage + "," +
+		         stage(2, counted_replacement, compensation, input(0, counted_ref, 0), "3",
+		               hashed_feed ? partitions : 1) +
+		         "," + stage(3, count, {{count, "partial"}}, input(3, count, 0), "4", partitions) + "," +
+		         stage(4, root, above, input(4, count, 0) + "," + input(2, root, other_slot), "", 1);
+		final_stage = 4;
+	}
+	return "{\"exchanges\":[" + exchanges + "],\"final\":" + std::to_string(final_stage) + ",\"shared\":[" +
+	       std::to_string(share.Get("id", qod::JsonValue::Kind::INTEGER).integer) + "],\"stages\":[" + stages +
+	       "],\"v\":3}";
+}
+
 std::string ClockJson(const qod::JsonValue &facts, int64_t shift = 0) {
 	auto &clock = facts.Get("clock", qod::JsonValue::Kind::OBJECT);
 	return "{\"calendar\":\"" + clock.Get("calendar", qod::JsonValue::Kind::STRING).string +
@@ -440,6 +621,45 @@ int main() {
 			auto shared_expected = ExpectOk(setup, shared_sql, "the shared statement alone");
 			Expect(!shared_expected.rows.empty() && SameRows(shared_answer.rows, shared_expected.rows, false),
 			       "a shared scan through the writer answers what the statement answers");
+		}
+	}
+	// A lone count of distinct values over a compensation: the count's own aggregate groups with no other part, the
+	// filtered scan under it does, beside the grouped part's, so the count reads its scan's compensation. The writer
+	// splits such a count only over rows hashed on its value by an exchange at the count's own input
+	// (CheckPartialAggregate; Search.freshlyHashed plans it so): with the compensation over its reference gathered,
+	// or hashed on the cover's column the count reads, then hashed again on the count's value, the tasks answer what
+	// the statement answers. With the partial count over the compensation's rows already hashed on that column (the
+	// cover's placement reused), the graph is refused. Of 200 values, the count's part keeps 40 (q < 10) and the
+	// grouped part answers 36 groups (q > 40): 37 rows.
+	{
+		ExpectOk(setup,
+		         "CREATE TABLE cd AS SELECT i::BIGINT AS k, (i % 200)::BIGINT AS s, (i % 50)::DECIMAL(15,2) AS q FROM "
+		         "range(1000) r(i)",
+		         "table cd");
+		auto cd_sql = std::string("SELECT 0 AS k, count(DISTINCT s) AS n FROM cd WHERE q < 10 UNION ALL SELECT s, "
+		                          "count(*) FROM cd WHERE q > 40 GROUP BY s");
+		auto cd_facts = FactsCall(user, cd_sql, "a count of distinct values over a compensation");
+		auto offered = cd_facts.json.GetOptional("shares", qod::JsonValue::Kind::ARRAY);
+		auto consumers = offered && offered->array.size() == 1
+		                     ? offered->array[0].Get("consumers", qod::JsonValue::Kind::ARRAY).array.size()
+		                     : size_t(0);
+		Expect(consumers == 2, "a count of distinct values over a compensation: the facts offer one share of two "
+		                       "consumers (" + std::to_string(consumers) + ")");
+		Expect(consumers != 2 || !CountOverCompensationGraph(cd_facts, "gather", 4).empty(),
+		       "a count of distinct values over a compensation: the count reads a consumer of the share");
+		if (consumers == 2 && !CountOverCompensationGraph(cd_facts, "gather", 4).empty()) {
+			auto cd_expected = ExpectOk(setup, cd_sql, "the count over a compensation alone");
+			for (auto feed : {std::string("gather"), std::string("hash")}) {
+				auto what = "a count split over a compensation fed by a " + feed;
+				auto cd_spec = SpecFor(cd_sql, cd_facts, CountOverCompensationGraph(cd_facts, feed, 4));
+				auto cd_answer = Compose(system, user, cd_spec, what);
+				Expect(cd_expected.rows.size() == 37 && SameRows(cd_answer.rows, cd_expected.rows, false),
+				       what + " answers what the statement answers");
+			}
+			auto reuse = SpecFor(cd_sql, cd_facts, CountOverCompensationGraph(cd_facts, "reuse", 4));
+			Drifts(system, reuse,
+			       "QoD: bad stage graph: a split count of distinct values over rows not hashed on its value",
+			       "a count split over the cover's placement reused");
 		}
 	}
 	// A share the facts do not offer (the grouped statement offers none): refused before any task is written.

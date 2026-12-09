@@ -555,10 +555,13 @@ object DifferentialQueries:
     * aggregates do not group and the joins under them do, every column the join keeps read and all
     * of them BIGINTs, with a count (sh9) and with none, one of them as GROUP BY ALL (sh10):
     * BUILD_SIDE_PROBE_SIDE, after the shares are built, swaps one part's join and so moves its
-    * columns, which only their bindings tell apart; a lone count of distinct values over each
-    * part's compensation, which qod-node's writer splits only over an exchange of its own at the
-    * count's input (sh11). Each with how many consumers each share its facts offer has, in share id
-    * order, so that no case drops out unseen.
+    * columns, which only their bindings tell apart; count(DISTINCT) calls under each part's FILTER
+    * in the cover's aggregate (sh11: each part is a plain aggregate over one table, so the part
+    * itself is the consumer and its call moves into the cover's aggregate, which runs whole, a
+    * DISTINCT call never splitting there); a lone count of distinct values directly over a
+    * compensation (sh12: the count's aggregate groups with no other part, the scan under it does).
+    * Each with how many consumers each share its facts offer has, in share id order, so that no
+    * case drops out unseen.
     */
   val Shared: List[(DiffQuery, List[Int])] = List(
     DiffQuery(
@@ -666,6 +669,20 @@ object DifferentialQueries:
       "sh11",
       "SELECT (SELECT count(DISTINCT l_suppkey) FROM lineitem WHERE l_quantity < 10) AS a1, " +
         "(SELECT count(DISTINCT l_suppkey) FROM lineitem WHERE l_quantity > 40) AS a2",
+      false,
+      "sharing"
+    ) -> List(2),
+    // The count's own aggregate is a consumer of no share; the filtered scan under it is, beside the
+    // grouped part's, so the count reads a compensation. Under share-all the share runs and the
+    // count runs whole: its argument is no column any operator partitions on, so the
+    // compensation's CTE reference is read whole (Search.cteRef: gathered, or broadcast when
+    // small), and a fresh hash of rows one task holds costs more than counting them there.
+    // Whether the default choice shares, and so whether the count splits, is the cost model's.
+    DiffQuery(
+      "sh12",
+      "SELECT 0 AS k, count(DISTINCT l_suppkey) AS n FROM lineitem WHERE l_quantity < 10 " +
+        "UNION ALL SELECT l_suppkey, count(*) FROM lineitem WHERE l_quantity > 40 GROUP BY " +
+        "l_suppkey",
       false,
       "sharing"
     ) -> List(2)
