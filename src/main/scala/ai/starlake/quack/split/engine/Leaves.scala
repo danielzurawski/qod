@@ -80,6 +80,45 @@ object Leaves:
           Leaves(byOp, cutsOf(facts, byOp, catalog, snapshot, nodes, settings))
         }
 
+  /** `leaves` with each fact of `byFact` kept to its key ranges: no file at all when one range
+    * holds no key, else the files whose statistics may hold a key in every range (a file with no
+    * statistics on a range's column stays, as do the rows inlined in the catalog); every cut found
+    * again over the files left. With no range, `leaves` itself.
+    */
+  def narrowed(
+      facts: PlanFacts,
+      leaves: Leaves,
+      byFact: Map[Int, List[ColumnRange]],
+      catalog: SplitCatalogReads,
+      snapshot: Long,
+      nodes: Int,
+      settings: EngineSettings
+  ): Leaves =
+    if byFact.isEmpty then leaves
+    else
+      val byOp =
+        leaves.byOp.map((op, leaf) => op -> byFact.get(op).fold(leaf)(narrow(leaf, _, catalog)))
+      Leaves(byOp, cutsOf(facts, byOp, catalog, snapshot, nodes, settings))
+
+  private def narrow(leaf: Leaf, ranges: List[ColumnRange], catalog: SplitCatalogReads): Leaf =
+    if ranges.exists(_.range == KeyRange.NoKeys) then
+      leaf.copy(kept = Nil, inlinedBytes = 0L, bytes = 0L)
+    else
+      val within = ranges.collect { case ColumnRange(column, splitType, KeyRange.Within(lo, hi)) =>
+        (column, splitType, lo, hi)
+      }
+      val stats   = catalog.columnStats(leaf.tableId, within.map(_._1.id), leaf.kept)
+      val filters = within.flatMap { (column, splitType, lo, hi) =>
+        val spans =
+          FileSpan
+            .of(leaf.kept, stats.getOrElse(column.id, Nil), splitType)
+            .map(s => s.fileId -> s)
+            .toMap
+        List(spans -> KeyFilter(">=", List(lo.key)), spans -> KeyFilter("<=", List(hi.key)))
+      }
+      val kept = Pruning.prune(leaf.kept, filters)
+      leaf.copy(kept = kept, bytes = kept.map(_.sizeBytes).sum + leaf.inlinedBytes)
+
   /** The most tasks a cut of `leaf` may have on `nodes` nodes: no more than its files, nor than a
     * stage may hold.
     */
