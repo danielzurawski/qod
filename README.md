@@ -145,6 +145,7 @@ A pool normally runs each statement on one DuckDB node. Turn distributed queries
 
 ```bash
 qod pool set-split --tenant acme --db sales --pool bi --split   # off by default, per pool
+# QOD_SPLIT_ENABLED=false on the manager keeps every pool on one node, whatever its setting
 ```
 
 - **Only when it pays.** The manager asks a node for DuckDB's own optimized plan, prices one node against the best distributed plan from the tables' sizes and rates it learns from past runs, and splits only when one node is predicted to take at least 5 s and the split to be at least 1.5 times faster. Everything else runs on one node, as before.
@@ -331,7 +332,7 @@ Each table lists what Quack on Demand adds on top of a bare DuckDB process plus 
 | Cache-aware routing | Reader affinity so repeated scans hit warm nodes | Better cache hit rates than random placement across N processes |
 | Self-healing on restart | The registry is reconciled against the runtime backend; dead nodes are respawned before the edge accepts traffic. Full matrix in [Resilience](https://docs.starlake.ai/qod/operating/resilience) | Nothing in DuckDB restarts a crashed engine for you |
 | Resume-on-query | A suspended pool wakes on the first statement with a bounded hold | Scale-to-zero without client-side retry logic |
-| Distributed queries | Per pool (`qod pool set-split`, off by default): a large lone `SELECT` over the pool's DuckLake tables runs on several idle nodes as stages that read ranges of the tables' files and exchange rows node to node over Arrow Flight, when the planner predicts a gain. Every task runs as the caller on one DuckLake snapshot; a failed run reruns on one node. The console shows each run's stage graph and node timeline | One DuckDB process uses one machine. QoD turns a pool's idle nodes into one faster query, under the same grants and policies |
+| Distributed queries | Per pool (`qod pool set-split`, off by default; `QOD_SPLIT_ENABLED=false` turns it off on every pool): a large lone `SELECT` over the pool's DuckLake tables runs on several idle nodes as stages that read ranges of the tables' files and exchange rows node to node over Arrow Flight, when the planner predicts a gain. Every task runs as the caller on one DuckLake snapshot; a failed run reruns on one node. The console shows each run's stage graph and node timeline | One DuckDB process uses one machine. QoD turns a pool's idle nodes into one faster query, under the same grants and policies |
 
 Non-force scale-down, stop, delete and suspension wait for the current manager's work on the
 draining nodes to finish: FlightSQL statements in flight and, except on suspension, native front
