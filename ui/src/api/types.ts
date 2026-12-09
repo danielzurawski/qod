@@ -33,6 +33,9 @@ export interface NodeInfo {
   // lifetime counter since manager start; avgDurationMs = EWMA latency;
   // p50/p95/p99 = sorted percentiles over a rolling 256-sample window.
   inFlight: number;
+  // Claims of distributed runs on the node, each running one of the run's tasks: busy although
+  // no statement of its own is in flight. Absent from an older manager.
+  runClaims?: number;
   totalServed: number;
   avgDurationMs: number;
   p50Ms: number;

@@ -428,13 +428,14 @@ export default function History() {
       {/* Statement history table */}
       <h3 style={{ marginTop: '2rem', marginBottom: 8 }}>Statement history</h3>
 
-      {/* Table-specific filters (no per-keystroke fetch; use Refresh above) */}
+      {/* Table-specific filters: applied by Apply, Enter or the Refresh above */}
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12, alignItems: 'center' }}>
         <input
           placeholder="user"
           value={userFilter}
           style={{ width: 140 }}
           onChange={e => setUserFilter(e.target.value)}
+          onKeyDown={e => { if (e.key === 'Enter') fetchStmts(); }}
         />
         <select
           value={statusFilter}
@@ -450,10 +451,16 @@ export default function History() {
           value={sqlFilter}
           style={{ width: 200 }}
           onChange={e => setSqlFilter(e.target.value)}
+          onKeyDown={e => { if (e.key === 'Enter') fetchStmts(); }}
         />
-        <span className="muted" style={{ fontSize: '.82rem' }}>
-          Press Refresh above to apply filters
-        </span>
+        <button
+          type="button"
+          className="copy-btn"
+          disabled={stmtLoading}
+          onClick={() => fetchStmts()}
+        >
+          {stmtLoading ? 'Loading...' : 'Apply'}
+        </button>
       </div>
 
       {stmtErr && <p className="login-err">{stmtErr}</p>}
@@ -464,7 +471,7 @@ export default function History() {
           columns={{ user: true, tenant: true, node: true }}
           selectedId={selected}
           onSelect={setSelected}
-          emptyText={stmtLoading ? 'Loading...' : 'No statements found. Press Refresh to load.'}
+          emptyText={stmtLoading ? 'Loading...' : 'No statements found.'}
         />
       </div>
 

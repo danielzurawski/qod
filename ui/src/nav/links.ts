@@ -37,3 +37,7 @@ export function icebergTablePath(
 export function dashboardPath(scope: Scope, node?: string): string {
   return `${scopePrefix(scope)}/dashboard${node ? `?node=${enc(node)}` : ''}`;
 }
+
+export function statementsPath(scope: Scope): string {
+  return `${scopePrefix(scope)}/audit/statements`;
+}

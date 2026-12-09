@@ -4,9 +4,10 @@ import { api, errorMessage } from '../api/client';
 import type { PoolResponse, NodeInfo, StatementHistoryEntry, ActiveStatementInfo } from '../api/types';
 import { useAuth } from '../auth/AuthContext';
 import { NodeHealthBadge } from '../components/NodeHealthBadge';
+import { busyCount } from '../components/nodeBusy';
 import SqlHighlight from '../components/SqlHighlight';
 import { fmtBytes } from '../format';
-import { dashboardPath, poolPath, tenantHome } from '../nav/links';
+import { dashboardPath, poolPath, statementsPath, tenantHome } from '../nav/links';
 import { useTenantScope } from '../nav/TenantScope';
 
 interface Row extends NodeInfo {
@@ -26,7 +27,7 @@ const POLL_MS = 2000;
   * from the backend's rolling-window per-node histogram; QPS is derived
   * client-side from the delta in totalServed between polls. */
 export default function Nodes() {
-  const { superuser } = useAuth();
+  const { superuser, telemetryEnabled } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const [rows, setRows] = useState<Row[]>([]);
   const [err, setErr]   = useState<string | null>(null);
@@ -220,6 +221,10 @@ export default function Nodes() {
           <div className="value">{sumInFlight}</div>
         </div>
         <div className="metric">
+          <div className="label">Busy nodes</div>
+          <div className="value">{busyCount(visible)}<span className="unit">/ {visible.length}</span></div>
+        </div>
+        <div className="metric">
           <div className="label">QPS</div>
           <div className="value">{sumQps.toFixed(1)}</div>
         </div>
@@ -295,7 +300,16 @@ export default function Nodes() {
                     <span className="badge warn" style={{ marginLeft: 6 }}>server unreachable</span>
                   )}
                 </td>
-                <td style={{ textAlign: 'right' }}>{n.inFlight}</td>
+                <td style={{ textAlign: 'right' }}>
+                  {n.inFlight}
+                  {(n.runClaims ?? 0) > 0 && (
+                    <span
+                      className="badge"
+                      style={{ marginLeft: 6 }}
+                      title="Claimed by a distributed run: running one of its tasks"
+                    >run</span>
+                  )}
+                </td>
                 <td style={{ textAlign: 'right' }}>{n.qps.toFixed(1)}</td>
                 <td style={{ textAlign: 'right' }}>{n.totalServed.toLocaleString()}</td>
                 <td style={{ textAlign: 'right' }}>{n.avgDurationMs.toFixed(1)} ms</td>
@@ -392,7 +406,10 @@ export default function Nodes() {
         )}
       </div>
 
-      <h2 style={{ marginTop: '2rem' }}>Recent statements</h2>
+      <div className="row" style={{ marginTop: '2rem', marginBottom: '0.75rem', justifyContent: 'space-between', alignItems: 'baseline' }}>
+        <h2 style={{ margin: 0 }}>Recent statements</h2>
+        {telemetryEnabled && <Link to={statementsPath(scope)}>Statement history</Link>}
+      </div>
       {/* Server column only when some statement ran on a fleet server (fleet runtime). */}
       <div className="card" style={{ padding: 0 }}>
         <table>

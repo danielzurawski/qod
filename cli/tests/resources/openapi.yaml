@@ -10686,6 +10686,7 @@ components:
       - healthy
       - draining
       - quarantined
+      - runClaims
       properties:
         nodeId:
           type: string
@@ -10751,6 +10752,9 @@ components:
           type: string
         lastProbeAt:
           type: string
+        runClaims:
+          type: integer
+          format: int32
     NodeOpRequest:
       title: NodeOpRequest
       type: object

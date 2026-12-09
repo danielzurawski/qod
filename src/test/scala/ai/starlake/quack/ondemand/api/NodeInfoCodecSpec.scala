@@ -6,9 +6,8 @@ import io.circe.syntax._
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-/** NodeInfo has a HAND-ROLLED codec (Dtos.scala) with an explicit field list - a new case-class
-  * field silently never reaches the wire unless both the encoder and decoder are extended. This
-  * spec pins the round-trip so that failure mode shows up in CI instead of in a live manager.
+/** NodeInfo's codec is derived (Dtos.scala); this spec pins the round trip and the defaults a
+  * legacy body reads as.
   */
 class NodeInfoCodecSpec extends AnyFlatSpec with Matchers:
 
@@ -29,7 +28,8 @@ class NodeInfoCodecSpec extends AnyFlatSpec with Matchers:
     duckdbMemoryBytes = Some(6647281L),
     duckdbTempStorageBytes = Some(1024L),
     duckdbSpillFiles = Some(2L),
-    duckdbSpillBytes = Some(4096L)
+    duckdbSpillBytes = Some(4096L),
+    runClaims = 2
   )
 
   "NodeInfo codec" should "round-trip every field including the engine stats" in:
@@ -49,3 +49,9 @@ class NodeInfoCodecSpec extends AnyFlatSpec with Matchers:
     n.duckdbTempStorageBytes shouldBe None
     n.duckdbSpillFiles shouldBe None
     n.duckdbSpillBytes shouldBe None
+
+  it should "carry a node's run claims on the wire, and read a legacy body as none" in:
+    full.asJson.asObject.get("runClaims").flatMap(_.asNumber).flatMap(_.toInt) shouldBe Some(2)
+    decode[NodeInfo](
+      """{"nodeId":"n1","role":"Dual","host":"h","port":1}"""
+    ).toOption.get.runClaims shouldBe 0
