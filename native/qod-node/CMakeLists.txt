@@ -245,6 +245,7 @@ if(QOD_NODE_ENGINE)
     src/plan_facts.cpp
     src/plan_write.cpp
     src/share_signature.cpp
+    src/shared_scans.cpp
     src/stage_functions.cpp
     src/stage_sql.cpp)
 endif()
@@ -429,6 +430,8 @@ if(QOD_NODE_TESTS)
     add_test(NAME facts_plan COMMAND facts_plan_test)
     qod_node_test(share_signature_engine_test)
     add_test(NAME share_signature_engine COMMAND share_signature_engine_test)
+    qod_node_test(shared_scans_engine_test)
+    add_test(NAME shared_scans_engine COMMAND shared_scans_engine_test)
     qod_node_test(plan_facts_test)
     add_test(NAME plan_facts COMMAND plan_facts_test)
     qod_node_test(plan_facts_engine_test)
