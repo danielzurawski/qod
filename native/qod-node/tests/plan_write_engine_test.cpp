@@ -202,7 +202,7 @@ int main() {
 		duckdb::Connection planner(node.db);
 		planner.BeginTransaction();
 		auto plan = qod::PlanForFacts(*planner.context, sql);
-		auto masked = Read(qod::CanonicalJson(qod::DescribePlanFacts(*planner.context, plan, {mask})));
+		auto masked = Read(qod::CanonicalJson(qod::DescribePlanFacts(*planner.context, plan, {mask}, {})));
 		planner.Rollback();
 		auto masked_spec = SpecFor(sql, masked, spec.graph);
 		Drifts(system, masked_spec, "QoD: plan_drift", "masked facts written without the masks");

@@ -282,7 +282,8 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
                 "values" -> Json.arr(s("1"), s("2"), s("3"))
               )
             ),
-            "keys" -> Json.arr(s("a"))
+            "keys"        -> Json.arr(s("a")),
+            "rowFiltered" -> b(false)
           ),
           op(
             1,
@@ -334,7 +335,8 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
       "ducklake",
       Nil,
       List(GetFilter("a", "in", "INTEGER", List("1", "2", "3"))),
-      List("a")
+      List("a"),
+      false
     )
     facts.column(1) shouldBe FactColumn(1, "BIGINT", None, true, false, None, None)
     facts.column(2) shouldBe FactColumn(2, "INTEGER", Some("s"), false, true, None, None)
@@ -406,12 +408,98 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
     def chain(depth: Int): Json =
       doc(
         op(0, "dummy_scan", Nil, List(0)) ::
-          (1 until depth).toList.map(id => op(id, "filter", List(id - 1), List(0))),
+          (1 until depth).toList.map(id =>
+            op(id, "filter", List(id - 1), List(0), "terms" -> Json.arr())
+          ),
         Ints
       )
     described(chain(PlanFacts.MaxDepth)).operators.size shouldBe PlanFacts.MaxDepth
     PlanFacts.read(chain(PlanFacts.MaxDepth + 1)) shouldBe
       Right(FactsAnswer.Refused(PlanFacts.TooDeep))
+
+  it should "read a filter's terms and a get's row filter (format 4)" in:
+    val facts = described(
+      doc(
+        List(
+          op(
+            0,
+            "get",
+            Nil,
+            List(0, 1),
+            "catalog"     -> s("lake"),
+            "schema"      -> s("main"),
+            "table"       -> s("d"),
+            "kind"        -> s("ducklake"),
+            "masked"      -> Json.arr(),
+            "filters"     -> Json.arr(),
+            "keys"        -> Json.arr(),
+            "rowFiltered" -> b(true)
+          ),
+          op(
+            1,
+            "filter",
+            List(0),
+            List(0, 1),
+            "terms" -> Json.arr(
+              Json.obj("col" -> i(1), "op" -> s("="), "type" -> s("INTEGER"), "value" -> s("2000")),
+              Json.obj(
+                "col"    -> i(1),
+                "op"     -> s("in"),
+                "type"   -> s("INTEGER"),
+                "values" -> Json.arr(s("1999"), s("2000"))
+              )
+            )
+          )
+        ),
+        List(
+          col(
+            0,
+            "INTEGER",
+            "name"   -> s("k"),
+            "source" -> Json.obj("op" -> i(0), "column" -> s("k"))
+          ),
+          col(
+            1,
+            "INTEGER",
+            "name"   -> s("y"),
+            "source" -> Json.obj("op" -> i(0), "column" -> s("y"))
+          )
+        )
+      )
+    )
+    facts.op(0).body shouldBe OpBody.Get("lake", "main", "d", "ducklake", Nil, Nil, Nil, true)
+    facts.op(1).body shouldBe OpBody.Filter(
+      List(
+        FilterTerm(1, "=", "INTEGER", List("2000")),
+        FilterTerm(1, "in", "INTEGER", List("1999", "2000"))
+      )
+    )
+
+  it should "refuse a filter term on a column its child does not output, and a format 3 filter" in:
+    def withTerm(column: Int): Json =
+      doc(
+        List(
+          op(0, "dummy_scan", Nil, List(0)),
+          op(
+            1,
+            "filter",
+            List(0),
+            List(0),
+            "terms" -> Json.arr(
+              Json
+                .obj("col" -> i(column), "op" -> s("="), "type" -> s("INTEGER"), "value" -> s("1"))
+            )
+          )
+        ),
+        List(col(0, "INTEGER"), col(1, "INTEGER"))
+      )
+    described(withTerm(0)).op(1).body shouldBe OpBody.Filter(
+      List(FilterTerm(0, "=", "INTEGER", List("1")))
+    )
+    PlanFacts.read(withTerm(1)).isLeft shouldBe true
+    PlanFacts
+      .read(doc(List(op(0, "dummy_scan", Nil, List(0)), op(1, "filter", List(0), List(0))), Ints))
+      .isLeft shouldBe true
 
   /** Two scans of one column each (`left`, `right` their types) joined on `condition`. */
   private def joinOf(condition: Json, left: String = "INTEGER", right: String = "INTEGER"): Json =

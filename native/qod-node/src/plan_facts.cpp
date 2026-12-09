@@ -36,6 +36,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -174,16 +175,21 @@ bool IsBareColumn(const Expression &expr) {
 	return expr.GetExpressionClass() == ExpressionClass::BOUND_REF;
 }
 
-JsonValue Comparison(const std::string &column, const std::string &op, const Value &value) {
-	return JsonObject({{"column", JsonString(column)},
+//! How a conjunct names the column it compares: a scan's table filter by the column's name ("column"), a filter
+//! operator by the id of its child's column ("col"). None when the expression is not that bare column.
+using ColumnSide = std::function<std::optional<std::pair<std::string, JsonValue>>(const Expression &)>;
+
+JsonValue Comparison(const std::pair<std::string, JsonValue> &column, const std::string &op, const Value &value) {
+	return JsonObject({{column.first, column.second},
 	                   {"op", JsonString(op)},
 	                   {"type", JsonString(value.type().ToString())},
 	                   {"value", JsonString(value.ToString())}});
 }
 
-//! The column-against-constant conjuncts of a scan's table filter on `column`; anything else is left out (it
-//! only narrows what the manager reads).
-void TableFilterFacts(const Expression &expr, const std::string &column, std::vector<JsonValue> &out) {
+//! The column-against-constant conjuncts of `expr`, each naming its column as `column_of` does; anything else is
+//! left out: a scan's filter only narrows what the manager reads, and a filter operator's term only narrows a key
+//! range's dimension read, so a conjunct left out never loses a row.
+void ConjunctFacts(const Expression &expr, const ColumnSide &column_of, std::vector<JsonValue> &out) {
 	if (ExpressionFilter::IsRootOptionalExpression(expr)) {
 		return;
 	}
@@ -191,7 +197,7 @@ void TableFilterFacts(const Expression &expr, const std::string &column, std::ve
 	auto expression_class = expr.GetExpressionClass();
 	if (type == ExpressionType::CONJUNCTION_AND && expression_class == ExpressionClass::BOUND_CONJUNCTION) {
 		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
-			TableFilterFacts(*child, column, out);
+			ConjunctFacts(*child, column_of, out);
 		}
 		return;
 	}
@@ -201,10 +207,11 @@ void TableFilterFacts(const Expression &expr, const std::string &column, std::ve
 		auto &between = expr.Cast<BoundFunctionExpression>();
 		auto &lower = BoundBetweenExpression::LowerBound(between);
 		auto &upper = BoundBetweenExpression::UpperBound(between);
-		if (IsBareColumn(BoundBetweenExpression::Input(between)) && IsValue(lower) && IsValue(upper)) {
-			out.push_back(Comparison(column, BoundBetweenExpression::LowerInclusive(between) ? ">=" : ">",
+		auto column = column_of(BoundBetweenExpression::Input(between));
+		if (column && IsValue(lower) && IsValue(upper)) {
+			out.push_back(Comparison(*column, BoundBetweenExpression::LowerInclusive(between) ? ">=" : ">",
 			                         lower.Cast<BoundConstantExpression>().GetValue()));
-			out.push_back(Comparison(column, BoundBetweenExpression::UpperInclusive(between) ? "<=" : "<",
+			out.push_back(Comparison(*column, BoundBetweenExpression::UpperInclusive(between) ? "<=" : "<",
 			                         upper.Cast<BoundConstantExpression>().GetValue()));
 		}
 		return;
@@ -219,15 +226,20 @@ void TableFilterFacts(const Expression &expr, const std::string &column, std::ve
 		auto &left = BoundComparisonExpression::Left(compared);
 		auto &column_side = constant.get() == &left ? BoundComparisonExpression::Right(compared) : left;
 		auto op = ComparisonName(comparison);
-		if (IsBareColumn(column_side) && !constant->GetValue().IsNull() &&
+		auto column = column_of(column_side);
+		if (column && !constant->GetValue().IsNull() &&
 		    (op == "=" || op == "<" || op == "<=" || op == ">" || op == ">=")) {
-			out.push_back(Comparison(column, op, constant->GetValue()));
+			out.push_back(Comparison(*column, op, constant->GetValue()));
 		}
 		return;
 	}
 	if (type == ExpressionType::COMPARE_IN && expression_class == ExpressionClass::BOUND_OPERATOR) {
 		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
-		if (children.size() < 2 || !IsBareColumn(*children[0])) {
+		if (children.size() < 2) {
+			return;
+		}
+		auto column = column_of(*children[0]);
+		if (!column) {
 			return;
 		}
 		std::vector<JsonValue> values;
@@ -240,7 +252,7 @@ void TableFilterFacts(const Expression &expr, const std::string &column, std::ve
 			values.push_back(JsonString(value.ToString()));
 			value_type = value.type().ToString();
 		}
-		out.push_back(JsonObject({{"column", JsonString(column)},
+		out.push_back(JsonObject({{column->first, column->second},
 		                          {"op", JsonString("in")},
 		                          {"type", JsonString(value_type)},
 		                          {"values", JsonArray(std::move(values))}}));
@@ -254,8 +266,9 @@ struct Lineage {
 
 class FactsWalker {
 public:
-	FactsWalker(ClientContext &context, const std::vector<ColumnPolicy> &policies)
-	    : context_(context), policies_(policies) {
+	FactsWalker(ClientContext &context, const std::vector<ColumnPolicy> &policies,
+	            const std::vector<RowPolicy> &row_policies)
+	    : context_(context), policies_(policies), row_policies_(row_policies) {
 		Value collation;
 		if (context.TryGetCurrentSetting(Identifier("default_collation"), collation) && !collation.IsNull()) {
 			default_collation_ = collation.ToString();
@@ -616,6 +629,22 @@ private:
 			out["cteId"] = JsonInt(found == cte_of_.end() ? -1 : found->second);
 			break;
 		}
+		case LogicalOperatorType::LOGICAL_FILTER: {
+			// The column-against-constant conjuncts, each by the id of the child's column it compares: the planner
+			// repeats them in a key range's dimension read (KeyRanges.scala), and leaves out a term it cannot place.
+			ColumnSide by_id = [this](const Expression &e) -> std::optional<std::pair<std::string, JsonValue>> {
+				if (e.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+					return std::nullopt;
+				}
+				return std::make_pair(std::string("col"), JsonInt(IdOfRef(e)));
+			};
+			std::vector<JsonValue> terms;
+			for (auto &expr : op.expressions) {
+				ConjunctFacts(*expr, by_id, terms);
+			}
+			out["terms"] = JsonArray(std::move(terms));
+			break;
+		}
 		default:
 			break;
 		}
@@ -656,6 +685,13 @@ private:
 			masked_json.push_back(JsonString(column));
 		}
 		out["masked"] = JsonArray(std::move(masked_json));
+		// Whether a row policy of the caller covers the table: a key range's dimension read, made as the system
+		// principal, never reads such a table, as it would see rows the policy hides from the caller.
+		auto row_filtered = false;
+		for (auto &policy : row_policies_) {
+			row_filtered = row_filtered || RowPolicyMatches(policy, catalog, schema, name);
+		}
+		out["rowFiltered"] = JsonBool(row_filtered);
 		auto is_masked = [&](const std::string &column) {
 			for (auto &m : masked) {
 				if (StringUtil::CIEquals(m, column)) {
@@ -700,8 +736,13 @@ private:
 			if (is_masked(column_name)) {
 				continue;
 			}
-			TableFilterFacts(*ExpressionFilter::GetExpressionFilter(entry.Filter(), "plan facts").expr, column_name,
-			                 filters);
+			ColumnSide by_name = [&column_name](const Expression &e) -> std::optional<std::pair<std::string, JsonValue>> {
+				if (!IsBareColumn(e)) {
+					return std::nullopt;
+				}
+				return std::make_pair(std::string("column"), JsonString(column_name));
+			};
+			ConjunctFacts(*ExpressionFilter::GetExpressionFilter(entry.Filter(), "plan facts").expr, by_name, filters);
 		}
 		out["filters"] = JsonArray(std::move(filters));
 		out["keys"] = JsonArray({});
@@ -878,6 +919,7 @@ private:
 
 	ClientContext &context_;
 	const std::vector<ColumnPolicy> &policies_;
+	const std::vector<RowPolicy> &row_policies_;
 	//! The session's default_collation: every string the plan reads compares under it when not empty.
 	std::string default_collation_;
 	std::map<std::pair<idx_t, idx_t>, int64_t> ids_;
@@ -932,6 +974,9 @@ JsonValue WithoutUnhashed(const JsonValue &facts) {
 		out.object.erase("timeValues");
 		out.object.erase("clock");
 		out.object.erase("hash");
+		// Whether a get is row-filtered follows the caller's row policies, which the writer's describe does not pass:
+		// the facts call's hash and the writer's must agree.
+		out.object.erase("rowFiltered");
 		for (auto &member : out.object) {
 			member.second = WithoutUnhashed(member.second);
 		}
@@ -944,11 +989,12 @@ JsonValue WithoutUnhashed(const JsonValue &facts) {
 }
 
 JsonValue DescribePlanFacts(ClientContext &context, FactsPlan &facts,
-                            const std::vector<ColumnPolicy> &column_policies, FactsIds *ids) {
+                            const std::vector<ColumnPolicy> &column_policies,
+                            const std::vector<RowPolicy> &row_policies, FactsIds *ids) {
 	if (!facts.refusal.empty()) {
 		return Refused(facts.refusal);
 	}
-	FactsWalker walker(context, column_policies);
+	FactsWalker walker(context, column_policies, row_policies);
 	auto root = walker.Visit(*facts.plan);
 	if (!walker.refusal.empty()) {
 		return Refused(walker.refusal);
@@ -1010,7 +1056,7 @@ std::string AnswerPlanFacts(ClientContext &context, const std::string &sql,
 	    ScansPolicyTable(*facts.plan, column_policies, row_policies)) {
 		return CanonicalJson(Refused("policy_average"));
 	}
-	return CanonicalJson(DescribePlanFacts(context, facts, column_policies));
+	return CanonicalJson(DescribePlanFacts(context, facts, column_policies, row_policies));
 }
 
 } // namespace qod

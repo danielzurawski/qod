@@ -6,7 +6,7 @@ op {"catalog":"memory","children":[],"filters":[],"id":0,"keys":["ps_partkey"],"
 op {"catalog":"memory","children":[],"filters":[{"column":"p_name","op":">=","type":"VARCHAR","value":"forest"},{"column":"p_name","op":"<","type":"VARCHAR","value":"foresu"}],"id":1,"keys":["p_partkey"],"kind":"duckdb","masked":[],"output":[3],"schema":"main","table":"part","type":"get"}
 op {"children":[1],"id":2,"output":[4],"type":"projection"}
 op {"children":[0,2],"conditions":[{"hashType":"BIGINT","left":{"col":0},"op":"=","right":{"col":4}}],"id":3,"joinType":"mark","mark":5,"nullAware":true,"output":[0,1,2,5],"type":"comparison_join"}
-op {"children":[3],"id":4,"output":[0,1,2,5],"type":"filter"}
+op {"children":[3],"id":4,"output":[0,1,2,5],"terms":[],"type":"filter"}
 op {"children":[4],"id":5,"output":[6,7,8],"type":"projection"}
 op {"children":[5],"id":6,"output":[9,10,11],"type":"projection"}
 op {"children":[],"cteId":0,"id":7,"output":[12,13,14],"type":"cte_ref"}

@@ -606,8 +606,8 @@ object SplitDecider:
     def waits(id: Int, limited: Boolean): Boolean =
       val o = facts.op(id)
       o.body match
-        case OpBody.Filter | OpBody.Projection => waits(o.children.head, limited)
-        case _: OpBody.Limit                   => waits(o.children.head, limited = true)
+        case _: OpBody.Filter | OpBody.Projection => waits(o.children.head, limited)
+        case _: OpBody.Limit                      => waits(o.children.head, limited = true)
         case _: OpBody.Join | _: OpBody.DelimJoin | _: OpBody.AnyJoin | OpBody.CrossProduct =>
           waits(o.children.head, limited)
         case _: OpBody.MaterializedCte                  => waits(o.children(1), limited)

@@ -6,13 +6,13 @@ op {"catalog":"memory","children":[],"filters":[{"column":"l_shipdate","op":">="
 op {"catalog":"memory","children":[],"filters":[],"id":1,"keys":["o_custkey","o_orderkey"],"kind":"duckdb","masked":[],"output":[5,6],"schema":"main","table":"orders","type":"get"}
 op {"catalog":"memory","children":[],"filters":[],"id":2,"keys":["c_custkey","c_nationkey"],"kind":"duckdb","masked":[],"output":[7,8],"schema":"main","table":"customer","type":"get"}
 op {"catalog":"memory","children":[],"filters":[],"id":3,"keys":["n_name","n_nationkey"],"kind":"duckdb","masked":[],"output":[9,10],"schema":"main","table":"nation","type":"get"}
-op {"children":[3],"id":4,"output":[9,10],"type":"filter"}
+op {"children":[3],"id":4,"output":[9,10],"terms":[],"type":"filter"}
 op {"children":[2,4],"conditions":[{"hashType":"INTEGER","left":{"col":8},"op":"=","right":{"col":9}}],"id":5,"joinType":"inner","output":[7,8,9,10],"type":"comparison_join"}
 op {"children":[1,5],"conditions":[{"hashType":"BIGINT","left":{"col":6},"op":"=","right":{"col":7}}],"id":6,"joinType":"inner","output":[5,6,7,8,9,10],"type":"comparison_join"}
 op {"children":[0,6],"conditions":[{"hashType":"BIGINT","left":{"col":1},"op":"=","right":{"col":5}}],"id":7,"joinType":"inner","output":[0,1,2,3,4,5,6,7,8,9,10],"type":"comparison_join"}
 op {"catalog":"memory","children":[],"filters":[],"id":8,"keys":["s_nationkey","s_suppkey"],"kind":"duckdb","masked":[],"output":[11,12],"schema":"main","table":"supplier","type":"get"}
 op {"catalog":"memory","children":[],"filters":[],"id":9,"keys":["n_name","n_nationkey"],"kind":"duckdb","masked":[],"output":[13,14],"schema":"main","table":"nation","type":"get"}
-op {"children":[9],"id":10,"output":[13,14],"type":"filter"}
+op {"children":[9],"id":10,"output":[13,14],"terms":[],"type":"filter"}
 op {"children":[8,10],"conditions":[{"hashType":"INTEGER","left":{"col":12},"op":"=","right":{"col":13}}],"id":11,"joinType":"inner","output":[11,12,13,14],"type":"comparison_join"}
 op {"children":[7,11],"conditions":[{"hashType":"BIGINT","left":{"col":0},"op":"=","right":{"col":11}},{"cols":[10,14],"op":"expr"}],"id":12,"joinType":"inner","output":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14],"type":"comparison_join"}
 op {"children":[12],"id":13,"output":[15,16,17,18],"type":"projection"}

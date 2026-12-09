@@ -204,7 +204,7 @@ int main() {
 	                     "a table's facts call");
 	Expect(decide_calls == before + 1, "a facts call is decided once, not again for its answer");
 	if (facts.kind == qod::JsonValue::Kind::OBJECT) {
-		Expect(facts.object.at("v").integer == qod::kPlanFactsVersion, "version 3");
+		Expect(facts.object.at("v").integer == qod::kPlanFactsVersion, "version 4");
 		Expect(facts.object.at("refusal").string.empty(), "no refusal");
 		Expect(Ops(facts, "get").size() == 1 && Ops(facts, "aggregate").size() == 1, "a get and an aggregate");
 	}
@@ -234,6 +234,8 @@ int main() {
 	auto policed_gets = Ops(policed, "get");
 	Expect(policed_gets.size() == 1 && qod::CanonicalJson(policed_gets[0]->object.at("filters")) == "[]",
 	       "nor a filter on the scan");
+	Expect(policed_gets.size() == 1 && policed_gets[0]->object.at("rowFiltered").boolean,
+	       "the facts call marks the get its caller's row policy covers");
 	rows.task = "";
 	ExpectQuery(alice, Prelude(MintWith(rows)), "", "an ordinary handle with the row policy");
 	auto counted = Run(alice, "SELECT count(*) AS c FROM t");

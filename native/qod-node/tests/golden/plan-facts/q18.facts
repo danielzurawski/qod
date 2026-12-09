@@ -6,7 +6,7 @@ op {"catalog":"memory","children":[],"filters":[],"id":0,"keys":["l_orderkey"],"
 op {"catalog":"memory","children":[],"filters":[],"id":1,"keys":["o_custkey","o_orderdate","o_orderkey","o_totalprice"],"kind":"duckdb","masked":[],"output":[2,3,4,5],"schema":"main","table":"orders","type":"get"}
 op {"catalog":"memory","children":[],"filters":[],"id":2,"keys":["l_orderkey"],"kind":"duckdb","masked":[],"output":[6,7],"schema":"main","table":"lineitem","type":"get"}
 op {"aggregates":[{"args":[{"col":7}],"column":9,"distinct":false,"filter":false,"function":"sum","orderBy":false}],"children":[2],"groups":[{"column":8,"key":{"col":6}}],"id":3,"output":[8,9],"type":"aggregate"}
-op {"children":[3],"id":4,"output":[8,9],"type":"filter"}
+op {"children":[3],"id":4,"output":[8,9],"terms":[{"col":9,"op":">","type":"DECIMAL(38,2)","value":"300.00"}],"type":"filter"}
 op {"children":[4],"id":5,"output":[10],"type":"projection"}
 op {"children":[1,5],"conditions":[{"hashType":"BIGINT","left":{"col":2},"op":"=","right":{"col":10}}],"id":6,"joinType":"semi","output":[2,3,4,5],"type":"comparison_join"}
 op {"catalog":"memory","children":[],"filters":[],"id":7,"keys":["c_custkey","c_name"],"kind":"duckdb","masked":[],"output":[11,12],"schema":"main","table":"customer","type":"get"}

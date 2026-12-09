@@ -121,7 +121,7 @@ struct Planned {
 Planned Plan(duckdb::Connection &planner, const std::string &sql) {
 	Planned planned;
 	planned.facts = qod::PlanForFacts(*planner.context, sql);
-	planned.json = qod::DescribePlanFacts(*planner.context, planned.facts, {}, &planned.ids);
+	planned.json = qod::DescribePlanFacts(*planner.context, planned.facts, {}, {}, &planned.ids);
 	if (planned.json.Get("refusal", qod::JsonValue::Kind::STRING).string != "") {
 		throw std::runtime_error("facts refused: " + planned.json.Get("refusal", qod::JsonValue::Kind::STRING).string);
 	}

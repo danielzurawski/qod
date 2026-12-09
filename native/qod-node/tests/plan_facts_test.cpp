@@ -6,6 +6,7 @@
 #include "facts_plan.hpp"
 #include "json_writer.hpp"
 #include "plan_facts.hpp"
+#include "row_policies.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -36,14 +37,16 @@ std::string Text(const qod::JsonValue &value) {
 	return qod::CanonicalJson(value);
 }
 
-//! The facts of `sql` on `con`, with `policies`; a throw is a failure and answers null.
+//! The facts of `sql` on `con`, with the caller's column `policies` and `row_policies`; a throw is a failure and
+//! answers null.
 qod::JsonValue FactsOf(duckdb::Connection &con, const std::string &sql,
-                       const std::vector<qod::ColumnPolicy> &policies = {}) {
+                       const std::vector<qod::ColumnPolicy> &policies = {},
+                       const std::vector<qod::RowPolicy> &row_policies = {}) {
 	qod::JsonValue facts;
 	try {
 		con.context->RunFunctionInTransaction([&] {
 			auto plan = qod::PlanForFacts(*con.context, sql);
-			facts = qod::DescribePlanFacts(*con.context, plan, policies);
+			facts = qod::DescribePlanFacts(*con.context, plan, policies, row_policies);
 		});
 	} catch (std::exception &error) {
 		std::cerr << "FAIL: " << sql << " threw: " << error.what() << std::endl;
@@ -61,7 +64,7 @@ qod::JsonValue PinnedFactsOf(duckdb::Connection &con, const std::string &sql, co
 			                                                 clock.object.at("timeZone").string,
 			                                                 clock.object.at("calendar").string});
 			auto plan = qod::PlanForFacts(*con.context, sql);
-			facts = qod::DescribePlanFacts(*con.context, plan, {});
+			facts = qod::DescribePlanFacts(*con.context, plan, {}, {});
 		});
 	} catch (std::exception &error) {
 		std::cerr << "FAIL: " << sql << " (pinned) threw: " << error.what() << std::endl;
@@ -157,7 +160,7 @@ int main() {
 
 	// ---- the envelope
 	auto constant = FactsOf(con, "SELECT 42 AS answer");
-	Expect(constant.object.at("v").integer == qod::kPlanFactsVersion, "version 3");
+	Expect(constant.object.at("v").integer == qod::kPlanFactsVersion, "version 4");
 	Expect(RefusalOf(constant).empty(), "no refusal");
 	Expect(Text(constant.object.at("schema")) == R"([{"name":"answer","type":"INTEGER"}])", "the schema");
 	Expect(constant.object.at("result").array.size() == 1, "one result column");
@@ -697,6 +700,61 @@ int main() {
 	           Text(spelled_gets[0]->object.at("filters")) == R"([{"column":"k","op":"<","type":"INTEGER","value":"50"}])",
 	       "a filter on a column masked under another spelling is not reported");
 
+	// ---- a filter operator's terms: its column-against-constant conjuncts, each naming the child's column by id
+	{
+		// A sparse IN is pushed into the scan only as an optional filter; the filter operator keeps it.
+		auto in_facts = FactsOf(con, "SELECT count(*) AS c FROM t WHERE g IN (1, 5)");
+		auto filters = Ops(in_facts, "filter");
+		Expect(filters.size() == 1 && filters[0]->object.at("terms").array.size() == 1,
+		       "a sparse IN is one term of the filter operator: " + Text(in_facts.object.at("operators")));
+		if (filters.size() == 1 && filters[0]->object.at("terms").array.size() == 1) {
+			auto &term = filters[0]->object.at("terms").array[0];
+			Expect(term.object.at("op").string == "in" && term.object.at("type").string == "INTEGER" &&
+			           Text(term.object.at("values")) == R"(["1","5"])",
+			       "the IN term: " + Text(term));
+			Expect(SourceOf(in_facts, term) == "t.g", "the IN term's column is t.g through its lineage");
+		}
+		// A HAVING compares an aggregate's column: a term with no lineage, which the planner leaves out.
+		auto having = FactsOf(con, "SELECT g, count(*) AS c FROM t GROUP BY g HAVING count(*) > 3");
+		auto having_filters = Ops(having, "filter");
+		Expect(having_filters.size() == 1 && having_filters[0]->object.at("terms").array.size() == 1,
+		       "a HAVING comparison is a term: " + Text(having.object.at("operators")));
+		if (having_filters.size() == 1 && having_filters[0]->object.at("terms").array.size() == 1) {
+			auto &term = having_filters[0]->object.at("terms").array[0];
+			Expect(term.object.at("op").string == ">" && term.object.at("value").string == "3" &&
+			           SourceOf(having, term).empty(),
+			       "the HAVING term: " + Text(term));
+		}
+		// An OR is no conjunct of a column against a constant: no term. Above a left join it stays a filter operator
+		// (over an inner join DuckDB 2.0.1 makes it a condition of the join).
+		auto either = FactsOf(con, "SELECT count(*) AS c FROM t LEFT JOIN u ON t.k = u.k WHERE t.g = 1 OR u.w = 2");
+		auto either_filters = Ops(either, "filter");
+		Expect(!either_filters.empty(), "an OR across two tables stays a filter operator above a left join");
+		for (auto *filter : either_filters) {
+			Expect(Text(filter->object.at("terms")) == "[]", "an OR is no term: " + Text(*filter));
+		}
+	}
+
+	// ---- row-filtered gets: marked, and left out of the hash
+	{
+		std::vector<qod::RowPolicy> rows {{"rp", "memory", "main", "u", "w > 2"}};
+		auto plain = FactsOf(con, "SELECT count(*) AS c FROM t JOIN u ON t.k = u.k");
+		auto filtered = FactsOf(con, "SELECT count(*) AS c FROM t JOIN u ON t.k = u.k", {}, rows);
+		auto flags = [](const qod::JsonValue &facts) {
+			std::string out;
+			for (auto *get : Ops(facts, "get")) {
+				out += get->object.at("table").string + "=" + Text(get->object.at("rowFiltered")) + ";";
+			}
+			return out;
+		};
+		Expect(flags(plain) == "t=false;u=false;" || flags(plain) == "u=false;t=false;",
+		       "no row policy: no get row-filtered: " + flags(plain));
+		Expect(flags(filtered) == "t=false;u=true;" || flags(filtered) == "u=true;t=false;",
+		       "u's row policy marks u only: " + flags(filtered));
+		Expect(plain.object.at("hash").string == filtered.object.at("hash").string,
+		       "rowFiltered is left out of the hash");
+	}
+
 	// ---- virtual columns are not table columns
 	auto counted = FactsOf(con, "SELECT count(*) AS c FROM t");
 	auto counted_gets = Ops(counted, "get");
@@ -806,7 +864,7 @@ int main() {
 			con.context->RunFunctionInTransaction([&] {
 				start = duckdb::MetaTransaction::Get(*con.context).start_timestamp.value;
 				auto plan = qod::PlanForFacts(*con.context, "SELECT k FROM hc WHERE ts::DATE > current_date - 7");
-				clocked = qod::DescribePlanFacts(*con.context, plan, {});
+				clocked = qod::DescribePlanFacts(*con.context, plan, {}, {});
 			});
 		} catch (std::exception &error) {
 			Expect(false, std::string("the clocked statement threw: ") + error.what());
@@ -892,7 +950,7 @@ int main() {
 		    [&] { text = qod::AnswerPlanFacts(*con.context, "SELECT 42 AS answer", {}, {}); });
 		return text;
 	}());
-	Expect(answer.object.at("v").integer == 3, "the answer text parses back");
+	Expect(answer.object.at("v").integer == 4, "the answer text parses back");
 
 	// ---- DuckLake: the kind, and time travel
 	auto loaded = con.Query("LOAD ducklake");
