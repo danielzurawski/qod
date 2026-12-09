@@ -54,6 +54,13 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
     .filter(_.nonEmpty)
     .getOrElse(TpcdsSf1000.Queries)
 
+  ShareFailureCases.foreach { (label, c, n) =>
+    "the share failures" should s"count $n for $label" in
+      withClue(shareFailures(List(c)).mkString("\n", "\n", "\n"))(
+        shareFailures(List(c)).size shouldBe n
+      )
+  }
+
   "the generated queries" should "be the same for a seed, uniquely named, of every family" in {
     DifferentialQueries.generate(seed, count) shouldBe queries
     queries.map(_.name).distinct.size shouldBe
@@ -221,7 +228,7 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         // empty` above covers the answers.
         if profile == "shared" then
           val cases = planned.map((q, p) =>
-            ShareCase(q, offeredBy(dir, q), p, planOf(q, defaultChoice(settings)))
+            ShareCase(q, sharesOffered(dir, q), p, planOf(q, defaultChoice(settings)))
           )
           sharesRun("shared", cases, floor = tpcdsNames == TpcdsSf1000.Queries)
           sharesRefused("shared", cases)
@@ -276,7 +283,7 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         // together being the decider's path.
         if profile == "shared" then
           val cases =
-            ranged.map(r => ShareCase(r.name, offeredBy(dir, r.name), r.planned, r.byDefault))
+            ranged.map(r => ShareCase(r.name, sharesOffered(dir, r.name), r.planned, r.byDefault))
           sharesRun("shared ranged", cases, floor = tpcdsNames == TpcdsSf1000.Queries)
           sharesRefused("shared ranged", cases)
           val narrowedRefused =
@@ -351,32 +358,11 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
     }
     if floor then withClue(s"$what: no query ran a share: ")(ran should not be empty)
 
-  /** Under the `shared` profile, no share failure goes unseen in `cases`; the one refusal tolerated
-    * is [[ToleratedSharedRefusal]], wherever it shows. It fails on:
-    *   - a planning that answers the plan with no share because the plan running its shares was
-    *     refused for any other reason (`sharedRefusal`: `invalid_graph`, `too_many_stages`, ...);
-    *   - a query whose facts offer a share and whose planning answers no plan, for any other
-    *     reason, while the planning of the same facts with the default share choice splits (a
-    *     failed search over every share answers the whole choice, `Sharing.choose`, and a refused
-    *     plan running shares whose plan with no share is refused too answers the former's reason
-    *     with no `sharedRefusal`, `EnginePlanner.finishWith`);
-    *   - a query whose facts offer a share and whose planning answers the plan with no key range
-    *     because the narrowed plan was refused for any other reason (`rangedRefusal`,
-    *     `EnginePlanner.finish`), while the default choice's planning answers no such refusal.
+  /** Under the `shared` profile, `cases` hold no share failure ([[shareFailures]], which says what
+    * is tolerated and what it does not catch). Says which queries offering a share answer no plan,
+    * and what the default choice answers for them.
     */
   private def sharesRefused(what: String, cases: List[ShareCase]) =
-    def other(r: String) = r != ToleratedSharedRefusal
-    val refused          = cases.flatMap { c =>
-      val shared = c.planned.sharedRefusal.filter(other).map(r => s"${c.name}: shares refused, $r")
-      val offers = c.offered > 0
-      val whole  = c.planned.outcome.left.toOption
-        .filter(r => offers && other(r) && c.byDefault.outcome.isRight)
-        .map(r => s"${c.name}: no plan, $r, while the default choice splits")
-      val narrowed = c.planned.rangedRefusal
-        .filter(r => offers && other(r) && c.byDefault.rangedRefusal.isEmpty)
-        .map(r => s"${c.name}: no key range, $r, while the default choice keeps its ranges")
-      shared.toList ++ whole ++ narrowed
-    }
     val unplanned = cases.collect {
       case ShareCase(q, offered, Planned(Left(r), _, _), byDefault) if offered > 0 =>
         s"$q $r (default choice: ${byDefault.outcome.fold(identity, _ => "splits")})"
@@ -385,7 +371,7 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
       s"$what: offer a share and answer no plan: " +
         (if unplanned.isEmpty then "none" else unplanned.mkString(", "))
     )
-    withClue(s"$what: a share failure: ")(refused shouldBe empty)
+    withClue(s"$what: a share failure: ")(shareFailures(cases) shouldBe empty)
 
   /** The queries file and their facts, written once per run by `--facts`. */
   private lazy val facts: Either[String, (Path, Path)] =
@@ -516,8 +502,11 @@ object EngineDifferentialSpec:
   val TpchScale: Long  = 10000L
   val TpcdsScale: Long = math.round(TpcdsSf1000.Sf / TpcdsSf.toDouble)
 
-  /** How many shares the facts of `name` (`<name>.facts` in `dir`) offer. */
-  def sharesOffered(dir: Path, name: String): Int = shareConsumers(dir, name).size
+  /** How many shares the facts of `name` (`<name>.facts` in `dir`) offer, none when it has no facts
+    * file.
+    */
+  def sharesOffered(dir: Path, name: String): Int =
+    if Files.exists(dir.resolve(s"$name.facts")) then shareConsumers(dir, name).size else 0
 
   /** How many consumers each share the facts of `name` (`<name>.facts` in `dir`) offer has, by
     * share id; none for facts that offer no share or refuse.
@@ -568,13 +557,84 @@ object EngineDifferentialSpec:
     */
   final case class ShareCase(name: String, offered: Int, planned: Planned, byDefault: Planned)
 
+  /** The share failures of `cases` (share-all plannings beside the default choice's), each named.
+    * The one refusal tolerated is [[ToleratedSharedRefusal]], wherever it shows. A failure is:
+    *   - a `sharedRefusal` other than it: the plan running the shares was refused, the plan with no
+    *     share answering;
+    *   - for a query whose facts offer a share, an answer of no plan, `Left(r)` with `r` other than
+    *     it, where the default choice's planning answers anything but the same `Left(r)`. Under
+    *     share-all such an `r` is the failure of the search with no share, which the default choice
+    *     answers identically (`Sharing.choose`), or of the search over every share (a failure of
+    *     the whole choice), or the refusal of the plan running the shares when the plan with no
+    *     share is refused too (`EnginePlanner.finishWith` then answers the former's reason with no
+    *     `sharedRefusal`); only the first is not a share's;
+    *   - for a query whose facts offer a share, a `rangedRefusal` `r` other than it (the narrowed
+    *     plan refused, the plan with no key range answering, `EnginePlanner.finish`), where the
+    *     default choice's planning carries anything but the same `r`.
+    *
+    * Not caught: a default choice that runs shares refused for the same reason while its plan with
+    * no share is refused too answers that `Left(r)` with no `sharedRefusal`, as share-all does, so
+    * the two read alike. Telling them apart needs `finishWith` to report the refusal of the plan
+    * running shares in every case.
+    */
+  def shareFailures(cases: List[ShareCase]): List[String] =
+    def other(r: String) = r != ToleratedSharedRefusal
+    cases.flatMap { c =>
+      val shared = c.planned.sharedRefusal.filter(other).map(r => s"${c.name}: shares refused, $r")
+      val offers = c.offered > 0
+      val whole  = c.planned.outcome.left.toOption
+        .filter(r => offers && other(r) && !c.byDefault.outcome.left.toOption.contains(r))
+        .map(r =>
+          s"${c.name}: no plan, $r, the default choice " +
+            c.byDefault.outcome.fold(d => s"answering $d", _ => "splitting")
+        )
+      val narrowed = c.planned.rangedRefusal
+        .filter(r => offers && other(r) && !c.byDefault.rangedRefusal.contains(r))
+        .map(r =>
+          s"${c.name}: no key range, $r, the default choice's narrowed plan " +
+            c.byDefault.rangedRefusal.fold("not refused")(d => s"refused $d")
+        )
+      shared.toList ++ whole ++ narrowed
+    }
+
+  /** Hand-built [[ShareCase]]s, each with how many failures [[shareFailures]] finds in it. */
+  val ShareFailureCases: List[(String, ShareCase, Int)] =
+    def refused(r: String)            = Planned(Left(r), None, None)
+    val cheaper                       = refused(ToleratedSharedRefusal)
+    def at(r: String, ranged: String) = refused(r).copy(rangedRefusal = Some(ranged))
+    List(
+      (
+        "no plan, the shared plan's refusal (case b)",
+        ShareCase("b", 1, refused("invalid_graph"), cheaper),
+        1
+      ),
+      (
+        "the plan with no share, the shared plan refused",
+        ShareCase("s", 1, cheaper.copy(sharedRefusal = Some("invalid_graph")), cheaper),
+        1
+      ),
+      (
+        "no key range, the narrowed shared plan's refusal (case c)",
+        ShareCase(
+          "c",
+          1,
+          at(ToleratedSharedRefusal, "invalid_graph"),
+          at(ToleratedSharedRefusal, ToleratedSharedRefusal)
+        ),
+        1
+      ),
+      ("the tolerated refusal", ShareCase("t", 1, cheaper, refused("invalid_graph")), 0),
+      ("no share offered", ShareCase("o", 0, refused("invalid_graph"), cheaper), 0),
+      (
+        "the default choice's own refusal",
+        ShareCase("d", 1, refused("no_plan"), refused("no_plan")),
+        0
+      )
+    )
+
   /** `settings` with the default share choice ([[EngineSettings.Default]]'s), all else kept. */
   def defaultChoice(settings: EngineSettings): EngineSettings =
     settings.copy(shareChoice = EngineSettings.Default.shareChoice)
-
-  /** How many shares the facts of `name` in `dir` offer, none when it has no facts file. */
-  def offeredBy(dir: Path, name: String): Int =
-    if Files.exists(dir.resolve(s"$name.facts")) then sharesOffered(dir, name) else 0
 
   /** Why the node gave `name` no plan: the facts call's error (`<name>.nofacts` in `dir`) or the
     * refusal its facts answer; None when it has facts.
