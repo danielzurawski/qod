@@ -2681,6 +2681,57 @@ rotated key reaches a server on its next heartbeat; restart the nodes for it to 
 - `qod pool create --cpu 2 --memory 4Gi` (or `pool set-resources`) caps each node's DuckDB threads and
   memory_limit. This is DuckDB enforcing it, not the kernel; an explicit SET in the database init SQL wins.
 
+### Upgrading a fleet
+
+There is no fleet-wide upgrade command and no supported window where the manager and its servers run
+different releases: servers must run the manager's release. Each server's node is the qod-node that its
+`qod fleet join` bundles, so upgrading a server means upgrading the `qod` it runs and restarting the join.
+`qod node restart` on an old server starts the same old binary again. A server left on an older release
+fails closed: its node rejects the new manager's session handles, is never routed to, and its pool's
+statements answer as if no node could serve them. It does not serve wrong results. Plan a short
+window per pool, and run the steps back to back.
+
+1. **Before you start.** Read the release notes' Upgrading block (one-way schema or DuckLake changes,
+   a minimum release to upgrade from). Back up the control-plane database and every catalog database:
+   a DuckLake migration cannot be undone. See which release each server runs:
+
+       qod fleet servers            # qodVersion and duckdbVersion per server, and the node it runs
+
+2. **Upgrade the manager** (every replica under HA) the way you installed it, and check that it is
+   ready (`qod status`, or `qod healthcheck manager` in a container). From here until step 3 is done,
+   pools whose nodes sit on servers that have not been upgraded yet are down.
+
+3. **Upgrade each server, one at a time.** With a free server to take the node (better: the node
+   moves instead of going down while you work):
+
+       qod fleet drain <name>       # on the manager: the node moves to a free server, or goes pending
+       uv tool upgrade qod          # on the server (or pip install -U qod), then restart the join:
+       sudo systemctl restart qod-fleet-join
+       qod fleet servers            # on the manager: <name> reachable, qodVersion = the manager's
+       qod fleet undrain <name>     # on the manager
+
+   With no free server, skip the drain: upgrade `qod` and restart the join. The server keeps its
+   assignment and starts the node again on the new release; that pool is down from the stop until the
+   node answers. Pin the version (`uv tool install qod==X.Y.Z`) rather than taking the latest when the
+   manager is not on the latest release. A `uvx qod fleet join ...` unit resolves its version at each
+   start: pin it there too (`uvx qod@X.Y.Z fleet join ...`). macOS: `sudo launchctl kickstart -k
+   system/ai.starlake.qod-fleet-join` after the upgrade.
+
+4. **Check.** `qod fleet servers` shows every server on the manager's release and reachable, `qod pool
+   list` shows no pool left `pending`, and a query on each pool answers. A server whose `qod fleet join`
+   exits with code 2 at start reporting a node protocol mismatch is running a qod-node of another
+   release (`--qod-node-bin` pointing at an old build): remove the flag or point it at the new build.
+
+Do not leave servers on the old release to "catch up later": the manager keeps assigning nodes to
+them, and those nodes never become routable. Retire such a server instead (drain, stop its join,
+`qod fleet remove <name>`).
+
+Containers: the same steps, with step 3 as `docker pull starlakeai/quack-on-demand:<version>`, then
+`docker stop qod-worker && docker rm qod-worker` (stop, not `rm -f`, so the node gets its
+stop timeout) and the same `docker run` with the new tag, keeping `QOD_FLEET_NAME`,
+`QOD_FLEET_ADVERTISE_HOST` and the node port as they were (the same name and address keep the
+server's approval). Pin the tag; `latest` gives every recreate whatever was published last.
+
 ### Fleet servers as Docker containers
 
 Manager and servers can all be containers, from the same image: `starlakeai/quack-on-demand`, whose
