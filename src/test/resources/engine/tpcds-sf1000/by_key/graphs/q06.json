@@ -151,6 +151,8 @@
       "reads" : [
         {
           "cut" : null,
+          "keep" : [
+          ],
           "op" : 4
         }
       ],
@@ -243,14 +245,20 @@
             ],
             "type" : "BIGINT"
           },
+          "keep" : [
+          ],
           "op" : 2
         },
         {
           "cut" : null,
+          "keep" : [
+          ],
           "op" : 3
         },
         {
           "cut" : null,
+          "keep" : [
+          ],
           "op" : 11
         }
       ],
@@ -298,6 +306,8 @@
       "reads" : [
         {
           "cut" : null,
+          "keep" : [
+          ],
           "op" : 0
         },
         {
@@ -347,6 +357,8 @@
             ],
             "type" : "BIGINT"
           },
+          "keep" : [
+          ],
           "op" : 1
         }
       ],
@@ -369,6 +381,8 @@
       "reads" : [
         {
           "cut" : null,
+          "keep" : [
+          ],
           "op" : 21
         }
       ],
@@ -487,5 +501,5 @@
       "tasks" : 1
     }
   ],
-  "v" : 1
+  "v" : 2
 }

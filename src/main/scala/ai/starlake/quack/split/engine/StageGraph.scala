@@ -50,8 +50,17 @@ final case class CutSpec(column: String, typeName: String, ranges: Vector[RangeS
   */
 final case class ExchangeCut(typeName: String, ranges: Vector[RangeSpec])
 
-/** A get the stage reads itself: by range, or whole by every task when `cut` is None. */
-final case class StageRead(op: Int, cut: Option[CutSpec])
+/** A key range every task of a read keeps: the rows whose `column` lies in `lo <= column <= hi`, or
+  * no row at all when both bounds are absent (the key range read found no key). The bounds are the
+  * text DuckDB wrote for the least and the greatest key, cast to the column's DuckDB type
+  * `typeName`. A keep with one bound is malformed.
+  */
+final case class KeepSpec(column: String, typeName: String, lo: Option[String], hi: Option[String])
+
+/** A get the stage reads itself: by range, or whole by every task when `cut` is None, every task
+  * keeping only the rows of each `keep`.
+  */
+final case class StageRead(op: Int, cut: Option[CutSpec], keep: List[KeepSpec] = Nil)
 
 /** An exchange the stage reads, feeding child `slot` of operator `op`; a `cte_ref` reads its CTE's
   * rows at slot 0.
@@ -92,7 +101,7 @@ final case class Exchange(
     cut: Option[ExchangeCut] = None
 )
 
-/** The planner's answer (format version 1): stages in graph order, producers before their readers,
+/** The planner's answer (format version 2): stages in graph order, producers before their readers,
   * the final stage last.
   */
 final case class StageGraph(stages: List[Stage], exchanges: List[Exchange], finalStage: Int):
@@ -104,10 +113,14 @@ final case class StageGraph(stages: List[Stage], exchanges: List[Exchange], fina
 object StageGraph:
 
   /** The format version this manager writes and qod-node's writer reads. */
-  val Version = 1
+  val Version = 2
 
   /** Most tasks in one stage: qod-node's kMaxStagePartitions. */
   val MaxTasks = 256
+
+  /** Most keeps on one read: qod-node's kMaxStageReadKeeps, as many as a planning asks key ranges.
+    */
+  val MaxKeeps = 8
 
   given Encoder[StageOp] =
     Encoder.instance(o => Json.obj("op" -> o.op.asJson, "mode" -> o.mode.wire.asJson))
@@ -131,8 +144,12 @@ object StageGraph:
     Encoder.forProduct2("type", "ranges")(c => (c.typeName, c.ranges))
   given Decoder[ExchangeCut] = Decoder.forProduct2("type", "ranges")(ExchangeCut.apply)
 
-  given Encoder[StageRead] = Encoder.forProduct2("op", "cut")(r => (r.op, r.cut))
-  given Decoder[StageRead] = Decoder.forProduct2("op", "cut")(StageRead.apply)
+  given Encoder[KeepSpec] =
+    Encoder.forProduct4("column", "type", "lo", "hi")(k => (k.column, k.typeName, k.lo, k.hi))
+  given Decoder[KeepSpec] = Decoder.forProduct4("column", "type", "lo", "hi")(KeepSpec.apply)
+
+  given Encoder[StageRead] = Encoder.forProduct3("op", "cut", "keep")(r => (r.op, r.cut, r.keep))
+  given Decoder[StageRead] = Decoder.forProduct3("op", "cut", "keep")(StageRead.apply)
 
   given Encoder[StageInput] =
     Encoder.forProduct3("exchange", "op", "slot")(i => (i.exchange, i.op, i.slot))
@@ -215,7 +232,8 @@ object StageGraph:
     io.circe.parser.decode[StageGraph](text).left.map(_.getMessage)
 
   /** The structural rules every graph keeps (the format's invariants), as the first one broken;
-    * None when it keeps them all.
+    * None when it keeps them all. Among them, a read's keep with both bounds or none, at most
+    * [[MaxKeeps]] of them.
     */
   def check(g: StageGraph): Option[String] =
     val n                   = g.stages.size
@@ -283,8 +301,15 @@ object StageGraph:
         },
       () =>
         g.stages.flatMap(s => s.reads.map(s -> _)).collectFirst {
-          case (s, StageRead(op, Some(cut))) if !rangesOk(cut.ranges, s.tasks) =>
+          case (s, StageRead(op, Some(cut), _)) if !rangesOk(cut.ranges, s.tasks) =>
             s"stage ${s.id} cuts get $op into ranges that are not ${s.tasks} contiguous ranges"
+        },
+      () =>
+        g.stages.flatMap(s => s.reads.map(s -> _)).collectFirst {
+          case (s, r) if r.keep.exists(k => k.lo.isDefined != k.hi.isDefined) =>
+            s"stage ${s.id} keeps get ${r.op} to a range with one bound"
+          case (s, r) if r.keep.size > MaxKeeps =>
+            s"stage ${s.id} keeps get ${r.op} to more than $MaxKeeps ranges"
         },
       () =>
         g.stages.flatMap(s => s.inputs.map(s -> _)).collectFirst {
