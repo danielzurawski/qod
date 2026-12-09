@@ -2,6 +2,7 @@
 
 #include "describer.hpp"
 #include "facts_expressions.hpp"
+#include "shared_scans.hpp"
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/error_data.hpp"
@@ -129,7 +130,8 @@ FactsOptimizer FactsOptimizerHandling(OptimizerType type) {
 }
 
 unique_ptr<LogicalOperator> OptimizeForFacts(Binder &binder, ClientContext &context, unique_ptr<LogicalOperator> plan,
-                                             const std::function<void(LogicalOperator &)> &at_join_elimination) {
+                                             const std::function<void(LogicalOperator &)> &at_join_elimination,
+                                             const std::function<void(unique_ptr<LogicalOperator> &)> &at_shares) {
 	// The optimizer object only holds the context, the binder and the expression rewriter's rules: nothing here
 	// goes through Optimizer::Optimize, whose disabled_optimizers check reads the database's global setting.
 	Optimizer optimizer(binder, context);
@@ -198,6 +200,9 @@ unique_ptr<LogicalOperator> OptimizeForFacts(Binder &binder, ClientContext &cont
 	});
 	// Where the node runs JOIN_ELIMINATION, which the facts leave out: after JOIN_ORDER, before UNUSED_COLUMNS.
 	at_join_elimination(*plan);
+	// Where the shared scans' groups are found (plan A) and their covers built (plan B): after JOIN_ORDER, before
+	// UNUSED_COLUMNS, so a cover's columns are pruned to what its references read.
+	at_shares(plan);
 	run(OptimizerType::UNUSED_COLUMNS, [&] {
 		RemoveUnusedColumns unused(optimizer);
 		unused.VisitOperator(plan);
@@ -1081,8 +1086,12 @@ FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 	// A side the node may remove because nothing reads it is looked for where the node runs JoinElimination, before
 	// UNUSED_COLUMNS drops what reads it, and after the facts optimizers.
 	bool raising_side = false;
-	plan = OptimizeForFacts(*facts.binder, context, std::move(plan),
-	                        [&](LogicalOperator &at) { raising_side = RaisingOnUnreadEliminableSide(at); });
+	// Plan A's groups, found where plan B builds their covers (PlanShares): plan A itself is only read.
+	std::vector<ShareGroup> groups;
+	plan = OptimizeForFacts(
+	    *facts.binder, context, std::move(plan),
+	    [&](LogicalOperator &at) { raising_side = RaisingOnUnreadEliminableSide(at); },
+	    [&](unique_ptr<LogicalOperator> &at) { groups = FindShareGroups(context, *at); });
 	if (VolatileOnEliminableSide(*plan)) {
 		facts.refusal = "volatile_function";
 		return facts;
@@ -1094,6 +1103,9 @@ FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 	facts.time_values = std::move(functions.values);
 	facts.plan = std::move(plan);
 	facts.plan->ResolveOperatorTypes();
+	if (!groups.empty()) {
+		PlanShares(context, sql, facts, groups);
+	}
 	return facts;
 }
 

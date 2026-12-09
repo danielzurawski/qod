@@ -164,6 +164,26 @@ private:
 	bool released_ = false;
 };
 
+//! A group of similar blocks of a plan (shared_scans.hpp).
+struct ShareGroup;
+
+//! One group of similar blocks shared through one covering subexpression (shared scans, Phase 3): the cover and,
+//! for each block of plan A, its compensation, both in plan B (FactsPlan::shared_plan).
+struct SharePlan {
+	struct Consumer {
+		//! The block in `FactsPlan::plan` (plan A).
+		duckdb::LogicalOperator *op = nullptr;
+		//! Its compensation, in `FactsPlan::shared_plan`: answers `op`'s columns, in order and of its types.
+		duckdb::LogicalOperator *replacement = nullptr;
+	};
+	//! The materialized CTE plan B defines the cover as; every compensation reads it through a CTE reference of it.
+	duckdb::TableIndex cte_index;
+	//! The covering subexpression (the CTE's definition), in `FactsPlan::shared_plan`.
+	duckdb::LogicalOperator *cover = nullptr;
+	//! In the group's block order (post-order of plan A).
+	std::vector<Consumer> consumers;
+};
+
 struct FactsPlan {
 	//! Empty, or why the statement has no facts: not_a_lone_select, parameters, session_setting,
 	//! statement_text_function, volatile_function, session_dependent_function, eliminable_join (an expression that
@@ -183,6 +203,17 @@ struct FactsPlan {
 	duckdb::vector<duckdb::Identifier> names;
 	duckdb::vector<duckdb::LogicalType> types;
 	std::vector<TimeValue> time_values;
+	//! The shares plan B offers, in rank order (FindShareGroups'): empty when plan A offers no group or plan B could
+	//! build none.
+	std::vector<SharePlan> shares;
+	//! The binder that bound `shared_plan`, a child of `binder` (their table indexes never collide): kept as long as
+	//! the plan.
+	duckdb::shared_ptr<duckdb::Binder> shared_binder;
+	//! Plan B rewritten: a chain of materialized CTEs, one per share, over the statement, every block of a share
+	//! replaced by its compensation. Owns every cover and compensation; null when `shares` is empty.
+	duckdb::unique_ptr<duckdb::LogicalOperator> shared_plan;
+	//! Blocks the writer spliced out of `plan` (Task 6).
+	std::vector<duckdb::unique_ptr<duckdb::LogicalOperator>> detached;
 };
 
 enum class FactsOptimizer { INCLUDED, EXCLUDED, UNKNOWN };
@@ -193,10 +224,12 @@ FactsOptimizer FactsOptimizerHandling(duckdb::OptimizerType type);
 
 //! `plan` (bound and decorrelated) through the allowlisted optimizers, in DuckDB 2.0.1's order. `at_join_elimination`
 //! sees the plan where the node runs JOIN_ELIMINATION, which the facts leave out: after JOIN_ORDER, before
-//! UNUSED_COLUMNS.
+//! UNUSED_COLUMNS. `at_shares` sees (and may replace) the plan right after it: where the shared scans' groups are
+//! found (plan A) and their covers built (plan B).
 duckdb::unique_ptr<duckdb::LogicalOperator>
 OptimizeForFacts(duckdb::Binder &binder, duckdb::ClientContext &context, duckdb::unique_ptr<duckdb::LogicalOperator> plan,
-                 const std::function<void(duckdb::LogicalOperator &)> &at_join_elimination);
+                 const std::function<void(duckdb::LogicalOperator &)> &at_join_elimination,
+                 const std::function<void(duckdb::unique_ptr<duckdb::LogicalOperator> &)> &at_shares);
 
 //! `sql` planned again for its facts on `context`, inside its current transaction. A statement that is not one
 //! SELECT, or holds a parameter or a function that keeps it on one node, is answered with a refusal and no plan.

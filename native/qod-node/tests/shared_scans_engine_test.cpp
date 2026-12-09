@@ -4,8 +4,13 @@
 #include "shared_scans.hpp"
 
 #include "duckdb.hpp"
+#include "duckdb/parser/statement/logical_plan_statement.hpp"
+#include "duckdb/planner/logical_plan_sql_exporter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 
+#include <algorithm>
+#include <functional>
 #include <iostream>
 #include <utility>
 #include <vector>
@@ -65,6 +70,96 @@ Shapes ShapesOf(duckdb::Connection &con, const std::string &sql) {
 			}
 			out.push_back({group.blocks.size(), group.identical, kind});
 		}
+	}
+	con.Rollback();
+	return out;
+}
+
+//! A result's rows as text, sorted: two answers compare whatever order their rows came in.
+std::vector<std::string> RowsOf(duckdb::QueryResult &result) {
+	std::vector<std::string> rows;
+	if (result.HasError()) {
+		rows.push_back("error: " + result.GetError());
+		return rows;
+	}
+	while (auto chunk = result.FetchRaw()) {
+		for (duckdb::idx_t row = 0; row < chunk->size(); row++) {
+			std::string text;
+			for (duckdb::idx_t col = 0; col < chunk->ColumnCount(); col++) {
+				text += chunk->GetValue(col, row).ToString() + "|";
+			}
+			rows.push_back(text);
+		}
+	}
+	std::sort(rows.begin(), rows.end());
+	return rows;
+}
+
+//! The SQL text of the subtree at `op`, as the stage writer renders a plan; "" when it cannot.
+std::string SqlOf(duckdb::Connection &con, duckdb::LogicalOperator &op) {
+	auto exported = duckdb::LogicalPlanSQLExporter::Export(*con.context, op);
+	if (exported.HasError()) {
+		return "";
+	}
+	return exported.GetValue().query->ToString();
+}
+
+//! Every get under `op` (a cover) holds no multi-column filter: DuckDB prunes row groups with one (RowGroup's zone
+//! map check), so one consumer's would skip rows another consumer reads.
+bool NoMultiColumnFilter(duckdb::LogicalOperator &op) {
+	if (op.type == duckdb::LogicalOperatorType::LOGICAL_GET &&
+	    op.Cast<duckdb::LogicalGet>().table_filters.HasMultiColumnFilters()) {
+		return false;
+	}
+	for (auto &child : op.children) {
+		if (!NoMultiColumnFilter(*child)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! How many shares `sql`'s facts offer, and whether the statement answers the same rows three ways: run as written
+//! (one node), plan B with its covers and compensations exported to SQL and run, and plan B itself run (DuckDB plans
+//! it physically, table filters and multi-column filters included). With no share there is no plan B to run.
+struct Answers {
+	size_t shares = 0;
+	bool exported_equal = false;
+	bool executed_equal = false;
+	bool no_multi_column_filter = true;
+	std::string detail;
+};
+Answers AnswersOf(duckdb::Connection &con, const std::string &sql) {
+	Answers out;
+	con.BeginTransaction();
+	auto facts = qod::PlanForFacts(*con.context, sql);
+	out.shares = facts.shares.size();
+	auto one_node = RowsOf(*con.Query(sql));
+	if (facts.shares.empty()) {
+		out.exported_equal = out.executed_equal = true;
+		con.Rollback();
+		return out;
+	}
+	for (auto &share : facts.shares) {
+		out.no_multi_column_filter = out.no_multi_column_filter && NoMultiColumnFilter(*share.cover);
+	}
+	auto exported = SqlOf(con, *facts.shared_plan);
+	if (exported.empty()) {
+		out.detail = "plan B does not export";
+	} else {
+		auto rows = RowsOf(*con.Query(exported));
+		out.exported_equal = rows == one_node;
+		if (!out.exported_equal) {
+			out.detail = "exported: " + exported + " answers " + (rows.empty() ? "nothing" : rows[0]) + " for " +
+			             (one_node.empty() ? "nothing" : one_node[0]);
+		}
+	}
+	auto executed =
+	    RowsOf(*con.Query(duckdb::make_uniq<duckdb::LogicalPlanStatement>(std::move(facts.shared_plan))));
+	out.executed_equal = executed == one_node;
+	if (!out.executed_equal) {
+		out.detail += " executed answers " + (executed.empty() ? std::string("nothing") : executed[0]) + " for " +
+		              (one_node.empty() ? std::string("nothing") : one_node[0]);
 	}
 	con.Rollback();
 	return out;
@@ -150,6 +245,110 @@ int main() {
 	Expect(GroupsOf(con, "SELECT (SELECT list(k ORDER BY k) FROM t2 WHERE k < 10) a, "
 	                     "(SELECT count(*) FROM t2 WHERE k > 900) b") == Groups {{2, false}},
 	       "an order key that raises nothing: one group");
+
+	// Covers: the shares plan A ends with, their consumers, and what each compensation answers.
+	struct ShareShape {
+		size_t shares;
+		std::vector<size_t> consumers;
+	};
+	auto shares_of = [&](const std::string &sql) {
+		con.BeginTransaction();
+		auto facts = qod::PlanForFacts(*con.context, sql);
+		ShareShape out {facts.shares.size(), {}};
+		for (auto &share : facts.shares) {
+			out.consumers.push_back(share.consumers.size());
+			for (auto &consumer : share.consumers) {
+				Expect(consumer.op->types == consumer.replacement->types, "a compensation answers its block's types");
+				Expect(consumer.replacement->GetColumnBindings().size() == consumer.op->GetColumnBindings().size(),
+				       "a compensation answers as many columns as its block");
+			}
+			Expect(share.cover != nullptr, "a share has a cover");
+		}
+		con.Rollback();
+		return out;
+	};
+	{
+		auto s = shares_of("SELECT (SELECT count(*) FROM t WHERE k < 100) a, (SELECT sum(v) FROM t WHERE k >= 300) b, "
+		                   "(SELECT avg(n) FROM t WHERE g = 'g1') c");
+		Expect(s.shares == 1 && s.consumers == std::vector<size_t> {3}, "ungrouped aggregates: one share of three");
+	}
+	{
+		auto s = shares_of("SELECT x.g, x.s, y.c FROM (SELECT g, sum(v) s FROM t WHERE k < 500 GROUP BY g) x JOIN "
+		                   "(SELECT g, count(n) c FROM t WHERE n IS NULL GROUP BY g) y ON x.g = y.g");
+		Expect(s.shares == 1 && s.consumers == std::vector<size_t> {2}, "grouped aggregates, equal groups: one share");
+	}
+	{
+		auto s = shares_of("SELECT k FROM t WHERE k < 10 UNION ALL SELECT k FROM t WHERE k > 990");
+		Expect(s.shares == 1 && s.consumers == std::vector<size_t> {2}, "two filtered scans: one share");
+	}
+	{
+		auto s = shares_of("SELECT (SELECT count(*) FROM t) a, (SELECT count(*) FROM u) b");
+		Expect(s.shares == 0, "nothing to share: no share");
+	}
+	{
+		// The cover of differing predicates holds their OR and every call under its own FILTER: exported, it reads t
+		// once and answers one row with every call.
+		con.BeginTransaction();
+		auto facts = qod::PlanForFacts(*con.context, "SELECT (SELECT count(*) FROM t WHERE k < 100) a, "
+		                                             "(SELECT count(*) FROM t WHERE k >= 900) b");
+		Expect(facts.shares.size() == 1, "two counts: one share");
+		if (facts.shares.size() == 1) {
+			auto sql = SqlOf(con, *facts.shares[0].cover);
+			Expect(sql.find("FILTER") != std::string::npos, "the cover's calls carry FILTER: " + sql);
+			Expect(sql.find(" OR ") != std::string::npos, "the cover reads the OR of the predicates: " + sql);
+		}
+		con.Rollback();
+	}
+
+	// Every share answers what one node answers: plan B, with its covers and compensations, exported and run, and
+	// run as a plan.
+	auto same_answers = [&](const std::string &sql, size_t shares, const std::string &what) {
+		auto answers = AnswersOf(con, sql);
+		Expect(answers.shares == shares, what + ": " + std::to_string(answers.shares) + " share(s)");
+		Expect(answers.exported_equal && answers.executed_equal, what + ": one node's answer. " + answers.detail);
+		Expect(answers.no_multi_column_filter, what + ": no cover holds a multi-column filter");
+	};
+	same_answers("SELECT (SELECT count(*) FROM t WHERE k < 100) a, (SELECT sum(v) FROM t WHERE k >= 300) b, "
+	             "(SELECT avg(n) FROM t WHERE g = 'g1') c",
+	             1, "ungrouped aggregates");
+	same_answers("SELECT x.g, x.s, y.c FROM (SELECT g, sum(v) s FROM t WHERE k < 500 GROUP BY g) x JOIN "
+	             "(SELECT g, count(n) c FROM t WHERE n IS NULL GROUP BY g) y ON x.g = y.g",
+	             1, "grouped aggregates");
+	same_answers("SELECT x.g, x.s, y.c FROM (SELECT g, sum(v) s FROM t WHERE k < 3 GROUP BY g) x FULL JOIN "
+	             "(SELECT g, count(n) c FROM t WHERE k > 990 GROUP BY g) y ON x.g = y.g",
+	             1, "grouped aggregates whose own predicates empty some groups: the presence count drops them");
+	same_answers("SELECT x.g, x.s, y.s FROM (SELECT g, sum(v) s FROM t WHERE k > 10 GROUP BY g) x JOIN "
+	             "(SELECT g, sum(v) s FROM t WHERE k > 10 GROUP BY g) y ON x.g = y.g",
+	             1, "the same grouped aggregate twice");
+	same_answers("SELECT k FROM t WHERE k < 10 UNION ALL SELECT k FROM t WHERE k > 990", 1, "two filtered scans");
+	same_answers("SELECT (SELECT count(*) FROM t WHERE k < 100) a, (SELECT count(*) FROM t WHERE k >= 900) b", 1,
+	             "two counts");
+	same_answers("SELECT (SELECT count(*) FILTER (WHERE n > 3) FROM t WHERE k < 600) a, "
+	             "(SELECT count(*) FROM t WHERE k > 300) b",
+	             1, "a call's own FILTER, ANDed with its compensation");
+	same_answers("SELECT (SELECT count(*) FROM t JOIN u ON t.k = u.k WHERE w = 1) a, "
+	             "(SELECT count(*) FROM t JOIN u ON t.k = u.k WHERE w = 2 AND v > 10) b",
+	             1, "a join, other predicates on both sides");
+	same_answers("SELECT (SELECT count(*) FROM t WHERE k < 100 AND g = 'g1') a, "
+	             "(SELECT count(*) FROM t WHERE k < 100 AND g = 'g2') b",
+	             1, "a common predicate and a differing one");
+	same_answers("SELECT (SELECT count(*) FROM t WHERE k < 100) a, (SELECT count(*) FROM t) b", 1,
+	             "one block with no predicate: the cover reads every row, no OR");
+
+	// A predicate over two columns is also pushed into the get as a multi-column filter, which only prunes row groups
+	// whose zone maps exclude it (the predicate stays in the filter above). One block's must not prune the cover: with
+	// k always above w, `k < w` would skip every row group the other block reads.
+	con.Query("CREATE TABLE m AS SELECT (1000 + i)::BIGINT AS k, (i % 10)::BIGINT AS w FROM range(1000) r(i)");
+	same_answers("SELECT (SELECT count(*) FROM m WHERE k < w) a, (SELECT count(*) FROM m WHERE k > w) b", 1,
+	             "two multi-column predicates");
+	{
+		// One block with a predicate over two columns and one without (a filter operator in one region only): no
+		// group, or one that answers as one node.
+		auto answers = AnswersOf(con, "SELECT (SELECT count(*) FROM m WHERE k < w) a, (SELECT count(*) FROM m WHERE "
+		                              "k > 1500) b");
+		Expect(answers.exported_equal && answers.executed_equal && answers.no_multi_column_filter,
+		       "a multi-column predicate in one block only: one node's answer. " + answers.detail);
+	}
 
 	if (failures) {
 		std::cerr << failures << " failure(s)" << std::endl;
