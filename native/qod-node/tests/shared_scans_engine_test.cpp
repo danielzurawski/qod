@@ -252,6 +252,53 @@ ConsumerAnswers ConsumersOf(duckdb::Connection &con, const std::string &sql) {
 	con.Rollback();
 	return out;
 }
+//! The column pairing of every share's consumers, checked on `sql`'s facts: each compensation answers its block's
+//! columns position by position (every place of the block taken once, PlanShares' `places`; each column of the
+//! block's type), and each cover's top is a projection, whose columns no pass after the hook moves. Answers how many
+//! consumers PlanShares had to reorder (a block whose join BUILD_SIDE_PROBE_SIDE flipped).
+struct Pairing {
+	size_t moved = 0;
+	std::vector<std::string> faults;
+};
+Pairing PairingOf(duckdb::Connection &con, const std::string &sql) {
+	Pairing out;
+	con.BeginTransaction();
+	auto facts = qod::PlanForFacts(*con.context, sql);
+	for (size_t s = 0; s < facts.shares.size(); s++) {
+		auto &share = facts.shares[s];
+		auto where = "share " + std::to_string(s);
+		if (share.cover->type != duckdb::LogicalOperatorType::LOGICAL_PROJECTION) {
+			out.faults.push_back(where + ": the cover's top is not a projection");
+		}
+		for (size_t i = 0; i < share.consumers.size(); i++) {
+			auto &consumer = share.consumers[i];
+			auto at = where + " consumer " + std::to_string(i) + ": ";
+			auto width = consumer.op->GetColumnBindings().size();
+			std::vector<bool> taken(width, false);
+			bool moved = false;
+			for (size_t j = 0; j < consumer.places.size(); j++) {
+				auto place = consumer.places[j];
+				if (place >= width || taken[place]) {
+					out.faults.push_back(at + "place " + std::to_string(place) + " is past the block or taken twice");
+					continue;
+				}
+				taken[place] = true;
+				moved = moved || place != j;
+			}
+			if (consumer.places.size() != width) {
+				out.faults.push_back(at + std::to_string(consumer.places.size()) + " places for " +
+				                     std::to_string(width) + " columns");
+			}
+			if (consumer.replacement->GetColumnBindings().size() != width ||
+			    consumer.replacement->types != consumer.op->types) {
+				out.faults.push_back(at + "the compensation does not answer the block's columns in order");
+			}
+			out.moved += moved ? 1 : 0;
+		}
+	}
+	con.Rollback();
+	return out;
+}
 } // namespace
 
 int main() {
@@ -399,6 +446,9 @@ int main() {
 		Expect(shares == 0 || consumers.checked > 0, what + ": its consumers are checked");
 		for (auto &mismatch : consumers.mismatches) {
 			Expect(false, what + ": each consumer answers its own block. " + mismatch);
+		}
+		for (auto &fault : PairingOf(con, sql).faults) {
+			Expect(false, what + ": " + fault);
 		}
 	};
 	same_answers("SELECT (SELECT count(*) FROM t WHERE k < 100) a, (SELECT sum(v) FROM t WHERE k >= 300) b, "
@@ -642,6 +692,41 @@ int main() {
 		Expect(found.shares == 1 && found.inside == 2 && found.definitions == 0,
 		       "blocks inside a CTE definition, below its root: one share of two");
 		same_answers(sql, 1, "blocks inside a CTE definition, below its root");
+	}
+
+	// Blocks topped by a join, every output read: BUILD_SIDE_PROBE_SIDE, after the hook, may swap a join's children,
+	// which reorders its output columns (each keeps its binding). In plan B the cover's top is such a join and a CTE
+	// reference reads its definition by position; in plan A each consumer is one, flipped on its own. Both sides of
+	// each join read nation, so their outputs are all BIGINT and a column read in the wrong place passes every type
+	// and width check.
+	con.Query("CREATE TABLE nation AS SELECT i::BIGINT AS n_nationkey, ([0, 1, 1, 1, 4, 0, 3, 3, 2, 2, 4, 4, 2, 4, 0, 0, "
+	          "0, 1, 2, 3, 4, 2, 3, 3, 1])[i + 1]::BIGINT AS n_regionkey FROM range(25) r(i)");
+	std::vector<std::pair<std::string, std::string>> flipped {
+	    {"SELECT 1 AS t, b.n_regionkey AS g1, a.n_nationkey AS g2, count(b.n_nationkey) AS c1, "
+	     "count(a.n_regionkey) AS c2 FROM nation b JOIN nation a ON b.n_nationkey = a.n_regionkey "
+	     "WHERE b.n_regionkey = 0 GROUP BY b.n_regionkey, a.n_nationkey UNION ALL SELECT 2 AS t, "
+	     "a.n_nationkey AS g1, b.n_regionkey AS g2, count(b.n_nationkey) AS c1, count(a.n_regionkey) AS c2 "
+	     "FROM nation b JOIN nation a ON b.n_nationkey = a.n_regionkey WHERE b.n_regionkey = 1 "
+	     "GROUP BY a.n_nationkey, b.n_regionkey",
+	     "joins under GROUP BYs of other key orders, every output read"},
+	    {"SELECT 1 AS t, b.n_regionkey AS g1, a.n_nationkey AS g2, b.n_nationkey AS k1, a.n_regionkey AS k2 "
+	     "FROM nation b JOIN nation a ON b.n_nationkey = a.n_regionkey WHERE b.n_regionkey = 0 GROUP BY ALL "
+	     "UNION ALL SELECT 2 AS t, a.n_nationkey AS g1, b.n_regionkey AS g2, b.n_nationkey AS k1, "
+	     "a.n_regionkey AS k2 FROM nation b JOIN nation a ON b.n_nationkey = a.n_regionkey "
+	     "WHERE b.n_regionkey = 1 GROUP BY ALL",
+	     "joins under GROUP BY ALL, every output read"},
+	    {"SELECT 1 AS t, b.n_regionkey AS g1, a.n_nationkey AS g2, b.n_nationkey AS k1, a.n_regionkey AS k2, "
+	     "count(*) AS c FROM nation b JOIN nation a ON b.n_nationkey = a.n_regionkey WHERE b.n_regionkey = 0 "
+	     "GROUP BY b.n_regionkey, a.n_nationkey, b.n_nationkey, a.n_regionkey UNION ALL SELECT 2 AS t, "
+	     "a.n_nationkey AS g1, b.n_regionkey AS g2, b.n_nationkey AS k1, a.n_regionkey AS k2, count(*) "
+	     "FROM nation b JOIN nation a ON b.n_nationkey = a.n_regionkey WHERE b.n_regionkey = 1 "
+	     "GROUP BY a.n_nationkey, b.n_regionkey, b.n_nationkey, a.n_regionkey",
+	     "joins under a count of every pair, every output read"}};
+	for (auto &query : flipped) {
+		same_answers(query.first, 1, query.second);
+		// The case the pairing exists for: some consumer's join was flipped after the hook, so its compensation was
+		// put in the flipped order.
+		Expect(PairingOf(con, query.first).moved > 0, query.second + ": a consumer's columns moved after the hook");
 	}
 
 	if (failures) {

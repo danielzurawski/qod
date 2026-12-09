@@ -227,22 +227,35 @@ object DifferentialQueries:
       DiffQuery(f"d$i%04d", sql, ordered, family)
     } ++ shared(seed, SharedCount) ++ Always
 
-  /** How many shared-family queries [[generate]] adds (`s0001`...). */
-  val SharedCount = 16
+  /** How many shared-family queries [[generate]] adds (`s0001`...): [[JoinedCount]] of them, the
+    * last, of the joined shape.
+    */
+  val SharedCount = 20
 
-  /** Queries whose parts read one source under other predicates and calls, three shapes in turn:
-    * two to five scalar subqueries over it; two to four grouped subqueries on one key put together
-    * by full joins (a group one side's predicates empty stays absent on that side); two or three
-    * reads of the same columns, each under its own predicate, put together by UNION ALL (parts of
-    * selections, projections and joins only, no aggregate). A part's predicate is [[where]]'s, or
-    * sometimes the source's rare one or one no row passes ([[partWhere]]). From their own stream of
-    * the seed, so the other families do not move.
+  /** How many of the shared family's queries, the last ones, group joins ([[shared]]'s last shape).
+    * After the others, so that those draw from the stream as they did before the shape.
+    */
+  val JoinedCount = 4
+
+  /** Queries whose parts read one source under other predicates and calls: three shapes in turn,
+    * then [[JoinedCount]] of a fourth. Two to five scalar subqueries over it; two to four grouped
+    * subqueries on one key put together by full joins (a group one side's predicates empty stays
+    * absent on that side); two or three reads of the same columns, each under its own predicate,
+    * put together by UNION ALL (parts of selections, projections and joins only, no aggregate).
+    * Joined: two or three parts over one inner join of tables, each grouping its rows by the same
+    * keys listed in another order, with the same aggregate or with none, put together by UNION ALL;
+    * the keys hold every column of the join's conditions, which the join keeps whatever reads it,
+    * so every column the join answers is read above it, and the aggregates do not group while the
+    * joins under them do. A part's predicate is [[where]]'s, or sometimes the source's rare one or
+    * one no row passes ([[partWhere]]). From their own stream of the seed, so the other families do
+    * not move.
     */
   private def shared(seed: Long, n: Int): List[DiffQuery] =
     val rnd = new Random(seed ^ 0x5348415245L)
     (1 to n).toList.map { i =>
-      val s   = pick(rnd, Sources)
-      val sql = (i - 1) % 3 match
+      val s     = pick(rnd, Sources)
+      val shape = if i > n - JoinedCount then 3 else (i - 1) % 3
+      val sql   = shape match
         case 0 =>
           val blocks = (1 to 2 + rnd.nextInt(4)).toList.map(j =>
             s"(SELECT ${aggregate(rnd, s)} FROM ${s.from}${partWhere(rnd, s)}) AS a$j"
@@ -264,13 +277,34 @@ object DifferentialQueries:
           }
           val cols = (1 to sides).map(j => s"t$j.k1 AS k$j") ++ (1 to sides).map(j => s"t$j.a$j")
           s"SELECT ${cols.mkString(", ")} FROM $joined"
-        case _ =>
+        case 2 =>
           val cols = some(rnd, s.any, 1 + rnd.nextInt(2)).mkString(", ")
           (1 to 2 + rnd.nextInt(2)).toList
             .map(_ => s"SELECT $cols FROM ${s.from}${partWhere(rnd, s)}")
             .mkString(" UNION ALL ")
+        case _ =>
+          val joined = pick(rnd, InnerJoins)
+          val on     =
+            Condition.findAllMatchIn(joined.from).toList.flatMap(m => List(m.group(1), m.group(2)))
+          val keys = on ++ some(rnd, joined.ints.filterNot(on.contains), 1 + rnd.nextInt(2))
+          val call = if rnd.nextBoolean() then List(s"${aggregate(rnd, joined)} AS a1") else Nil
+          // Part p lists the keys turned by p places, so no two parts list them alike.
+          (0 until 2 + rnd.nextInt(2)).toList
+            .map { p =>
+              val order = keys.drop(p) ++ keys.take(p)
+              s"SELECT ${(keyed(keys) ++ call).mkString(", ")} FROM ${joined.from}" +
+                s"${partWhere(rnd, joined)} GROUP BY ${order.mkString(", ")}"
+            }
+            .mkString(" UNION ALL ")
       DiffQuery(f"s$i%04d", sql, false, "shared")
     }
+
+  /** The sources that join tables with inner joins only. */
+  private lazy val InnerJoins: List[Source] =
+    Sources.filter(s => s.from.contains(" JOIN ") && !s.from.contains(" LEFT "))
+
+  /** A join condition of a source's FROM clause: its two columns. */
+  private val Condition = """ON (\w+) = (\w+)""".r
 
   /** Scalar subqueries that answer several rows, so that DuckDB's guard (`CASE WHEN count > 1 THEN
     * error(...) ELSE first END` over the subquery's rows) raises its error alone and composed
@@ -496,8 +530,13 @@ object DifferentialQueries:
     * only one part reads (sh4); grouped parts on one key with other predicates and calls (sh5); one
     * subtree read twice (sh6, a join and an aggregate); parts joining three tables under other
     * predicates on two of them (sh7); DECIMAL columns under BETWEEN with integer bounds, which
-    * DuckDB's binder casts to a wider DECIMAL, a cast that cannot fail (sh8). Each with how many
-    * consumers each share its facts offer has, in share id order, so that no case drops out unseen.
+    * DuckDB's binder casts to a wider DECIMAL, a cast that cannot fail (sh8); two parts grouping
+    * one join of lineitem and orders by the same keys listed in other orders, so that the
+    * aggregates do not group and the joins under them do, every column the join keeps read and all
+    * of them BIGINTs, with a count (sh9) and with none, one of them as GROUP BY ALL (sh10):
+    * BUILD_SIDE_PROBE_SIDE, after the shares are built, swaps one part's join and so moves its
+    * columns, which only their bindings tell apart. Each with how many consumers each share its
+    * facts offer has, in share id order, so that no case drops out unseen.
     */
   val Shared: List[(DiffQuery, List[Int])] = List(
     DiffQuery(
@@ -579,7 +618,28 @@ object DifferentialQueries:
         "l_orderkey) AS a3",
       false,
       "sharing"
-    ) -> List(3)
+    ) -> List(3),
+    DiffQuery(
+      "sh9",
+      "SELECT l_orderkey AS k1, o_orderkey AS k2, l_suppkey AS k3, o_custkey AS k4, count(*) AS " +
+        "a1 FROM lineitem JOIN orders ON l_orderkey = o_orderkey WHERE l_quantity < 24 GROUP BY " +
+        "l_orderkey, o_orderkey, l_suppkey, o_custkey UNION ALL SELECT l_orderkey AS k1, " +
+        "o_orderkey AS k2, l_suppkey AS k3, o_custkey AS k4, count(*) AS a1 FROM lineitem JOIN " +
+        "orders ON l_orderkey = o_orderkey WHERE l_returnflag = 'R' GROUP BY o_custkey, " +
+        "l_suppkey, o_orderkey, l_orderkey",
+      false,
+      "sharing"
+    ) -> List(2),
+    DiffQuery(
+      "sh10",
+      "SELECT l_orderkey AS k1, o_orderkey AS k2, l_suppkey AS k3, o_custkey AS k4 FROM lineitem " +
+        "JOIN orders ON l_orderkey = o_orderkey WHERE l_quantity < 24 GROUP BY ALL UNION ALL " +
+        "SELECT l_orderkey AS k1, o_orderkey AS k2, l_suppkey AS k3, o_custkey AS k4 FROM " +
+        "lineitem JOIN orders ON l_orderkey = o_orderkey WHERE l_returnflag = 'R' GROUP BY " +
+        "o_custkey, l_suppkey, o_orderkey, l_orderkey",
+      false,
+      "sharing"
+    ) -> List(2)
   )
 
   /** Statements whose facts must offer no share, with why: a predicate that may raise where the

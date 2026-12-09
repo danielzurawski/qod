@@ -33,6 +33,12 @@ struct ShareGroup {
 	//! blocks with plan A's by these, not by place alone.
 	std::vector<std::vector<duckdb::idx_t>> gets;
 	std::vector<std::string> fulls;
+	//! Each block's output bindings right before BUILD_SIDE_PROBE_SIDE (RecordBlockOrders), empty for a block no
+	//! longer in the plan there. UNUSED_COLUMNS has cut a block to the columns read above it by then, as it cut the
+	//! block's compensation in plan B, and numbered them as they stay; BUILD_SIDE_PROBE_SIDE may then swap a join's
+	//! children, which moves a block's columns, each keeping its binding. PlanShares puts each compensation in its
+	//! block's final order from these.
+	std::vector<duckdb::vector<duckdb::ColumnBinding>> before_build_side;
 };
 
 //! What one get scans: its table function and its table entry (null for a table function over no table).
@@ -56,11 +62,19 @@ std::vector<duckdb::LogicalOperator *> BlockRegion(duckdb::LogicalOperator &bloc
 //! `root` is read, never changed.
 std::vector<ShareGroup> FindShareGroups(duckdb::ClientContext &context, duckdb::LogicalOperator &root);
 
+//! Fills each group's `before_build_side` from the plan at `root`, where OptimizeForFacts runs `before_build_side`.
+void RecordBlockOrders(duckdb::LogicalOperator &root, std::vector<ShareGroup> &groups);
+
 //! Plans `sql` again on a child binder of `facts.binder` (table indexes never collide with plan A's), finds the groups
 //! there where plan A found `groups` (the same skeletons, block counts and `identical`, in the same order: else no
 //! share at all), builds each group's cover and compensations (shared scans design, "Cover (on plan B)"), and keeps a
 //! share only when every block of plan A is still in `facts.plan`, none is a materialized CTE's definition there
 //! (a pass after the finder can make it one), and each compensation answers its block's types.
+//! A cover's columns keep the order they had where it was built (a projection over it fixes them, as DuckDB's binder
+//! ends every CTE definition with one), since its references read it by position. A block may still move its columns
+//! afterwards (a join whose children BUILD_SIDE_PROBE_SIDE swaps): each compensation is put in its block's final order,
+//! column by column through the bindings `groups` recorded before that pass, and a share whose block's final columns
+//! are not exactly those bindings, each once, is dropped.
 //! `gets` is PlanGets of plan A where `groups` were found. Plan B's block i of a group is plan A's block i only when
 //! it is the same block of the statement: plan B's gets are plan A's shifted by one constant, the block's gets are A's
 //! block's shifted, and their FULL signatures agree; a group that cannot be paired so gets no share.

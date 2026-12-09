@@ -120,6 +120,10 @@
         {
           "mode" : "final",
           "op" : 74
+        },
+        {
+          "mode" : "whole",
+          "op" : 75
         }
       ],
       "outputs" : [
@@ -127,7 +131,7 @@
       ],
       "reads" : [
       ],
-      "root" : 74,
+      "root" : 75,
       "tasks" : 1
     },
     {
@@ -135,77 +139,77 @@
       "inputs" : [
         {
           "exchange" : 1,
-          "op" : 75,
+          "op" : 76,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 77,
+          "op" : 78,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 79,
+          "op" : 80,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 81,
+          "op" : 82,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 83,
+          "op" : 84,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 85,
+          "op" : 86,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 87,
+          "op" : 88,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 89,
+          "op" : 90,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 91,
+          "op" : 92,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 93,
+          "op" : 94,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 95,
+          "op" : 96,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 97,
+          "op" : 98,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 99,
+          "op" : 100,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 101,
+          "op" : 102,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 103,
+          "op" : 104,
           "slot" : 0
         }
       ],
@@ -380,10 +384,6 @@
         },
         {
           "mode" : "whole",
-          "op" : 75
-        },
-        {
-          "mode" : "whole",
           "op" : 76
         },
         {
@@ -497,6 +497,10 @@
         {
           "mode" : "whole",
           "op" : 104
+        },
+        {
+          "mode" : "whole",
+          "op" : 105
         }
       ],
       "outputs" : [

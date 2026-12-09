@@ -162,6 +162,10 @@
         {
           "mode" : "final",
           "op" : 29
+        },
+        {
+          "mode" : "whole",
+          "op" : 30
         }
       ],
       "outputs" : [
@@ -169,7 +173,7 @@
       ],
       "reads" : [
       ],
-      "root" : 29,
+      "root" : 30,
       "tasks" : 1
     },
     {
@@ -177,12 +181,12 @@
       "inputs" : [
         {
           "exchange" : 1,
-          "op" : 30,
+          "op" : 31,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 32,
+          "op" : 33,
           "slot" : 0
         }
       ],
@@ -209,10 +213,6 @@
         },
         {
           "mode" : "whole",
-          "op" : 30
-        },
-        {
-          "mode" : "whole",
           "op" : 31
         },
         {
@@ -222,6 +222,10 @@
         {
           "mode" : "whole",
           "op" : 33
+        },
+        {
+          "mode" : "whole",
+          "op" : 34
         }
       ],
       "outputs" : [

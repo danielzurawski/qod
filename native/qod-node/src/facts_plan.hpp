@@ -175,6 +175,9 @@ struct SharePlan {
 		duckdb::LogicalOperator *op = nullptr;
 		//! Its compensation, in `FactsPlan::shared_plan`: answers `op`'s columns, in order and of its types.
 		duckdb::LogicalOperator *replacement = nullptr;
+		//! Where each column of the compensation as built (its block's columns in the order they had before
+		//! BUILD_SIDE_PROBE_SIDE) is among `op`'s final columns, which PlanShares put it in: each position once.
+		std::vector<duckdb::idx_t> places;
 	};
 	//! The materialized CTE plan B defines the cover as; every compensation reads it through a CTE reference of it.
 	duckdb::TableIndex cte_index;
@@ -228,11 +231,14 @@ FactsOptimizer FactsOptimizerHandling(duckdb::OptimizerType type);
 //! `plan` (bound and decorrelated) through the allowlisted optimizers, in DuckDB 2.0.1's order. `at_join_elimination`
 //! sees the plan where the node runs JOIN_ELIMINATION, which the facts leave out: after JOIN_ORDER, before
 //! UNUSED_COLUMNS. `at_shares` sees (and may replace) the plan right after it: where the shared scans' groups are
-//! found (plan A) and their covers built (plan B).
+//! found (plan A) and their covers built (plan B). `before_build_side` sees the plan right before
+//! BUILD_SIDE_PROBE_SIDE, the one pass after `at_shares` that moves an operator's columns (it swaps a join's children,
+//! each column keeping its binding): where plan A's blocks record their column order (RecordBlockOrders).
 duckdb::unique_ptr<duckdb::LogicalOperator>
 OptimizeForFacts(duckdb::Binder &binder, duckdb::ClientContext &context, duckdb::unique_ptr<duckdb::LogicalOperator> plan,
                  const std::function<void(duckdb::LogicalOperator &)> &at_join_elimination,
-                 const std::function<void(duckdb::unique_ptr<duckdb::LogicalOperator> &)> &at_shares);
+                 const std::function<void(duckdb::unique_ptr<duckdb::LogicalOperator> &)> &at_shares,
+                 const std::function<void(duckdb::LogicalOperator &)> &before_build_side);
 
 //! `sql` planned again for its facts on `context`, inside its current transaction. A statement that is not one
 //! SELECT, or holds a parameter or a function that keeps it on one node, is answered with a refusal and no plan.

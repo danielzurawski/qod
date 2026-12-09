@@ -350,6 +350,17 @@ std::vector<ShareGroup> FindShareGroups(ClientContext &context, LogicalOperator 
 	return kept;
 }
 
+void RecordBlockOrders(LogicalOperator &root, std::vector<ShareGroup> &groups) {
+	for (auto &group : groups) {
+		group.before_build_side.clear();
+		for (auto *block : group.blocks) {
+			// A block a pass removed is not read: Reaches compares its address only.
+			group.before_build_side.push_back(Reaches(root, block) ? block->GetColumnBindings()
+			                                                       : vector<ColumnBinding>());
+		}
+	}
+}
+
 
 // ---------------------------------------------------------------------------------------------------------------
 // Covers and compensations (plan B). Shared scans design, "Cover (on plan B)": the rules are numbered as there.
@@ -1022,7 +1033,8 @@ CallPositions CoverAggregate(LogicalAggregate &aggregate, Prepared &p) {
 	return out;
 }
 
-//! The cover as its compensations read it: the CTE's index, columns and estimate, and its bindings.
+//! The cover as its compensations read it: the CTE's index, columns and estimate, and, for each column, the binding of
+//! the cover's operators it reads (the projection over the cover reads `bindings[c]` as its column c).
 struct CoverShape {
 	TableIndex cte_index;
 	vector<LogicalType> types;
@@ -1108,12 +1120,24 @@ Built Apply(Binder &binder, unique_ptr<LogicalOperator> &root, Prepared &p) {
 		shape.aggregate = &cover->Cast<LogicalAggregate>();
 		shape.positions = CoverAggregate(*shape.aggregate, p);
 	}
-	// Rule 8: the CTE. Its references answer what the cover's top answers, once CoverBase removed a filter left empty.
+	// Rule 8: the CTE. Its references answer what the cover's top answers, once CoverBase removed a filter left empty,
+	// and read it by position. A projection over the cover fixes the order its columns have here, as DuckDB's binder
+	// ends every CTE definition with one: a later pass moves a join's columns (BUILD_SIDE_PROBE_SIDE swaps its
+	// children, each column keeping its binding), never a projection's.
 	cover->ResolveOperatorTypes();
-	shape.cte_index = binder.GenerateTableIndex();
-	shape.types = cover->types;
 	shape.bindings = cover->GetColumnBindings();
 	shape.estimate = cover->estimated_cardinality;
+	vector<unique_ptr<Expression>> columns;
+	for (idx_t c = 0; c < shape.bindings.size(); c++) {
+		columns.push_back(make_uniq<BoundColumnRefExpression>(cover->types[c], shape.bindings[c]));
+	}
+	auto pinned = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(columns));
+	pinned->SetEstimatedCardinality(shape.estimate);
+	pinned->children.push_back(std::move(cover));
+	pinned->ResolveOperatorTypes();
+	cover = std::move(pinned);
+	shape.cte_index = binder.GenerateTableIndex();
+	shape.types = cover->types;
 	for (idx_t c = 0; c < shape.types.size(); c++) {
 		shape.names.emplace_back(Identifier("c" + std::to_string(c)));
 	}
@@ -1193,6 +1217,54 @@ bool SameBlocks(const ShareGroup &b, const ShareGroup &a, idx_t offset) {
 	return true;
 }
 
+//! Where each of `before`'s bindings is among `after`'s, when `after` holds exactly `before`'s bindings, each once:
+//! BUILD_SIDE_PROBE_SIDE swapping a join's children moves its columns, each keeping its binding. False otherwise (a
+//! block no longer in the plan where its order was recorded, or a column a later pass renumbered or dropped).
+bool PlacesOf(const vector<ColumnBinding> &before, const vector<ColumnBinding> &after, std::vector<idx_t> &places) {
+	places.clear();
+	if (before.empty() || before.size() != after.size()) {
+		return false;
+	}
+	std::vector<bool> taken(after.size(), false);
+	for (auto &binding : before) {
+		idx_t at = 0;
+		while (at < after.size() && (taken[at] || !(after[at] == binding))) {
+			at++;
+		}
+		if (at == after.size()) {
+			return false;
+		}
+		taken[at] = true;
+		places.push_back(at);
+	}
+	return true;
+}
+
+//! Puts the compensation at `slot` (in plan B) in its block's final column order: its column j moves to `places[j]`,
+//! under a fresh table index. Plan B answers as before: a projection put over it under its former index answers its
+//! columns in their former order, so every operator above reads what it read, a projection map's positions included.
+void Reorder(Binder &binder, unique_ptr<LogicalOperator> &slot, const std::vector<idx_t> &places) {
+	auto &projection = slot->Cast<LogicalProjection>();
+	auto former_index = projection.table_index;
+	vector<unique_ptr<Expression>> moved(places.size());
+	for (idx_t j = 0; j < places.size(); j++) {
+		moved[places[j]] = std::move(projection.expressions[j]);
+	}
+	projection.expressions = std::move(moved);
+	projection.table_index = binder.GenerateTableIndex();
+	projection.ResolveOperatorTypes();
+	vector<unique_ptr<Expression>> former;
+	for (idx_t j = 0; j < places.size(); j++) {
+		former.push_back(make_uniq<BoundColumnRefExpression>(
+		    projection.types[places[j]], ColumnBinding(projection.table_index, ProjectionIndex(places[j]))));
+	}
+	auto restore = make_uniq<LogicalProjection>(former_index, std::move(former));
+	restore->SetEstimatedCardinality(projection.estimated_cardinality);
+	restore->children.push_back(std::move(slot));
+	restore->ResolveOperatorTypes();
+	slot = std::move(restore);
+}
+
 constexpr const char *kShareCtePrefix = "qod_share_";
 
 void PlanSharesOnce(ClientContext &context, const std::string &sql, FactsPlan &facts,
@@ -1240,7 +1312,9 @@ void PlanSharesOnce(ClientContext &context, const std::string &sql, FactsPlan &f
 			                        root->SetEstimatedCardinality(root_estimate);
 			                        built.push_back(std::move(one));
 		                        }
-	                        });
+	                        },
+	                        // A compensation's top is a projection, whose columns no pass moves.
+	                        [](LogicalOperator &) {});
 	if (built.empty()) {
 		return;
 	}
@@ -1270,14 +1344,18 @@ void PlanSharesOnce(ClientContext &context, const std::string &sql, FactsPlan &f
 		}
 	};
 	find_definitions(*facts.plan);
+	bool reordered = false;
 	for (idx_t b = 0; b < built.size(); b++) {
 		auto &one = built[b];
 		auto &group = groups[one.group];
 		// Every reference reads the cover's columns as the cover answers them (a pass that changed the cover's width
-		// without its references', DUPLICATE_GROUPS on a cover aggregate say, drops the share).
+		// without its references' drops the share). The cover's top is still a projection, Apply's or the one
+		// UNUSED_COLUMNS puts over it to prune it, so its columns are in the order its references read.
 		std::vector<LogicalCTERef *> refs;
 		RefsOf(*plan, one.cte_index, refs);
-		bool keep = Reaches(*covers[b], one.cover_top) && refs.size() == group.blocks.size();
+		bool keep = covers[b]->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+		            Reaches(*covers[b], one.cover_top) && refs.size() == group.blocks.size() &&
+		            group.before_build_side.size() == group.blocks.size();
 		for (auto *ref : refs) {
 			keep = keep && ref->chunk_types == covers[b]->types;
 		}
@@ -1288,13 +1366,36 @@ void PlanSharesOnce(ClientContext &context, const std::string &sql, FactsPlan &f
 			auto *block = group.blocks[i];
 			auto *replacement = one.replacements[i];
 			keep = Reaches(*facts.plan, block) && !definitions.count(block) && Reaches(*plan, replacement) &&
-			       block->types == replacement->types &&
-			       block->GetColumnBindings().size() == replacement->GetColumnBindings().size();
-			share.consumers.push_back({block, replacement});
+			       replacement->type == LogicalOperatorType::LOGICAL_PROJECTION;
+			// The compensation answers its block's columns in the order they had before BUILD_SIDE_PROBE_SIDE (each
+			// cut by UNUSED_COLUMNS to what is read above it); the block's own may have moved since. Each column is
+			// paired with its place among the block's final columns, and every place is taken once, or no share.
+			std::vector<idx_t> places;
+			keep = keep && PlacesOf(group.before_build_side[i], block->GetColumnBindings(), places) &&
+			       replacement->GetColumnBindings().size() == places.size() &&
+			       replacement->types.size() == places.size() && block->types.size() == places.size();
+			for (idx_t j = 0; keep && j < places.size(); j++) {
+				keep = replacement->types[j] == block->types[places[j]];
+			}
+			share.consumers.push_back({block, replacement, std::move(places)});
 		}
-		if (keep) {
-			facts.shares.push_back(std::move(share));
+		if (!keep) {
+			continue;
 		}
+		for (auto &consumer : share.consumers) {
+			bool moved = false;
+			for (idx_t j = 0; j < consumer.places.size(); j++) {
+				moved = moved || consumer.places[j] != j;
+			}
+			if (moved) {
+				Reorder(*binder, *SlotOf(plan, consumer.replacement), consumer.places);
+				reordered = true;
+			}
+		}
+		facts.shares.push_back(std::move(share));
+	}
+	if (reordered) {
+		plan->ResolveOperatorTypes();
 	}
 	if (!facts.shares.empty()) {
 		facts.shared_binder = std::move(binder);
@@ -1373,7 +1474,9 @@ void ApplyShares(FactsPlan &facts, const FactsIds &ids, const std::vector<int64_
 			auto &replacement_slot = SlotOf(*facts.shared_plan, consumer.replacement);
 			auto old_bindings = block_slot->GetColumnBindings();
 			auto new_bindings = replacement_slot->GetColumnBindings();
-			// PlanShares keeps a share only when each compensation answers its block's columns, in order and types.
+			// PlanShares put each compensation's columns in its block's final order, one column per place of the block
+			// (PlacesOf), each of the block's type, and dropped a share where it could not: the pairing is by position.
+			// The writer planned these facts the same way, so only the width and types are checked again here.
 			if (old_bindings.size() != new_bindings.size() || block_slot->types != replacement_slot->types) {
 				throw StageRefusal("unrenderable", "a compensation of another shape than its block");
 			}

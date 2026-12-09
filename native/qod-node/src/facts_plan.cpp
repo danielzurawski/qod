@@ -131,7 +131,8 @@ FactsOptimizer FactsOptimizerHandling(OptimizerType type) {
 
 unique_ptr<LogicalOperator> OptimizeForFacts(Binder &binder, ClientContext &context, unique_ptr<LogicalOperator> plan,
                                              const std::function<void(LogicalOperator &)> &at_join_elimination,
-                                             const std::function<void(unique_ptr<LogicalOperator> &)> &at_shares) {
+                                             const std::function<void(unique_ptr<LogicalOperator> &)> &at_shares,
+                                             const std::function<void(LogicalOperator &)> &before_build_side) {
 	// The optimizer object only holds the context, the binder and the expression rewriter's rules: nothing here
 	// goes through Optimizer::Optimize, whose disabled_optimizers check reads the database's global setting.
 	Optimizer optimizer(binder, context);
@@ -211,6 +212,10 @@ unique_ptr<LogicalOperator> OptimizeForFacts(Binder &binder, ClientContext &cont
 		RemoveDuplicateGroups remove(optimizer);
 		remove.VisitOperator(*plan);
 	});
+	// Where plan A's blocks record their column order: UNUSED_COLUMNS and DUPLICATE_GROUPS have cut their columns to
+	// what is read and numbered them as they stay, and BUILD_SIDE_PROBE_SIDE may now swap a join's children, which
+	// moves its columns, each keeping its binding.
+	before_build_side(*plan);
 	run(OptimizerType::BUILD_SIDE_PROBE_SIDE, [&] {
 		BuildProbeSideOptimizer build_probe(context, *plan);
 		build_probe.VisitOperator(*plan);
@@ -1097,7 +1102,8 @@ FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 		    if (!groups.empty()) {
 			    gets = PlanGets(*at);
 		    }
-	    });
+	    },
+	    [&](LogicalOperator &at) { RecordBlockOrders(at, groups); });
 	if (VolatileOnEliminableSide(*plan)) {
 		facts.refusal = "volatile_function";
 		return facts;
