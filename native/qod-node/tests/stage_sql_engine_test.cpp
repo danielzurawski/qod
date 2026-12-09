@@ -471,6 +471,12 @@ int main() {
 		         "CREATE TABLE v AS SELECT i::BIGINT AS a, (CASE WHEN i % 10 = 0 THEN i + 1 ELSE i END)::BIGINT AS b "
 		         "FROM range(0, 1000, 2) r(i)",
 		         "table v");
+		// A DATE and a DECIMAL(7,2) key: a day of 2000 per row, prices from -99.75 to its type's greatest value.
+		ExpectOk(setup,
+		         "CREATE TABLE kd AS SELECT DATE '2000-01-01' + i::INTEGER AS d, "
+		         "(CASE WHEN i = 365 THEN 99999.99 ELSE i * 0.25 - 99.75 END)::DECIMAL(7,2) AS p, "
+		         "'g' || (i % 3)::VARCHAR AS g FROM range(366) r(i)",
+		         "table kd");
 	}
 
 	// ---- An average split over an exact type is the double one node computes, whichever form DuckDB gives it there.
@@ -1128,6 +1134,43 @@ int main() {
 			}
 		}
 		Expect(kept_tasks == 3, "each of the three cut tasks keeps the key range (" + std::to_string(kept_tasks) + ")");
+		// The stage reading t, and only it, holds the keep: in every one of its tasks.
+		auto reading_tasks = [](const Rendered &r, int64_t stage) {
+			int64_t n = 0;
+			for (auto &task : r.tasks) {
+				n += task.stage == stage ? 1 : 0;
+			}
+			return n;
+		};
+		auto whole = Render(planner, count_in_range, [&](const Planned &p) {
+			return WholeUnderGather(p, p.Of("aggregate")[0], 1, {Whole(p.Get("t"), {keep})});
+		});
+		Expect(whole.error.empty(), "a whole kept read renders (" + whole.error + ")");
+		auto whole_kept = 0;
+		for (auto &task : whole.tasks) {
+			auto keeps = task.sql.find(">= CAST('200' AS BIGINT)") != std::string::npos &&
+			             task.sql.find("<= CAST('400' AS BIGINT)") != std::string::npos;
+			auto what = task.stage == 0 ? " keeps" : " does not repeat";
+			Expect(keeps == (task.stage == 0),
+			       "the whole read's task of stage " + std::to_string(task.stage) + what + " the key range");
+			whole_kept += keeps ? 1 : 0;
+		}
+		Expect(whole_kept == reading_tasks(whole, 0) && whole_kept == 1,
+		       "the whole read's one task keeps the key range (" + std::to_string(whole_kept) + ")");
+		auto none = Render(planner, "SELECT count(*) AS c FROM t WHERE k < 0", [](const Planned &p) {
+			return WholeUnderGather(p, p.Of("aggregate")[0], 1,
+			                        {Whole(p.Get("t"), {KeepText("k", "BIGINT", std::nullopt, std::nullopt)})});
+		});
+		Expect(none.error.empty(), "a read kept to no key renders (" + none.error + ")");
+		auto none_kept = 0;
+		for (auto &task : none.tasks) {
+			auto where = task.sql.find("WHERE");
+			if (task.stage == 0 && where != std::string::npos && task.sql.find("false", where) != std::string::npos) {
+				none_kept++;
+			}
+		}
+		Expect(none_kept == reading_tasks(none, 0) && none_kept == 1,
+		       "the read kept to no key has false in its task's WHERE (" + std::to_string(none_kept) + ")");
 		auto keep_one = [](const std::string &keep_text) {
 			return [keep_text](const Planned &p) {
 				return WholeUnderGather(p, p.Of("aggregate")[0], 1, {Whole(p.Get("t"), {keep_text})});
@@ -1144,6 +1187,40 @@ int main() {
 		        "QoD: bad stage graph: a keep's bounds out of order");
 		Refused(node, "a keep column the table lacks", count_in_range,
 		        keep_one(KeepText("nope", "BIGINT", "1", "2")), "QoD: unrenderable: a keep column the table lacks");
+	}
+	// ---- A key range on a DATE and on a DECIMAL(7,2) column: bounds written as DuckDB writes the type's values.
+	{
+		auto on_kd = [](const std::string &keep_text) {
+			return [keep_text](const Planned &p) {
+				return WholeUnderGather(p, p.Of("aggregate")[0], 1, {Whole(p.Get("kd"), {keep_text})});
+			};
+		};
+		// Each composes to the statement's own answer, and its one reading task writes both bounds cast to the type.
+		// The statement keeps the same rows by other bounds, so that the keep's text is its own and the answer holds
+		// only if the keep keeps its bounds' own rows.
+		auto kept_as = [&](const std::string &what, const std::string &sql, const std::string &keep_text,
+		                   const std::string &lo, const std::string &hi) {
+			Composes(node, what, sql, on_kd(keep_text), false);
+			duckdb::Connection planner(node.db);
+			auto rendered = Render(planner, sql, on_kd(keep_text));
+			Expect(rendered.error.empty(), what + ": renders (" + rendered.error + ")");
+			auto kept = 0;
+			for (auto &task : rendered.tasks) {
+				if (task.stage == 0 && task.sql.find(">= " + lo) != std::string::npos &&
+				    task.sql.find("<= " + hi) != std::string::npos) {
+					kept++;
+				}
+			}
+			Expect(kept == 1, what + ": its task keeps the range (" + std::to_string(kept) + ")");
+		};
+		kept_as("a read kept to a DATE key range",
+		        "SELECT g, count(*) AS c FROM kd WHERE d > DATE '2000-01-31' AND d < DATE '2000-03-16' GROUP BY g",
+		        KeepText("d", "DATE", "2000-02-01", "2000-03-15"), "CAST('2000-02-01' AS DATE)",
+		        "CAST('2000-03-15' AS DATE)");
+		kept_as("a read kept to a DECIMAL(7,2) key range",
+		        "SELECT g, count(*) AS c, sum(p) AS s FROM kd WHERE p > -12.75 GROUP BY g",
+		        KeepText("p", "DECIMAL(7,2)", "-12.50", "99999.99"), "CAST('-12.50' AS DECIMAL(7, 2))",
+		        "CAST('99999.99' AS DECIMAL(7, 2))");
 	}
 	// A type DuckDB reads, but not the column's own: TIMESTAMPTZ bounds would not order as a TIMESTAMP's values.
 	Refused(
