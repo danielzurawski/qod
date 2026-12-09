@@ -4,6 +4,7 @@
 // (pushdown, join order, decorrelation, TopN). Built with -DQOD_NODE_TESTS=ON, run by CTest.
 
 #include "facts_plan.hpp"
+#include "facts_expressions.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -608,6 +609,34 @@ int main() {
 		Expect(facts.types.size() == 1 && facts.types[0].ToString() == "INTEGER", "the result's type");
 		Expect(facts.time_values.empty(), "no time value");
 	});
+
+	// The raise-free helpers are callable outside facts_plan.cpp (shared_scans.cpp uses them).
+	{
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE r(a INTEGER, b VARCHAR)");
+		// Rows, a NULL among them, so that statistics fold neither filter away: over an empty table both plan as an
+		// empty result, which holds no expression.
+		con.Query("INSERT INTO r VALUES (1, '1'), (2, '2'), (NULL, NULL)");
+		con.BeginTransaction();
+		auto plan = con.context->ExtractPlan("SELECT a FROM r WHERE a > 1 AND CAST(b AS INTEGER) > 0");
+		bool raises = false;
+		duckdb::unordered_map<duckdb::TableIndex, duckdb::LogicalOperator *> none;
+		duckdb::unordered_set<duckdb::TableIndex> read;
+		raises = qod::SubtreeHolds(*plan, none, read, [](const duckdb::Expression &e) { return qod::MayRaise(e); });
+		Expect(raises, "a CAST of text may raise (SubtreeHolds over MayRaise)");
+		auto clean = con.context->ExtractPlan("SELECT a FROM r WHERE a > 1 OR a IS NULL");
+		read.clear();
+		Expect(qod::SubtreeHolds(*clean, none, read,
+		                         [](const duckdb::Expression &e) {
+			                         return e.GetExpressionType() == duckdb::ExpressionType::OPERATOR_IS_NULL;
+		                         }),
+		       "the IS NULL is planned (a scan's pushed filter included)");
+		read.clear();
+		Expect(!qod::SubtreeHolds(*clean, none, read, [](const duckdb::Expression &e) { return qod::MayRaise(e); }),
+		       "a comparison and an IS NULL over columns raise nothing");
+		con.Rollback();
+	}
 
 	std::cout << "facts_plan_test: " << failures << " failures\n";
 	return failures ? 1 : 0;

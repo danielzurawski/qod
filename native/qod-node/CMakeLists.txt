@@ -240,6 +240,7 @@ if(QOD_NODE_ENGINE)
     src/exchange_node.cpp
     src/exchange_store.cpp
     src/exchange_tokens.cpp
+    src/facts_expressions.cpp
     src/facts_plan.cpp
     src/plan_facts.cpp
     src/plan_write.cpp
