@@ -204,7 +204,7 @@ int main() {
 	                     "a table's facts call");
 	Expect(decide_calls == before + 1, "a facts call is decided once, not again for its answer");
 	if (facts.kind == qod::JsonValue::Kind::OBJECT) {
-		Expect(facts.object.at("v").integer == qod::kPlanFactsVersion, "version 4");
+		Expect(facts.object.at("v").integer == qod::kPlanFactsVersion, "the facts version");
 		Expect(facts.object.at("refusal").string.empty(), "no refusal");
 		Expect(Ops(facts, "get").size() == 1 && Ops(facts, "aggregate").size() == 1, "a get and an aggregate");
 	}
@@ -292,6 +292,42 @@ int main() {
 	Expect(refusal_of(other_column, "SELECT w, avg(k) AS a FROM u GROUP BY w", "a column policy on another table")
 	           .empty(),
 	       "a column policy on another table refuses nothing");
+
+	// ---- v5: shares after the root; plan A's own ids as v4 has them.
+	try {
+		auto sql = std::string(
+		    "SELECT (SELECT count(*) FROM t WHERE k < 100) AS a, (SELECT sum(v) FROM t WHERE k >= 300) AS b");
+		auto facts = FactsOf(alice, Spec("u-alice", ""), sql, "two similar aggregates");
+		Expect(facts.Get("v", qod::JsonValue::Kind::INTEGER).integer == 5, "facts v5");
+		auto &shares = facts.Get("shares", qod::JsonValue::Kind::ARRAY).array;
+		Expect(shares.size() == 1, "one share");
+		auto root = facts.Get("root", qod::JsonValue::Kind::INTEGER).integer;
+		auto &ops = facts.Get("operators", qod::JsonValue::Kind::ARRAY).array;
+		if (shares.size() == 1) {
+			auto &share = shares[0];
+			auto cover = share.Get("cover", qod::JsonValue::Kind::INTEGER).integer;
+			Expect(cover > root, "the cover comes after the root");
+			for (auto &consumer : share.Get("consumers", qod::JsonValue::Kind::ARRAY).array) {
+				auto op = consumer.Get("op", qod::JsonValue::Kind::INTEGER).integer;
+				auto replacement = consumer.Get("replacement", qod::JsonValue::Kind::INTEGER).integer;
+				Expect(op <= root && replacement > cover, "a consumer in plan A, its compensation after the cover");
+				auto &consumer_op = ops.at(static_cast<size_t>(op));
+				auto &replacement_op = ops.at(static_cast<size_t>(replacement));
+				Expect(consumer.Get("from", qod::JsonValue::Kind::ARRAY).array.size() ==
+				           replacement_op.Get("output", qod::JsonValue::Kind::ARRAY).array.size(),
+				       "one from entry per output");
+				Expect(qod::CanonicalJson(consumer_op.Get("output", qod::JsonValue::Kind::ARRAY)) ==
+				           qod::CanonicalJson(replacement_op.Get("output", qod::JsonValue::Kind::ARRAY)),
+				       "a compensation answers its consumer's column ids");
+			}
+		}
+		// Plan A is v4's: the same statement's operators up to the root do not depend on the shares.
+		auto lone = FactsOf(alice, Spec("u-alice", ""), "SELECT (SELECT count(*) FROM t WHERE k < 100) AS a",
+		                    "one aggregate");
+		Expect(lone.Get("shares", qod::JsonValue::Kind::ARRAY).array.empty(), "nothing to share: shares is empty");
+	} catch (std::exception &error) {
+		Expect(false, std::string("v5 facts: ") + error.what());
+	}
 
 	// ---- refusals come back as facts, not errors
 	auto refused = FactsOf(alice, Spec("u-alice", ""), "SELECT random() AS r", "a volatile statement's facts call");
