@@ -440,3 +440,25 @@ class NodeLoadTrackerSpec extends AnyFlatSpec with Matchers:
     t.snapshot("n1").runClaims shouldBe 0
     h.release()
     t.snapshot("n1").runClaims shouldBe 0
+
+  it should "book a task in its own counters, never as a served statement" in:
+    val t = new NodeLoadTracker
+    t.onStart("n1")
+    t.onFinish("n1", 10L)
+    val before  = t.snapshot("n1")
+    val pBefore = t.latencyPercentiles("n1")
+    t.recordTask("n1", 5000L)
+    t.recordTask("n1", 3000L)
+    val after = t.snapshot("n1")
+    after.tasksRun shouldBe 2L
+    after.taskTimeMs shouldBe 8000L
+    after.totalServed shouldBe before.totalServed
+    after.ewmaMs shouldBe before.ewmaMs
+    after.inFlight shouldBe before.inFlight
+    after.held shouldBe before.held
+    t.latencyPercentiles("n1") shouldBe pBefore
+
+  it should "book no task on a node it does not track" in:
+    val t = new NodeLoadTracker
+    t.recordTask("gone", 40L)
+    t.snapshotAll.contains("gone") shouldBe false

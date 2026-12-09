@@ -220,6 +220,26 @@ final class NodeLoadTracker(
     }
     percentiles.computeIfAbsent(nodeId, _ => new LatencyRing(latencyWindow)).record(latencyMs)
 
+  /** A task of a distributed run that `nodeId` answered after `latencyMs` (`TaskBooking`): one task
+    * and its time, in counters of their own. Not a served statement: in-flight, `totalServed`,
+    * `ewmaMs` and the latency percentiles stay as they are, so routing and the statement figures
+    * read statements only. A task runs under a run claim, never a slot, so nothing is given back. A
+    * node no longer tracked (trimmed while its task ran) books nothing, as [[releaseClaim]].
+    */
+  def recordTask(nodeId: String, latencyMs: Long): Unit =
+    state.computeIfPresent(
+      nodeId,
+      (_, e) =>
+        e.copy(
+          load = e.load.copy(
+            tasksRun = e.load.tasksRun + 1,
+            taskTimeMs = e.load.taskTimeMs + math.max(0L, latencyMs)
+          ),
+          touched = writes.incrementAndGet()
+        )
+    )
+    ()
+
   /** Snapshot of (p50, p95, p99) for the node. (0,0,0) when no samples have been recorded yet.
     */
   def latencyPercentiles(nodeId: String): (Double, Double, Double) =

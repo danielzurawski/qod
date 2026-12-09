@@ -29,7 +29,9 @@ class NodeInfoCodecSpec extends AnyFlatSpec with Matchers:
     duckdbTempStorageBytes = Some(1024L),
     duckdbSpillFiles = Some(2L),
     duckdbSpillBytes = Some(4096L),
-    runClaims = 2
+    runClaims = 2,
+    tasksRun = 7L,
+    taskTimeMs = 12500L
   )
 
   "NodeInfo codec" should "round-trip every field including the engine stats" in:
@@ -55,3 +57,12 @@ class NodeInfoCodecSpec extends AnyFlatSpec with Matchers:
     decode[NodeInfo](
       """{"nodeId":"n1","role":"Dual","host":"h","port":1}"""
     ).toOption.get.runClaims shouldBe 0
+
+  it should "carry a node's task counters on the wire, and read a legacy body as none" in:
+    val o = full.asJson.asObject.get
+    o("tasksRun").flatMap(_.asNumber).flatMap(_.toLong) shouldBe Some(7L)
+    o("taskTimeMs").flatMap(_.asNumber).flatMap(_.toLong) shouldBe Some(12500L)
+    val legacy =
+      decode[NodeInfo]("""{"nodeId":"n1","role":"Dual","host":"h","port":1}""").toOption.get
+    legacy.tasksRun shouldBe 0L
+    legacy.taskTimeMs shouldBe 0L

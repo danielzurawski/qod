@@ -122,6 +122,15 @@
   "run" badge beside its in-flight count, and a Busy nodes metric counts nodes with a statement in
   flight or a run's task. Each node of a pool response (`GET /api/pool/list` and the pool writes)
   carries `runClaims`, replica-local like the other node metrics.
+- **Each node counts the tasks of distributed runs it answered.** A task did not count anywhere,
+  so a node that spent a minute on a run's tasks read as having served nothing. Each node of a pool
+  response now carries `tasksRun` and `taskTimeMs`, replica-local (a task timed from its send to
+  its answer; one that never reached its node, or was interrupted or cancelled, is not counted),
+  apart from the statement figures: neither moves
+  `totalServed`, QPS, the latency average or percentiles, nor routing, which reads the latency
+  average. The Nodes page shows a Tasks column (the count and the average time) and a Tasks run
+  metric for the nodes of pools whose split is on, only while `QOD_SPLIT_ENABLED` holds;
+  `GET /api/config/client` carries that switch as `splitEnabled`.
 
 ### Changed
 

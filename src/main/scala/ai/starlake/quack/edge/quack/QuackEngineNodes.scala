@@ -12,7 +12,7 @@ import ai.starlake.quack.edge.adapter.{
 import ai.starlake.quack.edge.authz.NodePrincipal
 import ai.starlake.quack.model.RunningNode
 import ai.starlake.quack.split.SplitDecider
-import ai.starlake.quack.split.engine.{EngineNodes, EngineReasons, TaskAnswer}
+import ai.starlake.quack.split.engine.{EngineNodes, EngineReasons, TaskAnswer, TaskBooking}
 import cats.effect.{IO, Outcome, Resource}
 import org.apache.arrow.memory.BufferAllocator
 import org.apache.arrow.vector.ipc.ArrowReader
@@ -31,7 +31,9 @@ import scala.concurrent.duration.*
   * fails the task. On every end but a clean answer, a cancel included, the link sends a
   * CANCEL_REQUEST, then closes with a DISCONNECT, each bounded by [[QuackEngineNodes.EndWithin]];
   * the open is bounded by the lease. Nothing of a node's error leaves this class but its reason
-  * ([[EngineReasons.ofTask]]).
+  * ([[EngineReasons.ofTask]]). Once its link opened, each task is booked in its node's task
+  * counters from its send to its answer ([[TaskBooking]]); a link that never opened books nothing,
+  * and the CANCEL_REQUEST and DISCONNECT fall outside the booked time.
   */
 final class QuackEngineNodes(
     tracker: NodeLoadTracker,
@@ -64,8 +66,10 @@ final class QuackEngineNodes(
     link(node, principal).use {
       case Left(_)  => IO.pure(TaskAnswer.Ended(EngineReasons.TaskFailed))
       case Right(l) =>
-        IO.race(heartbeats(l), collect(l, sql))
-          .map(_.merge)
+        TaskBooking
+          .timed(ms => tracker.recordTask(node.nodeId, ms))(
+            IO.race(heartbeats(l), collect(l, sql)).map(_.merge)
+          )
           .guaranteeCase {
             case Outcome.Succeeded(answer) =>
               answer.flatMap {
