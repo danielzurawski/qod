@@ -1139,6 +1139,44 @@ class FlightEdgeLimitsSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
       h.shutdown()
   }
 
+  it should "tell a client to reconnect when refused statements spend its read budget" in {
+    val h      = boot(identity, tls = true)
+    val client = overTls(h.port)
+    try
+      val query = FlightSql.CommandStatementQuery
+        .newBuilder()
+        .setQuery(s"SELECT '${"x" * (18 * 1024)}' AS v")
+        .build()
+      val message = descriptorMessage(ProtoAny.pack(query).toByteArray)
+      val frames  = message.grouped(8192).toList
+      val refused = client.inOneWrite {
+        (1 to 5).map { _ =>
+          val stream = client.open(
+            "GetFlightInfo",
+            identityAnd("Bearer expired-session")
+          )
+          frames.init.foreach(client.data(stream, _))
+          client.data(stream, frames.last, end = true)
+          stream
+        }
+      }
+      client.await(5000)(
+        refused.forall(client.status(_).contains(GrpcUnauthenticated))
+      ) shouldBe true
+      client.await(2000)(client.receivedGoAway) shouldBe true
+
+      val fresh = overTls(h.port)
+      try
+        val handshake = fresh.open("Handshake", rightPassword)
+        fresh.data(handshake, grpcMessage(0, Array.empty), end = true)
+        fresh.await(5000)(fresh.answered(handshake)) shouldBe true
+        fresh.status(handshake) shouldBe Some("0")
+      finally fresh.close()
+    finally
+      client.close()
+      h.shutdown()
+  }
+
   it should "take a large first statement" in {
     val h      = boot(identity, tls = true, spawnNodes = true)
     val client = tlsFlightClient(h)
@@ -1318,6 +1356,7 @@ class FlightEdgeLimitsSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
   private val RstStream = 3
   private val Settings  = 4
   private val Ping      = 6
+  private val GoAway    = 7
 
   private val EndStream          = 0x1
   private val Ack                = 0x1
@@ -1449,6 +1488,8 @@ class FlightEdgeLimitsSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
       frames(stream)
         .filter(_.typ == RstStream)
         .map(f => java.nio.ByteBuffer.wrap(f.payload).getInt)
+
+    def receivedGoAway: Boolean = received.exists(_.typ == GoAway)
 
     def anyReset: Boolean = received.exists(_.typ == RstStream)
 
