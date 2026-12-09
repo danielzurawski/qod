@@ -131,6 +131,13 @@
   average. The Nodes page shows a Tasks column (the count and the average time) and a Tasks run
   metric for the nodes of pools whose split is on, only while `QOD_SPLIT_ENABLED` holds;
   `GET /api/config/client` carries that switch as `splitEnabled`.
+- **Verified TLS to Postgres (#362).** `QOD_PG_SSLMODE` and `QOD_PG_SSLROOTCERT` (or libpq's
+  `PGSSLMODE` and `PGSSLROOTCERT`) set the TLS mode and the CA bundle of the manager's Postgres
+  connections (control plane, migrations, the DuckLake initializer and catalog reader), which the
+  JDBC driver never read from the environment, and of its nodes: local nodes get the same values,
+  Kubernetes node pods a mounted copy of the bundle. `sslmode=verify-full` with a custom CA, such
+  as AWS RDS's, now holds end to end. A custom JDBC URL keeps the TLS parameters it names. Boot
+  refuses an unknown mode or a bundle that is not a readable file; unset, nothing changes.
 
 ### Changed
 
@@ -512,6 +519,14 @@
   and the release gate refuses a macOS binary that needs a newer one
   (`scripts/release/macos-floor.sh`). `qod serve --demo --s3` on Apple Silicon needs macOS 13, the
   minimum of the SeaweedFS it runs.
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@mattgiles](https://github.com/mattgiles) (#362)
+- [@danielzurawski](https://github.com/danielzurawski) (#403, #430, #458)
+- [@chriz-hoepfner](https://github.com/chriz-hoepfner) (#448, #449)
 
 ## 0.16.1
 
