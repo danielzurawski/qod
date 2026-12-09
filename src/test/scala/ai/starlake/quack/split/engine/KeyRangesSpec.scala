@@ -219,6 +219,7 @@ class KeyRangesSpec extends AnyFlatSpec with Matchers:
 
   it should "ask the largest facts first, at most eight" in:
     // Nine days joined to one sales, each kept by another year: nine asks on one column, eight kept.
+    // Operators: 0 sales, then for each year y a get of days (3y - 2), its filter and its join.
     val b     = new FactsBuilder
     val sales = b.get("sales", Sales, 640000000L)
     val top   = (1 to 9).foldLeft(sales) { (below, y) =>
@@ -228,7 +229,16 @@ class KeyRangesSpec extends AnyFlatSpec with Matchers:
     }
     val found = asks(b.build(top))
     found.size shouldBe KeyRanges.MaxAsks
-    found.map(_.key.op) shouldBe found.map(_.key.op).sorted
+    // One fact and one column: the asks in the order of their dimension's get, the ninth left out.
+    found.map(a => (a.fact, a.join, a.key, a.terms)) shouldBe (1 to 8).toList.map { y =>
+      val days = 3 * y - 2
+      (
+        0,
+        days + 2,
+        GetColumn(days, "d_day"),
+        List(ReadTerm(GetColumn(days, "d_year"), "=", "INTEGER", List((1990 + y).toString)))
+      )
+    }
     // A second, smaller fact (its own filter keeps 32 of its 64 files) is asked after the first.
     val t     = new FactsBuilder
     val whole = t.get("sales", Sales, 640000000L)
@@ -247,6 +257,173 @@ class KeyRangesSpec extends AnyFlatSpec with Matchers:
     val facts =
       t.build(t.join("inner", first, kept2, List(whole.cols.head -> kept2.cols.head), 365L))
     asks(facts).map(_.fact) shouldBe List(whole.op, half.op)
+
+  // ---- guards: each shape below would change an answer if a rule admitted it ----
+
+  /** sales JOIN (d2 JOIN d1 ON d2.d_week = d1.d_week WHERE d1.d_year = 1999) ON s_day = d2.d_day,
+    * d1 row-filtered or masked as given, d2 under a filter of the year 2000 when `d2Term`.
+    * Operators: 0 sales, 1 d2, (2 its filter), then d1, the join of the weeks, the restricting
+    * join.
+    */
+  private def weeks(d1Filtered: Boolean, d1Masked: List[String], d2Term: Boolean): PlanFacts =
+    val b     = new FactsBuilder
+    val sales = b.get("sales", Sales, 640000000L)
+    val d2    = b.get("days", Days, 6400L)
+    val left  = if d2Term then b.filter(d2, 365L, List(year(d2, 2000))) else d2
+    val d1    = b.get(
+      "days",
+      Days,
+      365L,
+      masked = d1Masked,
+      filters = List(GetFilter("d_year", "=", "INTEGER", List("1999"))),
+      rowFiltered = d1Filtered
+    )
+    val both = b.join("inner", left, d1, List(left.cols(2) -> d1.cols(2)), 2555L)
+    b.build(b.join("inner", sales, both, List(sales.cols.head -> left.cols.head), 365L))
+
+  it should "not climb into a get a row policy covers on the other side of a join" in:
+    asks(weeks(false, Nil, false)).map(_.gets) shouldBe List(List(1, 2))
+    // The climb stops below the join, where no term is left: no ask.
+    asks(weeks(true, Nil, false)) shouldBe Nil
+    // With a term of its own, d2 is read alone, never with d1.
+    asks(weeks(true, Nil, true)).map(a => (a.fact, a.gets, a.equalities)) shouldBe
+      List((0, List(1), Nil))
+
+  it should "not climb a join whose condition reads a masked column" in:
+    asks(weeks(false, List("d_week"), false)) shouldBe Nil
+    asks(weeks(false, List("d_week"), true)).map(a => (a.fact, a.gets, a.equalities)) shouldBe
+      List((0, List(1), Nil))
+
+  it should "follow the fact up only the side of a join that keeps one row per fact row" in:
+    // sales (operator 0) in `slot` of a `joinType` join with items, the days of 2000 restricting
+    // it above. A join that outputs none of sales' columns (anti, mark and semi with sales in slot
+    // 1, right_anti and right_semi with it in slot 0) feeds no restricting join in facts qod-node
+    // describes: unchecked facts, so that only the rule on the way refuses them.
+    def through(joinType: String, slot: Int): PlanFacts =
+      val b     = new FactsBuilder
+      val sales = b.get("sales", Sales, 640000000L)
+      val items = b.get("items", Items, 1000000L)
+      val below =
+        if slot == 0 then
+          b.join(joinType, sales, items, List(sales.cols(1) -> items.cols.head), 640000000L)
+        else b.join(joinType, items, sales, List(items.cols.head -> sales.cols(1)), 640000000L)
+      val days = b.get("days", Days, 6400L)
+      val kept = b.filter(days, 365L, List(year(days, 2000)))
+      b.unchecked(b.join("inner", below, kept, List(sales.cols.head -> kept.cols.head), 36500000L))
+    val keeps = List(
+      "inner"      -> Set(0, 1),
+      "left"       -> Set(0),
+      "right"      -> Set(1),
+      "semi"       -> Set(0),
+      "anti"       -> Set(0),
+      "mark"       -> Set(0),
+      "right_semi" -> Set(1),
+      "right_anti" -> Set(1),
+      "full"       -> Set.empty[Int]
+    )
+    for (joinType, slots) <- keeps; slot <- List(0, 1) do
+      withClue(s"$joinType, sales in slot $slot: ")(
+        asks(through(joinType, slot)).map(_.fact) shouldBe (if slots(slot) then List(0) else Nil)
+      )
+
+  it should "not follow the fact up a window or a top-n, which read every fact row" in:
+    def over(step: (FactsBuilder, Node) => Node): PlanFacts =
+      val b     = new FactsBuilder
+      val sales = b.get("sales", Sales, 640000000L)
+      val above = step(b, sales)
+      val days  = b.get("days", Days, 6400L)
+      val kept  = b.filter(days, 365L, List(year(days, 2000)))
+      b.build(b.join("inner", above, kept, List(above.cols.head -> kept.cols.head), 365L))
+    asks(over((b, s) => b.projection(s, s.cols))).map(_.fact) shouldBe List(0)
+    asks(over((b, s) => b.window(s, List(List(s.cols(1)))))) shouldBe Nil
+    asks(over((b, s) => b.topN(s, List(s.cols(2)), 1000L))) shouldBe Nil
+
+  it should "not ask through a CTE reference, on the fact's side or the dimension's" in:
+    // The reference's columns name the definition's get (qod-node writes no such source; the
+    // check admits one), but the definition runs under the materialized CTE, never under the
+    // restricting join.
+    val f     = new FactsBuilder
+    val sales = f.get("sales", Sales, 640000000L)
+    val ref   = f.cteRef(0, sales, sourced = true)
+    val days  = f.get("days", Days, 6400L)
+    val kept  = f.filter(days, 365L, List(year(days, 2000)))
+    val join  = f.join("inner", ref, kept, List(ref.cols.head -> kept.cols.head), 36500000L)
+    asks(f.build(f.materializedCte(0, sales, join))) shouldBe Nil
+    val d      = new FactsBuilder
+    val ddays  = d.get("days", Days, 6400L)
+    val dkept  = d.filter(ddays, 365L, List(year(ddays, 2000)))
+    val dsales = d.get("sales", Sales, 640000000L)
+    val dref   = d.cteRef(0, dkept, sourced = true)
+    val djoin  = d.join("inner", dsales, dref, List(dsales.cols.head -> dref.cols.head), 36500000L)
+    asks(d.build(d.materializedCte(0, dkept, djoin))) shouldBe Nil
+
+  /** `facts` with operator `op`'s output columns sourced as its first child's, position by
+    * position: lineage qod-node never writes through a set operation, so that only the rule on the
+    * way refuses it.
+    */
+  private def sourcedThrough(facts: PlanFacts, op: Int): PlanFacts =
+    val o    = facts.op(op)
+    val cols = o.output.zip(facts.op(o.children.head).output).foldLeft(facts.columns) {
+      case (cols, (c, from)) => cols.updated(c, cols(c).copy(source = cols(from).source))
+    }
+    facts.copy(columns = cols)
+
+  private def relabeled(facts: PlanFacts, op: Int, body: OpBody): PlanFacts =
+    facts.copy(operators = facts.operators.updated(op, facts.op(op).copy(body = body)))
+
+  it should "not follow the fact up a set operation" in:
+    // Operators: 0 and 1 sales, 2 the set operation, 3 days, 4 its filter, 5 the join.
+    def built(setOp: String, all: Boolean): PlanFacts =
+      val b    = new FactsBuilder
+      val s1   = b.get("sales", Sales, 640000000L)
+      val s2   = b.get("sales", Sales, 640000000L)
+      val both = b.setOperation(setOp, all, List(s1, s2), 1280000000L)
+      val days = b.get("days", Days, 6400L)
+      val kept = b.filter(days, 365L, List(year(days, 2000)))
+      b.build(b.join("inner", both, kept, List(both.cols.head -> kept.cols.head), 365L))
+    for (setOp, all) <- List(
+        ("union", true),
+        ("union", false),
+        ("except", false),
+        ("intersect", false)
+      )
+    do
+      withClue(s"$setOp${if all then " all" else ""}: ") {
+        // As qod-node describes it: the set operation's columns are new, the key's lineage ends.
+        asks(built(setOp, all)) shouldBe Nil
+        // Its columns sourced as its first input's: the rule on the fact's way refuses it.
+        asks(sourcedThrough(built(setOp, all), 2)) shouldBe Nil
+        asks(relabeled(sourcedThrough(built(setOp, all), 2), 2, OpBody.Projection))
+          .map(_.fact) shouldBe List(0)
+      }
+
+  it should "not read a dimension through a set operation, below or above the subtree it reads" in:
+    // Operators: 0 sales, 1 days, 2 its filter (2000), 3 days, 4 its filter (2001), 5 the set
+    // operation, 6 the join.
+    def built(setOp: String, all: Boolean): PlanFacts =
+      val b     = new FactsBuilder
+      val sales = b.get("sales", Sales, 640000000L)
+      val d1    = b.get("days", Days, 6400L)
+      val k1    = b.filter(d1, 365L, List(year(d1, 2000)))
+      val d2    = b.get("days", Days, 6400L)
+      val k2    = b.filter(d2, 365L, List(year(d2, 2001)))
+      val both  = b.setOperation(setOp, all, List(k1, k2), 730L)
+      b.build(b.join("inner", sales, both, List(sales.cols.head -> both.cols.head), 730L))
+    for (setOp, all) <- List(
+        ("union", true),
+        ("union", false),
+        ("except", false),
+        ("intersect", false)
+      )
+    do
+      withClue(s"$setOp${if all then " all" else ""}: ") {
+        asks(built(setOp, all)) shouldBe Nil
+        // Sourced as the days of 2000: the read climbs to their filter, then the rule on the way
+        // up to the join refuses the set operation above it.
+        asks(sourcedThrough(built(setOp, all), 5)) shouldBe Nil
+        asks(relabeled(sourcedThrough(built(setOp, all), 5), 5, OpBody.Projection))
+          .map(a => (a.fact, a.gets)) shouldBe List((0, List(1)))
+      }
 
   "KeyRanges.byFact" should "intersect the ranges of one fact column and leave out asks with no answer" in:
     def within(lo: Int, hi: Int) =

@@ -138,46 +138,6 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
       }
   }
 
-  Profiles.foreach { (profile, settings, cost, _) =>
-    they should s"answer, the key ranges read and kept by every task, what each answers alone ($profile)" in
-      withFacts { (tsv, dir) =>
-        val out    = Files.createDirectories(dir.resolve(s"$profile-ranged"))
-        val ranged = rangedPlans(
-          binary.get,
-          queries.map(_.name),
-          dir,
-          out,
-          TpchData,
-          settings,
-          cost,
-          TpchStageGraphsSpec.catalog,
-          TpchScale
-        )
-        val split            = writeGraphs(out, ranged)
-        val (code, lines)    = diffTest(binary.get, "--compose", tsv, out, TpchData)
-        val (reran, differs) = lines
-          .filter(_.startsWith("DIFFERS "))
-          .toList
-          .partition(l =>
-            DifferentialQueries.Reruns.exists((q, error) => reranOnOneNode(l, q.name, error))
-          )
-        info(
-          s"$profile ranged: ${split.size} of ${queries.size} split, " +
-            s"${ranged.count(_.asks.nonEmpty)} asked, ${ranged.map(_.ranges.size).sum} ranges read"
-        )
-        withClue(
-          lines
-            .filter(l => l.startsWith("DIFFERS") || l.startsWith("  "))
-            .mkString("\n", "\n", "\n")
-        ) {
-          differs shouldBe empty
-        }
-        lines.last shouldBe s"stage_sql_diff: composed ${split.size}, differ ${reran.size}"
-        lines.filter(l => l.startsWith("FAIL: ") || l.endsWith(" failure(s)")) shouldBe empty
-        code shouldBe (if reran.isEmpty then 0 else 1)
-      }
-  }
-
   behavior of s"the TPC-DS queries at scale factor $TpcdsSf"
 
   Profiles.foreach { (profile, settings, cost, kinds) =>

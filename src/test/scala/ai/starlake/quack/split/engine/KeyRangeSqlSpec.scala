@@ -214,6 +214,86 @@ class KeyRangeSqlSpec extends AnyFlatSpec with Matchers:
         Map(0 -> KeyRange.Within(Bound(BigDecimal(5), "5"), Bound(BigDecimal(40), "40")))
     }
 
+  /** Facts of one fact `facts` (its key `key` of `keyType`) joined to one dimension `dim` (columns
+    * `dimColumns`, the first its key), and one ask per term list of `terms`, each reading the
+    * dimension alone.
+    */
+  private def oneDimension(
+      keyType: String,
+      dimColumns: List[(String, String)],
+      terms: List[List[ReadTerm]]
+  ): (PlanFacts, List[KeyAsk]) =
+    val b     = new FactsBuilder
+    val fact  = b.get("facts", List("key" -> keyType.toUpperCase), 640000000L)
+    val dim   = b.get("dim", dimColumns, 1000L)
+    val facts = b.build(b.join("inner", fact, dim, List(fact.cols.head -> dim.cols.head), 1000L))
+    val asks  = terms.map(t =>
+      KeyAsk(
+        0,
+        CatalogColumn(100, "key", keyType),
+        SplitType.of(keyType).get,
+        2,
+        GetColumn(1, dimColumns.head._1),
+        List(1),
+        Nil,
+        t
+      )
+    )
+    (facts, asks)
+
+  it should "read a DATE key as DuckDB writes it, and no range from a date before the common era" in:
+    val (facts, asks) = oneDimension(
+      "date",
+      List("d_date" -> "DATE", "d_year" -> "INTEGER"),
+      List(
+        List(ReadTerm(GetColumn(1, "d_year"), "=", "INTEGER", List("2000"))),
+        List(ReadTerm(GetColumn(1, "d_year"), "=", "INTEGER", List("-43")))
+      )
+    )
+    val (kept, text) = KeyRangeSql.render(facts, asks, Naming.Plain).get
+    kept shouldBe asks
+    inMemory { conn =>
+      exec(conn, "CREATE TABLE dim (d_date DATE, d_year INTEGER)")
+      exec(
+        conn,
+        "INSERT INTO dim VALUES (DATE '2000-01-01', 2000), (DATE '2000-12-31', 2000), " +
+          "(DATE '1999-06-01', 1999), (DATE '0044-03-15 (BC)', -43), (DATE '0010-01-01', -43)"
+      )
+      // DuckDB writes the date before the common era with its era: no key of the fact's type, so
+      // that ask reads no range (and the run keeps every row), never one cut at a wrong day.
+      rowsOf(conn, text).map(_.take(3)) shouldBe List(
+        List(EngineCell.Num(0L), EngineCell.Text("2000-01-01"), EngineCell.Text("2000-12-31")),
+        List(EngineCell.Num(1L), EngineCell.Text("0044-03-15 (BC)"), EngineCell.Text("0010-01-01"))
+      )
+      KeyRangeSql.read(rowsOf(conn, text), kept) shouldBe Map(
+        0 -> KeyRange.Within(
+          Bound(BigDecimal(java.time.LocalDate.parse("2000-01-01").toEpochDay), "2000-01-01"),
+          Bound(BigDecimal(java.time.LocalDate.parse("2000-12-31").toEpochDay), "2000-12-31")
+        )
+      )
+    }
+
+  it should "read a DECIMAL(7,2) key as DuckDB writes it, negative bounds included" in:
+    val (facts, asks) = oneDimension(
+      "decimal(7,2)",
+      List("p_price" -> "DECIMAL(7,2)", "p_band" -> "VARCHAR"),
+      List(List(ReadTerm(GetColumn(1, "p_band"), "=", "VARCHAR", List("a"))))
+    )
+    val (kept, text) = KeyRangeSql.render(facts, asks, Naming.Plain).get
+    inMemory { conn =>
+      exec(conn, "CREATE TABLE dim (p_price DECIMAL(7,2), p_band VARCHAR)")
+      exec(
+        conn,
+        "INSERT INTO dim VALUES (12.50, 'a'), (99999.99, 'a'), (-3.25, 'a'), (50000.00, 'b')"
+      )
+      KeyRangeSql.read(rowsOf(conn, text), kept) shouldBe Map(
+        0 -> KeyRange.Within(
+          Bound(BigDecimal("-3.25"), "-3.25"),
+          Bound(BigDecimal("99999.99"), "99999.99")
+        )
+      )
+    }
+
   "KeyRangeSql.read" should "read a range, no keys, and nothing of a row it cannot read" in:
     def row(i: Long, lo: EngineCell, hi: EngineCell, n: Long) =
       List(EngineCell.Num(i), lo, hi, EngineCell.Num(n))
