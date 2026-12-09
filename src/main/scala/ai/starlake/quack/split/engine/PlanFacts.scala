@@ -38,6 +38,12 @@ final case class Condition(
 /** A filter a get pushed into its scan: `column op value`, or `column in values`. */
 final case class GetFilter(column: String, op: String, typeName: String, values: List[String])
 
+/** A conjunct of a filter operator: `column op value`, or `column in values`, the column an id of
+  * the filter child's output and the constants as DuckDB renders them, typed `typeName` (plan facts
+  * v4, "terms"). Only column-against-constant conjuncts; any other form (an OR) adds none.
+  */
+final case class FilterTerm(column: Int, op: String, typeName: String, values: List[String])
+
 final case class AggregateCall(
     column: Int,
     function: String,
@@ -72,6 +78,11 @@ final case class Clock(start: Long, timeZone: String, calendar: String)
 
 /** An operator's own members, by type (plan facts v2, the operator table). */
 enum OpBody:
+
+  /** A get: its table, its catalog's kind, its masked columns, the filters pushed into its scan,
+    * its key columns, and whether a row policy of the caller covers its table (`rowFiltered`, which
+    * the facts' hash leaves out).
+    */
   case Get(
       catalog: String,
       schema: String,
@@ -79,9 +90,12 @@ enum OpBody:
       kind: String,
       masked: List[String],
       filters: List[GetFilter],
-      keys: List[String]
+      keys: List[String],
+      rowFiltered: Boolean
   )
-  case Filter
+
+  /** A filter: its column-against-constant conjuncts ([[FilterTerm]]). */
+  case Filter(terms: List[FilterTerm])
   case Projection
 
   /** An aggregate: its groups, its calls, its grouping sets (positions in `groups`; one set of
@@ -160,7 +174,7 @@ enum FactsAnswer:
 object PlanFacts:
 
   /** The plan facts version this manager reads (qod-node's kPlanFactsVersion). */
-  val Version = 3
+  val Version = 4
 
   /** How deep the facts' JSON may nest. The deepest member of the format (a window's order key that
     * is an expression: document, operators, operator, windows, window, orders, order, key, cols) is
@@ -357,6 +371,16 @@ object PlanFacts:
     yield GetFilter(column, op, t, values)
   }
 
+  given Decoder[FilterTerm] = Decoder.instance { c =>
+    for
+      column <- c.get[Int]("col")
+      op     <- c.get[String]("op")
+      t      <- c.get[String]("type")
+      values <-
+        if op == "in" then c.get[List[String]]("values") else c.get[String]("value").map(List(_))
+    yield FilterTerm(column, op, t, values)
+  }
+
   given Decoder[AggregateCall] =
     Decoder.forProduct6("column", "function", "distinct", "filter", "orderBy", "args")(
       AggregateCall.apply
@@ -386,15 +410,16 @@ object PlanFacts:
     t match
       case "get" =>
         for
-          catalog <- c.get[String]("catalog")
-          schema  <- c.get[String]("schema")
-          table   <- c.get[String]("table")
-          kind    <- c.get[String]("kind")
-          masked  <- c.get[List[String]]("masked")
-          filters <- c.get[List[GetFilter]]("filters")
-          keys    <- c.get[List[String]]("keys")
-        yield OpBody.Get(catalog, schema, table, kind, masked, filters, keys)
-      case "filter"     => Right(OpBody.Filter)
+          catalog     <- c.get[String]("catalog")
+          schema      <- c.get[String]("schema")
+          table       <- c.get[String]("table")
+          kind        <- c.get[String]("kind")
+          masked      <- c.get[List[String]]("masked")
+          filters     <- c.get[List[GetFilter]]("filters")
+          keys        <- c.get[List[String]]("keys")
+          rowFiltered <- c.get[Boolean]("rowFiltered")
+        yield OpBody.Get(catalog, schema, table, kind, masked, filters, keys, rowFiltered)
+      case "filter"     => c.get[List[FilterTerm]]("terms").map(OpBody.Filter(_))
       case "projection" => Right(OpBody.Projection)
       case "aggregate"  =>
         for
@@ -495,6 +520,7 @@ object PlanFacts:
       case OpBody.Order(orders)        => orders.flatMap(o => key(o.key))
       case OpBody.TopN(orders, _, _)   => orders.flatMap(o => key(o.key))
       case OpBody.Distinct(_, on, ord) => on.flatMap(key) ++ ord.flatMap(o => key(o.key))
+      case OpBody.Filter(terms)        => terms.map(_.column)
       case _                           => Nil
 
   /** The format's invariants, as the first one broken: ids equal positions, children before their
@@ -504,9 +530,10 @@ object PlanFacts:
     * whose definition has as many output columns and comes before the reference, each CTE id
     * materialized once, a join condition's left key reading its left child's output and its right
     * key its right child's (an expression condition either), a key's type the condition's hash type
-    * (a cast's target, else its column's), every input of a set operation as wide as its output,
-    * and an aggregate's grouping sets and `GROUPING()` calls naming positions in its groups, each
-    * call's column among its output. Then the plan's depth: past [[MaxDepth]], [[TooDeep]].
+    * (a cast's target, else its column's), every input of a set operation as wide as its output, an
+    * aggregate's grouping sets and `GROUPING()` calls naming positions in its groups, each call's
+    * column among its output, a filter's terms naming columns of its child's output. Then the
+    * plan's depth: past [[MaxDepth]], [[TooDeep]].
     */
   def check(f: PlanFacts): Option[String] =
     val ops            = f.operators
@@ -542,6 +569,12 @@ object PlanFacts:
         ops.collectFirst {
           case o if !(o.output ++ columnsNamed(o.body)).forall(colOk) =>
             s"operator ${o.id} names an unknown column"
+        },
+      () =>
+        ops.collectFirst {
+          case o @ FactOp(_, List(child), _, _, OpBody.Filter(terms))
+              if terms.exists(t => !ops(child).output.contains(t.column)) =>
+            s"filter ${o.id} has a term on a column its child does not output"
         },
       () =>
         f.columns.collectFirst {

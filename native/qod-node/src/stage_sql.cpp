@@ -134,7 +134,7 @@ GraphStage ReadStage(const JsonValue &json) {
 	}
 	std::set<int64_t> read_ops;
 	for (auto &read : json.Get("reads", JsonValue::Kind::ARRAY).array) {
-		Members(read, {"cut", "op"}, "a read");
+		Members(read, {"cut", "keep", "op"}, "a read");
 		StageRead out;
 		out.op = Int(read, "op");
 		if (!stage.ops.count(out.op)) {
@@ -158,6 +158,20 @@ GraphStage ReadStage(const JsonValue &json) {
 			}
 			CheckRanges(c.ranges);
 			out.cut = std::move(c);
+		}
+		auto &keeps = read.Get("keep", JsonValue::Kind::ARRAY).array;
+		if (static_cast<int64_t>(keeps.size()) > kMaxStageReadKeeps) {
+			Bad("a read with too many keeps");
+		}
+		for (auto &keep : keeps) {
+			Members(keep, {"column", "hi", "lo", "type"}, "a read's keep");
+			StageKeep k {keep.Get("column", JsonValue::Kind::STRING).string,
+			             keep.Get("type", JsonValue::Kind::STRING).string, NullableText(keep, "lo"),
+			             NullableText(keep, "hi")};
+			if (k.lo.has_value() != k.hi.has_value()) {
+				Bad("a keep with one bound");
+			}
+			out.keep.push_back(std::move(k));
 		}
 		stage.reads.push_back(std::move(out));
 	}
@@ -766,49 +780,99 @@ private:
 		if (ducklake && pinned_reads_.insert(read.op).second) {
 			CheckPinnedColumns(get, *table);
 		}
-		if (!read.cut) {
+		if (!read.cut && read.keep.empty()) {
 			return relation;
 		}
 		if (!found || !select) {
-			throw StageRefusal("unrenderable", "a cut of a read that names no table");
+			throw StageRefusal("unrenderable", read.cut ? "a cut of a read that names no table"
+			                                            : "a keep of a read that names no table");
 		}
-		auto &cut = *read.cut;
+		// Each keep and the task's range of the cut are ANDed into the read's WHERE: they only drop rows.
+		std::vector<std::string> predicates;
+		for (auto &keep : read.keep) {
+			auto index = ColumnIndex(get, keep.column);
+			if (index == get.names.size() || index >= table->column_name_alias.size()) {
+				throw StageRefusal("unrenderable", "a keep column the table lacks");
+			}
+			if (task_ == 0) {
+				CheckKeep(keep, get.returned_types[index]);
+			}
+			if (!keep.lo) {
+				predicates.push_back("false");
+			} else {
+				auto column = Aliased(*table, index);
+				predicates.push_back("(" + column + " >= CAST(" + Literal(*keep.lo) + " AS " + keep.type + ") AND " +
+				                     column + " <= CAST(" + Literal(*keep.hi) + " AS " + keep.type + "))");
+			}
+		}
+		if (read.cut) {
+			auto &cut = *read.cut;
+			auto index = ColumnIndex(get, cut.column);
+			if (index == get.names.size() || index >= table->column_name_alias.size()) {
+				throw StageRefusal("unrenderable", "a cut column the table lacks");
+			}
+			if (task_ == 0) {
+				CheckBounds(cut, get.returned_types[index]);
+			}
+			auto column = Aliased(*table, index);
+			auto &range = cut.ranges[static_cast<size_t>(task_)];
+			auto bounds = RangeBounds(column, cut.type, range);
+			if (bounds.empty()) {
+				if (!range.nulls) {
+					predicates.push_back(column + " IS NOT NULL");
+				}
+			} else {
+				predicates.push_back(range.nulls ? "(" + bounds + " OR " + column + " IS NULL)" : bounds);
+			}
+		}
+		for (auto &predicate : predicates) {
+			auto parsed = ParseExpression(predicate);
+			if (parsed.size() != 1) {
+				throw StageRefusal("unrenderable", "a read's range");
+			}
+			if (select->where_clause) {
+				select->where_clause = make_uniq<ConjunctionExpression>(
+				    ExpressionType::CONJUNCTION_AND, std::move(select->where_clause), std::move(parsed[0]));
+			} else {
+				select->where_clause = std::move(parsed[0]);
+			}
+		}
+		return relation;
+	}
+
+	//! The position of `name` among the get's columns, compared as DuckDB binds names; the column count when absent.
+	static idx_t ColumnIndex(LogicalGet &get, const std::string &name) {
 		idx_t index = get.names.size();
 		for (idx_t i = 0; i < get.names.size(); i++) {
-			if (StringUtil::CIEquals(get.names[i].GetIdentifierName(), cut.column)) {
+			if (StringUtil::CIEquals(get.names[i].GetIdentifierName(), name)) {
 				index = i;
 			}
 		}
-		if (index == get.names.size() || index >= table->column_name_alias.size()) {
-			throw StageRefusal("unrenderable", "a cut column the table lacks");
+		return index;
+	}
+
+	//! The table's column at `index` as the task's statement names it: the table's alias, then the column's.
+	static std::string Aliased(BaseTableRef &table, idx_t index) {
+		return Ident(table.alias.GetIdentifierName()) + "." + Ident(table.column_name_alias[index].GetIdentifierName());
+	}
+
+	//! A keep is of its column's type, so that its bounds compare as the column's values do, and its bounds are
+	//! values of that type with lo <= hi.
+	void CheckKeep(const StageKeep &keep, const LogicalType &type) const {
+		if (keep.type != type.ToString()) {
+			BadGraph("a keep's type other than its column's");
 		}
-		if (task_ == 0) {
-			CheckBounds(cut, get.returned_types[index]);
+		if (!keep.lo) {
+			return;
 		}
-		auto column = Ident(table->alias.GetIdentifierName()) + "." +
-		              Ident(table->column_name_alias[index].GetIdentifierName());
-		auto &range = cut.ranges[static_cast<size_t>(task_)];
-		auto bounds = RangeBounds(column, cut.type, range);
-		std::string predicate;
-		if (bounds.empty()) {
-			if (range.nulls) {
-				return relation;
-			}
-			predicate = column + " IS NOT NULL";
-		} else {
-			predicate = range.nulls ? "(" + bounds + " OR " + column + " IS NULL)" : bounds;
+		auto lo = Value(*keep.lo).TryCastAs(context_, type);
+		auto hi = Value(*keep.hi).TryCastAs(context_, type);
+		if (!lo || !hi) {
+			BadGraph("a keep's bound not of its type");
 		}
-		auto parsed = ParseExpression(predicate);
-		if (parsed.size() != 1) {
-			throw StageRefusal("unrenderable", "a cut's range");
+		if (*hi < *lo) {
+			BadGraph("a keep's bounds out of order");
 		}
-		if (select->where_clause) {
-			select->where_clause = make_uniq<ConjunctionExpression>(
-			    ExpressionType::CONJUNCTION_AND, std::move(select->where_clause), std::move(parsed[0]));
-		} else {
-			select->where_clause = std::move(parsed[0]);
-		}
-		return relation;
 	}
 
 	//! A cut read's cut holds one range per task of its stage, and values CheckCutValues admits.
@@ -1680,6 +1744,13 @@ std::vector<StageTask> RenderStages(ClientContext &context, FactsPlan &facts, co
 					throw StageRefusal("bad stage graph", "a cut's type");
 				}
 				read.cut->type = *type;
+			}
+			for (auto &keep : read.keep) {
+				auto type = NormalizedType(context, keep.type);
+				if (!type) {
+					throw StageRefusal("bad stage graph", "a keep's type");
+				}
+				keep.type = *type;
 			}
 		}
 	}

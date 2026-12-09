@@ -2,7 +2,7 @@ package ai.starlake.quack.split.engine
 
 import ai.starlake.acl.model.Config
 import ai.starlake.quack.{EngineConfig, SplitConfig}
-import ai.starlake.quack.edge.adapter.PlanningAnswer
+import ai.starlake.quack.edge.adapter.{PlanningAnswer, SystemRows}
 import ai.starlake.quack.edge.authz.NodePrincipal
 import ai.starlake.quack.model.{PoolKey, Role, RunningNode, SplitSettings, StatementKind}
 import ai.starlake.quack.observability.metrics.SplitInstruments
@@ -11,7 +11,6 @@ import ai.starlake.quack.split.{
   ShapeStats,
   SplitCallers,
   SplitCatalogAccess,
-  SplitCatalogReads,
   SplitDecider,
   SplitDecision,
   SplitRequest
@@ -225,6 +224,8 @@ object TpchLakePlans:
     * split stages=S tasks=T`, or `... one_node <reason>`, then what the planner predicted
     * (`one_node_sec`, `split_sec`, `gain`) when it measured the tables. A statement whose text
     * `texts` holds reads the tables the router finds in it; any other, the tables of its facts.
+    * Each key range read the planner asks is answered by `ranges` from its text (by default it
+    * fails, so nothing is narrowed).
     */
   def outcomes(
       dir: Path,
@@ -232,7 +233,8 @@ object TpchLakePlans:
       use: String,
       nodeCounts: List[Int],
       statements: List[String] = names,
-      texts: Map[String, String] = Map.empty
+      texts: Map[String, String] = Map.empty,
+      ranges: String => SystemRows = _ => SystemRows.Failed
   ): List[String] =
     val catalog = new RecordedCatalog(
       RecordedCatalog.read(Files.readString(dir.resolve("catalog.json")))
@@ -243,7 +245,8 @@ object TpchLakePlans:
       (profile, split, engine) <- Profiles
     yield
       val facts          = Files.readString(dir.resolve(s"$name.facts"))
-      val (d, predicted) = decide(catalog, facts, name, use, split, engine, nodes, texts.get(name))
+      val (d, predicted) =
+        decide(catalog, facts, name, use, split, engine, nodes, texts.get(name), ranges)
       s"$name $label n$nodes $profile ${describe(d)}${predicted.fold("")(" " + _.shown)}"
 
   def describe(d: SplitDecision): String =
@@ -318,7 +321,9 @@ object TpchLakePlans:
   /** The decider's answer for `facts` on `nodes` idle nodes that serve the exchange, its catalog
     * `catalog`, its session path `use`, the facts call answering `facts` and the planner the
     * engine's own, with what that planner predicted. The tables it reads are those the router finds
-    * in `text` when given ([[routedReads]]), else those of `facts`.
+    * in `text` when given ([[routedReads]]), else those of `facts`. The key range read is answered
+    * by `ranges` from the read's text; the default reads nothing, so the planner plans with no
+    * range.
     */
   def decide(
       catalog: SplitCatalogAccess,
@@ -328,14 +333,21 @@ object TpchLakePlans:
       split: SplitConfig,
       engine: EngineConfig,
       nodes: Int,
-      text: Option[String] = None
+      text: Option[String] = None,
+      ranges: String => SystemRows = _ => SystemRows.Failed
   ): (SplitDecision, Option[Predicted]) =
     val predicted                     = new AtomicReference[Option[Predicted]](None)
     val planner: SplitDecider.Planner = (answer, cat, alias, snapshot, n, settings, cost) =>
-      val planning = EnginePlanner.plan(answer, cat, alias, snapshot, n, settings, cost)
+      val step = EnginePlanner.prepare(answer, cat, alias, snapshot, n, settings, cost)
+      step match
+        case EngineStep.Done(planning) => predicted.set(planning.oneNodeSec.map(Predicted(_, None)))
+        case _                         => ()
+      step
+    val finisher: SplitDecider.Finisher = (prepared, found) =>
+      val planning = EnginePlanner.finish(prepared, found)
       val splitSec = planning.outcome match
         case Right(plan)              => Some(plan.predictedSec)
-        case Left("one_node_cheaper") => searched(answer, cat, alias, snapshot, n, settings, cost)
+        case Left("one_node_cheaper") => searched(prepared, found)
         case Left(_)                  => None
       predicted.set(planning.oneNodeSec.map(Predicted(_, splitSec)))
       planning
@@ -351,7 +363,9 @@ object TpchLakePlans:
       stats = new ShapeStats(),
       callers = new SplitCallers,
       instruments = new SplitInstruments(new SimpleMeterRegistry),
-      planner = planner
+      keyRanges = (_, _, sql, _, _) => IO.pure(ranges(sql)),
+      planner = planner,
+      finisher = finisher
     )
     val request = SplitRequest(
       poolKey = Key,
@@ -372,22 +386,11 @@ object TpchLakePlans:
     val d = decider.decide(request).unsafeRunSync().getOrElse(sys.error(s"$name: no decision"))
     (d, predicted.get)
 
-  /** The seconds the planner's search predicts for its cheapest plan of `answer`, which the planner
-    * then judged no cheaper than one node and so does not return: the same measure and search.
+  /** The seconds the planner's search predicts for its cheapest plan, which the planner then judged
+    * no cheaper than one node and so does not return: the same narrowed leaves and search.
     */
-  private def searched(
-      answer: Either[String, FactsAnswer],
-      catalog: SplitCatalogReads,
-      alias: String,
-      snapshot: Long,
-      nodes: Int,
-      settings: EngineSettings,
-      cost: CostModel
-  ): Option[Double] =
-    answer.toOption.collect { case FactsAnswer.Described(facts) => facts }.flatMap { facts =>
-      val n = math.min(nodes, settings.maxWorkers)
-      Leaves.measure(facts, catalog, alias, snapshot, n, settings).toOption.flatMap { leaves =>
-        val search = new Search(facts, leaves, settings, cost, n)
-        search.run().toOption.map((best, _) => search.total(best))
-      }
-    }
+  private def searched(prepared: Prepared, found: Map[Int, KeyRange]): Option[Double] =
+    val leaves = EnginePlanner.narrowedLeaves(prepared, found)
+    val search =
+      new Search(prepared.facts, leaves, prepared.settings, prepared.cost, prepared.nodes)
+    search.run().toOption.map((best, _) => search.total(best))

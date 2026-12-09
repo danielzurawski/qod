@@ -1,5 +1,6 @@
 package ai.starlake.quack.split.engine
 
+import ai.starlake.quack.edge.adapter.EngineCell
 import ai.starlake.quack.ondemand.runtime.QodNodeTestBinary
 import ai.starlake.quack.split.{FileStat, SplitCatalogReads}
 import io.circe.Json
@@ -8,6 +9,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.nio.file.{Files, Path, Paths}
+import scala.jdk.CollectionConverters.*
 import scala.sys.process.{Process, ProcessLogger}
 
 /** The differential test of the distributed engine, a gate before it ships: queries generated from
@@ -194,6 +196,67 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
       }
   }
 
+  Profiles.foreach { (profile, settings, cost, _) =>
+    they should s"answer, the key ranges read and kept by every task, what each answers alone ($profile)" in
+      withTpcdsFacts { (tsv, dir) =>
+        val out    = Files.createDirectories(dir.resolve(s"$profile-ranged"))
+        val names  = tpcdsNames ++ KeyRangeQueries.map(_._1)
+        val ranged = rangedPlans(
+          binary.get,
+          names,
+          dir,
+          out,
+          TpcdsData,
+          settings,
+          cost,
+          tpcdsCatalog,
+          TpcdsScale
+        )
+        val split         = writeGraphs(out, ranged)
+        val (code, lines) = diffTest(binary.get, "--compose", tsv, out, TpcdsData)
+        val differs       = lines.filter(_.startsWith("DIFFERS ")).toList
+        val keeps         = split.flatMap(_._2.stages.flatMap(_.reads.flatMap(_.keep)))
+        info(
+          s"$profile ranged: ${split.size} of ${names.size} split, " +
+            s"${ranged.count(_.asks.nonEmpty)} asked, ${ranged.map(_.ranges.size).sum} ranges read, " +
+            s"${keeps.size} keeps; asked: " + ranged
+              .filter(_.asks.nonEmpty)
+              .map(_.name)
+              .mkString(" ")
+        )
+        withClue(
+          lines
+            .filter(l => l.startsWith("DIFFERS") || l.startsWith("  "))
+            .mkString("\n", "\n", "\n")
+        ) {
+          differs shouldBe empty
+        }
+        lines.last shouldBe s"stage_sql_diff: composed ${split.size}, differ 0"
+        code shouldBe 0
+        // The pass is only as good as what it keeps: ranges with bounds, and under the defaults the
+        // asks each statement of KeyRangeQueries is there for.
+        keeps.exists(_.lo.isDefined) shouldBe true
+        // kr01 splits in every profile, its catalog_sales reads kept to no row.
+        ranged.find(_.name == "kr01").map(_.outcome.isRight) shouldBe Some(true)
+        keeps.exists(k => k.lo.isEmpty && k.hi.isEmpty) shouldBe true
+        if profile == "default" then
+          val byName = ranged.map(r => r.name -> r).toMap
+          byName("kr07").asks shouldBe empty
+          List("kr01", "kr02", "kr03", "kr04", "kr05", "kr06", "kr08")
+            .filter(byName(_).asks.isEmpty) shouldBe empty
+          byName("kr01").ranges.values.toList should contain(KeyRange.NoKeys)
+          // kr01's read finds no key in a dimension scan that is there: DuckDB's statistics folded
+          // no part of its plan to an empty result.
+          PlanFacts.read(Files.readString(dir.resolve("kr01.facts"))) match
+            case Right(FactsAnswer.Described(f)) =>
+              f.operators.map(_.body) should not contain OpBody.EmptyResult
+              f.operators.map(_.body).collect { case g: OpBody.Get => g.table } should contain(
+                "date_dim"
+              )
+            case other => fail(s"kr01's facts: $other")
+      }
+  }
+
   they should "be compared in order, or for a tied one on its keys and the LIMIT that cuts it" in
     withTpcdsFacts { (_, dir) =>
       assume(
@@ -230,11 +293,11 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
       bin =>
         val dir = Files.createTempDirectory("qod-engine-diff-tpcds").toRealPath()
         val tsv = dir.resolve("queries.tsv")
-        Files.writeString(tsv, tpcdsTsv(tpcdsNames, _ => "0"))
+        Files.writeString(tsv, tpcdsQueriesTsv(tpcdsNames, _ => "0"))
         val (code, lines) = diffTest(bin, "--facts", tsv, dir, TpcdsData)
         code match
           case 0 =>
-            Files.writeString(tsv, tpcdsTsv(tpcdsNames, q => tpcdsOrder(q, dir, TpcdsTies)))
+            Files.writeString(tsv, tpcdsQueriesTsv(tpcdsNames, q => tpcdsOrder(q, dir, TpcdsTies)))
             Right((tsv, dir))
           case 77 => Left("DuckDB's tpcds extension")
           case _  =>
@@ -267,6 +330,50 @@ object EngineDifferentialSpec:
       Set(ExchangeKind.Hash, ExchangeKind.Gather, ExchangeKind.Range)
     )
   )
+
+  /** Statements over TPC-DS that reach what the 99 do not of the key range read: a dimension filter
+    * no row passes (kr01: the read finds no key, every task reading catalog_sales keeps `false`;
+    * each of its values lies within its column's statistics, so DuckDB does not fold the
+    * dimension's scan to an empty result, and only the two together match nothing; its UNION ALL
+    * branch over store_sales, which no range covers, makes its plan split, as a plan whose only
+    * fact is kept to no row runs in one task, which one node runs), a VARCHAR IN (kr02), an outer
+    * join and an anti join on the fact's path (kr03, kr04), an aggregate on the key below the
+    * restricting join (kr05), a dimension of two gets (kr06, q72's shape), a NOT IN, which must ask
+    * nothing (kr07: a null-aware mark join restricts nothing), and the fact on the preserved side
+    * of a RIGHT JOIN (kr08). None orders its answer: compared as multisets.
+    */
+  val KeyRangeQueries: List[(String, String)] = List(
+    "kr01" -> ("SELECT cs_item_sk AS item, count(*) AS n FROM catalog_sales, date_dim " +
+      "WHERE cs_sold_date_sk = d_date_sk AND d_year = 2000 AND d_date = DATE '1999-06-30' " +
+      "GROUP BY cs_item_sk UNION ALL SELECT ss_item_sk, count(*) FROM store_sales " +
+      "GROUP BY ss_item_sk"),
+    "kr02" -> ("SELECT d_day_name, count(*) AS n, sum(cs_quantity) AS q FROM catalog_sales, date_dim " +
+      "WHERE cs_sold_date_sk = d_date_sk AND d_day_name IN ('Monday', 'Friday') AND d_year = 2000 " +
+      "GROUP BY d_day_name"),
+    "kr03" -> ("SELECT count(*) AS n, count(cr_order_number) AS returned FROM catalog_sales " +
+      "LEFT JOIN catalog_returns ON cs_order_number = cr_order_number AND cs_item_sk = cr_item_sk " +
+      "JOIN date_dim ON cs_sold_date_sk = d_date_sk WHERE d_year = 2001 AND d_moy = 3"),
+    "kr04" -> ("SELECT count(*) AS n FROM catalog_sales, date_dim WHERE cs_sold_date_sk = d_date_sk " +
+      "AND d_year = 2000 AND d_qoy = 2 AND NOT EXISTS (SELECT 1 FROM catalog_returns " +
+      "WHERE cr_order_number = cs_order_number AND cr_item_sk = cs_item_sk)"),
+    "kr05" -> ("SELECT count(*) AS days, sum(s) AS total FROM (SELECT cs_sold_date_sk, " +
+      "sum(cs_ext_sales_price) AS s FROM catalog_sales GROUP BY cs_sold_date_sk) t, date_dim " +
+      "WHERE t.cs_sold_date_sk = d_date_sk AND d_year = 1999 AND d_moy IN (11, 12)"),
+    "kr06" -> ("SELECT count(*) AS n, sum(inv_quantity_on_hand) AS q FROM inventory, date_dim d2, " +
+      "date_dim d1 WHERE inv_date_sk = d2.d_date_sk AND d2.d_week_seq = d1.d_week_seq " +
+      "AND d1.d_year = 1999 AND d1.d_dow = 1"),
+    "kr07" -> ("SELECT count(*) AS n FROM catalog_sales WHERE cs_sold_date_sk NOT IN " +
+      "(SELECT d_date_sk FROM date_dim WHERE d_year = 2000)"),
+    "kr08" -> ("SELECT count(*) AS n, count(w_warehouse_sk) AS matched FROM warehouse " +
+      "RIGHT JOIN catalog_sales ON w_warehouse_sk = cs_warehouse_sk JOIN date_dim " +
+      "ON cs_sold_date_sk = d_date_sk WHERE d_year = 2002 AND d_moy = 7")
+  )
+
+  /** The TPC-DS queries file: [[tpcdsTsv]] of `names`, then [[KeyRangeQueries]] (order `0`). The
+    * passes that plan only the 99 write no graph for them, so `--compose` skips them there.
+    */
+  def tpcdsQueriesTsv(names: List[String], order: String => String): String =
+    tpcdsTsv(names, order) + KeyRangeQueries.map((n, sql) => s"$n\t0\t$sql\n").mkString
 
   /** The scale factor of the TPC-DS data set, the largest of 1, 0.3 and 0.1 at which its cases (the
     * facts and both profiles) run within five minutes; TPC-H stays at 0.01. [[TpcdsScale]] and
@@ -330,23 +437,17 @@ object EngineDifferentialSpec:
       .!(ProcessLogger(l => lines.synchronized(lines += l), l => lines.synchronized(lines += l)))
     (code, lines.result())
 
-  /** A query's facts as qod-node answered them, planned on eight nodes over `catalog`: the facts'
-    * hash and the graph, or the refusal or the planner's reason. The estimates are multiplied by
-    * `scale` and the gets read as DuckLake gets, as [[TpchStageGraphsSpec]] reads the 22.
+  /** A query's facts as qod-node answered them, the estimates multiplied by `scale` and the gets
+    * read as DuckLake gets, as [[TpchStageGraphsSpec]] reads the 22: the facts' hash and the facts
+    * as the planner reads them, or the refusal.
     */
-  def plan(
-      text: String,
-      settings: EngineSettings,
-      cost: CostModel,
-      catalog: SplitCatalogReads,
-      scale: Long
-  ): Either[String, (String, StageGraph)] =
+  def scaled(text: String, scale: Long): Either[String, (String, Either[String, FactsAnswer])] =
     val doc = parse(text).fold(e => throw e, identity)
     doc.hcursor.get[String]("refusal").toOption.filter(_.nonEmpty) match
       case Some(code) => Left(code)
       case None       =>
-        val hash   = doc.hcursor.get[String]("hash").fold(e => throw e, identity)
-        val scaled = doc.hcursor
+        val hash  = doc.hcursor.get[String]("hash").fold(e => throw e, identity)
+        val facts = doc.hcursor
           .downField("operators")
           .withFocus(_.mapArray(_.map { op =>
             val c        = op.hcursor
@@ -358,10 +459,125 @@ object EngineDifferentialSpec:
           }))
           .top
           .get
-        EnginePlanner
-          .plan(PlanFacts.read(scaled), catalog, "memory", 1L, 8, settings, cost)
-          .outcome
-          .map(p => (hash, p.graph))
+        Right(hash -> PlanFacts.read(facts))
+
+  /** A query's facts as qod-node answered them, planned on eight nodes over `catalog`: the facts'
+    * hash and the graph, or the refusal or the planner's reason. The estimates are multiplied by
+    * `scale` and the gets read as DuckLake gets, as [[TpchStageGraphsSpec]] reads the 22.
+    */
+  def plan(
+      text: String,
+      settings: EngineSettings,
+      cost: CostModel,
+      catalog: SplitCatalogReads,
+      scale: Long
+  ): Either[String, (String, StageGraph)] =
+    scaled(text, scale).flatMap((hash, answer) =>
+      EnginePlanner
+        .plan(answer, catalog, "memory", 1L, 8, settings, cost)
+        .outcome
+        .map(p => (hash, p.graph))
+    )
+
+  /** A query planned in two steps: the asks of its key range read, the ranges the read answered and
+    * the outcome (the facts' hash and the graph, or the reason).
+    */
+  final case class Ranged(
+      name: String,
+      asks: List[KeyAsk],
+      ranges: Map[Int, KeyRange],
+      outcome: Either[String, (String, StageGraph)]
+  )
+
+  /** The queries of `names` that have facts in `dir`, planned as the decider plans them: prepared
+    * on eight nodes ([[EnginePlanner.prepareNamed]], the read naming the generated tables by their
+    * bare names), every read run in one `--rows` call over `data` (its files in `out`), then
+    * finished with the ranges each answered. A query with no facts file is `no_facts`.
+    */
+  def rangedPlans(
+      bin: Path,
+      names: List[String],
+      dir: Path,
+      out: Path,
+      data: Seq[String],
+      settings: EngineSettings,
+      cost: CostModel,
+      catalog: SplitCatalogReads,
+      scale: Long
+  ): List[Ranged] =
+    val steps = names.map { q =>
+      val facts = dir.resolve(s"$q.facts")
+      q -> (
+        if !Files.exists(facts) then Left("no_facts")
+        else
+          scaled(Files.readString(facts), scale).map((hash, answer) =>
+            hash -> EnginePlanner.prepareNamed(
+              answer,
+              catalog,
+              "memory",
+              1L,
+              8,
+              settings,
+              cost,
+              KeyRangeSql.Naming.Plain
+            )
+          )
+      )
+    }
+    val reads = steps.collect { case (q, Right((_, EngineStep.Measured(_, Some(sql))))) =>
+      q -> sql
+    }
+    val rows = if reads.isEmpty then Map.empty else readRows(bin, reads, out, data)
+    steps.map {
+      case (q, Left(reason))                         => Ranged(q, Nil, Map.empty, Left(reason))
+      case (q, Right((hash, EngineStep.Done(done)))) =>
+        Ranged(q, Nil, Map.empty, done.outcome.map(p => (hash, p.graph)))
+      case (q, Right((hash, EngineStep.Measured(p, _)))) =>
+        val ranges = KeyRangeSql.read(rows.getOrElse(q, Nil), p.asks)
+        Ranged(q, p.asks, ranges, EnginePlanner.finish(p, ranges).outcome.map(r => (hash, r.graph)))
+    }
+
+  /** Runs `reads` (name, read) in one `--rows` call over `data`, its files in `out`: each read's
+    * rows as the decider reads them ([[cells]]). Every read must run: they are the planner's own
+    * SQL over the generated tables, so a refusal is a bug of the renderer, and this throws naming
+    * it.
+    */
+  def readRows(
+      bin: Path,
+      reads: List[(String, String)],
+      out: Path,
+      data: Seq[String]
+  ): Map[String, List[List[EngineCell]]] =
+    val tsv = out.resolve("reads.tsv")
+    Files.writeString(tsv, reads.map((q, sql) => s"$q\t${sql.replace('\n', ' ')}\n").mkString)
+    val (code, lines) = diffTest(bin, "--rows", tsv, out, data)
+    val refused       = reads.map(_._1).filter(q => Files.exists(out.resolve(s"$q.rowserr")))
+    if code != 0 || refused.nonEmpty then
+      throw new IllegalStateException(
+        s"--rows exited $code, refused: ${refused.mkString(" ")}\n${lines.mkString("\n")}" +
+          refused.map(q => s"\n$q: " + Files.readString(out.resolve(s"$q.rowserr")).trim).mkString
+      )
+    reads.map { (q, _) =>
+      q -> Files.readAllLines(out.resolve(s"$q.rows")).asScala.toList.filter(_.nonEmpty).map(cells)
+    }.toMap
+
+  /** One `--rows` line as the decider reads a row of the key range read: `\N` is NULL, the first
+    * and the last cell (the ask's index and its count) numbers, any other cell text.
+    */
+  def cells(line: String): List[EngineCell] =
+    val parts = line.split("\t", -1).toList
+    parts.zipWithIndex.map {
+      case ("\\N", _)                              => EngineCell.Null
+      case (c, i) if i == 0 || i == parts.size - 1 => EngineCell.Num(c.toLong)
+      case (c, _)                                  => EngineCell.Text(c)
+    }
+
+  /** Writes each split query's graph to `out` as `--compose` reads it: the split ones, by name. */
+  def writeGraphs(out: Path, ranged: List[Ranged]): List[(String, StageGraph)] =
+    ranged.collect { case Ranged(q, _, _, Right((hash, graph))) =>
+      Files.writeString(out.resolve(s"$q.graph"), s"hash $hash\ngraph ${StageGraph.json(graph)}\n")
+      q -> graph
+    }
 
   /** What `graphs` cover: their stage, task and exchange counts by kind. */
   def coverage(graphs: List[StageGraph]): String =

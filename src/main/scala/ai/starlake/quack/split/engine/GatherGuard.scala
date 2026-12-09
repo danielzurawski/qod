@@ -23,17 +23,20 @@ object GatherGuard:
     */
   val FloorBytes: Long = 1L << 30
 
-  /** The share of the statement's bytes read (its files' bytes after pruning) any gather may hold:
-    * past it, the one task reading the gather holds a large share of the statement's whole input. A
-    * gather of narrow keys that do not shrink (TPC-DS q97) stays well under it and keeps its gain.
+  /** The share of the bytes the distributed plan reads (its files' bytes after pruning and after
+    * its key ranges, [[EnginePlan.readBytes]]) any gather may hold: past it, the one task reading
+    * the gather holds a large share of the run's whole input. A gather of narrow keys that do not
+    * shrink (TPC-DS q97) stays well under it and keeps its gain. Not the statement's unnarrowed
+    * bytes ([[EnginePlanning.bytesRead]]): a key range keeping a quarter of a fact or less would
+    * put that share past everything the run reads, and the guard would never end it.
     */
   val ReadShare: Double = 0.25
 
   /** The most bytes (as DuckDB holds them) a gather planned at `planned` bytes may receive, in a
-    * statement that reads `bytesRead` bytes of files.
+    * plan that reads `readBytes` bytes of files (after pruning and after its key ranges).
     */
-  def limit(planned: Double, bytesRead: Long): Double =
-    math.max(FloorBytes.toDouble, math.max(planned * Slack, bytesRead * ReadShare))
+  def limit(planned: Double, readBytes: Long): Double =
+    math.max(FloorBytes.toDouble, math.max(planned * Slack, readBytes * ReadShare))
 
   /** A gather past its limit: what its producers sent so far against the limit they passed. */
   final case class Overrun(exchange: Int, sent: Long, limit: Double)
@@ -42,24 +45,22 @@ object GatherGuard:
     * [[limit]], with what they sent and that limit: `sent` is what they reported so far, by
     * exchange ([[RunState.exchangeBytes]]). Only a gather whose producing stage's root runs in
     * [[OpMode.Partial]] is judged: never one whose producer's root runs whole, nor one `planned`
-    * holds no figure for (one a CTE definition feeds), nor any gather when the bytes read are
-    * unknown, nor a hash, range or broadcast exchange.
+    * holds no figure for (one a CTE definition feeds), nor a hash, range or broadcast exchange.
+    * `readBytes` is what the plan reads, after its key ranges ([[EnginePlan.readBytes]]).
     */
   def overrun(
       graph: StageGraph,
       planned: Map[Int, Double],
-      bytesRead: Option[Long],
+      readBytes: Long,
       sent: Map[Int, Long]
   ): Option[Overrun] =
-    bytesRead.flatMap { read =>
-      graph
-        .exchangesOf(ExchangeKind.Gather)
-        .filter(closesPartial(graph, _))
-        .flatMap(e =>
-          planned.get(e.id).map(p => Overrun(e.id, sent.getOrElse(e.id, 0L), limit(p, read)))
-        )
-        .find(o => o.sent.toDouble > o.limit)
-    }
+    graph
+      .exchangesOf(ExchangeKind.Gather)
+      .filter(closesPartial(graph, _))
+      .flatMap(e =>
+        planned.get(e.id).map(p => Overrun(e.id, sent.getOrElse(e.id, 0L), limit(p, readBytes)))
+      )
+      .find(o => o.sent.toDouble > o.limit)
 
   /** Whether `e`'s producing stage runs its root as an aggregate's partial. */
   private def closesPartial(graph: StageGraph, e: Exchange): Boolean =

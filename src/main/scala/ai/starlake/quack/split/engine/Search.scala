@@ -346,7 +346,7 @@ final class Search(
   private def alternatives(op: FactOp): Either[String, List[Alt]] =
     op.body match
       case _: OpBody.Get                                   => Right(get(op))
-      case OpBody.Filter | OpBody.Projection               => Right(passThrough(op))
+      case _: OpBody.Filter | OpBody.Projection            => Right(passThrough(op))
       case a: OpBody.Aggregate                             => Right(aggregate(op, a))
       case OpBody.Join(joinType, conditions, _, nullAware) =>
         val pairs = if nullAware || !KnownJoins(joinType) then Nil else pairsOf(conditions)

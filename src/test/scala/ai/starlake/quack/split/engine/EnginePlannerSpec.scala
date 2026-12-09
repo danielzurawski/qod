@@ -1,6 +1,6 @@
 package ai.starlake.quack.split.engine
 
-import ai.starlake.quack.split.ShapeStats
+import ai.starlake.quack.split.{Bound, ShapeStats}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -1185,10 +1185,9 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       )
       .outcome
       .fold(r => fail(r), _.graph)
-    EnginePlanner.judge(facts, g, 1.0, 100.0, EngineSettings.Default, Map(0 -> 1.0)) shouldBe Right(
-      EnginePlan(g, 1.0, Map(0 -> 1.0))
-    )
-    EnginePlanner.judge(facts, g, 100.0, 1.0, EngineSettings.Default, Map.empty) shouldBe Left(
+    EnginePlanner.judge(facts, g, 1.0, 100.0, EngineSettings.Default, Map(0 -> 1.0), 5L) shouldBe
+      Right(EnginePlan(g, 1.0, Map(0 -> 1.0), 5L))
+    EnginePlanner.judge(facts, g, 100.0, 1.0, EngineSettings.Default, Map.empty, 5L) shouldBe Left(
       "one_node_cheaper"
     )
     val (stage, dropped) = g.stages.flatMap { s =>
@@ -1203,9 +1202,68 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       g.stages.updated(stage.id, stage.copy(ops = stage.ops.filterNot(_ == dropped)))
     )
     StageGraph.check(lost) shouldBe None
-    EnginePlanner.judge(facts, lost, 1.0, 100.0, EngineSettings.Default, Map.empty) shouldBe Left(
+    EnginePlanner.judge(
+      facts,
+      lost,
+      1.0,
+      100.0,
+      EngineSettings.Default,
+      Map.empty,
+      5L
+    ) shouldBe Left(
       "invalid_graph"
     )
+
+  it should "judge a graph of fewer than two stages one_node_cheaper, whatever it costs, and a misplaced final stage invalid_graph" in:
+    // No node reads a graph of fewer than two stages (stage_sql.cpp, ReadStageGraph), and one of a
+    // single stage is one node's own plan. The answer comes before the graph's rules, so a plan
+    // that was refused one_node_cheaper for its cost stays so. A final stage that is not the last,
+    // which the node refuses too, is the assembly's bug: invalid_graph, as before key ranges.
+    val facts = TpchFacts.load("q17", 10000L)
+    val g     = EnginePlanner
+      .plan(
+        Right(FactsAnswer.Described(facts)),
+        FakeCatalog.TpchSf100,
+        "memory",
+        1L,
+        8,
+        EngineSettings.Default,
+        CostModel(2.5)
+      )
+      .outcome
+      .fold(r => fail(r), _.graph)
+    val one = StageGraph(
+      List(
+        Stage(
+          0,
+          facts.root,
+          1,
+          facts.operators.map(o => StageOp(o.id, OpMode.Whole)).toList.sortBy(_.op),
+          facts.operators.collect {
+            case o if o.body.isInstanceOf[OpBody.Get] => StageRead(o.id, None)
+          }.toList,
+          Nil,
+          Nil
+        )
+      ),
+      Nil,
+      0
+    )
+    StageGraph.check(one) shouldBe Some("a graph of fewer than two stages")
+    EnginePlanner.judge(facts, one, 1.0, 100.0, EngineSettings.Default, Map.empty, 5L) shouldBe
+      Left("one_node_cheaper")
+    val misplaced = g.copy(finalStage = 0)
+    StageGraph.check(misplaced) shouldBe Some("the final stage is not the last")
+    EnginePlanner.judge(
+      facts,
+      misplaced,
+      1.0,
+      100.0,
+      EngineSettings.Default,
+      Map.empty,
+      5L
+    ) shouldBe
+      Left("invalid_graph")
 
   it should "refuse a graph that drops an operator, runs one the statement does not reach, or reads a CTE from another stage" in:
     val facts = TpchFacts.load("q17", 10000L)
@@ -1259,6 +1317,18 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     StageGraph.check(moved) shouldBe None
     EnginePlanner.runsWhole(facts, moved).get should startWith("cte_ref ")
 
+  /** The graph of the search's best plan over `prepared`'s leaves narrowed to `ranges`, its reads
+    * keeping them, and its predicted seconds: what [[EnginePlanner.finish]] judges.
+    */
+  private def bestOf(prepared: Prepared, ranges: Map[Int, KeyRange]): (StageGraph, Double) =
+    val p      = prepared
+    val search =
+      new Search(p.facts, EnginePlanner.narrowedLeaves(p, ranges), p.settings, p.cost, p.nodes)
+    val keeps = KeyRanges.keepsOf(KeyRanges.byFact(p.asks, ranges))
+    search.run() match
+      case Right((best, ctes)) => (Assembly.graph(best.plan, ctes, keeps), search.total(best))
+      case Left(reason)        => fail(s"no plan: $reason")
+
   // ---- partitions of a hash exchange ----
 
   /** The tasks of an aggregate hashed on its group key over big (6.4e9 bytes: 200M rows of 32). */
@@ -1281,6 +1351,267 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     hashedTasks(8, 300000000L) shouldBe 22             // ceil(21.3)
     hashedTasks(8, 1024L * 1024) shouldBe 32           // 6104, lowered to 4N
     hashedTasks(100, 1024L * 1024) shouldBe 256        // 4N = 400, lowered to 256
+
+  // ---- key ranges: prepare, then finish ----
+
+  "EnginePlanner.prepare" should "measure, and ask the key range read pinned to the snapshot" in:
+    val answer = Right(FactsAnswer.Described(KeyRangeFixture.joined()))
+    EnginePlanner.prepare(
+      answer,
+      KeyRangeFixture.Catalog,
+      "memory",
+      7L,
+      8,
+      KeyRangeFixture.Settings,
+      Cost
+    ) match
+      case EngineStep.Measured(p, Some(sql)) =>
+        p.asks.map(_.fact) shouldBe List(0)
+        p.nodes shouldBe 8
+        p.snapshot shouldBe 7L
+        sql should include("AT (VERSION => 7)")
+        sql should startWith("SELECT 0 AS ask, ")
+      case other => fail(s"not measured with a read: $other")
+
+  it should "answer a refusal as plan does, and ask no read where nothing qualifies" in:
+    val settings = KeyRangeFixture.Settings
+    EnginePlanner.prepare(
+      Left("x"),
+      KeyRangeFixture.Catalog,
+      "memory",
+      7L,
+      8,
+      settings,
+      Cost
+    ) shouldBe
+      EngineStep.Done(EnginePlanning(None, Left("facts_unreadable")))
+    val answer = Right(FactsAnswer.Described(KeyRangeFixture.joined()))
+    EnginePlanner.prepare(answer, KeyRangeFixture.Catalog, "memory", 7L, 1, settings, Cost) shouldBe
+      EngineStep.Done(EnginePlanning(None, Left("nodes_busy")))
+    EnginePlanner.prepare(
+      answer,
+      KeyRangeFixture.Catalog,
+      "memory",
+      7L,
+      8,
+      settings.copy(dimensionMaxBytes = 0L),
+      Cost
+    ) match
+      case EngineStep.Measured(p, None) => p.asks shouldBe Nil
+      case other                        => fail(s"not measured without a read: $other")
+
+  "EnginePlanner.plan" should "answer what prepare then finish with no range answer" in:
+    val answer   = Right(FactsAnswer.Described(KeyRangeFixture.joined()))
+    val settings = KeyRangeFixture.Settings
+    val prepared =
+      EnginePlanner.prepare(answer, KeyRangeFixture.Catalog, "memory", 7L, 8, settings, Cost) match
+        case EngineStep.Measured(p, _) => p
+        case other                     => fail(s"not measured: $other")
+    EnginePlanner.plan(answer, KeyRangeFixture.Catalog, "memory", 7L, 8, settings, Cost) shouldBe
+      EnginePlanner.finish(prepared, Map.empty)
+
+  "EnginePlanner.finish" should "narrow the fact to its range, keep every read of it, and judge against the whole fact" in:
+    val answer   = Right(FactsAnswer.Described(KeyRangeFixture.joined()))
+    val settings = KeyRangeFixture.Settings
+    val prepared =
+      EnginePlanner.prepare(answer, KeyRangeFixture.Catalog, "memory", 7L, 8, settings, Cost) match
+        case EngineStep.Measured(p, _) => p
+        case other                     => fail(s"not measured: $other")
+    // 32 of the fact's 64 files: a range whose plan splits (one of 16 files or fewer runs in one
+    // task, which one node runs).
+    val range =
+      KeyRange.Within(Bound(BigDecimal(1001), "1001"), Bound(BigDecimal(4200), "4200"))
+    val planning = EnginePlanner.finish(prepared, Map(0 -> range))
+    // One node is priced on the unnarrowed leaves: the fact's 16 GiB and the 1 MiB days.
+    val whole = prepared.leaves.bytesRead
+    whole shouldBe 64L * 256 * 1024 * 1024 + 1024 * 1024
+    planning.bytesRead shouldBe Some(whole)
+    planning.oneNodeSec shouldBe Some(whole.toDouble / ShapeStats.Gib * Cost.secPerGib)
+    val graph = planning.outcome.fold(r => fail(s"refused: $r"), _.graph)
+    graph.stages.size should be >= 2
+    val reads = graph.stages.flatMap(_.reads).filter(_.op == 0)
+    reads should not be empty
+    reads.foreach(_.keep shouldBe List(KeepSpec("s_day", "BIGINT", Some("1001"), Some("4200"))))
+    graph.stages.flatMap(_.reads).filter(_.op != 0).foreach(_.keep shouldBe Nil)
+    // The narrowed fact's 32 files cut over the eight nodes: every inner bound of the cut inside
+    // the kept range, so no task's range lies wholly outside it (and reads nothing).
+    reads.flatMap(_.cut) should not be empty
+    val inner = reads.flatMap(_.cut).flatMap(_.ranges.flatMap(r => r.lo.toList ++ r.hi.toList))
+    inner should not be empty
+    inner.map(BigDecimal(_)).foreach(b => (b >= 1001 && b <= 4200) shouldBe true)
+    EnginePlanner.narrowedLeaves(prepared, Map(0 -> range)).byOp(0).kept.size shouldBe 32
+
+  it should "answer the bytes its plan reads: the narrowed leaves' with a range, the measured ones' with none" in:
+    val answer   = Right(FactsAnswer.Described(KeyRangeFixture.joined()))
+    val settings = KeyRangeFixture.Settings
+    val prepared =
+      EnginePlanner.prepare(answer, KeyRangeFixture.Catalog, "memory", 7L, 8, settings, Cost) match
+        case EngineStep.Measured(p, _) => p
+        case other                     => fail(s"not measured: $other")
+    // A range whose plan splits (32 of the fact's 64 files).
+    val range =
+      KeyRange.Within(Bound(BigDecimal(1001), "1001"), Bound(BigDecimal(4200), "4200"))
+    val ranged   = EnginePlanner.finish(prepared, Map(0 -> range))
+    val narrowed = EnginePlanner.narrowedLeaves(prepared, Map(0 -> range)).bytesRead
+    val read     = ranged.outcome.fold(r => fail(s"refused: $r"), _.readBytes)
+    read shouldBe narrowed
+    read should be < ranged.bytesRead.get
+    ranged.bytesRead shouldBe Some(prepared.leaves.bytesRead)
+    val whole = EnginePlanner.finish(prepared, Map.empty)
+    whole.outcome.fold(r => fail(s"refused: $r"), _.readBytes) shouldBe whole.bytesRead.get
+
+  it should "keep the narrowed search's reads of a fact with no key to no row, and answer the plan with no range" in:
+    val answer   = Right(FactsAnswer.Described(KeyRangeFixture.joined()))
+    val prepared =
+      EnginePlanner.prepare(
+        answer,
+        KeyRangeFixture.Catalog,
+        "memory",
+        7L,
+        8,
+        KeyRangeFixture.Settings,
+        Cost
+      ) match
+        case EngineStep.Measured(p, _) => p
+        case other                     => fail(s"not measured: $other")
+    // No fact byte is left to read: the best plan reads the fact, kept to no row, and the days in
+    // one task, a graph of one stage, which one node runs, so the range's plan is refused
+    // one_node_cheaper. The plan with no range splits, so finish answers that one: no read keeps
+    // anything, and the statement runs distributed over the whole fact, as with no range.
+    val (best, _) = bestOf(prepared, Map(0 -> KeyRange.NoKeys))
+    best.stages.map(_.tasks) shouldBe List(1)
+    val reads = best.stages.flatMap(_.reads).filter(_.op == 0)
+    reads should not be empty
+    reads.foreach(_.keep shouldBe List(KeepSpec("s_day", "BIGINT", None, None)))
+    val planning = EnginePlanner.finish(prepared, Map(0 -> KeyRange.NoKeys))
+    val unranged = EnginePlanner.finish(prepared, Map.empty)
+    unranged.rangedRefusal shouldBe None
+    // The narrowed plan's refusal rides the answer, which is otherwise the plan with no range's.
+    planning shouldBe unranged.copy(rangedRefusal = Some("one_node_cheaper"))
+    val graph = planning.outcome.fold(r => fail(s"refused: $r"), _.graph)
+    graph.stages.size should be >= 2
+    graph.stages.flatMap(_.reads).foreach(_.keep shouldBe Nil)
+
+  it should "answer the plan with no range, never a graph of one stage, when the narrowed plan runs in one task" in:
+    val answer   = Right(FactsAnswer.Described(KeyRangeFixture.joined()))
+    val settings = KeyRangeFixture.Settings
+    val prepared =
+      EnginePlanner.prepare(answer, KeyRangeFixture.Catalog, "memory", 7L, 8, settings, Cost) match
+        case EngineStep.Measured(p, _) => p
+        case other                     => fail(s"not measured: $other")
+    // Four files of the fact: its best plan, one stage of one task, costs less than one node
+    // reading the whole fact, but no node reads a graph of one stage: judged one_node_cheaper.
+    val ranges = Map(
+      0 -> KeyRange.Within(Bound(BigDecimal(1001), "1001"), Bound(BigDecimal(1365), "1365"))
+    )
+    val (best, predicted) = bestOf(prepared, ranges)
+    best.stages.map(_.tasks) shouldBe List(1)
+    val oneNode = prepared.leaves.bytesRead / ShapeStats.Gib * Cost.secPerGib
+    predicted should be < oneNode
+    val narrowed = EnginePlanner.narrowedLeaves(prepared, ranges).bytesRead
+    EnginePlanner.judge(
+      prepared.facts,
+      best,
+      predicted,
+      oneNode,
+      settings,
+      Map.empty,
+      narrowed
+    ) shouldBe Left("one_node_cheaper")
+    // A key range never makes a plan worse than none: the plan with no range splits, so finish
+    // answers it whole, the bytes it reads unnarrowed and no read keeping anything.
+    val unranged = EnginePlanner.finish(prepared, Map.empty)
+    val planning = EnginePlanner.finish(prepared, ranges)
+    planning shouldBe unranged.copy(rangedRefusal = Some("one_node_cheaper"))
+    val plan = planning.outcome.fold(r => fail(s"refused: $r"), identity)
+    plan.graph.stages.size should be >= 2
+    plan.graph.stages.flatMap(_.reads).foreach(_.keep shouldBe Nil)
+    plan.readBytes shouldBe prepared.leaves.bytesRead
+    planning.oneNodeSec shouldBe Some(oneNode)
+
+  it should "answer the narrowed plan, its reads keeping the range, when it splits" in:
+    val answer   = Right(FactsAnswer.Described(KeyRangeFixture.joined()))
+    val settings = KeyRangeFixture.Settings
+    val prepared =
+      EnginePlanner.prepare(answer, KeyRangeFixture.Catalog, "memory", 7L, 8, settings, Cost) match
+        case EngineStep.Measured(p, _) => p
+        case other                     => fail(s"not measured: $other")
+    // 32 of the fact's 64 files: the narrowed plan splits, so the plan with no range is not asked.
+    val ranges = Map(
+      0 -> KeyRange.Within(Bound(BigDecimal(1001), "1001"), Bound(BigDecimal(4200), "4200"))
+    )
+    val plan = EnginePlanner
+      .finish(prepared, ranges)
+      .outcome
+      .fold(r => fail(s"refused: $r"), identity)
+    plan.graph shouldBe bestOf(prepared, ranges)._1
+    plan.readBytes shouldBe EnginePlanner.narrowedLeaves(prepared, ranges).bytesRead
+    val reads = plan.graph.stages.flatMap(_.reads).filter(_.op == 0)
+    reads should not be empty
+    reads.foreach(_.keep shouldBe List(KeepSpec("s_day", "BIGINT", Some("1001"), Some("4200"))))
+    EnginePlanner.finish(prepared, ranges) should not be EnginePlanner.finish(prepared, Map.empty)
+    EnginePlanner.finish(prepared, ranges).rangedRefusal shouldBe None
+
+  it should "answer the narrowed plan's refusal when the plan with no range is refused too" in:
+    val answer   = Right(FactsAnswer.Described(KeyRangeFixture.joined()))
+    val settings = KeyRangeFixture.Settings.copy(maxStages = 1)
+    val prepared =
+      EnginePlanner.prepare(answer, KeyRangeFixture.Catalog, "memory", 7L, 8, settings, Cost) match
+        case EngineStep.Measured(p, _) => p
+        case other                     => fail(s"not measured: $other")
+    // One stage at most: the plan with no range needs more (too_many_stages); the fact kept to no
+    // key runs in one stage of one task, which no node reads (one_node_cheaper). Both refuse, and
+    // finish answers the narrowed plan's reason.
+    EnginePlanner.finish(prepared, Map.empty).outcome shouldBe Left("too_many_stages")
+    val planning = EnginePlanner.finish(prepared, Map(0 -> KeyRange.NoKeys))
+    planning.outcome shouldBe Left("one_node_cheaper")
+    planning.bytesRead shouldBe Some(prepared.leaves.bytesRead)
+    // The narrowed plan's refusal is the answer itself, not a refusal it fell back from.
+    planning.rangedRefusal shouldBe None
+
+  it should "keep only the get its range is keyed by, never another get of the same table" in:
+    // sales (op 0) joins the days of 2000; a second get of sales joins it on s_order, which no
+    // dimension restricts: only op 0's reads keep the range.
+    val b     = new FactsBuilder
+    val sales = b.get("sales", KeyRangeFixture.Sales, 640000000L)
+    val days  = b.get("days", KeyRangeFixture.Days, 6400L)
+    val kept  = b.filter(days, 365L, List(KeyRangeFixture.year(days, 2000)))
+    val first = b.join("inner", sales, kept, List(sales.cols.head -> kept.cols.head), 36500000L)
+    val other = b.get("sales", KeyRangeFixture.Sales, 640000000L)
+    val both  = b.join("inner", first, other, List(sales.cols(3) -> other.cols(3)), 36500000L)
+    val facts =
+      b.build(b.aggregate(both, List(other.cols(1)), List(("count_star", None, false)), 1000L))
+    val answer   = Right(FactsAnswer.Described(facts))
+    val prepared =
+      EnginePlanner.prepare(
+        answer,
+        KeyRangeFixture.Catalog,
+        "memory",
+        7L,
+        8,
+        KeyRangeFixture.Settings,
+        Cost
+      ) match
+        case EngineStep.Measured(p, Some(_)) => p
+        case step                            => fail(s"not measured with a read: $step")
+    prepared.asks.map(_.fact) shouldBe List(sales.op)
+    val range =
+      KeyRange.Within(Bound(BigDecimal(1001), "1001"), Bound(BigDecimal(1365), "1365"))
+    val plan = EnginePlanner
+      .finish(prepared, Map(0 -> range))
+      .outcome
+      .fold(r => fail(s"refused: $r"), identity)
+    val reads = plan.graph.stages.flatMap(_.reads)
+    reads.filter(_.op == sales.op) should not be empty
+    reads
+      .filter(_.op == sales.op)
+      .foreach(
+        _.keep shouldBe List(KeepSpec("s_day", "BIGINT", Some("1001"), Some("1365")))
+      )
+    reads.filter(_.op == other.op) should not be empty
+    reads.filter(_.op == other.op).foreach(_.keep shouldBe Nil)
+    // The exchanges' planned bytes are keyed by the graph's own exchange ids.
+    plan.plannedBytes.keySet shouldBe plan.graph.exchanges.map(_.id).toSet
 
 object EnginePlannerSpec:
   import org.scalatest.Assertions.fail

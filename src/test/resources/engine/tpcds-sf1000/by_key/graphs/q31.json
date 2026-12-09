@@ -176,14 +176,20 @@
             ],
             "type" : "BIGINT"
           },
+          "keep" : [
+          ],
           "op" : 0
         },
         {
           "cut" : null,
+          "keep" : [
+          ],
           "op" : 1
         },
         {
           "cut" : null,
+          "keep" : [
+          ],
           "op" : 3
         }
       ],
@@ -253,6 +259,8 @@
       "reads" : [
         {
           "cut" : null,
+          "keep" : [
+          ],
           "op" : 7
         },
         {
@@ -302,10 +310,14 @@
             ],
             "type" : "BIGINT"
           },
+          "keep" : [
+          ],
           "op" : 8
         },
         {
           "cut" : null,
+          "keep" : [
+          ],
           "op" : 9
         }
       ],
@@ -478,5 +490,5 @@
       "tasks" : 1
     }
   ],
-  "v" : 1
+  "v" : 2
 }

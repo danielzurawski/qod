@@ -18,7 +18,7 @@
 
 namespace qod {
 
-constexpr int64_t kPlanFactsVersion = 3;
+constexpr int64_t kPlanFactsVersion = 4;
 
 //! The one column a facts call answers under.
 constexpr const char *kPlanFactsColumn = "plan_facts";
@@ -34,13 +34,15 @@ struct FactsIds {
 	std::map<std::pair<duckdb::idx_t, duckdb::idx_t>, int64_t> columns;
 };
 
-//! The facts of `facts` as plan facts v2; `column_policies` are the caller's (masked columns). When `ids` is
-//! given and the facts are not refused, it receives what their ids name in `facts.plan`.
+//! The facts of `facts` as plan facts v4; `column_policies` are the caller's (masked columns) and `row_policies` the
+//! caller's row policies (a get's "rowFiltered", which the hash leaves out). When `ids` is given and the facts are not
+//! refused, it receives what their ids name in `facts.plan`.
 JsonValue DescribePlanFacts(duckdb::ClientContext &context, FactsPlan &facts,
-                            const std::vector<ColumnPolicy> &column_policies, FactsIds *ids = nullptr);
+                            const std::vector<ColumnPolicy> &column_policies,
+                            const std::vector<RowPolicy> &row_policies, FactsIds *ids = nullptr);
 
-//! `facts` without what the hash leaves out: its "hash", its "timeValues", its "clock" and every "estimate"
-//! member. The TPC-H goldens are written through it too, so they carry no clock.
+//! `facts` without what the hash leaves out: its "hash", its "timeValues", its "clock", every "estimate" and every
+//! get's "rowFiltered" member. The TPC-H goldens are written through it too, so they carry no clock.
 JsonValue WithoutUnhashed(const JsonValue &facts);
 
 //! A facts call's answer: `sql` planned again (PlanForFacts) and described, as canonical JSON. Call inside the

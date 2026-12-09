@@ -158,10 +158,10 @@ object RunProfile:
   private def labelOf(facts: PlanFacts, body: OpBody): Option[String] =
     def names(keys: List[FactKey]): String = keys.map(keyName(facts, _)).mkString(", ")
     body match
-      case OpBody.Get(_, _, table, _, _, _, _) => Some(s"Scan $table")
-      case OpBody.Filter                       => Some("Filter")
-      case OpBody.Projection                   => None
-      case OpBody.Aggregate(groups, _, _, _)   =>
+      case OpBody.Get(_, _, table, _, _, _, _, _) => Some(s"Scan $table")
+      case _: OpBody.Filter                       => Some("Filter")
+      case OpBody.Projection                      => None
+      case OpBody.Aggregate(groups, _, _, _)      =>
         Some(
           if groups.isEmpty then "Aggregate"
           else s"Aggregate by ${names(groups.map(_.key))}"

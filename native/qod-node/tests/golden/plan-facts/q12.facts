@@ -4,7 +4,7 @@ schema [{"name":"l_shipmode","type":"VARCHAR"},{"name":"high_line_count","type":
 result [10,11,12]
 op {"catalog":"memory","children":[],"filters":[],"id":0,"keys":["o_orderkey"],"kind":"duckdb","masked":[],"output":[0,1],"schema":"main","table":"orders","type":"get"}
 op {"catalog":"memory","children":[],"filters":[{"column":"l_commitdate","op":"<","type":"DATE","value":"1995-01-01"},{"column":"l_receiptdate","op":">=","type":"DATE","value":"1994-01-01"},{"column":"l_receiptdate","op":"<","type":"DATE","value":"1995-01-01"},{"column":"l_shipdate","op":"<","type":"DATE","value":"1995-01-01"}],"id":1,"keys":["l_orderkey","l_shipmode"],"kind":"duckdb","masked":[],"output":[2,3,4,5,6],"schema":"main","table":"lineitem","type":"get"}
-op {"children":[1],"id":2,"output":[2,3,4,5,6],"type":"filter"}
+op {"children":[1],"id":2,"output":[2,3,4,5,6],"terms":[{"col":3,"op":"in","type":"VARCHAR","values":["MAIL","SHIP"]}],"type":"filter"}
 op {"children":[0,2],"conditions":[{"hashType":"BIGINT","left":{"col":0},"op":"=","right":{"col":2}}],"id":3,"joinType":"inner","output":[0,1,2,3,4,5,6],"type":"comparison_join"}
 op {"aggregates":[{"args":[{"cols":[1],"expr":true,"type":"INTEGER"}],"column":8,"distinct":false,"filter":false,"function":"sum","orderBy":false},{"args":[{"cols":[1],"expr":true,"type":"INTEGER"}],"column":9,"distinct":false,"filter":false,"function":"sum","orderBy":false}],"children":[3],"groups":[{"column":7,"key":{"col":3}}],"id":4,"output":[7,8,9],"type":"aggregate"}
 op {"children":[4],"id":5,"output":[10,11,12],"type":"projection"}

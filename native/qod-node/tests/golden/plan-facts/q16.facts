@@ -4,12 +4,12 @@ schema [{"name":"p_brand","type":"VARCHAR"},{"name":"p_type","type":"VARCHAR"},{
 result [13,14,15,16]
 op {"catalog":"memory","children":[],"filters":[],"id":0,"keys":["ps_partkey","ps_suppkey"],"kind":"duckdb","masked":[],"output":[0,1],"schema":"main","table":"partsupp","type":"get"}
 op {"catalog":"memory","children":[],"filters":[],"id":1,"keys":["p_brand","p_partkey","p_size","p_type"],"kind":"duckdb","masked":[],"output":[2,3,4,5],"schema":"main","table":"part","type":"get"}
-op {"children":[1],"id":2,"output":[2,3,4,5],"type":"filter"}
+op {"children":[1],"id":2,"output":[2,3,4,5],"terms":[{"col":5,"op":"in","type":"INTEGER","values":["49","14","23","45","19","3","36","9"]}],"type":"filter"}
 op {"children":[0,2],"conditions":[{"hashType":"BIGINT","left":{"col":0},"op":"=","right":{"col":2}}],"id":3,"joinType":"inner","output":[0,1,2,3,4,5],"type":"comparison_join"}
 op {"catalog":"memory","children":[],"filters":[],"id":4,"keys":["s_suppkey"],"kind":"duckdb","masked":[],"output":[6],"schema":"main","table":"supplier","type":"get"}
 op {"children":[4],"id":5,"output":[7],"type":"projection"}
 op {"children":[3,5],"conditions":[{"hashType":"BIGINT","left":{"col":1},"op":"=","right":{"col":7}}],"id":6,"joinType":"mark","mark":8,"nullAware":true,"output":[0,1,2,3,4,5,8],"type":"comparison_join"}
-op {"children":[6],"id":7,"output":[0,1,2,3,4,5,8],"type":"filter"}
+op {"children":[6],"id":7,"output":[0,1,2,3,4,5,8],"terms":[],"type":"filter"}
 op {"aggregates":[{"args":[{"col":1}],"column":12,"distinct":true,"filter":false,"function":"count","orderBy":false}],"children":[7],"groups":[{"column":9,"key":{"col":3}},{"column":10,"key":{"col":4}},{"column":11,"key":{"col":5}}],"id":8,"output":[9,10,11,12],"type":"aggregate"}
 op {"children":[8],"id":9,"output":[13,14,15,16],"type":"projection"}
 op {"children":[9],"id":10,"orders":[{"key":{"col":16},"nulls":"NULLS_LAST","order":"DESCENDING"},{"key":{"col":13},"nulls":"NULLS_LAST","order":"ASCENDING"},{"key":{"col":14},"nulls":"NULLS_LAST","order":"ASCENDING"},{"key":{"col":15},"nulls":"NULLS_LAST","order":"ASCENDING"}],"output":[13,14,15,16],"type":"order"}

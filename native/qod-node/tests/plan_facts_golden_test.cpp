@@ -119,7 +119,7 @@ qod::JsonValue FactsOf(duckdb::Connection &con, const std::string &sql) {
 	qod::JsonValue facts;
 	con.context->RunFunctionInTransaction([&] {
 		auto plan = qod::PlanForFacts(*con.context, sql);
-		facts = qod::DescribePlanFacts(*con.context, plan, {});
+		facts = qod::DescribePlanFacts(*con.context, plan, {}, {});
 	});
 	return facts;
 }

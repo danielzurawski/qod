@@ -24,8 +24,15 @@
 //                                                     <dir>/<name>.stages.err, and both must fail with the same
 //                                                     message, DuckDB's excerpt of the failed statement left out
 //                                                     (stage_diff.hpp)
+//   stage_sql_diff_test --rows <reads.tsv> <dir>       runs each read (`<name>\t<sql>` per line, the SQL on one
+//                                                     line) on the generated data on a plain connection and writes its
+//                                                     rows to <dir>/<name>.rows (one line per row, cells tab-separated,
+//                                                     NULL as \N), or its error's first line to <dir>/<name>.rowserr:
+//                                                     the manager's key range reads (KeyRangeSql) run through it; the
+//                                                     last line is `stage_sql_diff: read R, refused F` (a refused
+//                                                     read is the caller's to judge, not a failure)
 //
-// Both take `--data tpch|tpcds` (tpch when absent) and `--scale <factor>` (0.01 when absent) after the operands. Each
+// Each takes `--data tpch|tpcds` (tpch when absent) and `--scale <factor>` (0.01 when absent) after the operands. Each
 // composed query prints `<name>: same, S stages, T tasks` (`same error`, or `same on its determined part` for
 // `keys:`) or `DIFFERS <name>: ...`; the last line is `stage_sql_diff: composed C, differ D`. Exit 1 on a difference
 // or any other failure, 77 when the data set's extension does not load (a failure under QOD_NODE_REQUIRE_TPCH=1, or
@@ -42,6 +49,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace stage_test;
@@ -115,6 +123,25 @@ std::vector<Query> ReadQueries(const std::string &path) {
 	return out;
 }
 
+//! The reads of `--rows`: `<name>\t<sql>` per line, the SQL on one line.
+std::vector<std::pair<std::string, std::string>> ReadReads(const std::string &path) {
+	std::vector<std::pair<std::string, std::string>> out;
+	std::ifstream in(path);
+	std::string line;
+	while (std::getline(in, line)) {
+		if (line.empty()) {
+			continue;
+		}
+		auto tab = line.find('\t');
+		if (tab == std::string::npos || tab == 0) {
+			Expect(false, "a reads line of a name and a statement: " + line.substr(0, 80));
+			continue;
+		}
+		out.emplace_back(line.substr(0, tab), line.substr(tab + 1));
+	}
+	return out;
+}
+
 //! The data set a run generates: the extension, the call that generates it at a scale factor, and the variable under
 //! which an extension that does not load is a failure rather than a skip.
 struct DataSet {
@@ -183,8 +210,8 @@ std::string Outcome(const Answer &answer, bool plural) {
 } // namespace
 
 int main(int argc, char **argv) {
-	auto usage = argc < 4 || (argc - 4) % 2 != 0 ||
-	             (std::string(argv[1]) != "--facts" && std::string(argv[1]) != "--compose");
+	std::string mode = argc > 1 ? argv[1] : "";
+	auto usage = argc < 4 || (argc - 4) % 2 != 0 || (mode != "--facts" && mode != "--compose" && mode != "--rows");
 	std::string data_name = "tpch";
 	std::string scale = "0.01";
 	for (int i = 4; !usage && i + 1 < argc; i += 2) {
@@ -199,15 +226,16 @@ int main(int argc, char **argv) {
 		}
 	}
 	if (usage) {
-		std::cerr << "usage: stage_sql_diff_test --facts|--compose <queries.tsv> <dir> [--data tpch|tpcds]"
+		std::cerr << "usage: stage_sql_diff_test --facts|--compose|--rows <queries.tsv> <dir> [--data tpch|tpcds]"
 		             " [--scale <factor>]"
 		          << std::endl;
 		return 2;
 	}
-	auto facts_mode = std::string(argv[1]) == "--facts";
+	auto facts_mode = mode == "--facts";
+	auto rows_mode = mode == "--rows";
 	std::string dir = argv[3];
 	auto data = DataSetOf(data_name);
-	auto queries = ReadQueries(argv[2]);
+	auto queries = rows_mode ? std::vector<Query>() : ReadQueries(argv[2]);
 	Node node;
 	duckdb::Connection setup(node.db);
 	auto loaded = Run(setup, "LOAD " + data.extension);
@@ -222,6 +250,33 @@ int main(int argc, char **argv) {
 		return 77;
 	}
 	ExpectOk(setup, "CALL " + data.generator + "(sf = " + scale + ")", data.generator);
+	if (rows_mode) {
+		int read = 0;
+		int refused = 0;
+		for (auto &entry : ReadReads(argv[2])) {
+			auto answer = Run(setup, entry.second, std::string("\\N"));
+			if (!answer.error.empty()) {
+				std::ofstream(dir + "/" + entry.first + ".rowserr") << FirstLine(answer.error) << "\n";
+				refused++;
+				continue;
+			}
+			std::ofstream rows(dir + "/" + entry.first + ".rows");
+			for (auto &row : answer.rows) {
+				for (size_t c = 0; c < row.size(); c++) {
+					Expect(row[c].find_first_of("\t\n") == std::string::npos,
+					       entry.first + ": a cell holding a tab or a line break");
+					rows << (c ? "\t" : "") << row[c];
+				}
+				rows << "\n";
+			}
+			read++;
+		}
+		std::cout << "stage_sql_diff: read " << read << ", refused " << refused << std::endl;
+		if (failures != 0) {
+			std::cerr << failures << " failure(s)" << std::endl;
+		}
+		return failures != 0 ? 1 : 0;
+	}
 	duckdb::Connection user(node.db);
 	TagAsQuackSession(user);
 	duckdb::Connection system(node.db);

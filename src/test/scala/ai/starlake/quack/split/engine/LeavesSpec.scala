@@ -1,5 +1,6 @@
 package ai.starlake.quack.split.engine
 
+import ai.starlake.quack.split.*
 import ai.starlake.sql.IdentifierFold
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -254,3 +255,113 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
     val o   = b.get("orders", List("o_orderkey" -> "BIGINT"), 150000000L)
     val own = measure(b.build(b.projection(o, o.cols)), unaligned).toOption.get.cuts(0).head
     own.bounds should not be byOp(1).bounds
+
+  "Leaves.narrowed" should "keep the files a key range may hold, and cut the fact again over them" in:
+    import KeyRangeFixture.*
+    val facts  = joined()
+    val leaves = KeyRangeFixture.measure(facts)
+    leaves.byOp(0).kept.size shouldBe 64
+    val sDay     = CatalogColumn(100, "s_day", "int64")
+    val int64    = SplitType.of("int64").get
+    val range    = KeyRange.Within(Bound(BigDecimal(1001), "1001"), Bound(BigDecimal(1365), "1365"))
+    val narrowed = Leaves.narrowed(
+      facts,
+      leaves,
+      Map(0 -> List(ColumnRange(sDay, int64, range))),
+      Catalog,
+      8,
+      Settings
+    )
+    narrowed.byOp(0).kept.map(_.id) shouldBe List(10010L, 10011L, 10012L, 10013L)
+    narrowed.byOp(0).bytes shouldBe 4L * 256 * 1024 * 1024
+    narrowed.byOp(1) shouldBe leaves.byOp(1)
+    val cut = narrowed.cuts(0).find(_.column.name == "s_day").get
+    cut.tasks shouldBe 4
+    cut.bounds.forall(b => b.key > 1000 && b.key <= 1400) shouldBe true
+    cut.rangeBytes.sum shouldBe 4L * 256 * 1024 * 1024
+
+  it should "keep no file of a fact whose range holds no key" in:
+    import KeyRangeFixture.*
+    val facts    = joined()
+    val leaves   = KeyRangeFixture.measure(facts)
+    val narrowed = Leaves.narrowed(
+      facts,
+      leaves,
+      Map(
+        0 -> List(
+          ColumnRange(
+            CatalogColumn(100, "s_day", "int64"),
+            SplitType.of("int64").get,
+            KeyRange.NoKeys
+          )
+        )
+      ),
+      Catalog,
+      8,
+      Settings
+    )
+    narrowed.byOp(0).kept shouldBe Nil
+    narrowed.byOp(0).bytes shouldBe 0L
+    narrowed.cuts.get(0).toList.flatten.exists(_.column.name == "s_day") shouldBe false
+
+  it should "answer the very same leaves when no fact has a range" in:
+    import KeyRangeFixture.*
+    val facts  = joined()
+    val leaves = KeyRangeFixture.measure(facts)
+    (Leaves.narrowed(facts, leaves, Map.empty, Catalog, 8, Settings) eq leaves) shouldBe true
+
+  it should "read no partition column nor sort expression of the catalog again, as measure read them" in:
+    import KeyRangeFixture.*
+    // The fixture's catalog, counting the two reads measure makes of each get and narrowing used to
+    // repeat for every get, narrowed or not: two catalog round trips per get, after the key range
+    // read and within the same planning deadline.
+    final class Counting(c: SplitCatalogReads) extends SplitCatalogReads:
+      val partitions = new java.util.concurrent.atomic.AtomicInteger()
+      val sorts      = new java.util.concurrent.atomic.AtomicInteger()
+      def tableId(schema: String, table: String, snapshot: Long): Option[Long] =
+        c.tableId(schema, table, snapshot)
+      def tableStats(tableId: Long): Option[TableStats]               = c.tableStats(tableId)
+      def columns(tableId: Long, snapshot: Long): List[CatalogColumn] = c.columns(tableId, snapshot)
+      def files(tableId: Long, snapshot: Long): List[DataFileInfo]    = c.files(tableId, snapshot)
+      def columnStats(
+          tableId: Long,
+          columnIds: List[Long],
+          files: List[DataFileInfo]
+      ): Map[Long, List[FileStat]] = c.columnStats(tableId, columnIds, files)
+      def partitionColumns(tableId: Long, snapshot: Long): List[Long] =
+        partitions.incrementAndGet()
+        c.partitionColumns(tableId, snapshot)
+      def sortExpressions(tableId: Long, snapshot: Long): List[String] =
+        sorts.incrementAndGet()
+        c.sortExpressions(tableId, snapshot)
+    val counting = new Counting(Catalog)
+    val facts    = joined()
+    val leaves   = Leaves.measure(facts, counting, "memory", 1L, 8, Settings).toOption.get
+    (counting.partitions.get(), counting.sorts.get()) shouldBe (2, 2)
+    val range    = KeyRange.Within(Bound(BigDecimal(1001), "1001"), Bound(BigDecimal(1365), "1365"))
+    val narrowed = Leaves.narrowed(
+      facts,
+      leaves,
+      Map(
+        0 -> List(
+          ColumnRange(CatalogColumn(100, "s_day", "int64"), SplitType.of("int64").get, range)
+        )
+      ),
+      counting,
+      8,
+      Settings
+    )
+    (counting.partitions.get(), counting.sorts.get()) shouldBe (2, 2)
+    // The same leaves and cuts as over the plain catalog.
+    narrowed shouldBe Leaves.narrowed(
+      facts,
+      KeyRangeFixture.measure(facts),
+      Map(
+        0 -> List(
+          ColumnRange(CatalogColumn(100, "s_day", "int64"), SplitType.of("int64").get, range)
+        )
+      ),
+      Catalog,
+      8,
+      Settings
+    )

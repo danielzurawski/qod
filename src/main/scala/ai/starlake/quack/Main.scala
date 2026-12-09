@@ -1749,6 +1749,7 @@ object Main extends IOApp with LazyLogging:
         settingsOf = sup.splitSettings,
         catalogOf = key => Some(catalogReaders.splitCatalog(key.tenant, key.tenantDb)),
         planning = adapter.factsCall,
+        keyRanges = adapter.systemRows,
         exchangeAddress = exchangeAddress,
         rates = exchangeRates,
         stats = shapeStats,

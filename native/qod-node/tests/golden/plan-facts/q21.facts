@@ -6,10 +6,10 @@ op {"catalog":"memory","children":[],"filters":[{"column":"o_orderstatus","op":"
 op {"catalog":"memory","children":[],"filters":[],"id":1,"keys":["l_orderkey"],"kind":"duckdb","masked":[],"output":[1,2],"schema":"main","table":"lineitem","type":"get"}
 op {"children":[1],"id":2,"output":[3,4],"type":"projection"}
 op {"catalog":"memory","children":[],"filters":[],"id":3,"keys":["l_orderkey"],"kind":"duckdb","masked":[],"output":[5,6,7,8],"schema":"main","table":"lineitem","type":"get"}
-op {"children":[3],"id":4,"output":[5,6,7,8],"type":"filter"}
+op {"children":[3],"id":4,"output":[5,6,7,8],"terms":[],"type":"filter"}
 op {"children":[4],"id":5,"output":[9,10],"type":"projection"}
 op {"catalog":"memory","children":[],"filters":[],"id":6,"keys":["l_orderkey","l_suppkey"],"kind":"duckdb","masked":[],"output":[11,12,13,14],"schema":"main","table":"lineitem","type":"get"}
-op {"children":[6],"id":7,"output":[11,12,13,14],"type":"filter"}
+op {"children":[6],"id":7,"output":[11,12,13,14],"terms":[],"type":"filter"}
 op {"catalog":"memory","children":[],"filters":[],"id":8,"keys":["s_name","s_nationkey","s_suppkey"],"kind":"duckdb","masked":[],"output":[15,16,17],"schema":"main","table":"supplier","type":"get"}
 op {"catalog":"memory","children":[],"filters":[{"column":"n_name","op":"=","type":"VARCHAR","value":"SAUDI ARABIA"}],"id":9,"keys":["n_nationkey"],"kind":"duckdb","masked":[],"output":[18],"schema":"main","table":"nation","type":"get"}
 op {"children":[8,9],"conditions":[{"hashType":"INTEGER","left":{"col":16},"op":"=","right":{"col":18}}],"id":10,"joinType":"inner","output":[15,16,17,18],"type":"comparison_join"}

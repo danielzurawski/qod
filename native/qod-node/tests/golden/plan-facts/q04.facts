@@ -3,7 +3,7 @@ root 7
 schema [{"name":"o_orderpriority","type":"VARCHAR"},{"name":"order_count","type":"BIGINT"}]
 result [8,9]
 op {"catalog":"memory","children":[],"filters":[],"id":0,"keys":["l_orderkey"],"kind":"duckdb","masked":[],"output":[0,1,2],"schema":"main","table":"lineitem","type":"get"}
-op {"children":[0],"id":1,"output":[0,1,2],"type":"filter"}
+op {"children":[0],"id":1,"output":[0,1,2],"terms":[],"type":"filter"}
 op {"children":[1],"id":2,"output":[3],"type":"projection"}
 op {"catalog":"memory","children":[],"filters":[{"column":"o_orderdate","op":">=","type":"DATE","value":"1993-07-01"},{"column":"o_orderdate","op":"<","type":"DATE","value":"1993-10-01"}],"id":3,"keys":["o_orderkey","o_orderpriority"],"kind":"duckdb","masked":[],"output":[4,5],"schema":"main","table":"orders","type":"get"}
 op {"children":[2,3],"conditions":[{"hashType":"BIGINT","left":{"col":3},"op":"=","right":{"col":4}}],"id":4,"joinType":"right_semi","output":[4,5],"type":"comparison_join"}
