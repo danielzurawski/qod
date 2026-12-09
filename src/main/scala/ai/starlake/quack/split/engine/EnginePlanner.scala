@@ -4,7 +4,8 @@ import ai.starlake.quack.split.{ShapeStats, SplitCatalogReads}
 
 /** A distributed plan: its stage graph, the seconds the cost model predicts for it, and the bytes
   * it priced each exchange at by exchange id ([[Assembly.plannedBytes]]; none for an exchange a CTE
-  * definition feeds), which the run holds every gather to ([[GatherGuard]]).
+  * definition feeds), which the run holds every gather closing a partial aggregate to
+  * ([[GatherGuard]]).
   */
 final case class EnginePlan(graph: StageGraph, predictedSec: Double, plannedBytes: Map[Int, Double])
 

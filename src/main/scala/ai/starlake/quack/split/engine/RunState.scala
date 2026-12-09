@@ -9,12 +9,12 @@ final case class SentRows(exchange: Int, partition: Int, rows: Long, bytes: Long
 /** A run's progress over its [[Schedule]] (design: "Scheduling" and "The barrier"): the tasks done,
   * running and waiting, and the rows each node sent each partition (`sent`, by exchange, partition
   * and node) and the bytes each exchange received (`exchangeBytes`, as DuckDB held them, which the
-  * run holds every gather to: [[GatherGuard]]). A stage is ready once every producer task of each
-  * exchange it reads has answered; the final stage is never handed out here, the run relays it
-  * through the caller's door once [[remaining]] is empty. Each task runs once: one that is running
-  * or done is never handed out again, so no node sends a partition the same rows twice in a run,
-  * which its count, the sum of its tasks' answers, could not tell from rows that arrived twice.
-  * Immutable: each step answers the next state.
+  * run holds every gather closing a partial aggregate to: [[GatherGuard]]). A stage is ready once
+  * every producer task of each exchange it reads has answered; the final stage is never handed out
+  * here, the run relays it through the caller's door once [[remaining]] is empty. Each task runs
+  * once: one that is running or done is never handed out again, so no node sends a partition the
+  * same rows twice in a run, which its count, the sum of its tasks' answers, could not tell from
+  * rows that arrived twice. Immutable: each step answers the next state.
   */
 final case class RunState(
     schedule: Schedule,

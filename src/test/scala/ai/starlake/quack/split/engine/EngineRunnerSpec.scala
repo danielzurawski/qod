@@ -49,6 +49,12 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
   private val Graph = ScheduleSpec.golden("q01")
   private val Facts = TpchStageGraphsSpec.facts("q01")
 
+  // q03: stage 0 (5 tasks) -> broadcast e0 -> stage 1 (8 tasks), whose root is its aggregate's
+  // partial -> gather e1 -> stage 2, the aggregate's final, on the coordinator. q01's gather e1 is
+  // fed by a stage run whole, which the gather guard never judges.
+  private val Partials      = ScheduleSpec.golden("q03")
+  private val PartialsFacts = TpchStageGraphsSpec.facts("q03")
+
   private def node(i: Int): RunningNode =
     RunningNode(s"n$i", Key, Role.Dual, "127.0.0.1", 21900 + i, "tok", None, None, Instant.EPOCH)
 
@@ -61,13 +67,16 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     pipelineBreaker = true
   )
 
-  /** The writer's rows for [[Graph]]: `S<stage>T<task>` for each task, in graph order. */
-  private val Written: List[List[EngineCell]] =
-    Graph.stages.toList.flatMap(s =>
+  /** The writer's rows for `graph`: `S<stage>T<task>` for each task, in graph order. */
+  private def written(graph: StageGraph): List[List[EngineCell]] =
+    graph.stages.toList.flatMap(s =>
       (0 until s.tasks).map(t =>
         List(EngineCell.Num(s.id), EngineCell.Num(t), EngineCell.Text(s"S${s.id}T$t"))
       )
     )
+
+  /** The writer's rows for [[Graph]]. */
+  private val Written: List[List[EngineCell]] = written(Graph)
 
   /** What a task answers when it sends one row of `bytes` bytes to every partition of each exchange
     * its directive sends to, a quarter of them on the wire.
@@ -142,7 +151,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       plannedNodes: Option[Int] = None,
       shapeShown: Boolean = true,
       plannedBytes: Map[Int, Double] = Map.empty,
-      bytesRead: Option[Long] = Some(4L << 30)
+      bytesRead: Option[Long] = Some(4L << 30),
+      graph: StageGraph = Graph,
+      facts: PlanFacts = Facts
   ):
     val tracker       = new NodeLoadTracker
     val nodes         = new Nodes(tracker, writer, open, task)
@@ -197,8 +208,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
             Sql,
             Decision.copy(bytesRead = bytesRead),
             EnginePlanned(
-              Facts,
-              EnginePlan(Graph, 1.0, plannedBytes),
+              facts,
+              EnginePlan(graph, 1.0, plannedBytes),
               snapshot,
               plannedNodes.getOrElse(nodeCount)
             ),
@@ -483,40 +494,86 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     h.cooled shouldBe true
   }
 
-  it should "end with gather_overrun, cooling the shape, at the first answer taking a gather past its limit" in {
-    // e1, the gather into the final stage, priced at 1 MB in a statement reading 4 GiB: its limit
-    // is the 1 GiB floor. Stage 1's tasks start together, task t on node t % 3: S1T0 sends e1
-    // 2 GiB, S1T1 and S1T2 never answer. e0, a hash exchange, is never judged.
+  /** A run of [[Partials]], whose gather closes a partial aggregate. */
+  private def partials(
+      task: (String, NodePrincipal, String) => IO[TaskAnswer] = (_, p, _) => IO.pure(sentAll(p)),
+      plannedBytes: Map[Int, Double] = Map.empty,
+      bytesRead: Option[Long] = Some(4L << 30),
+      engine: EngineConfig = EngineConfig()
+  ): Harness =
+    new Harness(
+      writer = IO.pure(SystemRows.Answered(written(Partials))),
+      task = task,
+      plannedBytes = plannedBytes,
+      bytesRead = bytesRead,
+      engine = engine,
+      graph = Partials,
+      facts = PartialsFacts
+    )
+
+  it should "end with gather_overrun, cooling the shape and logging a WARN, at the first answer taking a gather closing a partial aggregate past its limit" in {
+    // e1, the gather of stage 1's partials into the final stage, priced at 1 MB in a statement
+    // reading 4 GiB: its limit is the 1 GiB floor. Stage 1's first task sends e1 2 GiB, its others
+    // never answer. e0, a broadcast, is never judged. A short run timeout ends a run the guard
+    // misses with run_timeout, which fails the match.
+    val appender = new ListAppender[ILoggingEvent]
+    val logger   = LoggerFactory.getLogger(classOf[EngineRunner]).asInstanceOf[LogbackLogger]
+    val level    = logger.getLevel
+    appender.start()
+    logger.addAppender(appender)
+    logger.setLevel(ch.qos.logback.classic.Level.WARN)
+    try
+      val h = partials(
+        task = (_, p, sql) =>
+          if sql.startsWith("S0") then IO.pure(sentAll(p))
+          else if sql == "S1T0" then IO.pure(sending(p, 2L << 30))
+          else IO.never,
+        plannedBytes = Map(0 -> 1.0e6, 1 -> 1.0e6),
+        engine = EngineConfig(runTimeoutSec = 2)
+      )
+      h.run() match
+        case SplitRunResult.Rerun(EngineReasons.GatherOverrun, record) =>
+          record.tasks.count(_.status == StatementTask.Ok) shouldBe 6
+          record.tasks.count(_.status == StatementTask.Cancelled) shouldBe 2
+          record.tasks.map(_.mode).distinct shouldBe List(EngineRun.StageTask)
+        case other => fail(s"not a gather overrun: $other")
+      h.finalSent shouldBe empty
+      h.nodes.calls("qod_exchange_close").sorted shouldBe List("n0", "n1", "n2")
+      h.allReleased shouldBe true
+      h.callers.busy("acme", "alice") shouldBe false
+      h.cooled shouldBe true
+      val warned =
+        appender.list.asScala.toList.filter(_.getLevel == ch.qos.logback.classic.Level.WARN)
+      warned.map(_.getFormattedMessage) shouldBe List(
+        s"engine run $RunId: gather 1 received ${2L << 30} bytes, past its limit of ${1L << 30}" +
+          " bytes; the statement reruns on one node"
+      )
+    finally
+      logger.detachAppender(appender)
+      logger.setLevel(level)
+  }
+
+  it should "never judge a gather its producer runs whole, however far past its plan" in {
+    // q01's gather e1 is fed by stage 1, which runs its aggregate's final whole: 8 x 2 GiB into it,
+    // priced at 1 MB, still answers.
     val h = new Harness(
-      task = (_, p, sql) =>
-        if sql.startsWith("S0") then IO.pure(sentAll(p))
-        else if sql == "S1T0" then IO.pure(sending(p, 2L << 30))
-        else IO.never,
+      task = (_, p, _) => IO.pure(sending(p, 2L << 30)),
       plannedBytes = Map(0 -> 1.0e6, 1 -> 1.0e6)
     )
-    h.run() match
-      case SplitRunResult.Rerun(EngineReasons.GatherOverrun, record) =>
-        record.tasks.count(_.status == StatementTask.Ok) shouldBe 9
-        record.tasks.count(_.status == StatementTask.Cancelled) shouldBe 2
-        record.tasks.map(_.mode).distinct shouldBe List(EngineRun.StageTask)
-      case other => fail(s"not a gather overrun: $other")
-    h.finalSent shouldBe empty
-    h.nodes.calls("qod_exchange_close").sorted shouldBe List("n0", "n1", "n2")
-    h.allReleased shouldBe true
-    h.callers.busy("acme", "alice") shouldBe false
-    h.cooled shouldBe true
+    h.run() shouldBe a[SplitRunResult.Answered[?]]
+    h.finalSent.size shouldBe 1
   }
 
   it should "answer when every gather stays within its limit, however far past its plan" in {
     // e1 receives eight answers of 1 MiB: 8 MiB, far past 8 x 1 byte, within the 1 GiB floor.
-    val h = new Harness(plannedBytes = Map(0 -> 1.0, 1 -> 1.0))
+    val h = partials(plannedBytes = Map(0 -> 1.0, 1 -> 1.0))
     h.run() shouldBe a[SplitRunResult.Answered[?]]
     h.finalSent.size shouldBe 1
   }
 
   it should "answer when a gather holds less than a quarter of the bytes the statement reads" in {
     // 8 x 2 GiB = 16 GiB into e1 against 128 GiB read: within its 32 GiB limit.
-    val h = new Harness(
+    val h = partials(
       task = (_, p, _) => IO.pure(sending(p, 2L << 30)),
       plannedBytes = Map(1 -> 1.0e6),
       bytesRead = Some(128L << 30)
@@ -525,7 +582,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "never judge a gather the plan holds no figure for" in {
-    val h = new Harness(task = (_, p, _) => IO.pure(sending(p, 2L << 30)))
+    val h = partials(task = (_, p, _) => IO.pure(sending(p, 2L << 30)))
     h.run() shouldBe a[SplitRunResult.Answered[?]]
   }
 

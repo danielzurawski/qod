@@ -1215,23 +1215,24 @@ every node is closed with `qod_exchange_close('<run>')` as the system principal 
 receiver's credential is minted under that node's key (`ExchangeTokens`, the format qod-node's
 `exchange_tokens.hpp` reads). A run that ends before the answer's first byte reruns the statement on
 one node (`engine_rerun`) under its reason (`task_failed`, `task_refused`, `exchange_incomplete`,
-`exchange_send_failed`, `exchange_open_failed`, `plan_drift`, `timeout`, `run_timeout`, `gather_overrun`, ...); the
-failures among them cool the shape down for `QOD_SPLIT_COOLDOWN_MIN` (`SplitFeedback.CoolingReasons`,
-the one place cooling is decided). A refused task does not: it says something about the caller. Nor
-does `timeout`, a call past its own bound (the writer's or an open's, `max(planTimeoutMs, 10 s)`; an
-open that a node refused or failed reads `exchange_open_failed`, which cools): owner ruling, load is
-not the shape's fault. `run_timeout` does, and so does `gather_overrun`: a producer's answer that
-takes a gather past the most of 1 GiB, eight times the bytes the planner priced it at and a quarter
-of the statement's bytes read (`GatherGuard`, over `EnginePlan.plannedBytes`) ends the run before
-the gather's one-task reader starts (TPC-DS q67's split rollup at SF1000, priced from
-`AssumedGroups`, gathered about 80 GiB). A kill during the writer, the opens or the stages ends the
-run there. A kill or the
-run's limit while the final stage runs has its node interrupt it: the door's call sends a
-CANCEL_REQUEST on its own connection, again every 200 ms until the call ends (`NodeInterrupt`, the
-`interrupt` of `FlightSqlRouter.NodeSend`, `EngineRunning.FinalStage`), and the run ends through the
-node's answer, killed or `run_timeout`, an answer that arrived meanwhile closed; one stopped before
-its send sends nothing. A task or final stage its node answers with DuckDB's
-interrupt (`EngineReasons.interrupted`: its statement cancelled there, a send blocked on a peer
+`exchange_send_failed`, `exchange_open_failed`, `plan_drift`, `timeout`, `run_timeout`,
+`gather_overrun`, ...); the failures among them cool the shape down for `QOD_SPLIT_COOLDOWN_MIN`
+(`SplitFeedback.CoolingReasons`, the one place cooling is decided). A refused task does not: it says
+something about the caller. Nor does `timeout`, a call past its own bound (the writer's or an
+open's, `max(planTimeoutMs, 10 s)`; an open that a node refused or failed reads
+`exchange_open_failed`, which cools): owner ruling, load is not the shape's fault. `run_timeout`
+does, and so does `gather_overrun`: a producer's answer that takes a gather closing a partial
+aggregate (its producing stage's root in `OpMode.Partial`, so a split aggregate's partials) past the
+most of 1 GiB, eight times the bytes the planner priced it at and a quarter of the statement's bytes
+read (`GatherGuard`, over `EnginePlan.plannedBytes`) ends the run before the gather's one-task
+reader starts, with one WARN line naming the run, the exchange, the bytes and the limit; a gather of
+a result its producer runs whole is never judged. A kill during the writer, the opens or the stages
+ends the run there. A kill or the run's limit while the final stage runs has its node interrupt it:
+the door's call sends a CANCEL_REQUEST on its own connection, again every 200 ms until the call ends
+(`NodeInterrupt`, the `interrupt` of `FlightSqlRouter.NodeSend`, `EngineRunning.FinalStage`), and
+the run ends through the node's answer, killed or `run_timeout`, an answer that arrived meanwhile
+closed; one stopped before its send sends nothing. A task or final stage its node answers with
+DuckDB's interrupt (`EngineReasons.interrupted`: its statement cancelled there, a send blocked on a peer
 included, which plan 4 keeps an interrupt) ends the run as a kill does: never a failed task, never
 run again, cooling nothing. A task's error is read on its prefix after DuckDB's `<type> Error: `
 (`EngineReasons.ofTask`; plan 4's texts are plain, never DuckDB's JSON): every failed send reads

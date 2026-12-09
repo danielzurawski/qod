@@ -1,12 +1,15 @@
 package ai.starlake.quack.split.engine
 
-/** Holds a run's gathers to what the plan priced them at. A gather's reader is one task, so a
-  * gather far past its price means the plan was chosen for work it does not have: that task would
-  * do alone what the plan meant to spread. TPC-DS q67 at scale factor 1000: its rollup, split at
-  * its finest grouping and priced at [[CostModel.AssumedGroups]], planned 0.12 GiB for the gather
-  * and sent about 80 GiB, and its one final task outlasted the whole statement on one node. The run
-  * ends at the first producer answer that takes a gather past its [[limit]], and the statement runs
-  * on one node (`gather_overrun`, which cools the shape).
+/** Holds a run's gathers that close a partial aggregate to what the plan priced them at: the
+  * aggregate split at its finest grouping, its partials gathered into the one task that runs the
+  * final. That reader is one task, so such a gather far past its price means the plan was chosen
+  * for work it does not have: that task would do alone what the plan meant to spread. A gather of a
+  * result its producer runs whole (a join, a filter, a projection, a final already spread) is never
+  * judged. TPC-DS q67 at scale factor 1000: its rollup, split at its finest grouping and priced at
+  * [[CostModel.AssumedGroups]], planned 0.12 GiB for the gather and sent about 80 GiB, and its one
+  * final task outlasted the whole statement on one node. The run ends at the first producer answer
+  * that takes such a gather past its [[limit]], logged at WARN, and the statement runs on one node
+  * (`gather_overrun`, which cools the shape).
   */
 object GatherGuard:
 
@@ -32,20 +35,33 @@ object GatherGuard:
   def limit(planned: Double, bytesRead: Long): Double =
     math.max(FloorBytes.toDouble, math.max(planned * Slack, bytesRead * ReadShare))
 
-  /** The first gather of `graph`, by id, whose producers sent past its [[limit]]: `sent` is what
-    * they reported so far, by exchange ([[RunState.exchangeBytes]]). A gather `planned` holds no
-    * figure for (one a CTE definition feeds) is never judged, nor is any gather when the bytes read
-    * are unknown, nor a hash, range or broadcast exchange.
+  /** A gather past its limit: what its producers sent so far against the limit they passed. */
+  final case class Overrun(exchange: Int, sent: Long, limit: Double)
+
+  /** The first gather of `graph` closing a partial aggregate, by id, whose producers sent past its
+    * [[limit]], with what they sent and that limit: `sent` is what they reported so far, by
+    * exchange ([[RunState.exchangeBytes]]). Only a gather whose producing stage's root runs in
+    * [[OpMode.Partial]] is judged: never one whose producer's root runs whole, nor one `planned`
+    * holds no figure for (one a CTE definition feeds), nor any gather when the bytes read are
+    * unknown, nor a hash, range or broadcast exchange.
     */
   def overrun(
       graph: StageGraph,
       planned: Map[Int, Double],
       bytesRead: Option[Long],
       sent: Map[Int, Long]
-  ): Option[Int] =
+  ): Option[Overrun] =
     bytesRead.flatMap { read =>
       graph
         .exchangesOf(ExchangeKind.Gather)
-        .map(_.id)
-        .find(e => planned.get(e).exists(p => sent.getOrElse(e, 0L).toDouble > limit(p, read)))
+        .filter(closesPartial(graph, _))
+        .flatMap(e =>
+          planned.get(e.id).map(p => Overrun(e.id, sent.getOrElse(e.id, 0L), limit(p, read)))
+        )
+        .find(o => o.sent.toDouble > o.limit)
     }
+
+  /** Whether `e`'s producing stage runs its root as an aggregate's partial. */
+  private def closesPartial(graph: StageGraph, e: Exchange): Boolean =
+    val producer = graph.stage(e.from)
+    producer.ops.exists(o => o.op == producer.root && o.mode == OpMode.Partial)

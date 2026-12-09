@@ -94,8 +94,8 @@ object EngineRunning:
   *      starting once every producer of each exchange it reads answered, its directive naming, for
   *      each partition it reads, the rows each node sent there; each task runs once, so no node
   *      sends a partition the same rows twice in a run, the first task that does not answer cancels
-  *      the others, and the first answer that takes a gather past its limit ([[GatherGuard]]) ends
-  *      the run with `gather_overrun`;
+  *      the others, and the first answer that takes a gather closing a partial aggregate past its
+  *      limit ([[GatherGuard]]) ends the run with `gather_overrun`, logged at WARN;
   *   6. the final stage on the coordinator through the door, as the caller under its directive.
   * `QOD_ENGINE_RUN_TIMEOUT_SEC` bounds the run from its start (before the writer): every text it
   * signs expires then, and past it the run ends with `run_timeout` (a rerun on one node, which
@@ -586,14 +586,23 @@ final class EngineRunner(
                         } *> (st.finish(d.stage, d.task, d.node, rows) match
                           case Left(_)     => IO.pure(Left(EngineReasons.TaskFailed))
                           case Right(next) =>
-                            val overrun = GatherGuard.overrun(
+                            GatherGuard.overrun(
                               graph,
                               r.planned.plan.plannedBytes,
                               r.decision.bytesRead,
                               next.exchangeBytes
-                            )
-                            if overrun.isDefined then IO.pure(Left(EngineReasons.GatherOverrun))
-                            else loop(next))
+                            ) match
+                              case Some(o) =>
+                                IO(
+                                  quietly("overrun")(
+                                    EngineRunner.log.warn(
+                                      s"engine run $runId: gather ${o.exchange} received ${o.sent}" +
+                                        s" bytes, past its limit of ${o.limit.toLong} bytes;" +
+                                        " the statement reruns on one node"
+                                    )
+                                  )
+                                ).as(Left(EngineReasons.GatherOverrun))
+                              case None => loop(next))
                       case TaskAnswer.Interrupted =>
                         IO(
                           addTask(
