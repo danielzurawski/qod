@@ -38,6 +38,7 @@ export default function PoolSection({ tenant }: { tenant: string }) {
   // rejects fresh handshakes until the operator enables it. Useful for
   // pre-provisioning a pool before its tenant goes live.
   const [createDisabled, setCreateDisabled] = useState(false);
+  const [split, setSplit] = useState(false);
   // Operator-authored per-pool init SQL prepended to the federation blob
   // at node spawn (PRAGMAs / SET / INSTALL / LOAD). Empty by default.
   const [initSql, setInitSql] = useState('');
@@ -96,6 +97,7 @@ export default function PoolSection({ tenant }: { tenant: string }) {
     setUseCohorts(false);
     setCohorts([emptyCohort()]);
     setCreateDisabled(false);
+    setSplit(false);
     setInitSql('');
     setCpuEnabled(false);
     setCpuSlider(2);
@@ -150,6 +152,7 @@ export default function PoolSection({ tenant }: { tenant: string }) {
         maxConcurrentPerNode: maxConcurrent,
         ...(wireCohorts ? { cohorts: wireCohorts } : {}),
         ...(createDisabled ? { disabled: true } : {}),
+        ...(split ? { split: true } : {}),
         ...(initSql.trim() ? { initSql: initSql.trim() } : {}),
         ...(cpuEnabled ? { cpu: String(cpuSlider) } : {}),
         ...(memEnabled ? { memory: `${memSlider}Gi` } : {}),
@@ -360,6 +363,14 @@ export default function PoolSection({ tenant }: { tenant: string }) {
                   {memEnabled && <MemLimitSlider value={memSlider} onChange={setMemSlider} />}
                 </div>
               </div>
+              <label style={{ display: 'block', marginTop: '.5rem' }}>
+                <input
+                  type="checkbox"
+                  checked={split}
+                  onChange={ev => setSplit(ev.target.checked)}
+                />{' '}
+                Distributed queries (run a large SELECT on several idle nodes)
+              </label>
               <label style={{ display: 'block', marginTop: '.5rem' }}>
                 <input
                   type="checkbox"

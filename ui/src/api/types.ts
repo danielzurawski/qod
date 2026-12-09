@@ -111,6 +111,8 @@ export interface PoolResponse {
   /** Set on a write whose tenant-admin initSql this manager could not check (no local qod-node):
     * the nodes still run only its allowlisted statements. */
   initSqlWarning?: string | null;
+  // Whether the pool's distributed queries are on. Absent from a manager older than 0.17.0.
+  split?: boolean;
 }
 
 // ----- Fleet backend: bare-metal / VM servers (QOD_RUNTIME_TYPE=fleet) -----
@@ -179,6 +181,8 @@ export interface CreatePoolRequest {
   cpu?: string;
   memory?: string;
   podTemplateYaml?: string;
+  // Distributed queries; off when omitted.
+  split?: boolean;
 }
 
 export interface ScalePoolRequest {
@@ -224,6 +228,13 @@ export interface SetPoolResourcesRequest {
   pool: string;
   cpu: string;
   memory: string;
+}
+
+export interface SetPoolSplitRequest {
+  tenant: string;
+  tenantDb: string;
+  pool: string;
+  split: boolean;
 }
 
 export interface SetMaxConcurrentRequest {

@@ -73,6 +73,7 @@ export default function PoolDetailBody({
   const [initSqlDraft, setInitSqlDraft]   = useState<string | null>(null);
   const [initSqlSaving, setInitSqlSaving] = useState(false);
   const [initSqlNote, setInitSqlNote]     = useState<string | null>(null);
+  const [splitSaving, setSplitSaving]     = useState(false);
 
   // Pool resource edit state (Nodes tab). Checkbox enables; slider sets the value.
   const [resCpuEnabled, setResCpuEnabled] = useState(false);
@@ -187,6 +188,20 @@ export default function PoolDetailBody({
       setActionErr(errorMessage(e));
     } finally {
       setInitSqlSaving(false);
+    }
+  }
+
+  /** Turns distributed queries on or off. The box shows the stored state the response carries, so a
+    * refusal leaves it as it was. */
+  async function saveSplit(split: boolean) {
+    setSplitSaving(true);
+    setActionErr(null);
+    try {
+      setData(await api.setPoolSplit({ tenant, tenantDb, pool, split }));
+    } catch (e) {
+      setActionErr(errorMessage(e));
+    } finally {
+      setSplitSaving(false);
     }
   }
 
@@ -439,6 +454,23 @@ export default function PoolDetailBody({
         <p className="subtle" style={{ fontSize: '0.85em', marginTop: '0.4rem', marginBottom: 0 }}>
           Restart nodes to apply resource changes (Kubernetes only).
         </p>
+      </div>
+      <div style={{ marginBottom: '0.75rem' }}>
+        <div style={{ fontWeight: 600, marginBottom: 4 }}>Distributed queries</div>
+        <p className="subtle" style={{ marginTop: 0, marginBottom: 4 }}>
+          Runs a large lone SELECT over this pool&rsquo;s DuckLake tables on several idle nodes when
+          the manager expects it to finish sooner than on one. Applies from the next statement. Has
+          no effect while the manager runs with QOD_SPLIT_ENABLED=false.
+        </p>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <input
+            type="checkbox"
+            checked={data.split ?? false}
+            disabled={splitSaving}
+            onChange={e => void saveSplit(e.target.checked)}
+          />
+          Distributed queries
+        </label>
       </div>
       <div style={{ marginBottom: '0.75rem' }}>
         <label>Init SQL
