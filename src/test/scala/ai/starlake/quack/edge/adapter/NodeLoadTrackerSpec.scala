@@ -422,3 +422,21 @@ class NodeLoadTrackerSpec extends AnyFlatSpec with Matchers:
     t.snapshot(old).routable shouldBe false
     t.probed(old, 3L, None, hold = Some(None), listedAt = t.mark(), enforcing = Some(true))
     t.snapshot(old).routable shouldBe true
+
+  it should "count a run claim in runClaims as well as held, and give both back on release" in:
+    val t = new NodeLoadTracker
+    val c = t.tryClaimIdle("n1").getOrElse(fail("refused"))
+    t.snapshot("n1").runClaims shouldBe 1
+    t.snapshot("n1").held shouldBe 1
+    c.release()
+    c.release()
+    t.snapshot("n1").runClaims shouldBe 0
+    t.snapshot("n1").held shouldBe 0
+
+  it should "leave runClaims at 0 for a front-door hold" in:
+    val t = new NodeLoadTracker
+    val h = t.tryHold("n1").getOrElse(fail("refused"))
+    t.snapshot("n1").held shouldBe 1
+    t.snapshot("n1").runClaims shouldBe 0
+    h.release()
+    t.snapshot("n1").runClaims shouldBe 0

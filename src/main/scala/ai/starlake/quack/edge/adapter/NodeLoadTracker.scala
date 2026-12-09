@@ -125,10 +125,10 @@ final class NodeLoadTracker(
     )
 
   /** Claim `nodeId` for one fragment of a distributed query (plan E): only a node that is routable
-    * and idle (nothing in flight, nothing held) is claimed, and the claim counts in its `held`
-    * until released, so the next split decision counts it busy and a non-force drain waits for it.
-    * The check and the count are one update. Routing ignores `held`, so a one-node statement may
-    * still land on a claimed node (decision 21).
+    * and idle (nothing in flight, nothing held) is claimed, and the claim counts in its `held` and
+    * its `runClaims` until released, so the next split decision counts it busy, a non-force drain
+    * waits for it and the console shows it busy. The check and the count are one update. Routing
+    * ignores `held`, so a one-node statement may still land on a claimed node (decision 21).
     */
   def tryClaimIdle(nodeId: String): Option[NodeHold] =
     var claimed = false
@@ -138,12 +138,12 @@ final class NodeLoadTracker(
         val load = if cur == null then NodeLoad.empty else cur.load
         if load.routable && load.idle then
           claimed = true
-          val held = load.copy(held = load.held + 1)
+          val held = load.copy(held = load.held + 1, runClaims = load.runClaims + 1)
           if cur == null then Entry(held, writes.incrementAndGet(), None, 0L, false)
           else cur.copy(load = held, touched = writes.incrementAndGet())
         else cur
     )
-    Option.when(claimed)(new NodeHold(() => releaseHold(nodeId)))
+    Option.when(claimed)(new NodeHold(() => releaseClaim(nodeId)))
 
   /** Reserve a statement's slot on `nodeId` at its pick, before anything is sent (plan E): one
     * in-flight count, admitted as [[tryStart]] admits a call (None when the node is draining), so
@@ -177,6 +177,23 @@ final class NodeLoadTracker(
       (_, e) =>
         e.copy(
           load = e.load.copy(held = math.max(0, e.load.held - 1)),
+          touched = writes.incrementAndGet()
+        )
+    )
+    ()
+
+  /** Give back one [[tryClaimIdle]] claim: its `held` and its `runClaims`. A node already forgotten
+    * gets no entry back, as for [[releaseHold]].
+    */
+  private def releaseClaim(nodeId: String): Unit =
+    state.computeIfPresent(
+      nodeId,
+      (_, e) =>
+        e.copy(
+          load = e.load.copy(
+            held = math.max(0, e.load.held - 1),
+            runClaims = math.max(0, e.load.runClaims - 1)
+          ),
           touched = writes.incrementAndGet()
         )
     )

@@ -23,7 +23,11 @@ final case class NodeLoad(
     // run of failures. Cleared with `healthy` (see `NodeLoadTracker.setHealthy`).
     unhealthy: Option[NodeUnhealthy] = None,
     // Epoch milliseconds of the health probe's last answer for this node, None before its first.
-    lastProbeAtMs: Option[Long] = None
+    lastProbeAtMs: Option[Long] = None,
+    // Claims of distributed runs on this node, each running one of the run's tasks
+    // (`NodeLoadTracker.tryClaimIdle`). Counted in `held` too, so routing and drains read them as
+    // before; this count is what the console shows as busy. Front-door holds never count here.
+    runClaims: Int = 0
 ):
   def routable: Boolean = healthy && !draining && !quarantined && localFilesNotOff.isEmpty
 

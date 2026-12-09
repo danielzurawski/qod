@@ -142,7 +142,10 @@ final case class NodeInfo(
     unhealthyReason: Option[String] = None,
     unhealthyDetail: Option[String] = None,
     unhealthySince: Option[String] = None,
-    lastProbeAt: Option[String] = None
+    lastProbeAt: Option[String] = None,
+    // Claims of distributed runs on this node, each running one of the run's tasks: the node works
+    // although no statement of its own is in flight. Replica-local, like the other metrics.
+    runClaims: Int = 0
 )
 
 final case class PoolResponse(

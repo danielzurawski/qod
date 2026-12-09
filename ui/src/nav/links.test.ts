@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { ALL } from './scope';
 import {
-  catalogPath, catalogTablePath, dashboardPath, icebergTablePath, poolPath, poolsPath, tenantHome,
+  catalogPath, catalogTablePath, dashboardPath, icebergTablePath, poolPath, poolsPath, statementsPath,
+  tenantHome,
 } from './links';
 
 describe('links', () => {
@@ -20,5 +21,8 @@ describe('links', () => {
   it('builds the dashboard path with an optional node filter', () => {
     expect(dashboardPath(ALL)).toBe('/all/dashboard');
     expect(dashboardPath({ kind: 'tenant', tenant: 'acme' }, 'ro 1')).toBe('/t/acme/dashboard?node=ro%201');
+  });
+  it('links the statement history of a scope', () => {
+    expect(statementsPath(ALL)).toBe('/all/audit/statements');
   });
 });

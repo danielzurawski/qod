@@ -117,6 +117,11 @@
   lock since it started, 0 while it follows, 1 on a single manager; not comparable across
   replicas), so a reconcile held back after a leader change shows without INFO or WARN logging.
 - Signal received.
+- **The Nodes page shows nodes busy with a distributed run.** A node running a task of a
+  distributed query has no statement of its own in flight, so it looked idle; it now carries a
+  "run" badge beside its in-flight count, and a Busy nodes metric counts nodes with a statement in
+  flight or a run's task. Each node of a pool response (`GET /api/pool/list` and the pool writes)
+  carries `runClaims`, replica-local like the other node metrics.
 
 ### Changed
 
@@ -156,6 +161,9 @@
   which cools its shape for `QOD_SPLIT_COOLDOWN_MIN`). A gather of a result its producer runs whole
   is never judged.
 - Restart every node after upgrading: node protocol 14.
+- **The statement history applies its filters with Apply or Enter.** The user and SQL filters
+  waited for the Refresh button at the top of the page. The Nodes page links to the statement
+  history beside its recent statements, when statement history is on.
 
 ### Fixed
 
