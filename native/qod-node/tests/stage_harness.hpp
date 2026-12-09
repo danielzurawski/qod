@@ -15,6 +15,7 @@
 
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -34,7 +35,10 @@ struct Answer {
 	std::vector<std::vector<std::string>> rows;
 };
 
-inline Answer Run(duckdb::Connection &con, const std::string &sql) {
+//! `sql`'s rows on `con`, each cell as text, or its error. A NULL cell reads `null_cell` when it is set, else as
+//! DuckDB writes a NULL value (`NULL`).
+inline Answer Run(duckdb::Connection &con, const std::string &sql,
+                  const std::optional<std::string> &null_cell = std::nullopt) {
 	Answer answer;
 	auto result = con.Query(sql);
 	if (result->HasError()) {
@@ -48,7 +52,8 @@ inline Answer Run(duckdb::Connection &con, const std::string &sql) {
 		for (duckdb::idx_t r = 0; r < chunk->size(); r++) {
 			std::vector<std::string> row;
 			for (duckdb::idx_t c = 0; c < chunk->ColumnCount(); c++) {
-				row.push_back(chunk->GetValue(c, r).ToString());
+				auto value = chunk->GetValue(c, r);
+				row.push_back(null_cell && value.IsNull() ? *null_cell : value.ToString());
 			}
 			answer.rows.push_back(std::move(row));
 		}
