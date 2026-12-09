@@ -174,6 +174,11 @@ final class Search(
   /** The predicted seconds of a plan in one task: every stage it closed and its own. */
   def total(a: Alt): Double = a.closedSec + stageSec(a)
 
+  /** The alternatives the search kept for operator `op` (each distribution's cheapest), once
+    * [[run]] has planned it; none before. For the planner trace (tests only).
+    */
+  private[engine] def alternativesOf(op: Int): List[Alt] = table.getOrElse(op, Nil)
+
   // ---- cost ----
 
   private def tasksOf(d: Dist): Int =

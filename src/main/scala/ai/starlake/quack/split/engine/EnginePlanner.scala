@@ -192,11 +192,11 @@ object EnginePlanner:
     prepared.leaves.statementBytes(prepared.facts) / ShapeStats.Gib * prepared.cost.secPerGib
 
   /** [[finish]] over exactly `ranges`, with no key range fallback: the shares chosen as the
-    * settings say ([[Sharing.choose]]), each set searched over the narrowed leaves, and the chosen
-    * plan judged. When it runs a share and is refused (any reason: a cover's stage can take a plan
-    * past `maxStages`) while the plan with no share splits, that plan is the answer, carrying the
-    * chosen plan's refusal as its `sharedRefusal`; when both are refused, the chosen plan's refusal
-    * is the answer.
+    * settings say ([[searchOver]]), each set searched over the narrowed leaves, and the chosen plan
+    * judged. When it runs a share and is refused (any reason: a cover's stage can take a plan past
+    * `maxStages`) while the plan with no share splits, that plan is the answer, carrying the chosen
+    * plan's refusal as its `sharedRefusal`; when both are refused, the chosen plan's refusal is the
+    * answer.
     */
   private def finishWith(prepared: Prepared, ranges: Map[Int, KeyRange]): EnginePlanning =
     val p       = prepared
@@ -215,12 +215,7 @@ object EnginePlanner:
         Assembly.plannedBytes(s.best.plan, s.ctes, keeps),
         readBytes(p.facts, leaves, s.shared)
       )
-    val choice = Sharing.choose(
-      p.facts,
-      p.settings.shareChoice,
-      s => new Search(p.facts, leaves, p.settings, p.cost, p.nodes, s)
-    )
-    val (outcome, sharedRefusal) = choice match
+    val (outcome, sharedRefusal) = searchOver(p, leaves) match
       case Left(reason) => (Left(reason), None)
       case Right(c)     =>
         val chosen = judged(c.chosen)
@@ -247,6 +242,17 @@ object EnginePlanner:
       p.catalog,
       p.nodes,
       p.settings
+    )
+
+  /** The statement's search over `leaves`: the shares it runs, chosen as the settings say
+    * ([[Sharing.choose]]), each set priced by a search of its own, with the plan running no share
+    * beside them. [[finish]] plans with it, and the planner trace (tests) reads the same searches.
+    */
+  private[engine] def searchOver(p: Prepared, leaves: Leaves): Either[String, Choice] =
+    Sharing.choose(
+      p.facts,
+      p.settings.shareChoice,
+      shared => new Search(p.facts, leaves, p.settings, p.cost, p.nodes, shared)
     )
 
   /** What follows assembly, in this order: too many stages; a graph of fewer than two stages

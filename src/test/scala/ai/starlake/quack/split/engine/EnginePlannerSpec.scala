@@ -1625,6 +1625,34 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     // The exchanges' planned bytes are keyed by the graph's own exchange ids.
     plan.plannedBytes.keySet shouldBe plan.graph.exchanges.map(_.id).toSet
 
+  // ---- the planner trace (tests only) ----
+
+  "PlanTrace" should "list every operator's alternatives and the chosen plan, naming no table" in:
+    val b        = new FactsBuilder
+    val big      = b.get("big", BigCols, BigRows)
+    val big3     = b.get("big3", Big3Cols, BigRows)
+    val joined   = b.join("full", big, big3, List(big.cols(1) -> big3.cols(1)), BigRows)
+    val facts    = b.build(summed(b, joined, big.cols(2)))
+    val prepared = EnginePlanner.prepare(
+      Right(FactsAnswer.Described(facts)),
+      Catalog,
+      "memory",
+      1L,
+      8,
+      EngineSettings.Default,
+      Cost
+    ) match
+      case EngineStep.Measured(p, _) => p
+      case other                     => fail(s"not measured: $other")
+    val shared =
+      EnginePlanner.searchOver(prepared, prepared.leaves).fold(r => fail(r), _.chosen)
+    val text = PlanTrace.render(facts, shared)
+    facts.operators.foreach(o => text should include(s"op ${o.id} "))
+    text should include("chosen ")
+    text should include("hash ")
+    text should not include "big"
+    shared.seconds shouldBe plan(facts).outcome.fold(r => fail(r), _.predictedSec)
+
 object EnginePlannerSpec:
   import org.scalatest.Assertions.fail
 
