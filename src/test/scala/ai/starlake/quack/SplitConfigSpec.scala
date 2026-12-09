@@ -56,6 +56,7 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
     cfg.engine.targetPartitionBytes shouldBe 536870912L
     cfg.engine.runTimeoutSec shouldBe 3600
     cfg.engine.exchangeCompression shouldBe "lz4"
+    cfg.engine.dimensionMaxBytes shouldBe 67108864L
 
   it should "honor camelCase overlays" in:
     val cfg = ConfigSource
@@ -76,6 +77,7 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
     an[IllegalArgumentException] should be thrownBy EngineConfig(runTimeoutSec = 86401)
     an[IllegalArgumentException] should be thrownBy EngineConfig(exchangeCompression = "gzip")
     an[IllegalArgumentException] should be thrownBy EngineConfig(exchangeCompression = "LZ4")
+    an[IllegalArgumentException] should be thrownBy EngineConfig(dimensionMaxBytes = -1)
 
   it should "take each bound itself" in:
     EngineConfig(maxStages = 2).maxStages shouldBe 2
@@ -88,6 +90,7 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
     List("lz4", "zstd", "none").foreach(c =>
       EngineConfig(exchangeCompression = c).exchangeCompression shouldBe c
     )
+    EngineConfig(dimensionMaxBytes = 0).dimensionMaxBytes shouldBe 0L
 
   it should "accept exactly the compressions a stage directive names" in:
     EngineConfig.Compressions shouldBe
@@ -101,7 +104,8 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
       "broadcastMaxBytes"    -> "QOD_ENGINE_BROADCAST_MAX_BYTES",
       "targetPartitionBytes" -> "QOD_ENGINE_TARGET_PARTITION_BYTES",
       "runTimeoutSec"        -> "QOD_ENGINE_RUN_TIMEOUT_SEC",
-      "exchangeCompression"  -> "QOD_ENGINE_EXCHANGE_COMPRESSION"
+      "exchangeCompression"  -> "QOD_ENGINE_EXCHANGE_COMPRESSION",
+      "dimensionMaxBytes"    -> "QOD_ENGINE_DIMENSION_MAX_BYTES"
     ).foreach((key, env) => conf should include(key + " = ${?" + env + "}"))
 
   "EngineSettings.of" should "read the engine block and the two split settings it shares" in:
@@ -110,8 +114,9 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
         maxStages = 4,
         maxWorkers = 3,
         broadcastMaxBytes = 5L,
-        targetPartitionBytes = 6L
+        targetPartitionBytes = 6L,
+        dimensionMaxBytes = 8L
       ),
       SplitConfig(smallTableBytes = 7L, maxOverlap = 1.25)
     )
-    settings shouldBe ai.starlake.quack.split.engine.EngineSettings(4, 3, 5L, 6L, 7L, 1.25)
+    settings shouldBe ai.starlake.quack.split.engine.EngineSettings(4, 3, 5L, 6L, 7L, 1.25, 8L)

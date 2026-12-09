@@ -1,0 +1,175 @@
+{
+  "exchanges" : [
+    {
+      "cut" : null,
+      "from" : 0,
+      "id" : 0,
+      "keys" : [
+      ],
+      "kind" : "gather",
+      "partitions" : 1,
+      "readers" : [
+        1
+      ]
+    }
+  ],
+  "final" : 1,
+  "stages" : [
+    {
+      "id" : 0,
+      "inputs" : [
+      ],
+      "ops" : [
+        {
+          "mode" : "whole",
+          "op" : 0
+        },
+        {
+          "mode" : "whole",
+          "op" : 1
+        },
+        {
+          "mode" : "whole",
+          "op" : 2
+        },
+        {
+          "mode" : "whole",
+          "op" : 3
+        },
+        {
+          "mode" : "whole",
+          "op" : 4
+        },
+        {
+          "mode" : "whole",
+          "op" : 5
+        },
+        {
+          "mode" : "whole",
+          "op" : 6
+        },
+        {
+          "mode" : "whole",
+          "op" : 7
+        },
+        {
+          "mode" : "partial",
+          "op" : 8
+        }
+      ],
+      "outputs" : [
+        0
+      ],
+      "reads" : [
+        {
+          "cut" : {
+            "column" : "cs_order_number",
+            "ranges" : [
+              {
+                "hi" : "20395841",
+                "lo" : null,
+                "nulls" : true
+              },
+              {
+                "hi" : "40395814",
+                "lo" : "20395841",
+                "nulls" : false
+              },
+              {
+                "hi" : "60395804",
+                "lo" : "40395814",
+                "nulls" : false
+              },
+              {
+                "hi" : "80395994",
+                "lo" : "60395804",
+                "nulls" : false
+              },
+              {
+                "hi" : "100396399",
+                "lo" : "80395994",
+                "nulls" : false
+              },
+              {
+                "hi" : "120395689",
+                "lo" : "100396399",
+                "nulls" : false
+              },
+              {
+                "hi" : "140396177",
+                "lo" : "120395689",
+                "nulls" : false
+              },
+              {
+                "hi" : null,
+                "lo" : "140396177",
+                "nulls" : false
+              }
+            ],
+            "type" : "BIGINT"
+          },
+          "keep" : [
+          ],
+          "op" : 0
+        },
+        {
+          "cut" : null,
+          "keep" : [
+            {
+              "column" : "inv_date_sk",
+              "hi" : "2451636",
+              "lo" : "2451576",
+              "type" : "BIGINT"
+            }
+          ],
+          "op" : 1
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 2
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 5
+        }
+      ],
+      "root" : 8,
+      "tasks" : 8
+    },
+    {
+      "id" : 1,
+      "inputs" : [
+        {
+          "exchange" : 0,
+          "op" : 8,
+          "slot" : 0
+        }
+      ],
+      "ops" : [
+        {
+          "mode" : "final",
+          "op" : 8
+        },
+        {
+          "mode" : "whole",
+          "op" : 9
+        },
+        {
+          "mode" : "whole",
+          "op" : 10
+        }
+      ],
+      "outputs" : [
+      ],
+      "reads" : [
+      ],
+      "root" : 10,
+      "tasks" : 1
+    }
+  ],
+  "v" : 2
+}

@@ -3,9 +3,9 @@ root 25
 schema [{"name":"cntrycode","type":"VARCHAR"},{"name":"numcust","type":"BIGINT"},{"name":"totacctbal","type":"DECIMAL(38,2)"}]
 result [35,36,37]
 op {"catalog":"memory","children":[],"filters":[],"id":0,"keys":[],"kind":"duckdb","masked":[],"output":[0,1,2],"schema":"main","table":"customer","type":"get"}
-op {"children":[0],"id":1,"output":[0,1,2],"type":"filter"}
+op {"children":[0],"id":1,"output":[0,1,2],"terms":[],"type":"filter"}
 op {"catalog":"memory","children":[],"filters":[{"column":"c_acctbal","op":">","type":"DECIMAL(15,2)","value":"0.00"}],"id":2,"keys":[],"kind":"duckdb","masked":[],"output":[3,4],"schema":"main","table":"customer","type":"get"}
-op {"children":[2],"id":3,"output":[3,4],"type":"filter"}
+op {"children":[2],"id":3,"output":[3,4],"terms":[],"type":"filter"}
 op {"aggregates":[{"args":[{"col":3}],"column":5,"distinct":false,"filter":false,"function":"sum","orderBy":false},{"args":[{"col":3}],"column":6,"distinct":false,"filter":false,"function":"count","orderBy":false}],"children":[3],"groups":[],"id":4,"output":[5,6],"type":"aggregate"}
 op {"children":[4],"id":5,"output":[7],"type":"projection"}
 op {"children":[5],"id":6,"output":[8],"type":"projection"}
@@ -20,7 +20,7 @@ op {"children":[13],"id":14,"output":[23],"type":"projection"}
 op {"children":[11,14],"conditions":[{"hashType":"BIGINT","left":{"col":18},"op":"=","right":{"col":23}}],"id":15,"joinType":"semi","output":[18],"type":"comparison_join"}
 op {"children":[15],"id":16,"output":[24],"type":"projection"}
 op {"children":[10,16],"conditions":[{"hashType":"BIGINT","left":{"col":17},"op":"not_distinct","right":{"col":24}}],"id":17,"joinType":"mark","mark":25,"nullAware":false,"output":[15,16,17,25],"type":"comparison_join"}
-op {"children":[17],"id":18,"output":[15,16,17,25],"type":"filter"}
+op {"children":[17],"id":18,"output":[15,16,17,25],"terms":[],"type":"filter"}
 op {"children":[18],"id":19,"output":[26,27],"type":"projection"}
 op {"children":[19],"id":20,"output":[28,29],"type":"projection"}
 op {"children":[9,20],"cteId":0,"id":21,"output":[28,29],"type":"materialized_cte"}

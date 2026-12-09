@@ -12,6 +12,7 @@
 
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -121,7 +122,7 @@ struct Planned {
 Planned Plan(duckdb::Connection &planner, const std::string &sql) {
 	Planned planned;
 	planned.facts = qod::PlanForFacts(*planner.context, sql);
-	planned.json = qod::DescribePlanFacts(*planner.context, planned.facts, {}, &planned.ids);
+	planned.json = qod::DescribePlanFacts(*planner.context, planned.facts, {}, {}, &planned.ids);
 	if (planned.json.Get("refusal", qod::JsonValue::Kind::STRING).string != "") {
 		throw std::runtime_error("facts refused: " + planned.json.Get("refusal", qod::JsonValue::Kind::STRING).string);
 	}
@@ -213,11 +214,28 @@ std::string GraphJson(const std::vector<StageSpec> &stages, const std::vector<Ex
 		       "],\"ops\":[" + ops + "],\"outputs\":" + Ints(stage.outputs) + ",\"reads\":[" + reads +
 		       "],\"root\":" + std::to_string(stage.root) + ",\"tasks\":" + std::to_string(stage.tasks) + "}";
 	}
-	return out + "],\"v\":1}";
+	return out + "],\"v\":2}";
 }
 
-std::string Whole(int64_t op) {
-	return "{\"cut\":null,\"op\":" + std::to_string(op) + "}";
+//! A read's keeps (KeepText objects) as the graph lists them.
+std::string KeepList(const std::vector<std::string> &keeps) {
+	std::string out;
+	for (size_t i = 0; i < keeps.size(); i++) {
+		out += (i ? "," : "") + keeps[i];
+	}
+	return "[" + out + "]";
+}
+
+//! A keep of `column` of `type` to [lo, hi], or to no row when both are absent (written null).
+std::string KeepText(const std::string &column, const std::string &type, const std::optional<std::string> &lo,
+                     const std::optional<std::string> &hi) {
+	auto text = [](const std::optional<std::string> &v) { return v ? "\"" + *v + "\"" : std::string("null"); };
+	return "{\"column\":\"" + column + "\",\"hi\":" + text(hi) + ",\"lo\":" + text(lo) + ",\"type\":\"" + type +
+	       "\"}";
+}
+
+std::string Whole(int64_t op, const std::vector<std::string> &keeps = {}) {
+	return "{\"cut\":null,\"keep\":" + KeepList(keeps) + ",\"op\":" + std::to_string(op) + "}";
 }
 
 //! The ranges of a cut at the bounds given (as text): (-inf, b0) with the NULLs, [b0, b1), ..., [bn, +inf).
@@ -232,11 +250,11 @@ std::string RangesText(const std::vector<std::string> &bounds) {
 	return "[" + ranges + "]";
 }
 
-//! A read of `op` cut on `column` of `type` into ranges at the bounds given (as text).
+//! A read of `op` cut on `column` of `type` into ranges at the bounds given (as text), kept to `keeps`.
 std::string CutText(int64_t op, const std::string &column, const std::string &type,
-                    const std::vector<std::string> &bounds) {
+                    const std::vector<std::string> &bounds, const std::vector<std::string> &keeps = {}) {
 	return "{\"cut\":{\"column\":\"" + column + "\",\"ranges\":" + RangesText(bounds) + ",\"type\":\"" + type +
-	       "\"},\"op\":" + std::to_string(op) + "}";
+	       "\"},\"keep\":" + KeepList(keeps) + ",\"op\":" + std::to_string(op) + "}";
 }
 
 //! A range exchange's cut: `type` and the ranges at `bounds`, as a cut read of the same family has them.
@@ -453,6 +471,12 @@ int main() {
 		         "CREATE TABLE v AS SELECT i::BIGINT AS a, (CASE WHEN i % 10 = 0 THEN i + 1 ELSE i END)::BIGINT AS b "
 		         "FROM range(0, 1000, 2) r(i)",
 		         "table v");
+		// A DATE and a DECIMAL(7,2) key: a day of 2000 per row, prices from -99.75 to its type's greatest value.
+		ExpectOk(setup,
+		         "CREATE TABLE kd AS SELECT DATE '2000-01-01' + i::INTEGER AS d, "
+		         "(CASE WHEN i = 365 THEN 99999.99 ELSE i * 0.25 - 99.75 END)::DECIMAL(7,2) AS p, "
+		         "'g' || (i % 3)::VARCHAR AS g FROM range(366) r(i)",
+		         "table kd");
 	}
 
 	// ---- An average split over an exact type is the double one node computes, whichever form DuckDB gives it there.
@@ -1074,6 +1098,130 @@ int main() {
 	for (auto &c : strict) {
 		Refused(node, c[0], count_sql, replaced(c[1], c[2]), c[3]);
 	}
+	// ---- A key range every task keeps (stage graph format 2): alone, beside a cut, or no row at all.
+	{
+		auto count_in_range = "SELECT g, count(*) AS c, sum(v) AS s FROM t WHERE k >= 200 AND k <= 400 GROUP BY g";
+		auto keep = KeepText("k", "BIGINT", "200", "400");
+		Composes(
+		    node, "a whole read kept to a key range", count_in_range,
+		    [&](const Planned &p) { return WholeUnderGather(p, p.Of("aggregate")[0], 1, {Whole(p.Get("t"), {keep})}); },
+		    false);
+		Composes(
+		    node, "a cut read kept to a wider key range", count_in_range,
+		    [&](const Planned &p) {
+			    return SplitInTwo(p, p.Of("aggregate")[0], 3,
+			                      CutText(p.Get("t"), "k", "BIGINT", {"250", "300"},
+			                              {KeepText("k", "BIGINT", "150", "450")}));
+		    },
+		    false);
+		Composes(
+		    node, "a read kept to no key", "SELECT count(*) AS c FROM t WHERE k < 0",
+		    [](const Planned &p) {
+			    return WholeUnderGather(p, p.Of("aggregate")[0], 1,
+			                            {Whole(p.Get("t"), {KeepText("k", "BIGINT", std::nullopt, std::nullopt)})});
+		    },
+		    false);
+		duckdb::Connection planner(node.db);
+		auto rendered = Render(planner, count_in_range, [&](const Planned &p) {
+			return SplitInTwo(p, p.Of("aggregate")[0], 3, CutText(p.Get("t"), "k", "BIGINT", {"250", "300"}, {keep}));
+		});
+		Expect(rendered.error.empty(), "a cut and kept read renders (" + rendered.error + ")");
+		auto kept_tasks = 0;
+		for (auto &task : rendered.tasks) {
+			if (task.sql.find(">= CAST('200' AS BIGINT)") != std::string::npos &&
+			    task.sql.find("<= CAST('400' AS BIGINT)") != std::string::npos) {
+				kept_tasks++;
+			}
+		}
+		Expect(kept_tasks == 3, "each of the three cut tasks keeps the key range (" + std::to_string(kept_tasks) + ")");
+		// The stage reading t, and only it, holds the keep: in every one of its tasks.
+		auto reading_tasks = [](const Rendered &r, int64_t stage) {
+			int64_t n = 0;
+			for (auto &task : r.tasks) {
+				n += task.stage == stage ? 1 : 0;
+			}
+			return n;
+		};
+		auto whole = Render(planner, count_in_range, [&](const Planned &p) {
+			return WholeUnderGather(p, p.Of("aggregate")[0], 1, {Whole(p.Get("t"), {keep})});
+		});
+		Expect(whole.error.empty(), "a whole kept read renders (" + whole.error + ")");
+		auto whole_kept = 0;
+		for (auto &task : whole.tasks) {
+			auto keeps = task.sql.find(">= CAST('200' AS BIGINT)") != std::string::npos &&
+			             task.sql.find("<= CAST('400' AS BIGINT)") != std::string::npos;
+			auto what = task.stage == 0 ? " keeps" : " does not repeat";
+			Expect(keeps == (task.stage == 0),
+			       "the whole read's task of stage " + std::to_string(task.stage) + what + " the key range");
+			whole_kept += keeps ? 1 : 0;
+		}
+		Expect(whole_kept == reading_tasks(whole, 0) && whole_kept == 1,
+		       "the whole read's one task keeps the key range (" + std::to_string(whole_kept) + ")");
+		auto none = Render(planner, "SELECT count(*) AS c FROM t WHERE k < 0", [](const Planned &p) {
+			return WholeUnderGather(p, p.Of("aggregate")[0], 1,
+			                        {Whole(p.Get("t"), {KeepText("k", "BIGINT", std::nullopt, std::nullopt)})});
+		});
+		Expect(none.error.empty(), "a read kept to no key renders (" + none.error + ")");
+		auto none_kept = 0;
+		for (auto &task : none.tasks) {
+			auto where = task.sql.find("WHERE");
+			if (task.stage == 0 && where != std::string::npos && task.sql.find("false", where) != std::string::npos) {
+				none_kept++;
+			}
+		}
+		Expect(none_kept == reading_tasks(none, 0) && none_kept == 1,
+		       "the read kept to no key has false in its task's WHERE (" + std::to_string(none_kept) + ")");
+		auto keep_one = [](const std::string &keep_text) {
+			return [keep_text](const Planned &p) {
+				return WholeUnderGather(p, p.Of("aggregate")[0], 1, {Whole(p.Get("t"), {keep_text})});
+			};
+		};
+		Refused(node, "a keep's type other than its column's", count_in_range,
+		        keep_one(KeepText("k", "INTEGER", "200", "400")),
+		        "QoD: bad stage graph: a keep's type other than its column's");
+		Refused(node, "a keep's type that does not parse", count_in_range,
+		        keep_one(KeepText("k", "BIGINT) OR (1=1", "200", "400")), "QoD: bad stage graph: a keep's type");
+		Refused(node, "a keep's bound not of its type", count_in_range, keep_one(KeepText("k", "BIGINT", "x", "400")),
+		        "QoD: bad stage graph: a keep's bound not of its type");
+		Refused(node, "a keep's bounds out of order", count_in_range, keep_one(KeepText("k", "BIGINT", "400", "200")),
+		        "QoD: bad stage graph: a keep's bounds out of order");
+		Refused(node, "a keep column the table lacks", count_in_range,
+		        keep_one(KeepText("nope", "BIGINT", "1", "2")), "QoD: unrenderable: a keep column the table lacks");
+	}
+	// ---- A key range on a DATE and on a DECIMAL(7,2) column: bounds written as DuckDB writes the type's values.
+	{
+		auto on_kd = [](const std::string &keep_text) {
+			return [keep_text](const Planned &p) {
+				return WholeUnderGather(p, p.Of("aggregate")[0], 1, {Whole(p.Get("kd"), {keep_text})});
+			};
+		};
+		// Each composes to the statement's own answer, and its one reading task writes both bounds cast to the type.
+		// The statement keeps the same rows by other bounds, so that the keep's text is its own and the answer holds
+		// only if the keep keeps its bounds' own rows.
+		auto kept_as = [&](const std::string &what, const std::string &sql, const std::string &keep_text,
+		                   const std::string &lo, const std::string &hi) {
+			Composes(node, what, sql, on_kd(keep_text), false);
+			duckdb::Connection planner(node.db);
+			auto rendered = Render(planner, sql, on_kd(keep_text));
+			Expect(rendered.error.empty(), what + ": renders (" + rendered.error + ")");
+			auto kept = 0;
+			for (auto &task : rendered.tasks) {
+				if (task.stage == 0 && task.sql.find(">= " + lo) != std::string::npos &&
+				    task.sql.find("<= " + hi) != std::string::npos) {
+					kept++;
+				}
+			}
+			Expect(kept == 1, what + ": its task keeps the range (" + std::to_string(kept) + ")");
+		};
+		kept_as("a read kept to a DATE key range",
+		        "SELECT g, count(*) AS c FROM kd WHERE d > DATE '2000-01-31' AND d < DATE '2000-03-16' GROUP BY g",
+		        KeepText("d", "DATE", "2000-02-01", "2000-03-15"), "CAST('2000-02-01' AS DATE)",
+		        "CAST('2000-03-15' AS DATE)");
+		kept_as("a read kept to a DECIMAL(7,2) key range",
+		        "SELECT g, count(*) AS c, sum(p) AS s FROM kd WHERE p > -12.75 GROUP BY g",
+		        KeepText("p", "DECIMAL(7,2)", "-12.50", "99999.99"), "CAST('-12.50' AS DECIMAL(7, 2))",
+		        "CAST('99999.99' AS DECIMAL(7, 2))");
+	}
 	// A type DuckDB reads, but not the column's own: TIMESTAMPTZ bounds would not order as a TIMESTAMP's values.
 	Refused(
 	    node, "a TIMESTAMPTZ cut on a TIMESTAMP column", "SELECT count(*) AS c FROM tzt",
@@ -1445,7 +1593,7 @@ int main() {
 			     s[0].outputs.push_back(i);
 		     }
 	     })},
-	    {"version", edited(fake(same), "\"v\":1}", "\"v\":2}")},
+	    {"version", edited(fake(same), "\"v\":2}", "\"v\":3}")},
 	    {"the final stage last", edited(fake(same), "\"final\":1", "\"final\":0")},
 	    {"stage ids in order", edited(fake(same), "{\"id\":1,\"inputs\"", "{\"id\":7,\"inputs\"")},
 	    {"a reader after its producer", fake([](auto &, auto &e) { e[0].readers = {0}; })},
@@ -1458,6 +1606,23 @@ int main() {
 	for (auto &c : existing) {
 		read_refused("the reader's rule \"" + c.first + "\"", c.second, "bad stage graph: " + c.first);
 	}
+	read_refused("a keep with one bound", fake([](auto &s, auto &) {
+		             s[0].reads = {CutText(0, "k", "BIGINT", {"5"}, {KeepText("k", "BIGINT", "1", std::nullopt)})};
+	             }),
+	             "bad stage graph: a keep with one bound");
+	read_refused("a read with too many keeps", fake([](auto &s, auto &) {
+		             std::vector<std::string> keeps(9, KeepText("k", "BIGINT", "1", "2"));
+		             s[0].reads = {CutText(0, "k", "BIGINT", {"5"}, keeps)};
+	             }),
+	             "bad stage graph: a read with too many keeps");
+	read_refused("an unknown member of a read's keep",
+	             fake([](auto &s, auto &) {
+		             s[0].reads = {CutText(
+		                 0, "k", "BIGINT", {"5"},
+		                 {"{\"column\":\"k\",\"hi\":\"2\",\"lo\":\"1\",\"step\":1,\"type\":\"BIGINT\"}"})};
+	             }),
+	             "bad stage graph: an unknown member of a read's keep");
+	read_refused("a read with no keep", edited(fake(same), ",\"keep\":[]", ""), "\"keep\" is missing");
 	// A task's directive lists at most 256 sends and 256 reads (kMaxStageDirectiveEntries): a stage feeding 257
 	// exchanges, or reading 257, is refused here, where the writer reads the graph, never by a worker's handle.
 	auto feeding = [&](int64_t outputs) {

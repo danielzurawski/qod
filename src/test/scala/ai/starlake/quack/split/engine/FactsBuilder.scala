@@ -39,7 +39,8 @@ final class FactsBuilder:
       catalog: String = "memory",
       kind: String = "ducklake",
       masked: List[String] = Nil,
-      filters: List[GetFilter] = Nil
+      filters: List[GetFilter] = Nil,
+      rowFiltered: Boolean = false
   ): Node =
     val id  = ops.size
     val out = columns.map((n, t) => column(t, Some(n), source = Some(ColumnSource(id, n))))
@@ -47,7 +48,7 @@ final class FactsBuilder:
       Nil,
       estimate,
       out,
-      OpBody.Get(catalog, "main", table, kind, masked, filters, columns.map(_._1))
+      OpBody.Get(catalog, "main", table, kind, masked, filters, columns.map(_._1), rowFiltered)
     )
 
   /** A comparison join on `on` (left column, right column) pairs, each compared with `op`. */
@@ -140,9 +141,11 @@ final class FactsBuilder:
   def limit(child: Node, n: Long, offset: Option[Long] = None): Node =
     add(List(child), math.min(n, ops(child.op).estimate), child.cols, OpBody.Limit(Some(n), offset))
 
-  /** A filter keeping `estimate` rows of its input; it keeps its input's column ids. */
-  def filter(child: Node, estimate: Long): Node =
-    add(List(child), estimate, child.cols, OpBody.Filter)
+  /** A filter keeping `estimate` rows of its input, with its `terms` (columns of `child`); it keeps
+    * its input's column ids.
+    */
+  def filter(child: Node, estimate: Long, terms: List[FilterTerm] = Nil): Node =
+    add(List(child), estimate, child.cols, OpBody.Filter(terms))
 
   private def ascending(cols: List[Int]): List[FactOrder] =
     cols.map(c => FactOrder(FactKey.Col(c, None), "ASCENDING", "NULLS_LAST"))

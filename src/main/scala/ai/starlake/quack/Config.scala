@@ -1306,8 +1306,8 @@ final case class SplitConfig(
     @field @ConfigField(
       envVar = "QOD_SPLIT_PLAN_TIMEOUT_MS",
       description =
-        "Time allowed for the facts call and the planner together, 1 to 60000 ms, for a " +
-          "statement past the gate only; past it, the statement runs on one node."
+        "Time allowed for the facts call, the key range read and the planner together, 1 to " +
+          "60000 ms, for a statement past the gate only; past it, the statement runs on one node."
     )
     planTimeoutMs: Int = 500,
     @field @ConfigField(
@@ -1337,7 +1337,8 @@ final case class SplitConfig(
   require(gateTimeoutMs >= 1 && gateTimeoutMs <= 60000, "split: gateTimeoutMs must be in 1..60000")
 
 /** Tuning of the distributed SELECT engine (design: distributed SELECT engine, "Planner" and
-  * "Run"): the planner's bounds, the run's time limit and how exchange streams are compressed.
+  * "Run"): the planner's bounds, the run's time limit, how exchange streams are compressed and the
+  * largest dimension the planner reads a key range from.
   */
 final case class EngineConfig(
     @field @ConfigField(
@@ -1373,7 +1374,15 @@ final case class EngineConfig(
       description =
         "How a node compresses the rows it streams to another: lz4 (the default), zstd or none."
     )
-    exchangeCompression: String = "lz4"
+    exchangeCompression: String = "lz4",
+    @field @ConfigField(
+      envVar = "QOD_ENGINE_DIMENSION_MAX_BYTES",
+      description =
+        "Largest filtered dimension (bytes of its files after pruning) the planner reads, as the " +
+          "system principal at the run's snapshot, to learn the range of join keys it keeps from " +
+          "a large table; 0 reads none."
+    )
+    dimensionMaxBytes: Long = 67108864L
 ):
   require(maxStages >= 2, "engine: maxStages must be >= 2")
   require(maxWorkers >= 2 && maxWorkers <= 256, "engine: maxWorkers must be in 2..256")
@@ -1387,6 +1396,7 @@ final case class EngineConfig(
     EngineConfig.Compressions(exchangeCompression),
     "engine: exchangeCompression must be lz4, zstd or none"
   )
+  require(dimensionMaxBytes >= 0, "engine: dimensionMaxBytes must be >= 0")
 
 object EngineConfig:
 

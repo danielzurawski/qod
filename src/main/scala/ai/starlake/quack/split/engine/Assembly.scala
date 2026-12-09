@@ -5,23 +5,33 @@ import scala.collection.mutable
 /** Cuts the planner's chosen plan into stages: every [[PNode.Move]] closes the stage below it into
   * a stage of its own, feeding an exchange its parent's stage reads; every CTE definition a
   * reference reads is one stage, feeding one exchange per distribution its readers ask for. Stage
-  * ids are in graph order (each stage after the stages it reads), the final stage last.
+  * ids are in graph order (each stage after the stages it reads), the final stage last. Every read
+  * of a get carries the keeps the planner found for it.
   */
 object Assembly:
 
-  def graph(root: PNode, ctes: Map[Int, CteDef]): StageGraph =
-    val b = new Builder(ctes)
-    b.stage(root, 1)
-    b.result()
+  /** The stage graph of `root`, every read of get `op` keeping `keeps(op)` (none for a get `keeps`
+    * does not name).
+    */
+  def graph(root: PNode, ctes: Map[Int, CteDef], keeps: Map[Int, List[KeepSpec]]): StageGraph =
+    built(root, ctes, keeps).result()
 
   /** The bytes the planner priced each exchange of [[graph]]'s answer at, by exchange id: every
     * exchange a [[PNode.Move]] closes (a broadcast [[graph]] turns into a gather keeps its figure).
-    * An exchange a CTE definition feeds has none.
+    * An exchange a CTE definition feeds has none. Built as [[graph]] builds, with the same `keeps`,
+    * so the ids are the graph's (the keeps only fill the reads; no id depends on them).
     */
-  def plannedBytes(root: PNode, ctes: Map[Int, CteDef]): Map[Int, Double] =
-    val b = new Builder(ctes)
+  def plannedBytes(
+      root: PNode,
+      ctes: Map[Int, CteDef],
+      keeps: Map[Int, List[KeepSpec]]
+  ): Map[Int, Double] =
+    built(root, ctes, keeps).planned.toMap
+
+  private def built(root: PNode, ctes: Map[Int, CteDef], keeps: Map[Int, List[KeepSpec]]): Builder =
+    val b = new Builder(ctes, keeps)
     b.stage(root, 1)
-    b.planned.toMap
+    b
 
   private final case class Open(
       id: Int,
@@ -32,7 +42,7 @@ object Assembly:
       inputs: List[StageInput]
   )
 
-  private final class Builder(ctes: Map[Int, CteDef]):
+  private final class Builder(ctes: Map[Int, CteDef], keeps: Map[Int, List[KeepSpec]]):
     private val stages      = mutable.ArrayBuffer[Open]()
     private val exchanges   = mutable.ArrayBuffer[Exchange]()
     private val cteStages   = mutable.Map[Int, Int]()
@@ -58,7 +68,7 @@ object Assembly:
               slot += 1
           case PNode.Read(get, cut) =>
             ops += StageOp(get, OpMode.Whole)
-            reads += StageRead(get, cut.map(_.spec))
+            reads += StageRead(get, cut.map(_.spec), keeps.getOrElse(get, Nil))
           case PNode.Move(kind, keys, partitions, belowTasks, below, bytes, cut) =>
             val (op, slot) = parent.getOrElse(sys.error("an exchange with no operator above it"))
             val from       = stage(below, belowTasks)

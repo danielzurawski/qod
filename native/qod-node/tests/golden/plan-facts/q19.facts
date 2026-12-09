@@ -3,9 +3,9 @@ root 6
 schema [{"name":"revenue","type":"DECIMAL(38,4)"}]
 result [10]
 op {"catalog":"memory","children":[],"filters":[{"column":"l_shipinstruct","op":"=","type":"VARCHAR","value":"DELIVER IN PERSON"}],"id":0,"keys":["l_partkey"],"kind":"duckdb","masked":[],"output":[0,1,2,3,4],"schema":"main","table":"lineitem","type":"get"}
-op {"children":[0],"id":1,"output":[0,1,2,3,4],"type":"filter"}
+op {"children":[0],"id":1,"output":[0,1,2,3,4],"terms":[{"col":2,"op":"in","type":"VARCHAR","values":["AIR","AIR REG"]}],"type":"filter"}
 op {"catalog":"memory","children":[],"filters":[],"id":2,"keys":["p_partkey"],"kind":"duckdb","masked":[],"output":[5,6,7,8],"schema":"main","table":"part","type":"get"}
-op {"children":[2],"id":3,"output":[5,6,7,8],"type":"filter"}
+op {"children":[2],"id":3,"output":[5,6,7,8],"terms":[],"type":"filter"}
 op {"children":[1,3],"conditions":[{"hashType":"BIGINT","left":{"col":0},"op":"=","right":{"col":5}},{"cols":[1,6,7,8],"op":"expr"}],"id":4,"joinType":"inner","output":[0,1,2,3,4,5,6,7,8],"type":"comparison_join"}
 op {"aggregates":[{"args":[{"cols":[3,4],"expr":true,"type":"DECIMAL(18,4)"}],"column":9,"distinct":false,"filter":false,"function":"sum","orderBy":false}],"children":[4],"groups":[],"id":5,"output":[9],"type":"aggregate"}
 op {"children":[5],"id":6,"output":[10],"type":"projection"}

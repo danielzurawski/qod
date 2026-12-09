@@ -67,7 +67,7 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
 
   private val Plan = EnginePlanned(
     TpchStageGraphsSpec.facts("q01"),
-    EnginePlan(ScheduleSpec.golden("q01"), 1.0, Map.empty),
+    EnginePlan(ScheduleSpec.golden("q01"), 1.0, Map.empty, 2L << 30),
     Some(7L),
     2
   )

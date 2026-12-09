@@ -182,7 +182,9 @@ std::vector<StageTask> Write(ClientContext &context, const std::string &text) {
 	JsonValue described;
 	try {
 		facts.emplace(PlanForFacts(context, sql));
-		described = DescribePlanFacts(context, *facts, policies, &ids);
+		// No row policies: a get's rowFiltered is left out of the hash the writer compares, and nothing else of the
+		// writer reads it.
+		described = DescribePlanFacts(context, *facts, policies, {}, &ids);
 	} catch (std::exception &error) {
 		if (!IsPlanFailure(error)) {
 			throw;

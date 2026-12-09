@@ -75,11 +75,11 @@ std::string SplitGraph(const Facts &facts, const std::string &column, const std:
 	       "\"readers\":[1]}],"
 	       "\"final\":1,\"stages\":[{\"id\":0,\"inputs\":[],\"ops\":[" +
 	       below + "{\"mode\":\"partial\",\"op\":" + std::to_string(aggregate) +
-	       "}],\"outputs\":[0],\"reads\":[{\"cut\":" + cut + ",\"op\":" + std::to_string(get) +
+	       "}],\"outputs\":[0],\"reads\":[{\"cut\":" + cut + ",\"keep\":[],\"op\":" + std::to_string(get) +
 	       "}],\"root\":" + std::to_string(aggregate) +
 	       ",\"tasks\":2},{\"id\":1,\"inputs\":[{\"exchange\":0,\"op\":" + std::to_string(aggregate) +
 	       ",\"slot\":0}],\"ops\":[" + above + "],\"outputs\":[],\"reads\":[],\"root\":" + std::to_string(root) +
-	       ",\"tasks\":1}],\"v\":1}";
+	       ",\"tasks\":1}],\"v\":2}";
 }
 
 std::string ClockJson(const qod::JsonValue &facts, int64_t shift = 0) {
@@ -202,7 +202,7 @@ int main() {
 		duckdb::Connection planner(node.db);
 		planner.BeginTransaction();
 		auto plan = qod::PlanForFacts(*planner.context, sql);
-		auto masked = Read(qod::CanonicalJson(qod::DescribePlanFacts(*planner.context, plan, {mask})));
+		auto masked = Read(qod::CanonicalJson(qod::DescribePlanFacts(*planner.context, plan, {mask}, {})));
 		planner.Rollback();
 		auto masked_spec = SpecFor(sql, masked, spec.graph);
 		Drifts(system, masked_spec, "QoD: plan_drift", "masked facts written without the masks");
@@ -290,7 +290,7 @@ int main() {
 	Install(system, HandleFor("system", false, true), "a spec that is no JSON");
 	ExpectRefused(system, "SELECT * FROM system.main.qod_plan_write('{')", "QoD: bad spec", "a spec that is no JSON");
 	auto bad_graph = spec;
-	bad_graph.graph = "{\"exchanges\":[],\"final\":0,\"stages\":[],\"v\":1}";
+	bad_graph.graph = "{\"exchanges\":[],\"final\":0,\"stages\":[],\"v\":2}";
 	Drifts(system, bad_graph, "QoD: bad stage graph", "an empty graph");
 	auto bad_cut = spec;
 	bad_cut.graph = SplitGraph(facts, "nope", "500");

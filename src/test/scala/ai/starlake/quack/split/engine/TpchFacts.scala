@@ -8,7 +8,8 @@ import scala.jdk.CollectionConverters.*
 
 /** The 22 TPC-H plan facts goldens of qod-node (`native/qod-node/tests/golden/plan-facts`) as the
   * planner reads them: each `op` and `col` line put back in a v2 document, every get made a
-  * DuckLake get of the catalog `memory` (the goldens ran over an in-memory DuckDB), and each
+  * DuckLake get of the catalog `memory` (the goldens ran over an in-memory DuckDB) that no row
+  * policy covers (the goldens leave out "rowFiltered", as the facts' hash does), and each
   * operator's estimate read from `qNN.estimates` times `scale` (the goldens are SF0.01: `scale`
   * multiplies every estimate, a uniform stand-in for SF100's sizes, not SF100's cardinalities, as
   * nation and region do not grow).
@@ -42,7 +43,9 @@ object TpchFacts:
       val kind         = op.hcursor.get[String]("type").toOption
       val withEstimate = op.deepMerge(Json.obj("estimate" -> Json.fromLong(estimates(id))))
       if kind.contains("get") then
-        withEstimate.deepMerge(Json.obj("kind" -> Json.fromString("ducklake")))
+        withEstimate.deepMerge(
+          Json.obj("kind" -> Json.fromString("ducklake"), "rowFiltered" -> Json.fromBoolean(false))
+        )
       else withEstimate
     }
     val columns = lines.collect { case l if l.startsWith("col ") => json(l.drop(4)) }
