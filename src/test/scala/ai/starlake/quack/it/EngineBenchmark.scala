@@ -460,6 +460,26 @@ object EngineBenchmark:
       .filter((name, _) => TpchLake.Queries.contains(name))
       .toMap
 
+  /** A statement history row's id: the history API answers it as a string. */
+  def historyId(row: Json): Option[String] =
+    row.hcursor
+      .get[String]("id")
+      .toOption
+      .orElse(row.hcursor.get[Long]("id").toOption.map(_.toString))
+
+  /** The rows of `rows` (one statement's history, newest first) whose ids are not in `known`. */
+  def arrived(rows: List[Json], known: Set[String]): List[Json] =
+    rows.filter(row => historyId(row).exists(id => !known(id)))
+
+  /** A measured run's history row: the one row that arrived with it. None (its row not written
+    * within the wait) or several (a row of an earlier statement written late) fails the run's
+    * labels instead of guessing.
+    */
+  def runRow(fresh: List[Json]): Either[String, Json] =
+    fresh match
+      case row :: Nil => Right(row)
+      case rows       => Left(s"${rows.size} new history rows, expected 1")
+
   /** How the measured runs of each of `queries` (the suite's, [[queriesOf]]) miss `expect`, by
     * query: a run that was not distributed when it should have been, or one distributed, or on one
     * node for another reason, when it is pinned to one node. Other statements are not judged.

@@ -454,6 +454,18 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
       "acceptance: 1 pass, 0 fail, 0 not compared"
   }
 
+  "a run's history row" should "be the one row past the ids known before it, never a guess by count" in {
+    def row(id: String) = parse(s"""{"id":"$id","runMode":"engine"}""").toOption.get
+    val rows            = List(row("312"), row("311"), row("310"))
+    arrived(rows, Set("310", "311")) shouldBe List(row("312"))
+    runRow(arrived(rows, Set("310", "311"))) shouldBe Right(row("312"))
+    // q67 at SF1000: a row of an earlier statement landed late, so the newest-row-by-count read
+    // labelled each run with the row before its own. Two new rows are a failure, never a guess.
+    runRow(arrived(rows, Set("310"))) shouldBe Left("2 new history rows, expected 1")
+    runRow(arrived(rows, Set("310", "311", "312"))) shouldBe Left("0 new history rows, expected 1")
+    historyId(parse("""{"id":309}""").toOption.get) shouldBe Some("309")
+  }
+
   "the summary" should "give each statement's medians, decision time and streams, then the drifts and the bases" in {
     val q01   = StatementMeters(Some(40.0), 3L, Some(4.0), Some(50.0))
     val lines = summary(

@@ -33,11 +33,12 @@ import scala.util.Try
   * as a tenant admin's personal access token `token` (read from `QOD_BENCH_TOKEN` by the caller,
   * never logged). Every statement of the run first distributed (the pool as it is, split on), each
   * after `warmups` unmeasured runs, its decision time and streams read from the manager's
-  * `/metrics` around its measured runs; then, with the pool's split turned off (`POST
-  * /api/pool/setSplit`) and back on whatever happens, the same runs on one node, each held to
-  * `boundSec`: past it the statement is killed (`POST /api/statement/kill`) and its runs are not
-  * compared. Answers are compared run by run ([[EngineBenchmark.compared]]), a TPC-DS answer in
-  * another order only noted; the decisions are judged by `expect`
+  * `/metrics` around its measured runs; each measured run labelled with the one history row of its
+  * statement whose id appeared after it (the warm-ups' rows set aside first); then, with the pool's
+  * split turned off (`POST /api/pool/setSplit`) and back on whatever happens, the same runs on one
+  * node, each held to `boundSec`: past it the statement is killed (`POST /api/statement/kill`) and
+  * its runs are not compared. Answers are compared run by run ([[EngineBenchmark.compared]]), a
+  * TPC-DS answer in another order only noted; the decisions are judged by `expect`
   * ([[EngineBenchmark.decisionMisses]]). Before the runs it checks the database's default schema is
   * `schema`, that the pool's split is on and, for the pinned decisions, that the pool runs the
   * nodes they were planned on ([[TpchLakePlans.BenchmarkNodes]]), lists the schema's data files and
@@ -174,15 +175,17 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
       .getOrElse(Nil)
       .filter(_.hcursor.get[String]("sql").exists(_.linesIterator.nextOption().contains(mark(sql))))
 
-  /** The row the run of `sql` added past the `before` rows it had, within 60 s. */
-  private def newRow(sql: String, before: Int): Json =
+  /** The rows of `sql` whose ids are not in `known`, once `count` of them arrived or 60 s passed,
+    * newest first. History is written after the answer, through a queue, so a statement's row can
+    * land after the next statement started: rows are told apart by id, never by count.
+    */
+  private def awaitArrived(sql: String, known: Set[String], count: Int): List[Json] =
     val deadline = System.nanoTime() + 60L * 1000000000L
-    var row      = Option.empty[Json]
-    while row.isEmpty && System.nanoTime() < deadline do
-      val rows = history(sql)
-      row = Option.when(rows.size > before)(rows.head)
-      if row.isEmpty then Thread.sleep(500)
-    row.getOrElse(throw new IllegalStateException(s"no history row of ${mark(sql)}"))
+    var fresh    = arrived(history(sql), known)
+    while fresh.size < count && System.nanoTime() < deadline do
+      Thread.sleep(500)
+      fresh = arrived(history(sql), known)
+    fresh
 
   private var scrapedAt = 0L
 
@@ -345,14 +348,24 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
     val meterOf = scala.collection.mutable.Map.empty[String, StatementMeters]
     var bases   = Map.empty[String, Double]
     chosen.foreach { (name, sql) =>
-      val keep = keeps(name)
+      val keep  = keeps(name)
+      var known = history(sql).flatMap(historyId).toSet
       (1 to r.warmups).foreach(_ => query(sql, keep = false, r.splitBoundSec))
+      // The warm-ups' rows, set aside so that none is read as a measured run's.
+      known ++= awaitArrived(sql, known, r.warmups).flatMap(historyId)
       val before = meters()
       val runs   = (1 to r.runs).toList.flatMap { run =>
-        val seen = history(sql).size
-        query(sql, keep, r.splitBoundSec) match
-          case Outcome.Done(t) => Some(Split(newRow(sql, seen), t))
-          case other           =>
+        val outcome = query(sql, keep, r.splitBoundSec)
+        val fresh   = awaitArrived(sql, known, 1)
+        known ++= fresh.flatMap(historyId)
+        outcome match
+          case Outcome.Done(t) =>
+            runRow(fresh) match
+              case Right(row) => Some(Split(row, t))
+              case Left(why)  =>
+                failure += s"$name run $run distributed: $why"
+                None
+          case other =>
             failure += s"$name run $run distributed: $other"
             None
       }
