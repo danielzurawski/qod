@@ -115,6 +115,18 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
     s.finish(0, 0, 0, Nil).isRight shouldBe true
   }
 
+  "a run's state" should "count the bytes each exchange received, as its producers reported them" in {
+    val s0 = RunState.start(Schedule(Q01, 2)).start(0, 0, 0)
+    val s1 = s0
+      .finish(0, 0, 0, List(SentRows(0, 0, 3L, 100L), SentRows(0, 1, 2L, 50L)))
+      .fold(e => fail(e), identity)
+    s1.exchangeBytes shouldBe Map(0 -> 150L)
+    val s2 =
+      s1.start(0, 1, 1).finish(0, 1, 1, List(SentRows(0, 0, 1L, 7L))).fold(e => fail(e), identity)
+    s2.exchangeBytes shouldBe Map(0 -> 157L)
+    s2.bytes shouldBe 157L
+  }
+
   private val Run   = "00112233445566778899aabbccddeeff"
   private val Clock = StageClock(1761200000000000L, "UTC", "gregorian")
   private val Nodes =
