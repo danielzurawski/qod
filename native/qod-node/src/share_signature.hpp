@@ -43,14 +43,6 @@ bool IsSpj(const duckdb::LogicalOperator &op);
 //! partitions, with predicates consumed into its file list or a projection consumed into it prints a unique token.
 std::string BlockSignature(duckdb::LogicalOperator &op, SignatureForm form);
 
-//! The canonical text of `expr` with its column references renumbered by `tables` (filled by BlockSignature's walk;
-//! exposed for the cover builder, which compares conjuncts across consumers).
-//! It knows no get, so a reference to a get's column prints by its position in the get's column ids
-//! (`#<table>.<position>`), not as the table's own column: two gets reading other columns, or the same ones in
-//! another order, can print one reference alike for other columns. Compare a block's conjuncts with the overload
-//! that takes the block.
-std::string CanonicalExpression(const duckdb::Expression &expr, const std::map<duckdb::idx_t, duckdb::idx_t> &tables);
-
 //! The canonical text of `expr`, an expression over the bindings of the subtree at `block`, exactly as BlockSignature
 //! prints it in FULL: its column references renumbered by CanonicalTables(block), a get's column as the table's own
 //! column. Two conjuncts of two blocks print alike only when they read the same table columns.

@@ -400,12 +400,6 @@ std::map<idx_t, idx_t> CanonicalTables(LogicalOperator &op) {
 	return printer.tables;
 }
 
-std::string CanonicalExpression(const Expression &expr, const std::map<idx_t, idx_t> &tables) {
-	Printer printer(SignatureForm::FULL);
-	printer.tables = tables;
-	return printer.Expression(expr);
-}
-
 std::string CanonicalExpression(const Expression &expr, LogicalOperator &block) {
 	Printer printer(SignatureForm::FULL);
 	printer.Operator(block);

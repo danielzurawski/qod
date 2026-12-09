@@ -444,7 +444,7 @@ unique_ptr<Expression> Rebound(const Expression &expr,
 struct Conjunct {
 	//! Over the block's bindings (a get's table filter: over the get's column binding).
 	unique_ptr<Expression> expr;
-	//! CanonicalExpression under the block (correction 1: the block overload, so a get's column prints as the table's
+	//! CanonicalExpression under the block (correction 1: read under the block, so a get's column prints as the table's
 	//! own column, whatever position it has in the get's column ids).
 	std::string text;
 	//! A get's table filter: the filter's key, a position of the get's column ids (TableFilterSet), and the conjunct as
@@ -1007,7 +1007,7 @@ struct CallPositions {
 };
 
 //! Rule 6: the cover aggregate's calls, every block's, each kept once by its canonical text under the cover's input
-//! (correction 1: the block overload, read once the column union and the predicates are applied).
+//! (correction 1: read under the cover's input, once the column union and the predicates are applied).
 CallPositions CoverAggregate(LogicalAggregate &aggregate, Prepared &p) {
 	CallPositions out;
 	vector<unique_ptr<Expression>> expressions;

@@ -68,8 +68,8 @@ bool IsRaiseFreeOperand(const Expression &expr) {
 		break;
 	}
 	if (IsNonThrowingCast(expr)) {
-		// Holds walks the cast's child on its own, so a child that may raise refuses the block anyway; it is asked
-		// here too, to fail closed: an operand is raise-free only when nothing in it raises.
+		// Extra caution beside Holds, which walks the cast's child on its own, so a child that may raise refuses the
+		// block there already: the child is asked here too, so an operand reads raise-free only when nothing in it does.
 		return IsRaiseFreeOperand(BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>()));
 	}
 	return IsRaiseFreeTest(expr);

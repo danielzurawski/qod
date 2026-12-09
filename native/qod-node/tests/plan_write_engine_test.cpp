@@ -283,10 +283,12 @@ int main() {
 
 	// Shared scans under a row policy and a mask: the facts are planned without them, every task applies them, the
 	// cover's scan included, so the shared run answers what the statement answers under them, and that differs from
-	// what it answers without them.
+	// what it answers without them. One part's predicate reads the masked column: the cover's OR of the predicates and
+	// that part's compensation read the masked value, as the statement does (k = 0 passes `v > 0` masked, not raw).
 	{
 		auto shared_sql = std::string("SELECT (SELECT count(*) FROM t WHERE k < 300) AS a, (SELECT sum(v) FROM t WHERE "
-		                              "k >= 600) AS b, (SELECT max(v) FROM t WHERE g = 'g1') AS c");
+		                              "k >= 600) AS b, (SELECT max(v) FROM t WHERE g = 'g1') AS c, (SELECT count(*) "
+		                              "FROM t WHERE v > 0) AS d");
 		qod_test::MintSpec policed;
 		policed.principal_id = "u-1";
 		policed.exp = now_ms + 60000;
