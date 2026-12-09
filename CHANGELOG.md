@@ -151,6 +151,10 @@
 
 ### Fixed
 
+- Distributed queries retry on one node if an exchanged `INTERVAL` has a time component outside
+  Arrow's signed 64-bit nanosecond range. Previously the exchange could silently change its value,
+  including intervals inside nested columns.
+
 - **A lone `count(DISTINCT x)` over a join already hashed on `x` is distributed again.** The
   planner reused the join's placement (and over a CTE reference, read the reference hashed), which
   qod-node's stage writer refuses: it accepts such a count only over an exchange at its own input,
