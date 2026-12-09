@@ -5,6 +5,7 @@ import type { PoolResponse, NodeInfo, StatementHistoryEntry, ActiveStatementInfo
 import { useAuth } from '../auth/AuthContext';
 import { NodeHealthBadge } from '../components/NodeHealthBadge';
 import { busyCount } from '../components/nodeBusy';
+import { avgTaskMs, tasksShown } from '../components/nodeTasks';
 import SqlHighlight from '../components/SqlHighlight';
 import { fmtBytes } from '../format';
 import { dashboardPath, poolPath, statementsPath, tenantHome } from '../nav/links';
@@ -15,6 +16,7 @@ interface Row extends NodeInfo {
   tenantDb: string;
   pool:     string;
   qps:      number; // computed client-side from totalServed delta
+  poolSplit: boolean; // the pool's split setting: its task counters show only with it on
 }
 
 /** Snapshot kept between polls so we can compute per-node QPS without
@@ -27,7 +29,7 @@ const POLL_MS = 2000;
   * from the backend's rolling-window per-node histogram; QPS is derived
   * client-side from the delta in totalServed between polls. */
 export default function Nodes() {
-  const { superuser, telemetryEnabled } = useAuth();
+  const { superuser, telemetryEnabled, clientConfig } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const [rows, setRows] = useState<Row[]>([]);
   const [err, setErr]   = useState<string | null>(null);
@@ -99,7 +101,7 @@ export default function Nodes() {
               if (dt > 0) qps = Math.max(0, (n.totalServed - prior.totalServed) / dt);
             }
             prev.current[key] = { totalServed: n.totalServed, t: now };
-            return { ...n, tenant: p.tenant, tenantDb: p.tenantDb, pool: p.pool, qps };
+            return { ...n, tenant: p.tenant, tenantDb: p.tenantDb, pool: p.pool, qps, poolSplit: p.split === true };
           })
         );
         setRows(flat);
@@ -182,6 +184,10 @@ export default function Nodes() {
   // operators want to see the worst, not the average of percentiles).
   const clusterP95 = visible.reduce((m, n) => Math.max(m, n.p95Ms), 0);
   const healthyCount = visible.filter(n => n.healthy && !n.draining).length;
+  // Task counters only where distributed queries can run: the manager's switch and the pool's split.
+  const splitRow = (n: Row) => tasksShown(clientConfig?.splitEnabled, n.poolSplit);
+  const showTasks = visible.some(splitRow);
+  const sumTasks = visible.filter(splitRow).reduce((s, n) => s + (n.tasksRun ?? 0), 0);
   // DuckDB engine totals across scraped nodes only (unscraped nodes report null).
   const sumEngineMem = visible.reduce((s, n) => s + (n.duckdbMemoryBytes ?? 0), 0);
   const sumSpill     = visible.reduce((s, n) => s + (n.duckdbSpillBytes ?? 0), 0);
@@ -224,6 +230,12 @@ export default function Nodes() {
           <div className="label">Busy nodes</div>
           <div className="value">{busyCount(visible)}<span className="unit">/ {visible.length}</span></div>
         </div>
+        {showTasks && (
+          <div className="metric" title="Tasks of distributed runs answered by the nodes of pools that split">
+            <div className="label">Tasks run</div>
+            <div className="value">{sumTasks.toLocaleString()}</div>
+          </div>
+        )}
         <div className="metric">
           <div className="label">QPS</div>
           <div className="value">{sumQps.toFixed(1)}</div>
@@ -262,6 +274,12 @@ export default function Nodes() {
               <th style={{ textAlign: 'right' }}>In flight</th>
               <th style={{ textAlign: 'right' }}>QPS</th>
               <th style={{ textAlign: 'right' }}>Total served</th>
+              {showTasks && (
+                <th
+                  style={{ textAlign: 'right' }}
+                  title="Tasks of distributed runs this node answered, and their average time. Not counted in served, QPS or latency."
+                >Tasks</th>
+              )}
               <th style={{ textAlign: 'right' }}>Avg</th>
               <th style={{ textAlign: 'right' }}>p50</th>
               <th style={{ textAlign: 'right' }}>p95</th>
@@ -274,7 +292,7 @@ export default function Nodes() {
           </thead>
           <tbody>
             {visible.length === 0 ? (
-              <tr><td colSpan={superuser ? 16 : 15} className="empty">No nodes running.</td></tr>
+              <tr><td colSpan={(superuser ? 16 : 15) + (showTasks ? 1 : 0)} className="empty">No nodes running.</td></tr>
             ) : visible.map(n => (
               <tr key={`${n.tenant}/${n.tenantDb}/${n.pool}/${n.nodeId}`}>
                 <td>
@@ -312,6 +330,20 @@ export default function Nodes() {
                 </td>
                 <td style={{ textAlign: 'right' }}>{n.qps.toFixed(1)}</td>
                 <td style={{ textAlign: 'right' }}>{n.totalServed.toLocaleString()}</td>
+                {showTasks && (
+                  <td style={{ textAlign: 'right' }}>
+                    {splitRow(n) && (
+                      <>
+                        {(n.tasksRun ?? 0).toLocaleString()}
+                        {avgTaskMs(n) != null && (
+                          <div style={{ fontSize: '.78em', opacity: 0.6 }}>
+                            avg {avgTaskMs(n)!.toFixed(0)} ms
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </td>
+                )}
                 <td style={{ textAlign: 'right' }}>{n.avgDurationMs.toFixed(1)} ms</td>
                 <td style={{ textAlign: 'right' }}>{n.p50Ms.toFixed(0)} ms</td>
                 <td style={{ textAlign: 'right' }}>{n.p95Ms.toFixed(0)} ms</td>

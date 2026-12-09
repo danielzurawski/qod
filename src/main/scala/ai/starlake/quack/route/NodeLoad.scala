@@ -27,7 +27,12 @@ final case class NodeLoad(
     // Claims of distributed runs on this node, each running one of the run's tasks
     // (`NodeLoadTracker.tryClaimIdle`). Counted in `held` too, so routing and drains read them as
     // before; this count is what the console shows as busy. Front-door holds never count here.
-    runClaims: Int = 0
+    runClaims: Int = 0,
+    // Tasks of distributed runs this node answered, and their summed time from send to answer
+    // (`NodeLoadTracker.recordTask`). Counted apart from statements: a task moves neither
+    // `totalServed` nor `ewmaMs` (which routing reads) nor the latency percentiles.
+    tasksRun: Long = 0L,
+    taskTimeMs: Long = 0L
 ):
   def routable: Boolean = healthy && !draining && !quarantined && localFilesNotOff.isEmpty
 

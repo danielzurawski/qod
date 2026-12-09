@@ -40,3 +40,18 @@ class ClientConfigResponseSpec extends AnyFlatSpec with Matchers:
     ).asJson.noSpaces
     json should include("\"fleetEnabled\":true")
   }
+
+  it should "default splitEnabled to false and serialize it" in {
+    ClientConfigResponse(
+      flightSqlHost = "h",
+      flightSqlPort = 1,
+      flightSqlTls = true
+    ).splitEnabled shouldBe false
+    val json = ClientConfigResponse(
+      flightSqlHost = "h",
+      flightSqlPort = 1,
+      flightSqlTls = true,
+      splitEnabled = true
+    ).asJson.noSpaces
+    json should include("\"splitEnabled\":true")
+  }

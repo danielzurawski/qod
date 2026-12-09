@@ -9164,6 +9164,7 @@ components:
       - identitySource
       - ssoProviderName
       - telemetryEnabled
+      - splitEnabled
       properties:
         flightSqlHost:
           type: string
@@ -9192,6 +9193,8 @@ components:
         ssoProviderName:
           type: string
         telemetryEnabled:
+          type: boolean
+        splitEnabled:
           type: boolean
         starlakeUrl:
           type: string
@@ -10687,6 +10690,8 @@ components:
       - draining
       - quarantined
       - runClaims
+      - tasksRun
+      - taskTimeMs
       properties:
         nodeId:
           type: string
@@ -10755,6 +10760,12 @@ components:
         runClaims:
           type: integer
           format: int32
+        tasksRun:
+          type: integer
+          format: int64
+        taskTimeMs:
+          type: integer
+          format: int64
     NodeOpRequest:
       title: NodeOpRequest
       type: object

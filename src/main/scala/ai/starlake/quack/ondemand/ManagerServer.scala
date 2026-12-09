@@ -1180,6 +1180,7 @@ final class ManagerServer(
                   issuerHost(cfg.auth.management.oidc.issuerUrl)
                 else "",
               telemetryEnabled = serverConfig.telemetryEnabled,
+              splitEnabled = cfg.split.enabled,
               starlakeUrl = Option.when(cfg.auth.management.slIntegrationOn)(
                 cfg.auth.management.slUrl
               ),

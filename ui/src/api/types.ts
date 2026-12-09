@@ -36,6 +36,10 @@ export interface NodeInfo {
   // Claims of distributed runs on the node, each running one of the run's tasks: busy although
   // no statement of its own is in flight. Absent from an older manager.
   runClaims?: number;
+  // Tasks of distributed runs this node answered, and their summed time from send to answer.
+  // Apart from totalServed and the latency figures. Absent from an older manager.
+  tasksRun?: number;
+  taskTimeMs?: number;
   totalServed: number;
   avgDurationMs: number;
   p50Ms: number;
@@ -282,6 +286,9 @@ export interface ClientConfigResponse {
   /** True when a telemetry store is configured (telemetry.store != none). The UI hides
    *  the Audit page when false. */
   telemetryEnabled?: boolean;
+  /** True when distributed queries can run on this manager (QOD_SPLIT_ENABLED); a pool also
+   *  needs its own split. Absent from an older manager. */
+  splitEnabled?: boolean;
   // "db" (default) = password form; "oidc" = redirect to the IdP via /api/auth/oidc/start.
   identitySource?: 'db' | 'oidc';
   // Human-readable IdP label shown in the SSO redirect card (e.g. "Keycloak", "Google").

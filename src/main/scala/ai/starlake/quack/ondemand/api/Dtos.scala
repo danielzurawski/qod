@@ -145,7 +145,12 @@ final case class NodeInfo(
     lastProbeAt: Option[String] = None,
     // Claims of distributed runs on this node, each running one of the run's tasks: the node works
     // although no statement of its own is in flight. Replica-local, like the other metrics.
-    runClaims: Int = 0
+    runClaims: Int = 0,
+    // Tasks of distributed runs this node answered, and their summed time from send to answer.
+    // Counted apart from statements: neither is in totalServed, avgDurationMs or the percentiles.
+    // Replica-local, like the other metrics.
+    tasksRun: Long = 0L,
+    taskTimeMs: Long = 0L
 )
 
 final case class PoolResponse(
@@ -316,6 +321,9 @@ final case class ClientConfigResponse(
     // True iff telemetry.store != none; the UI uses this to show or hide
     // the audit-log page.
     telemetryEnabled: Boolean = true,
+    // True iff distributed queries can run on this manager (QOD_SPLIT_ENABLED); a pool also needs
+    // its own `split`. The console shows the nodes' task counters only where both hold.
+    splitEnabled: Boolean = false,
     // Starlake base URL when the SSO integration is on (SL_ENABLED=true and SL_URL
     // non-empty); None otherwise. The UI renders the Starlake menu link only when set.
     starlakeUrl: Option[String] = None,

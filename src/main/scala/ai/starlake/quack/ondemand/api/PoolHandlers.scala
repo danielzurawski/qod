@@ -118,7 +118,9 @@ final class PoolHandlers(
             unhealthyDetail = PoolHandlers.unhealthyOf(load).map(_.detail),
             unhealthySince = PoolHandlers.unhealthyOf(load).map(u => PoolHandlers.iso(u.sinceMs)),
             lastProbeAt = load.lastProbeAtMs.map(PoolHandlers.iso),
-            runClaims = load.runClaims
+            runClaims = load.runClaims,
+            tasksRun = load.tasksRun,
+            taskTimeMs = load.taskTimeMs
           )
         },
         status = PoolHandlers.statusOf(p, blocked = block.isDefined),
