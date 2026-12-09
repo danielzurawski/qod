@@ -146,7 +146,21 @@ final case class FactOp(
     body: OpBody
 )
 
-/** A described statement (plan facts v2): operators and columns indexed by id, the root last. */
+/** One consumer of a share: block `op` of the statement's plan, its compensation rooted at
+  * `replacement` (described after the root, answering `op`'s own column ids), and, per output
+  * position, the column of the replacement root's child that position copies (None when it is
+  * computed).
+  */
+final case class ShareConsumer(op: Int, replacement: Int, from: List[Option[Int]])
+
+/** A candidate share: the covering subexpression rooted at `cover`, defining CTE `cteId`, and its
+  * consumers.
+  */
+final case class Share(id: Int, cteId: Int, cover: Int, consumers: List[ShareConsumer])
+
+/** A described statement (plan facts v5): operators and columns indexed by id, the statement's own
+  * plan up to its root, then each share's cover and compensations (plan facts v5, "shares").
+  */
 final case class PlanFacts(
     root: Int,
     operators: Vector[FactOp],
@@ -154,17 +168,27 @@ final case class PlanFacts(
     schema: List[SchemaColumn],
     result: List[Int],
     clock: Option[Clock],
-    hash: String
+    hash: String,
+    shares: List[Share]
 ):
   def op(id: Int): FactOp         = operators(id)
   def column(id: Int): FactColumn = columns(id)
   def gets: Vector[FactOp]        = operators.filter(_.body.isInstanceOf[OpBody.Get])
+
+  /** Whether operator `id` belongs to the statement's own plan, not to a share. */
+  def inStatement(id: Int): Boolean = id <= root
 
   /** The materialized CTE of `cteId`. */
   def cteOf(cteId: Int): Option[FactOp] =
     operators.find(_.body match
       case OpBody.MaterializedCte(id) => id == cteId
       case _                          => false)
+
+  def share(id: Int): Option[Share] = shares.find(_.id == id)
+
+  /** The operator defining CTE `cteId`: a materialized CTE's definition, or a share's cover. */
+  def cteDefinition(cteId: Int): Option[Int] =
+    cteOf(cteId).map(_.children.head).orElse(shares.find(_.cteId == cteId).map(_.cover))
 
 /** The facts call's answer: one refusal code, or the facts. */
 enum FactsAnswer:
@@ -174,7 +198,7 @@ enum FactsAnswer:
 object PlanFacts:
 
   /** The plan facts version this manager reads (qod-node's kPlanFactsVersion). */
-  val Version = 4
+  val Version = 5
 
   /** How deep the facts' JSON may nest. The deepest member of the format (a window's order key that
     * is an expression: document, operators, operator, windows, window, orders, order, key, cols) is
@@ -318,9 +342,21 @@ object PlanFacts:
       result    <- c.get[List[Int]]("result")
       clock     <- c.get[Option[Clock]]("clock")
       hash      <- c.get[String]("hash")
-    yield PlanFacts(root, operators, columns, schema, result, clock, hash)
+      shares    <- c.get[List[Share]]("shares")
+    yield PlanFacts(root, operators, columns, schema, result, clock, hash, shares)
 
   given Decoder[ColumnSource] = Decoder.forProduct2("op", "column")(ColumnSource.apply)
+
+  /** A consumer's `from`: one column id per output, -1 for one computed. */
+  given Decoder[ShareConsumer] = Decoder.instance { c =>
+    for
+      op          <- c.get[Int]("op")
+      replacement <- c.get[Int]("replacement")
+      from        <- c.get[List[Int]]("from")
+    yield ShareConsumer(op, replacement, from.map(col => Option.when(col != -1)(col)))
+  }
+
+  given Decoder[Share] = Decoder.forProduct4("id", "cteId", "cover", "consumers")(Share.apply)
 
   given Decoder[FactColumn] = Decoder.instance { c =>
     for
@@ -524,22 +560,28 @@ object PlanFacts:
       case _                           => Nil
 
   /** The format's invariants, as the first one broken: ids equal positions, children before their
-    * parent and each op but the root the child of exactly one, the root last, every column named
-    * exists, a column coming from a column before it (so lineage never loops), a get column's
-    * source a get, the schema as long as the result, every CTE reference naming a materialized CTE
-    * whose definition has as many output columns and comes before the reference, each CTE id
-    * materialized once, a join condition's left key reading its left child's output and its right
-    * key its right child's (an expression condition either), a key's type the condition's hash type
-    * (a cast's target, else its column's), every input of a set operation as wide as its output, an
-    * aggregate's grouping sets and `GROUPING()` calls naming positions in its groups, each call's
-    * column among its output, a filter's terms naming columns of its child's output. Then the
-    * plan's depth: past [[MaxDepth]], [[TooDeep]].
+    * parent and each op but the root and the shares' roots (each a child of none) the child of
+    * exactly one, the root last of the statement (the last operator when no share is offered; else
+    * every operator after it in a share's cover or compensation, and none up to it), every column
+    * named exists, a column coming from a column before it (so lineage never loops), a get column's
+    * source a get, the schema as long as the result, every CTE reference naming a CTE (a
+    * materialized CTE or a share) whose definition has as many output columns and comes before the
+    * reference, each CTE id defined once, a join condition's left key reading its left child's
+    * output and its right key its right child's (an expression condition either), a key's type the
+    * condition's hash type (a cast's target, else its column's), every input of a set operation as
+    * wide as its output, an aggregate's grouping sets and `GROUPING()` calls naming positions in
+    * its groups, each call's column among its output, a filter's terms naming columns of its
+    * child's output. The shares ([[shareProblem]]): numbered in order, each cover after the root,
+    * each consumer in the statement and no consumer inside another, each replacement after its
+    * cover, answering its consumer's columns and copying only columns of its child. Then the plan's
+    * depth: past [[MaxDepth]], [[TooDeep]].
     */
   def check(f: PlanFacts): Option[String] =
     val ops            = f.operators
     val colCount       = f.columns.size
     def colOk(id: Int) = id >= 0 && id < colCount
     val parents        = ops.flatMap(_.children).groupBy(identity).view.mapValues(_.size).toMap
+    val shareRoots     = f.shares.flatMap(s => s.cover :: s.consumers.map(_.replacement)).toSet
     val checks: List[() => Option[String]] = List(
       () => Option.when(ops.isEmpty)("no operators"),
       () =>
@@ -548,18 +590,31 @@ object PlanFacts:
         f.columns.zipWithIndex.collectFirst {
           case (c, i) if c.id != i => s"column $i has id ${c.id}"
         },
-      () => Option.when(f.root != ops.size - 1)(s"root ${f.root} is not the last operator"),
+      () =>
+        Option.when(f.shares.isEmpty && f.root != ops.size - 1)(
+          s"root ${f.root} is not the last operator"
+        ),
       () =>
         ops.collectFirst {
           case o if o.children.exists(c => c < 0 || c >= o.id) =>
             s"operator ${o.id} has a child after it"
         },
+      () => shareProblem(f),
       () =>
         ops.collectFirst {
-          case o if o.id != f.root && !parents.get(o.id).contains(1) =>
+          case o if o.id != f.root && !shareRoots(o.id) && !parents.get(o.id).contains(1) =>
             s"operator ${o.id} is not the child of exactly one operator"
         },
       () => Option.when(parents.contains(f.root))("the root is a child"),
+      () =>
+        ops.collectFirst {
+          case o if shareRoots(o.id) && parents.contains(o.id) =>
+            s"operator ${o.id}, a share's cover or replacement, is a child"
+        },
+      () =>
+        Option.when(f.shares.nonEmpty && !statementLast(f, shareRoots))(
+          s"root ${f.root} is not the last operator of the statement"
+        ),
       () =>
         ops.collectFirst {
           case o if !arityOk(o) =>
@@ -591,12 +646,12 @@ object PlanFacts:
         ops.collectFirst {
           case o @ FactOp(_, _, _, _, OpBody.CteRef(cteId))
               if cteDefinitionWidth(f, cteId) != Some(o.output.size) =>
-            s"cte_ref ${o.id} does not match a materialized CTE $cteId"
+            s"cte_ref ${o.id} does not match the definition of CTE $cteId"
         },
       () =>
         ops.collectFirst {
           case o @ FactOp(_, _, _, _, OpBody.CteRef(cteId))
-              if f.cteOf(cteId).exists(cte => o.id <= cte.children.head) =>
+              if f.cteDefinition(cteId).exists(o.id <= _) =>
             s"cte_ref ${o.id} comes before the definition of CTE $cteId"
         },
       () =>
@@ -628,6 +683,108 @@ object PlanFacts:
       () => Option.when(tooDeep(f))(TooDeep)
     )
     checks.iterator.map(_()).collectFirst { case Some(p) => p }
+
+  /** What breaks the shares, as the first one broken: an id out of order, a CTE id another CTE or
+    * share defines, a cover in the statement or past the last operator, a consumer inside another
+    * consumer (in any share, or listed twice), a replacement whose output is not its consumer's, a
+    * consumer outside the statement or a replacement not after its cover, a `from` of another size
+    * than its replacement's output or naming a column the replacement root's child does not output.
+    * Read once every child comes before its parent, so each walk stays inside the operators; each
+    * check reads only the consumers whose ids the ones before it placed.
+    */
+  private def shareProblem(f: PlanFacts): Option[String] =
+    val ops          = f.operators
+    val materialized = ops.collect { case FactOp(_, _, _, _, OpBody.MaterializedCte(cteId)) =>
+      cteId
+    }.toSet
+    val shareCtes = f.shares.groupMapReduce(_.cteId)(_ => 1)(_ + _)
+    val consumers = f.shares.flatMap(s => s.consumers.map(s -> _))
+    // A consumer in the statement and its replacement after it, both operators.
+    def placed(c: ShareConsumer): Boolean =
+      c.op >= 0 && c.op <= f.root && c.replacement > f.root && c.replacement < ops.size
+    val checks: List[() => Option[String]] = List(
+      () =>
+        f.shares.zipWithIndex.collectFirst {
+          case (s, i) if s.id != i => s"share $i has id ${s.id}"
+        },
+      () =>
+        f.shares.collectFirst {
+          case s if materialized(s.cteId) || shareCtes(s.cteId) > 1 =>
+            s"CTE ${s.cteId} is defined twice"
+        },
+      () =>
+        f.shares.collectFirst {
+          case s if s.cover <= f.root   => s"share ${s.id}'s cover is in the statement"
+          case s if s.cover >= ops.size => s"share ${s.id}'s cover ${s.cover} is not an operator"
+        },
+      () => nestedConsumer(f),
+      () =>
+        consumers.collectFirst {
+          case (s, c) if placed(c) && ops(c.replacement).output != ops(c.op).output =>
+            s"share ${s.id}'s replacement ${c.replacement} does not answer its consumer's columns"
+        },
+      () =>
+        consumers.collectFirst {
+          case (s, c) if !placed(c) || c.replacement <= s.cover =>
+            s"share ${s.id}'s consumer ${c.op} is out of place"
+        },
+      () =>
+        consumers.collectFirst {
+          case (s, c) if !copiesChild(f, c) =>
+            s"share ${s.id}'s replacement ${c.replacement} copies a column its child does not output"
+        }
+    )
+    checks.iterator.map(_()).collectFirst { case Some(p) => p }
+
+  /** A consumer inside another consumer's subtree, in any share (a consumer listed twice lies
+    * inside itself): one pass down from the last operator, each handing its children the consumer
+    * it is or lies under.
+    */
+  private def nestedConsumer(f: PlanFacts): Option[String] =
+    val size   = f.operators.size
+    val listed = f.shares.flatMap(_.consumers.map(_.op)).filter(op => op >= 0 && op < size)
+    listed.diff(listed.distinct).headOption match
+      case Some(op) => Some(s"consumer $op lies inside consumer $op")
+      case None     =>
+        val consumer = listed.toSet
+        val above    = Array.fill(size)(-1)
+        var found    = Option.empty[String]
+        var id       = size - 1
+        while found.isEmpty && id >= 0 do
+          val outer = above(id)
+          if consumer(id) && outer >= 0 then
+            found = Some(s"consumer $id lies inside consumer $outer")
+          else
+            val handed = if consumer(id) then id else outer
+            if handed >= 0 then
+              f.operators(id).children.foreach(c => if above(c) < 0 then above(c) = handed)
+          id -= 1
+        found
+
+  /** Whether `c`'s `from` holds one entry per output of its replacement root, each a column the
+    * root's only child outputs.
+    */
+  private def copiesChild(f: PlanFacts, c: ShareConsumer): Boolean =
+    val root  = f.op(c.replacement)
+    val child = root.children match
+      case List(only) => f.op(only).output.toSet
+      case _          => Set.empty[Int]
+    c.from.size == root.output.size && c.from.flatten.forall(child)
+
+  /** Whether the statement's plan ends at its root when shares are offered: every operator after it
+    * reached from a share's cover or replacement, none up to it. One pass down from the last
+    * operator (children come before their parent).
+    */
+  private def statementLast(f: PlanFacts, shareRoots: Set[Int]): Boolean =
+    val size = f.operators.size
+    if f.root < 0 || f.root >= size then false
+    else
+      val reached = new Array[Boolean](size)
+      (size - 1 to 0 by -1).foreach { id =>
+        if shareRoots(id) || reached(id) then f.operators(id).children.foreach(reached(_) = true)
+      }
+      (f.root + 1 until size).forall(id => shareRoots(id) || reached(id)) &&
+      (0 to f.root).forall(!reached(_))
 
   /** What breaks an aggregate's grouping sets or `GROUPING()` calls: no set (qod-node writes one
     * set of every group when DuckDB lists none), a position outside its groups, or a call's column
@@ -679,13 +836,16 @@ object PlanFacts:
     }
 
   /** Whether the plan is deeper than [[MaxDepth]]: one pass over the operators (children come
-    * before their parent, a CTE's definition before its references) and one over the columns (each
-    * comes from a column before it), so no recursion follows the plan's depth.
+    * before their parent, a CTE's definition, a share's cover included, before its references) and
+    * one over the columns (each comes from a column before it), so no recursion follows the plan's
+    * depth.
     */
   private def tooDeep(f: PlanFacts): Boolean =
-    val definitionOf = f.operators.collect {
-      case FactOp(_, children, _, _, OpBody.MaterializedCte(cteId)) => cteId -> children.head
-    }.toMap
+    val definitionOf = f.operators
+      .collect { case FactOp(_, _, _, _, OpBody.CteRef(cteId)) => cteId }
+      .distinct
+      .flatMap(cteId => f.cteDefinition(cteId).map(cteId -> _))
+      .toMap
     val opDepth = new Array[Int](f.operators.size)
     f.operators.foreach { o =>
       val below = o.body match
@@ -700,4 +860,4 @@ object PlanFacts:
   private def isGet(o: FactOp): Boolean = o.body.isInstanceOf[OpBody.Get]
 
   private def cteDefinitionWidth(f: PlanFacts, cteId: Int): Option[Int] =
-    f.cteOf(cteId).map(cte => f.op(cte.children.head).output.size)
+    f.cteDefinition(cteId).map(f.op(_).output.size)

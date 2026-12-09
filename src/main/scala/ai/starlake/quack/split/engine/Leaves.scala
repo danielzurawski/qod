@@ -45,6 +45,12 @@ final case class LeafCut(
 final case class Leaves(byOp: Map[Int, Leaf], cuts: Map[Int, List[LeafCut]]):
   def bytesRead: Long = byOp.values.map(_.bytes).sum
 
+  /** The bytes of the gets the statement's own plan reads: a share's cover is a way to run the
+    * statement, not part of what one node reads.
+    */
+  def statementBytes(facts: PlanFacts): Long =
+    byOp.collect { case (op, leaf) if facts.inStatement(op) => leaf.bytes }.sum
+
 object Leaves:
 
   /** Measures every get of `facts` (each must be a DuckLake table of the catalog `catalogAlias`

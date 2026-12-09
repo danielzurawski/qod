@@ -40,6 +40,26 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
     cut.spec.ranges.size shouldBe cut.tasks
     cut.spec.ranges.head shouldBe RangeSpec(None, Some(cut.bounds.head.text), true)
 
+  it should "count the statement's own gets as its bytes, never a share's cover" in:
+    val b     = new FactsBuilder
+    val cols  = List("l_orderkey" -> "BIGINT")
+    val own   = b.get("lineitem", cols, 10)
+    val count = b.aggregate(own, Nil, List(("count_star", None, false)), 1)
+    val root  = b.projection(count, count.cols)
+    val cover = b.aggregate(b.get("lineitem", cols, 10), Nil, List(("count_star", None, false)), 1)
+    val ref   = b.cteRef(0, cover)
+    val (replacement, from) = b.compensation(ref, count, List(Some(ref.cols(0))))
+    val facts               = b.buildShared(
+      root,
+      List(Share(0, 0, cover.op, List(ShareConsumer(count.op, replacement.op, from))))
+    )
+    val coverGet                   = facts.op(cover.op).children.head
+    def leaf(op: Int, bytes: Long) = Leaf(op, 1L, Nil, Nil, 0L, bytes, Nil, Nil)
+    val leaves                     =
+      Leaves(Map(own.op -> leaf(own.op, 100L), coverGet -> leaf(coverGet, 1000L)), Map.empty)
+    leaves.statementBytes(facts) shouldBe 100L
+    leaves.bytesRead shouldBe 1100L
+
   it should "refuse a get that is not a DuckLake table of the pool's catalog" in:
     val b = new FactsBuilder
     val t = b.get("lineitem", List("l_orderkey" -> "BIGINT"), 10, kind = "duckdb")

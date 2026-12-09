@@ -7,12 +7,13 @@ import java.nio.file.{Files, Path, Paths}
 import scala.jdk.CollectionConverters.*
 
 /** The 22 TPC-H plan facts goldens of qod-node (`native/qod-node/tests/golden/plan-facts`) as the
-  * planner reads them: each `op` and `col` line put back in a v2 document, every get made a
-  * DuckLake get of the catalog `memory` (the goldens ran over an in-memory DuckDB) that no row
-  * policy covers (the goldens leave out "rowFiltered", as the facts' hash does), and each
-  * operator's estimate read from `qNN.estimates` times `scale` (the goldens are SF0.01: `scale`
-  * multiplies every estimate, a uniform stand-in for SF100's sizes, not SF100's cardinalities, as
-  * nation and region do not grow).
+  * planner reads them: each `op` and `col` line put back in a document of [[PlanFacts.Version]]
+  * offering no share (the goldens print none), every get made a DuckLake get of the catalog
+  * `memory` (the goldens ran over an in-memory DuckDB) that no row policy covers (the goldens leave
+  * out "rowFiltered", as the facts' hash does), and each operator's estimate read from
+  * `qNN.estimates` times `scale` (the goldens are SF0.01: `scale` multiplies every estimate, a
+  * uniform stand-in for SF100's sizes, not SF100's cardinalities, as nation and region do not
+  * grow).
   */
 object TpchFacts:
   val Dir: Path = Paths.get("native/qod-node/tests/golden/plan-facts")
@@ -57,5 +58,6 @@ object TpchFacts:
       "columns"   -> Json.arr(columns*),
       "schema"    -> field("schema"),
       "result"    -> field("result"),
-      "hash"      -> Json.fromString("")
+      "hash"      -> Json.fromString(""),
+      "shares"    -> Json.arr()
     )
