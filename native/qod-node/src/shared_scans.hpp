@@ -10,11 +10,14 @@
 #include "duckdb.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
 
 namespace qod {
+
+struct FactsIds;
 
 //! The most groups a statement offers (D6).
 constexpr size_t kMaxShareGroups = 8;
@@ -64,5 +67,11 @@ std::vector<ShareGroup> FindShareGroups(duckdb::ClientContext &context, duckdb::
 //! planned leaves no share (an interrupt, a fault or an internal error is thrown on).
 void PlanShares(duckdb::ClientContext &context, const std::string &sql, FactsPlan &facts,
                 const std::vector<ShareGroup> &groups, const std::map<duckdb::idx_t, ScanOf> &gets);
+
+//! Puts each shared group's compensations in place of its blocks in facts.plan (plan A), and rebinds every operator
+//! above a block from the block's columns to its compensation's (DuckDB's ColumnBindingReplacer); keeps each block in
+//! facts.detached, as `ids` still names it. Throws StageRefusal("bad stage graph", "shared") for an id the facts do
+//! not hold, before anything is moved. Call once, before rendering.
+void ApplyShares(FactsPlan &facts, const FactsIds &ids, const std::vector<int64_t> &shared);
 
 } // namespace qod

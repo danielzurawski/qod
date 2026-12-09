@@ -1,7 +1,9 @@
 #include "shared_scans.hpp"
 
 #include "facts_expressions.hpp"
+#include "plan_facts.hpp"
 #include "share_signature.hpp"
+#include "stage_sql.hpp"
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/function/aggregate/distributive_functions.hpp"
@@ -1291,6 +1293,73 @@ void PlanShares(ClientContext &context, const std::string &sql, FactsPlan &facts
 		facts.shares.clear();
 		facts.shared_binder.reset();
 		facts.shared_plan.reset();
+	}
+}
+
+namespace {
+
+//! The slot of the plan at `root` that holds `target`: the child pointer of the operator above it. One walk for both
+//! halves of a splice, the block's slot in plan A and the compensation's in plan B (a slot a splice emptied is
+//! skipped). A plan's root holds no slot (its owner is the plan); a target outside the plan has none either.
+unique_ptr<LogicalOperator> &SlotOf(LogicalOperator &root, const LogicalOperator *target) {
+	if (&root == target) {
+		throw StageRefusal("unrenderable", "a shared block at the root");
+	}
+	std::function<unique_ptr<LogicalOperator> *(LogicalOperator &)> find =
+	    [&](LogicalOperator &op) -> unique_ptr<LogicalOperator> * {
+		for (auto &child : op.children) {
+			if (!child) {
+				continue;
+			}
+			if (child.get() == target) {
+				return &child;
+			}
+			if (auto found = find(*child)) {
+				return found;
+			}
+		}
+		return nullptr;
+	};
+	auto found = find(root);
+	if (!found) {
+		throw StageRefusal("unrenderable", "a shared block outside its plan");
+	}
+	return *found;
+}
+
+} // namespace
+
+void ApplyShares(FactsPlan &facts, const FactsIds &ids, const std::vector<int64_t> &shared) {
+	// Every id is checked before anything moves.
+	for (auto id : shared) {
+		if (id < 0 || static_cast<size_t>(id) >= ids.shares.size() ||
+		    ids.shares[static_cast<size_t>(id)] >= facts.shares.size() || !facts.plan || !facts.shared_plan) {
+			throw StageRefusal("bad stage graph", "shared");
+		}
+	}
+	for (auto id : shared) {
+		auto &share = facts.shares[ids.shares[static_cast<size_t>(id)]];
+		for (auto &consumer : share.consumers) {
+			auto &block_slot = SlotOf(*facts.plan, consumer.op);
+			auto &replacement_slot = SlotOf(*facts.shared_plan, consumer.replacement);
+			auto old_bindings = block_slot->GetColumnBindings();
+			auto new_bindings = replacement_slot->GetColumnBindings();
+			// PlanShares keeps a share only when each compensation answers its block's columns, in order and types.
+			if (old_bindings.size() != new_bindings.size() || block_slot->types != replacement_slot->types) {
+				throw StageRefusal("unrenderable", "a compensation of another shape than its block");
+			}
+			auto block = std::move(block_slot);
+			block_slot = std::move(replacement_slot);
+			// The compensation reads the cover through its reference, never one of the block's columns: rewriting the
+			// whole plan touches only the operators that read the block.
+			ColumnBindingReplacer replacer;
+			replacer.AddReplacements(old_bindings, new_bindings);
+			replacer.VisitOperator(*facts.plan);
+			facts.detached.push_back(std::move(block));
+		}
+	}
+	if (!shared.empty()) {
+		facts.plan->ResolveOperatorTypes();
 	}
 }
 

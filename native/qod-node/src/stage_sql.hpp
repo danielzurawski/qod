@@ -14,6 +14,9 @@
 //   - an aggregate's final half: the partial results regrouped (count summed, sum summed, min of the minima,
 //     ..., avg as the sum of the sums over the sum of the counts);
 //   - a materialized_cte, which is in no stage: its body.
+// A shared scan (shared_scans.hpp) the graph names in `shared` is applied first: each of its consumers in the plan is
+// replaced by its compensation, which reads the cover through a cte_ref; the cover is a CTE definition, rendered once,
+// in a stage of its own, and every compensation's cte_ref is an exchange input, as any CTE's.
 // A stage root run as a partial: an aggregate's partial results per group, or a top-n or limit that keeps
 // limit + offset rows. A producer task is SELECT exchange, partition, rows, bytes, wire over
 // system.main.qod_exchange_send((<stage> plus one partition column per exchange), '<run>', [<exchanges>]); a
@@ -37,8 +40,8 @@
 
 namespace qod {
 
-//! The stage graph format this writer reads (plan 2's StageGraph.Version).
-constexpr int64_t kStageGraphVersion = 2;
+//! The stage graph format this writer reads (plan 2's StageGraph.Version). v3 adds `shared`.
+constexpr int64_t kStageGraphVersion = 3;
 //! The most keeps one read holds (StageGraph.MaxKeeps), as many as a planning asks key ranges.
 constexpr int64_t kMaxStageReadKeeps = 8;
 //! The most stages a graph may hold: with at most kMaxStagePartitions tasks each, a writer call renders at most
@@ -116,24 +119,27 @@ struct StageGraph {
 	std::vector<GraphStage> stages;
 	std::vector<GraphExchange> exchanges;
 	int64_t final_stage = 0;
+	//! The shares the plan runs shared (facts `shares[i].id`), sorted, each once.
+	std::vector<int64_t> shared;
 };
 
-//! Reads a stage graph (format version 2) strictly, as the manager's own output: every object holds exactly its
+//! Reads a stage graph (format version 3) strictly, as the manager's own output: every object holds exactly its
 //! members, of their kinds (a member the format allows to be null must be there all the same), ids and counts in their
-//! ranges, nothing listed twice but an exchange key (a join on `a.x = b.y AND a.x = b.z` hashes a on [x, x]). Then
-//! checks what rendering relies on, as plan 2's planner writes it: ids in order, stages in graph order with the final
-//! one last (one task, no outputs), each input on an exchange the stage reads, every stage an exchange lists as a
-//! reader reading it, a hash or range exchange's readers running one task per partition, keys only on a hash or range
-//! exchange, a range exchange's one key, its cut with one range per partition (as a cut read's ranges), and a cut on no
-//! other exchange, a cut's ranges one per task covering the column once in task order (the first open below and alone
-//! holding the NULLs, the last open above, each starting where the one before ends), a read's keeps with both bounds or
-//! none, at most kMaxStageReadKeeps, each operator run once whole or split in two (its partial half the root of the
-//! stage that sends it, its final half in a later stage reading exactly that exchange at the operator's input, nothing
-//! else reading it), each partial half sending into one exchange, gathered or hashed, every stage of more than one task
-//! running over rows its tasks split between them (a cut read or a hash or range input), no more exchanges than a
-//! directive's ids name (kMaxStageExchangeId + 1), no stage feeding more partitions than one qod_exchange_send takes
-//! (kMaxSendPartitions) and no stage feeding or reading more exchanges than its tasks' directives list
-//! (kMaxStageDirectiveEntries each). Throws std::invalid_argument("bad stage graph: <rule>").
+//! ranges (`shared`: share ids below kMaxShareGroups, strictly increasing), nothing listed twice but an exchange key (a
+//! join on `a.x = b.y AND a.x = b.z` hashes a on [x, x]). Then checks what rendering relies on, as plan 2's planner
+//! writes it: ids in order, stages in graph order with the final one last (one task, no outputs), each input on an
+//! exchange the stage reads, every stage an exchange lists as a reader reading it, a hash or range exchange's readers
+//! running one task per partition, keys only on a hash or range exchange, a range exchange's one key, its cut with one
+//! range per partition (as a cut read's ranges), and a cut on no other exchange, a cut's ranges one per task covering
+//! the column once in task order (the first open below and alone holding the NULLs, the last open above, each starting
+//! where the one before ends), a read's keeps with both bounds or none, at most kMaxStageReadKeeps, each operator run
+//! once whole or split in two (its partial half the root of the stage that sends it, its final half in a later stage
+//! reading exactly that exchange at the operator's input, nothing else reading it), each partial half sending into one
+//! exchange, gathered or hashed, every stage of more than one task running over rows its tasks split between them (a
+//! cut read or a hash or range input), no more exchanges than a directive's ids name (kMaxStageExchangeId + 1), no
+//! stage feeding more partitions than one qod_exchange_send takes (kMaxSendPartitions) and no stage feeding or reading
+//! more exchanges than its tasks' directives list (kMaxStageDirectiveEntries each).
+//! Throws std::invalid_argument("bad stage graph: <rule>").
 StageGraph ReadStageGraph(const JsonValue &graph);
 
 //! A writer refusal: `code` is unrenderable, stage_schema, bad stage graph, bad spec (a DuckLake read with no
@@ -167,14 +173,17 @@ struct StageTask {
 //! Refuses `bad stage graph` first for an exchange key's, a cut's or a keep's type that DuckDB does not read as exactly
 //! one type (no second column, default, generated expression or collation); each is written into the task statements,
 //! which carry the parsed type's own text, never the graph's (`TIMESTAMPTZ` reads, and is written `TIMESTAMP WITH TIME
-//! ZONE`). Then, over the plan, for what the graph alone cannot show: a final stage not rooted at the plan's root, a
-//! read of an operator that is not a get, a get the stage reaches but does not read, a read or an input the stage does
-//! not reach, an input whose producer stage is not rooted at the operator it replaces (for a cte_ref, its CTE's
-//! definition; for a final half, the operator itself), a cut or a keep of another type than its column's or with bounds
-//! not of that type or out of order, and a partial half the planner would not send so: a count of distinct values split
-//! but not alone, not over rows hashed right below it on exactly its value, or not gathered; another partial aggregate
-//! hashed on other than exactly its groups; a partial top-n or limit not gathered. Needs an active transaction on
-//! `context`. Throws StageRefusal.
+//! ZONE`). Then the shares the graph names in `shared` are spliced into `facts.plan` (ApplyShares, so `facts` serves no
+//! other rendering), refused `bad stage graph: shared` for one the facts do not offer: the plan rendered is the
+//! statement with those consumers run through their compensations, each cover a CTE definition
+//! (FactsIds::cte_definitions). Then, over the plan, for what the graph alone cannot show: a final stage not rooted at
+//! the plan's root, a read of an operator that is not a get, a get the stage reaches but does not read, a read or an
+//! input the stage does not reach, an input whose producer stage is not rooted at the operator it replaces (for a
+//! cte_ref, its CTE's definition; for a final half, the operator itself), a cut or a keep of another type than its
+//! column's or with bounds not of that type or out of order, and a partial half the planner would not send so: a count
+//! of distinct values split but not alone, not over rows hashed right below it on exactly its value, or not gathered;
+//! another partial aggregate hashed on other than exactly its groups; a partial top-n or limit not gathered. Needs an
+//! active transaction on `context`. Throws StageRefusal.
 std::vector<StageTask> RenderStages(duckdb::ClientContext &context, FactsPlan &facts, const FactsIds &ids,
                                     const StageGraph &graph, const std::string &run,
                                     std::optional<int64_t> snapshot);

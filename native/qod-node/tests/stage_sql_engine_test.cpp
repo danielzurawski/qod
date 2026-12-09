@@ -37,6 +37,18 @@ struct FactOp {
 	const qod::JsonValue *json = nullptr;
 };
 
+struct ConsumerSpec {
+	int64_t op = 0;
+	int64_t replacement = 0;
+};
+
+struct ShareSpec {
+	int64_t id = 0;
+	int64_t cte_id = 0;
+	int64_t cover = 0;
+	std::vector<ConsumerSpec> consumers;
+};
+
 //! A statement planned for its facts on `planner`, inside a transaction the caller ends.
 struct Planned {
 	qod::FactsPlan facts;
@@ -44,6 +56,7 @@ struct Planned {
 	qod::JsonValue json;
 	std::vector<FactOp> ops;
 	int64_t root = 0;
+	std::vector<ShareSpec> shares;
 
 	//! The ids of the operators of `type`, in id order.
 	std::vector<int64_t> Of(const std::string &type) const {
@@ -117,6 +130,49 @@ struct Planned {
 		std::sort(out.begin(), out.end());
 		return out;
 	}
+
+	//! The get of `table` under `from`.
+	int64_t GetUnder(int64_t from, const std::string &table) const {
+		for (auto id : Under(from, {})) {
+			auto &op = Op(id);
+			if (op.type == "get" && op.json->Get("table", qod::JsonValue::Kind::STRING).string == table) {
+				return id;
+			}
+		}
+		throw std::runtime_error("no get of " + table + " under " + std::to_string(from));
+	}
+
+	//! The operators under `from` with `share` taken: each consumer's subtree swapped for its compensation's.
+	std::vector<int64_t> UnderShared(int64_t from, const ShareSpec &share) const {
+		std::map<int64_t, int64_t> swapped;
+		for (auto &consumer : share.consumers) {
+			swapped[consumer.op] = consumer.replacement;
+		}
+		std::vector<int64_t> out;
+		std::function<void(int64_t)> walk = [&](int64_t id) {
+			auto found = swapped.find(id);
+			if (found != swapped.end()) {
+				walk(found->second);
+				return;
+			}
+			out.push_back(id);
+			for (auto child : Op(id).children) {
+				walk(child);
+			}
+		};
+		walk(from);
+		std::sort(out.begin(), out.end());
+		return out;
+	}
+
+	//! The reference a compensation rooted at `from` reads.
+	int64_t RefUnder(int64_t from) const {
+		auto id = from;
+		while (Op(id).type != "cte_ref") {
+			id = Op(id).children.at(0);
+		}
+		return id;
+	}
 };
 
 Planned Plan(duckdb::Connection &planner, const std::string &sql) {
@@ -142,6 +198,17 @@ Planned Plan(duckdb::Connection &planner, const std::string &sql) {
 		}
 		out.json = &op;
 		planned.ops.push_back(std::move(out));
+	}
+	for (auto &share : planned.json.Get("shares", qod::JsonValue::Kind::ARRAY).array) {
+		ShareSpec out;
+		out.id = share.Get("id", qod::JsonValue::Kind::INTEGER).integer;
+		out.cte_id = share.Get("cteId", qod::JsonValue::Kind::INTEGER).integer;
+		out.cover = share.Get("cover", qod::JsonValue::Kind::INTEGER).integer;
+		for (auto &consumer : share.Get("consumers", qod::JsonValue::Kind::ARRAY).array) {
+			out.consumers.push_back({consumer.Get("op", qod::JsonValue::Kind::INTEGER).integer,
+			                         consumer.Get("replacement", qod::JsonValue::Kind::INTEGER).integer});
+		}
+		planned.shares.push_back(std::move(out));
 	}
 	if (std::getenv("QOD_STAGE_SQL_VERBOSE")) {
 		for (auto &op : planned.ops) {
@@ -177,7 +244,8 @@ struct ExchangeSpec {
 	std::string cut;
 };
 
-std::string GraphJson(const std::vector<StageSpec> &stages, const std::vector<ExchangeSpec> &exchanges) {
+std::string GraphJson(const std::vector<StageSpec> &stages, const std::vector<ExchangeSpec> &exchanges,
+                      const std::vector<int64_t> &shared = {}) {
 	std::string out = "{\"exchanges\":[";
 	for (size_t e = 0; e < exchanges.size(); e++) {
 		auto &x = exchanges[e];
@@ -191,7 +259,7 @@ std::string GraphJson(const std::vector<StageSpec> &stages, const std::vector<Ex
 		       "],\"kind\":\"" + x.kind + "\",\"partitions\":" + std::to_string(x.partitions) +
 		       ",\"readers\":" + Ints(x.readers) + "}";
 	}
-	out += "],\"final\":" + std::to_string(stages.size() - 1) + ",\"stages\":[";
+	out += "],\"final\":" + std::to_string(stages.size() - 1) + ",\"shared\":" + Ints(shared) + ",\"stages\":[";
 	for (size_t s = 0; s < stages.size(); s++) {
 		auto &stage = stages[s];
 		std::string ops;
@@ -214,7 +282,7 @@ std::string GraphJson(const std::vector<StageSpec> &stages, const std::vector<Ex
 		       "],\"ops\":[" + ops + "],\"outputs\":" + Ints(stage.outputs) + ",\"reads\":[" + reads +
 		       "],\"root\":" + std::to_string(stage.root) + ",\"tasks\":" + std::to_string(stage.tasks) + "}";
 	}
-	return out + "],\"v\":2}";
+	return out + "],\"v\":3}";
 }
 
 //! A read's keeps (KeepText objects) as the graph lists them.
@@ -958,6 +1026,91 @@ int main() {
 		         [cte_graph, two](const Planned &p) { return cte_graph(p, two, false); }, true);
 	}
 
+	// Shared scans: the cover is a stage of its own feeding one gather; the final stage runs the statement with every
+	// consumer replaced by its compensation, each reading the gather at its reference.
+	auto shared_graph = [](const Planned &p) {
+		auto &share = p.shares.at(0);
+		StageSpec cover {share.cover, 1, p.Under(share.cover, {}), {}, {Whole(p.GetUnder(share.cover, "t"))}, {}, {0}};
+		std::vector<std::vector<int64_t>> inputs;
+		for (auto &consumer : share.consumers) {
+			inputs.push_back({0, p.RefUnder(consumer.replacement), 0});
+		}
+		StageSpec last {p.root, 1, p.UnderShared(p.root, share), {}, {}, inputs, {}};
+		return GraphJson({cover, last}, {{"gather", 0, {}, 1, {1}}}, {share.id});
+	};
+	for (auto &sql : std::vector<std::string> {
+	         "SELECT (SELECT count(*) FROM t WHERE k < 100) AS a, (SELECT sum(v) FROM t WHERE k >= 300 AND k < 600) AS b, "
+	         "(SELECT avg(v) FROM t WHERE g = 'g1') AS c",
+	         "SELECT x.g, x.s, y.c FROM (SELECT g, sum(v) s FROM t WHERE k < 500 GROUP BY g) x JOIN (SELECT g, count(*) c "
+	         "FROM t WHERE k > 700 GROUP BY g) y ON x.g = y.g ORDER BY 1",
+	         "SELECT x.g, x.s, y.c FROM (SELECT g, sum(v) s FROM t WHERE k < 500 GROUP BY g) x FULL JOIN (SELECT g, "
+	         "count(*) c FROM t WHERE k < 0 GROUP BY g) y ON x.g = y.g ORDER BY 1",
+	         "SELECT k FROM t WHERE k < 10 UNION ALL SELECT k FROM t WHERE k > 990"}) {
+		Composes(node, "shared: " + sql.substr(0, 48), sql, shared_graph, false);
+	}
+	// Two shares taken at once: each cover a stage of its own, each feeding its own gather into the final stage.
+	Composes(node, "two shares at once",
+	         "SELECT (SELECT count(*) FROM t WHERE k < 100) AS a, (SELECT sum(v) FROM t WHERE k > 900) AS b, "
+	         "(SELECT count(*) FROM u WHERE k < 50) AS c, (SELECT max(name) FROM u WHERE k > 600) AS d",
+	         [](const Planned &p) {
+		         Expect(p.shares.size() == 2, "two shares at once: the facts offer two shares");
+		         std::vector<StageSpec> stages;
+		         std::vector<ExchangeSpec> exchanges;
+		         std::vector<std::vector<int64_t>> inputs;
+		         std::map<int64_t, int64_t> swapped;
+		         std::vector<int64_t> shared;
+		         for (size_t s = 0; s < p.shares.size(); s++) {
+			         auto &share = p.shares[s];
+			         std::vector<std::string> reads;
+			         for (auto id : p.Under(share.cover, {})) {
+				         if (p.Op(id).type == "get") {
+					         reads.push_back(Whole(id));
+				         }
+			         }
+			         auto exchange = static_cast<int64_t>(s);
+			         stages.push_back({share.cover, 1, p.Under(share.cover, {}), {}, reads, {}, {exchange}});
+			         exchanges.push_back({"gather", exchange, {}, 1, {static_cast<int64_t>(p.shares.size())}});
+			         for (auto &consumer : share.consumers) {
+				         inputs.push_back({exchange, p.RefUnder(consumer.replacement), 0});
+				         swapped[consumer.op] = consumer.replacement;
+			         }
+			         shared.push_back(share.id);
+		         }
+		         ShareSpec all;
+		         for (auto &entry : swapped) {
+			         all.consumers.push_back({entry.first, entry.second});
+		         }
+		         stages.push_back({p.root, 1, p.UnderShared(p.root, all), {}, {}, inputs, {}});
+		         return GraphJson(stages, exchanges, shared);
+	         },
+	         false);
+	// Facts that offer a share, run without it: the statement's own plan, in one stage over every get of plan A.
+	auto unshared_sql = std::string("SELECT (SELECT count(*) FROM t WHERE k < 100) AS a, (SELECT count(*) FROM t WHERE "
+	                                "k >= 900) AS b");
+	Composes(node, "a share offered and not taken", unshared_sql,
+	         [](const Planned &p) {
+		         Expect(!p.shares.empty(), "a share offered and not taken: the facts offer a share");
+		         auto below = p.Op(p.root).children.at(0);
+		         std::vector<std::string> reads;
+		         for (auto id : p.Under(below, {})) {
+			         if (p.Op(id).type == "get") {
+				         reads.push_back(Whole(id));
+			         }
+		         }
+		         StageSpec scan {below, 1, p.Under(below, {}), {}, reads, {}, {0}};
+		         StageSpec last {p.root, 1, p.Under(p.root, {{p.root, 0}}), {}, {}, {{0, p.root, 0}}, {}};
+		         return GraphJson({scan, last}, {{"gather", 0, {}, 1, {1}}});
+	         },
+	         false);
+	// A share the facts do not offer.
+	Refused(node, "a share the facts do not offer", unshared_sql,
+	        [shared_graph](const Planned &p) {
+		        auto graph = shared_graph(p);
+		        auto at = graph.find("\"shared\":[0]");
+		        return graph.replace(at, std::string("\"shared\":[0]").size(), "\"shared\":[7]");
+	        },
+	        "QoD: bad stage graph: shared");
+
 	// A filter on zoned constants: planned under Asia/Tokyo, its tasks run on a session in America/New_York. The
 	// facts plan folds the constants under the planning clock (the writer re-plans under it), and the stage clock
 	// carries that clock to whatever a task evaluates as it runs.
@@ -1593,7 +1746,7 @@ int main() {
 			     s[0].outputs.push_back(i);
 		     }
 	     })},
-	    {"version", edited(fake(same), "\"v\":2}", "\"v\":3}")},
+	    {"version", edited(fake(same), "\"v\":3}", "\"v\":2}")},
 	    {"the final stage last", edited(fake(same), "\"final\":1", "\"final\":0")},
 	    {"stage ids in order", edited(fake(same), "{\"id\":1,\"inputs\"", "{\"id\":7,\"inputs\"")},
 	    {"a reader after its producer", fake([](auto &, auto &e) { e[0].readers = {0}; })},
@@ -1606,6 +1759,18 @@ int main() {
 	for (auto &c : existing) {
 		read_refused("the reader's rule \"" + c.first + "\"", c.second, "bad stage graph: " + c.first);
 	}
+	// `shared` is there, and lists share ids of 0..kMaxShareGroups - 1, sorted, each once.
+	auto with_shared = [&](const std::string &list) {
+		return edited(fake(same), "\"shared\":[]", "\"shared\":" + list);
+	};
+	for (auto list : {"[0,2,7]", "[7]", "[0]"}) {
+		auto error = read(with_shared(list));
+		Expect(error.empty(), std::string("shared ") + list + " reads (" + error + ")");
+	}
+	for (auto list : {"[8]", "[-1]", "[1,0]", "[2,2]", "[\"0\"]", "[true]", "{}", "null", "[[0]]"}) {
+		read_refused(std::string("shared ") + list, with_shared(list), "bad stage graph: shared");
+	}
+	read_refused("no shared", edited(fake(same), "\"shared\":[],", ""), "bad stage graph: shared");
 	read_refused("a keep with one bound", fake([](auto &s, auto &) {
 		             s[0].reads = {CutText(0, "k", "BIGINT", {"5"}, {KeepText("k", "BIGINT", "1", std::nullopt)})};
 	             }),
