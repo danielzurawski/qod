@@ -355,6 +355,30 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     )
     g.exchanges.map(_.kind) shouldBe List(ExchangeKind.Gather)
 
+  it should "carry the bytes it priced each exchange at: a split rollup's gather at its assumed groups" in:
+    // q67's shape: DuckDB's estimate of the groups is the whole input (unknown), so each task's
+    // partial is priced at AssumedGroups rows; the run holds the gather to that figure.
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val rolled = b.aggregate(
+      big,
+      List(big.cols(1)),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows,
+      sets = Some(List(List(0), Nil)),
+      grouping = true
+    )
+    val facts  = b.build(b.projection(rolled, rolled.cols))
+    val p      = plan(facts).outcome.fold(r => fail(s"not planned: $r"), identity)
+    val gather = p.graph.exchangesOf(ExchangeKind.Gather).map(_.id)
+    gather should have size 1
+    val tasks = p.graph.stage(p.graph.exchange(gather.head).from).tasks
+    val width =
+      math.max(1, facts.op(rolled.op).output.map(c => Widths.of(facts.column(c).typeName)).sum)
+    p.plannedBytes.keySet shouldBe p.graph.exchanges.map(_.id).toSet
+    p.plannedBytes(gather.head) shouldBe
+      CostModel.partialRows(BigRows.toDouble, BigRows.toDouble, tasks) * width
+
   it should "never split a rollup whose calls do not decompose" in:
     val b      = new FactsBuilder
     val big    = b.get("big", BigCols, BigRows)
@@ -1161,10 +1185,10 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       )
       .outcome
       .fold(r => fail(r), _.graph)
-    EnginePlanner.judge(facts, g, 1.0, 100.0, EngineSettings.Default) shouldBe Right(
-      EnginePlan(g, 1.0)
+    EnginePlanner.judge(facts, g, 1.0, 100.0, EngineSettings.Default, Map(0 -> 1.0)) shouldBe Right(
+      EnginePlan(g, 1.0, Map(0 -> 1.0))
     )
-    EnginePlanner.judge(facts, g, 100.0, 1.0, EngineSettings.Default) shouldBe Left(
+    EnginePlanner.judge(facts, g, 100.0, 1.0, EngineSettings.Default, Map.empty) shouldBe Left(
       "one_node_cheaper"
     )
     val (stage, dropped) = g.stages.flatMap { s =>
@@ -1179,7 +1203,7 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       g.stages.updated(stage.id, stage.copy(ops = stage.ops.filterNot(_ == dropped)))
     )
     StageGraph.check(lost) shouldBe None
-    EnginePlanner.judge(facts, lost, 1.0, 100.0, EngineSettings.Default) shouldBe Left(
+    EnginePlanner.judge(facts, lost, 1.0, 100.0, EngineSettings.Default, Map.empty) shouldBe Left(
       "invalid_graph"
     )
 

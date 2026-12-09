@@ -191,7 +191,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
             Decision,
             EnginePlanned(
               Facts,
-              EnginePlan(Graph, 1.0),
+              EnginePlan(Graph, 1.0, Map.empty),
               snapshot,
               plannedNodes.getOrElse(nodeCount)
             ),
