@@ -148,6 +148,12 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
               lines.exists(_.startsWith(s"${q.name}: same, ")) shouldBe true
             }
           )
+          // Whether sh11's counts of distinct values split above their compensations is the cost
+          // model's choice (Search's freshlyHashed offers it), so it is told, not asserted.
+          info(
+            "shared: sh11's count of distinct values " +
+              (if graphs.get("sh11").exists(countDistinctSplit) then "split" else "not split")
+          )
           val cases = planned.map((q, p) =>
             val facts     = Files.readString(dir.resolve(s"${q.name}.facts"))
             val byDefault =

@@ -555,8 +555,10 @@ object DifferentialQueries:
     * aggregates do not group and the joins under them do, every column the join keeps read and all
     * of them BIGINTs, with a count (sh9) and with none, one of them as GROUP BY ALL (sh10):
     * BUILD_SIDE_PROBE_SIDE, after the shares are built, swaps one part's join and so moves its
-    * columns, which only their bindings tell apart. Each with how many consumers each share its
-    * facts offer has, in share id order, so that no case drops out unseen.
+    * columns, which only their bindings tell apart; a lone count of distinct values over each
+    * part's compensation, which qod-node's writer splits only over an exchange of its own at the
+    * count's input (sh11). Each with how many consumers each share its facts offer has, in share id
+    * order, so that no case drops out unseen.
     */
   val Shared: List[(DiffQuery, List[Int])] = List(
     DiffQuery(
@@ -657,6 +659,13 @@ object DifferentialQueries:
         "SELECT l_orderkey AS k1, o_orderkey AS k2, l_suppkey AS k3, o_custkey AS k4 FROM " +
         "lineitem JOIN orders ON l_orderkey = o_orderkey WHERE l_returnflag = 'R' GROUP BY " +
         "o_custkey, l_suppkey, o_orderkey, l_orderkey",
+      false,
+      "sharing"
+    ) -> List(2),
+    DiffQuery(
+      "sh11",
+      "SELECT (SELECT count(DISTINCT l_suppkey) FROM lineitem WHERE l_quantity < 10) AS a1, " +
+        "(SELECT count(DISTINCT l_suppkey) FROM lineitem WHERE l_quantity > 40) AS a2",
       false,
       "sharing"
     ) -> List(2)
