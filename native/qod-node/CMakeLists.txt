@@ -244,6 +244,7 @@ if(QOD_NODE_ENGINE)
     src/facts_plan.cpp
     src/plan_facts.cpp
     src/plan_write.cpp
+    src/share_signature.cpp
     src/stage_functions.cpp
     src/stage_sql.cpp)
 endif()
@@ -426,6 +427,8 @@ if(QOD_NODE_TESTS)
     add_test(NAME stage_sql_compare COMMAND stage_sql_compare_test)
     qod_node_test(facts_plan_test)
     add_test(NAME facts_plan COMMAND facts_plan_test)
+    qod_node_test(share_signature_engine_test)
+    add_test(NAME share_signature_engine COMMAND share_signature_engine_test)
     qod_node_test(plan_facts_test)
     add_test(NAME plan_facts COMMAND plan_facts_test)
     qod_node_test(plan_facts_engine_test)
