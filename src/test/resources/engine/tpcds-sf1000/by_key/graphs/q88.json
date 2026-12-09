@@ -9,7 +9,7 @@
       "kind" : "gather",
       "partitions" : 1,
       "readers" : [
-        8
+        1
       ]
     },
     {
@@ -21,83 +21,14 @@
       "kind" : "gather",
       "partitions" : 1,
       "readers" : [
-        8
-      ]
-    },
-    {
-      "cut" : null,
-      "from" : 2,
-      "id" : 2,
-      "keys" : [
-      ],
-      "kind" : "gather",
-      "partitions" : 1,
-      "readers" : [
-        8
-      ]
-    },
-    {
-      "cut" : null,
-      "from" : 3,
-      "id" : 3,
-      "keys" : [
-      ],
-      "kind" : "gather",
-      "partitions" : 1,
-      "readers" : [
-        8
-      ]
-    },
-    {
-      "cut" : null,
-      "from" : 4,
-      "id" : 4,
-      "keys" : [
-      ],
-      "kind" : "gather",
-      "partitions" : 1,
-      "readers" : [
-        8
-      ]
-    },
-    {
-      "cut" : null,
-      "from" : 5,
-      "id" : 5,
-      "keys" : [
-      ],
-      "kind" : "gather",
-      "partitions" : 1,
-      "readers" : [
-        8
-      ]
-    },
-    {
-      "cut" : null,
-      "from" : 6,
-      "id" : 6,
-      "keys" : [
-      ],
-      "kind" : "gather",
-      "partitions" : 1,
-      "readers" : [
-        8
-      ]
-    },
-    {
-      "cut" : null,
-      "from" : 7,
-      "id" : 7,
-      "keys" : [
-      ],
-      "kind" : "gather",
-      "partitions" : 1,
-      "readers" : [
-        8
+        2
       ]
     }
   ],
-  "final" : 8,
+  "final" : 2,
+  "shared" : [
+    0
+  ],
   "stages" : [
     {
       "id" : 0,
@@ -106,39 +37,43 @@
       "ops" : [
         {
           "mode" : "whole",
-          "op" : 0
+          "op" : 88
         },
         {
           "mode" : "whole",
-          "op" : 1
+          "op" : 89
         },
         {
           "mode" : "whole",
-          "op" : 2
+          "op" : 90
         },
         {
           "mode" : "whole",
-          "op" : 3
+          "op" : 91
         },
         {
           "mode" : "whole",
-          "op" : 4
+          "op" : 92
         },
         {
           "mode" : "whole",
-          "op" : 5
+          "op" : 93
         },
         {
           "mode" : "whole",
-          "op" : 6
+          "op" : 94
         },
         {
           "mode" : "whole",
-          "op" : 7
+          "op" : 95
+        },
+        {
+          "mode" : "whole",
+          "op" : 96
         },
         {
           "mode" : "partial",
-          "op" : 8
+          "op" : 97
         }
       ],
       "outputs" : [
@@ -194,919 +129,101 @@
           },
           "keep" : [
           ],
-          "op" : 0
+          "op" : 88
         },
         {
           "cut" : null,
           "keep" : [
           ],
-          "op" : 1
+          "op" : 89
         },
         {
           "cut" : null,
           "keep" : [
           ],
-          "op" : 4
+          "op" : 92
         },
         {
           "cut" : null,
           "keep" : [
           ],
-          "op" : 6
+          "op" : 95
         }
       ],
-      "root" : 8,
+      "root" : 97,
       "tasks" : 8
     },
     {
       "id" : 1,
       "inputs" : [
+        {
+          "exchange" : 0,
+          "op" : 97,
+          "slot" : 0
+        }
       ],
       "ops" : [
         {
-          "mode" : "whole",
-          "op" : 10
-        },
-        {
-          "mode" : "whole",
-          "op" : 11
-        },
-        {
-          "mode" : "whole",
-          "op" : 12
-        },
-        {
-          "mode" : "whole",
-          "op" : 13
-        },
-        {
-          "mode" : "whole",
-          "op" : 14
-        },
-        {
-          "mode" : "whole",
-          "op" : 15
-        },
-        {
-          "mode" : "whole",
-          "op" : 16
-        },
-        {
-          "mode" : "whole",
-          "op" : 17
-        },
-        {
-          "mode" : "partial",
-          "op" : 18
+          "mode" : "final",
+          "op" : 97
         }
       ],
       "outputs" : [
         1
       ],
       "reads" : [
-        {
-          "cut" : {
-            "column" : "ss_ticket_number",
-            "ranges" : [
-              {
-                "hi" : "30000001",
-                "lo" : null,
-                "nulls" : true
-              },
-              {
-                "hi" : "60450588",
-                "lo" : "30000001",
-                "nulls" : false
-              },
-              {
-                "hi" : "90450573",
-                "lo" : "60450588",
-                "nulls" : false
-              },
-              {
-                "hi" : "120450653",
-                "lo" : "90450573",
-                "nulls" : false
-              },
-              {
-                "hi" : "150450486",
-                "lo" : "120450653",
-                "nulls" : false
-              },
-              {
-                "hi" : "180450386",
-                "lo" : "150450486",
-                "nulls" : false
-              },
-              {
-                "hi" : "210450548",
-                "lo" : "180450386",
-                "nulls" : false
-              },
-              {
-                "hi" : null,
-                "lo" : "210450548",
-                "nulls" : false
-              }
-            ],
-            "type" : "BIGINT"
-          },
-          "keep" : [
-          ],
-          "op" : 10
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 11
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 14
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 16
-        }
       ],
-      "root" : 18,
-      "tasks" : 8
+      "root" : 97,
+      "tasks" : 1
     },
     {
       "id" : 2,
       "inputs" : [
-      ],
-      "ops" : [
         {
-          "mode" : "whole",
-          "op" : 21
-        },
-        {
-          "mode" : "whole",
-          "op" : 22
-        },
-        {
-          "mode" : "whole",
-          "op" : 23
-        },
-        {
-          "mode" : "whole",
-          "op" : 24
-        },
-        {
-          "mode" : "whole",
-          "op" : 25
-        },
-        {
-          "mode" : "whole",
-          "op" : 26
-        },
-        {
-          "mode" : "whole",
-          "op" : 27
-        },
-        {
-          "mode" : "whole",
-          "op" : 28
-        },
-        {
-          "mode" : "partial",
-          "op" : 29
-        }
-      ],
-      "outputs" : [
-        2
-      ],
-      "reads" : [
-        {
-          "cut" : {
-            "column" : "ss_ticket_number",
-            "ranges" : [
-              {
-                "hi" : "30000001",
-                "lo" : null,
-                "nulls" : true
-              },
-              {
-                "hi" : "60450588",
-                "lo" : "30000001",
-                "nulls" : false
-              },
-              {
-                "hi" : "90450573",
-                "lo" : "60450588",
-                "nulls" : false
-              },
-              {
-                "hi" : "120450653",
-                "lo" : "90450573",
-                "nulls" : false
-              },
-              {
-                "hi" : "150450486",
-                "lo" : "120450653",
-                "nulls" : false
-              },
-              {
-                "hi" : "180450386",
-                "lo" : "150450486",
-                "nulls" : false
-              },
-              {
-                "hi" : "210450548",
-                "lo" : "180450386",
-                "nulls" : false
-              },
-              {
-                "hi" : null,
-                "lo" : "210450548",
-                "nulls" : false
-              }
-            ],
-            "type" : "BIGINT"
-          },
-          "keep" : [
-          ],
-          "op" : 21
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 22
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 25
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 27
-        }
-      ],
-      "root" : 29,
-      "tasks" : 8
-    },
-    {
-      "id" : 3,
-      "inputs" : [
-      ],
-      "ops" : [
-        {
-          "mode" : "whole",
-          "op" : 32
-        },
-        {
-          "mode" : "whole",
-          "op" : 33
-        },
-        {
-          "mode" : "whole",
-          "op" : 34
-        },
-        {
-          "mode" : "whole",
-          "op" : 35
-        },
-        {
-          "mode" : "whole",
-          "op" : 36
-        },
-        {
-          "mode" : "whole",
-          "op" : 37
-        },
-        {
-          "mode" : "whole",
-          "op" : 38
-        },
-        {
-          "mode" : "whole",
-          "op" : 39
-        },
-        {
-          "mode" : "partial",
-          "op" : 40
-        }
-      ],
-      "outputs" : [
-        3
-      ],
-      "reads" : [
-        {
-          "cut" : {
-            "column" : "ss_ticket_number",
-            "ranges" : [
-              {
-                "hi" : "30000001",
-                "lo" : null,
-                "nulls" : true
-              },
-              {
-                "hi" : "60450588",
-                "lo" : "30000001",
-                "nulls" : false
-              },
-              {
-                "hi" : "90450573",
-                "lo" : "60450588",
-                "nulls" : false
-              },
-              {
-                "hi" : "120450653",
-                "lo" : "90450573",
-                "nulls" : false
-              },
-              {
-                "hi" : "150450486",
-                "lo" : "120450653",
-                "nulls" : false
-              },
-              {
-                "hi" : "180450386",
-                "lo" : "150450486",
-                "nulls" : false
-              },
-              {
-                "hi" : "210450548",
-                "lo" : "180450386",
-                "nulls" : false
-              },
-              {
-                "hi" : null,
-                "lo" : "210450548",
-                "nulls" : false
-              }
-            ],
-            "type" : "BIGINT"
-          },
-          "keep" : [
-          ],
-          "op" : 32
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 33
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 36
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 38
-        }
-      ],
-      "root" : 40,
-      "tasks" : 8
-    },
-    {
-      "id" : 4,
-      "inputs" : [
-      ],
-      "ops" : [
-        {
-          "mode" : "whole",
-          "op" : 43
-        },
-        {
-          "mode" : "whole",
-          "op" : 44
-        },
-        {
-          "mode" : "whole",
-          "op" : 45
-        },
-        {
-          "mode" : "whole",
-          "op" : 46
-        },
-        {
-          "mode" : "whole",
-          "op" : 47
-        },
-        {
-          "mode" : "whole",
-          "op" : 48
-        },
-        {
-          "mode" : "whole",
-          "op" : 49
-        },
-        {
-          "mode" : "whole",
-          "op" : 50
-        },
-        {
-          "mode" : "partial",
-          "op" : 51
-        }
-      ],
-      "outputs" : [
-        4
-      ],
-      "reads" : [
-        {
-          "cut" : {
-            "column" : "ss_ticket_number",
-            "ranges" : [
-              {
-                "hi" : "30000001",
-                "lo" : null,
-                "nulls" : true
-              },
-              {
-                "hi" : "60450588",
-                "lo" : "30000001",
-                "nulls" : false
-              },
-              {
-                "hi" : "90450573",
-                "lo" : "60450588",
-                "nulls" : false
-              },
-              {
-                "hi" : "120450653",
-                "lo" : "90450573",
-                "nulls" : false
-              },
-              {
-                "hi" : "150450486",
-                "lo" : "120450653",
-                "nulls" : false
-              },
-              {
-                "hi" : "180450386",
-                "lo" : "150450486",
-                "nulls" : false
-              },
-              {
-                "hi" : "210450548",
-                "lo" : "180450386",
-                "nulls" : false
-              },
-              {
-                "hi" : null,
-                "lo" : "210450548",
-                "nulls" : false
-              }
-            ],
-            "type" : "BIGINT"
-          },
-          "keep" : [
-          ],
-          "op" : 43
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 44
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 47
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 49
-        }
-      ],
-      "root" : 51,
-      "tasks" : 8
-    },
-    {
-      "id" : 5,
-      "inputs" : [
-      ],
-      "ops" : [
-        {
-          "mode" : "whole",
-          "op" : 54
-        },
-        {
-          "mode" : "whole",
-          "op" : 55
-        },
-        {
-          "mode" : "whole",
-          "op" : 56
-        },
-        {
-          "mode" : "whole",
-          "op" : 57
-        },
-        {
-          "mode" : "whole",
-          "op" : 58
-        },
-        {
-          "mode" : "whole",
-          "op" : 59
-        },
-        {
-          "mode" : "whole",
-          "op" : 60
-        },
-        {
-          "mode" : "whole",
-          "op" : 61
-        },
-        {
-          "mode" : "partial",
-          "op" : 62
-        }
-      ],
-      "outputs" : [
-        5
-      ],
-      "reads" : [
-        {
-          "cut" : {
-            "column" : "ss_ticket_number",
-            "ranges" : [
-              {
-                "hi" : "30000001",
-                "lo" : null,
-                "nulls" : true
-              },
-              {
-                "hi" : "60450588",
-                "lo" : "30000001",
-                "nulls" : false
-              },
-              {
-                "hi" : "90450573",
-                "lo" : "60450588",
-                "nulls" : false
-              },
-              {
-                "hi" : "120450653",
-                "lo" : "90450573",
-                "nulls" : false
-              },
-              {
-                "hi" : "150450486",
-                "lo" : "120450653",
-                "nulls" : false
-              },
-              {
-                "hi" : "180450386",
-                "lo" : "150450486",
-                "nulls" : false
-              },
-              {
-                "hi" : "210450548",
-                "lo" : "180450386",
-                "nulls" : false
-              },
-              {
-                "hi" : null,
-                "lo" : "210450548",
-                "nulls" : false
-              }
-            ],
-            "type" : "BIGINT"
-          },
-          "keep" : [
-          ],
-          "op" : 54
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 55
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 58
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 60
-        }
-      ],
-      "root" : 62,
-      "tasks" : 8
-    },
-    {
-      "id" : 6,
-      "inputs" : [
-      ],
-      "ops" : [
-        {
-          "mode" : "whole",
-          "op" : 65
-        },
-        {
-          "mode" : "whole",
-          "op" : 66
-        },
-        {
-          "mode" : "whole",
-          "op" : 67
-        },
-        {
-          "mode" : "whole",
-          "op" : 68
-        },
-        {
-          "mode" : "whole",
-          "op" : 69
-        },
-        {
-          "mode" : "whole",
-          "op" : 70
-        },
-        {
-          "mode" : "whole",
-          "op" : 71
-        },
-        {
-          "mode" : "whole",
-          "op" : 72
-        },
-        {
-          "mode" : "partial",
-          "op" : 73
-        }
-      ],
-      "outputs" : [
-        6
-      ],
-      "reads" : [
-        {
-          "cut" : {
-            "column" : "ss_ticket_number",
-            "ranges" : [
-              {
-                "hi" : "30000001",
-                "lo" : null,
-                "nulls" : true
-              },
-              {
-                "hi" : "60450588",
-                "lo" : "30000001",
-                "nulls" : false
-              },
-              {
-                "hi" : "90450573",
-                "lo" : "60450588",
-                "nulls" : false
-              },
-              {
-                "hi" : "120450653",
-                "lo" : "90450573",
-                "nulls" : false
-              },
-              {
-                "hi" : "150450486",
-                "lo" : "120450653",
-                "nulls" : false
-              },
-              {
-                "hi" : "180450386",
-                "lo" : "150450486",
-                "nulls" : false
-              },
-              {
-                "hi" : "210450548",
-                "lo" : "180450386",
-                "nulls" : false
-              },
-              {
-                "hi" : null,
-                "lo" : "210450548",
-                "nulls" : false
-              }
-            ],
-            "type" : "BIGINT"
-          },
-          "keep" : [
-          ],
-          "op" : 65
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 66
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 69
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 71
-        }
-      ],
-      "root" : 73,
-      "tasks" : 8
-    },
-    {
-      "id" : 7,
-      "inputs" : [
-      ],
-      "ops" : [
-        {
-          "mode" : "whole",
-          "op" : 76
-        },
-        {
-          "mode" : "whole",
-          "op" : 77
-        },
-        {
-          "mode" : "whole",
-          "op" : 78
-        },
-        {
-          "mode" : "whole",
-          "op" : 79
-        },
-        {
-          "mode" : "whole",
-          "op" : 80
-        },
-        {
-          "mode" : "whole",
-          "op" : 81
-        },
-        {
-          "mode" : "whole",
-          "op" : 82
-        },
-        {
-          "mode" : "whole",
-          "op" : 83
-        },
-        {
-          "mode" : "partial",
-          "op" : 84
-        }
-      ],
-      "outputs" : [
-        7
-      ],
-      "reads" : [
-        {
-          "cut" : {
-            "column" : "ss_ticket_number",
-            "ranges" : [
-              {
-                "hi" : "30000001",
-                "lo" : null,
-                "nulls" : true
-              },
-              {
-                "hi" : "60450588",
-                "lo" : "30000001",
-                "nulls" : false
-              },
-              {
-                "hi" : "90450573",
-                "lo" : "60450588",
-                "nulls" : false
-              },
-              {
-                "hi" : "120450653",
-                "lo" : "90450573",
-                "nulls" : false
-              },
-              {
-                "hi" : "150450486",
-                "lo" : "120450653",
-                "nulls" : false
-              },
-              {
-                "hi" : "180450386",
-                "lo" : "150450486",
-                "nulls" : false
-              },
-              {
-                "hi" : "210450548",
-                "lo" : "180450386",
-                "nulls" : false
-              },
-              {
-                "hi" : null,
-                "lo" : "210450548",
-                "nulls" : false
-              }
-            ],
-            "type" : "BIGINT"
-          },
-          "keep" : [
-          ],
-          "op" : 76
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 77
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 80
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 82
-        }
-      ],
-      "root" : 84,
-      "tasks" : 8
-    },
-    {
-      "id" : 8,
-      "inputs" : [
-        {
-          "exchange" : 0,
-          "op" : 8,
+          "exchange" : 1,
+          "op" : 110,
           "slot" : 0
         },
         {
           "exchange" : 1,
-          "op" : 18,
+          "op" : 112,
           "slot" : 0
         },
         {
-          "exchange" : 2,
-          "op" : 29,
+          "exchange" : 1,
+          "op" : 108,
           "slot" : 0
         },
         {
-          "exchange" : 3,
-          "op" : 40,
+          "exchange" : 1,
+          "op" : 106,
           "slot" : 0
         },
         {
-          "exchange" : 4,
-          "op" : 51,
+          "exchange" : 1,
+          "op" : 104,
           "slot" : 0
         },
         {
-          "exchange" : 5,
-          "op" : 62,
+          "exchange" : 1,
+          "op" : 102,
           "slot" : 0
         },
         {
-          "exchange" : 6,
-          "op" : 73,
+          "exchange" : 1,
+          "op" : 100,
           "slot" : 0
         },
         {
-          "exchange" : 7,
-          "op" : 84,
+          "exchange" : 1,
+          "op" : 98,
           "slot" : 0
         }
       ],
       "ops" : [
         {
-          "mode" : "final",
-          "op" : 8
-        },
-        {
           "mode" : "whole",
           "op" : 9
-        },
-        {
-          "mode" : "final",
-          "op" : 18
         },
         {
           "mode" : "whole",
@@ -1117,20 +234,12 @@
           "op" : 20
         },
         {
-          "mode" : "final",
-          "op" : 29
-        },
-        {
           "mode" : "whole",
           "op" : 30
         },
         {
           "mode" : "whole",
           "op" : 31
-        },
-        {
-          "mode" : "final",
-          "op" : 40
         },
         {
           "mode" : "whole",
@@ -1141,20 +250,12 @@
           "op" : 42
         },
         {
-          "mode" : "final",
-          "op" : 51
-        },
-        {
           "mode" : "whole",
           "op" : 52
         },
         {
           "mode" : "whole",
           "op" : 53
-        },
-        {
-          "mode" : "final",
-          "op" : 62
         },
         {
           "mode" : "whole",
@@ -1165,20 +266,12 @@
           "op" : 64
         },
         {
-          "mode" : "final",
-          "op" : 73
-        },
-        {
           "mode" : "whole",
           "op" : 74
         },
         {
           "mode" : "whole",
           "op" : 75
-        },
-        {
-          "mode" : "final",
-          "op" : 84
         },
         {
           "mode" : "whole",
@@ -1191,6 +284,70 @@
         {
           "mode" : "whole",
           "op" : 87
+        },
+        {
+          "mode" : "whole",
+          "op" : 98
+        },
+        {
+          "mode" : "whole",
+          "op" : 99
+        },
+        {
+          "mode" : "whole",
+          "op" : 100
+        },
+        {
+          "mode" : "whole",
+          "op" : 101
+        },
+        {
+          "mode" : "whole",
+          "op" : 102
+        },
+        {
+          "mode" : "whole",
+          "op" : 103
+        },
+        {
+          "mode" : "whole",
+          "op" : 104
+        },
+        {
+          "mode" : "whole",
+          "op" : 105
+        },
+        {
+          "mode" : "whole",
+          "op" : 106
+        },
+        {
+          "mode" : "whole",
+          "op" : 107
+        },
+        {
+          "mode" : "whole",
+          "op" : 108
+        },
+        {
+          "mode" : "whole",
+          "op" : 109
+        },
+        {
+          "mode" : "whole",
+          "op" : 110
+        },
+        {
+          "mode" : "whole",
+          "op" : 111
+        },
+        {
+          "mode" : "whole",
+          "op" : 112
+        },
+        {
+          "mode" : "whole",
+          "op" : 113
         }
       ],
       "outputs" : [
@@ -1201,5 +358,5 @@
       "tasks" : 1
     }
   ],
-  "v" : 2
+  "v" : 3
 }
