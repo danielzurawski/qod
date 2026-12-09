@@ -12,7 +12,10 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
   "PlanFacts.read" should "read all 22 TPC-H goldens" in:
     TpchFacts.Names.foreach { name =>
       val facts = TpchFacts.load(name)
-      withClue(name)(facts.root shouldBe facts.operators.size - 1)
+      withClue(name) {
+        facts.inStatement(facts.root) shouldBe true
+        if facts.shares.isEmpty then facts.root shouldBe facts.operators.size - 1
+      }
     }
 
   it should "read Q5's six gets and its joins" in:
@@ -168,13 +171,22 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
   private def eq(l: Int, r: Int): Json =
     Json.obj("op" -> s("="), "left" -> key(l), "right" -> key(r), "hashType" -> s("INTEGER"))
 
-  /** A described document over `ops` and `columns` whose result is column 0. */
-  private def doc(ops: List[Json], columns: List[Json], clock: Option[Json] = None): Json =
+  /** A described document over `ops` and `columns` whose result is column 0, its root `root` (the
+    * last operator when -1) and its `shares` (none by default).
+    */
+  private def doc(
+      ops: List[Json],
+      columns: List[Json],
+      clock: Option[Json] = None,
+      root: Int = -1,
+      shares: Json = Json.arr()
+  ): Json =
     Json.obj(
-      ("v" -> i(PlanFacts.Version)) +: ("refusal" -> s("")) +: ("root" -> i(ops.size - 1)) +:
-        ("operators" -> Json.arr(ops*)) +: ("columns" -> Json.arr(columns*)) +:
+      ("v"           -> i(PlanFacts.Version)) +: ("refusal" -> s("")) +:
+        ("root"      -> i(if root == -1 then ops.size - 1 else root)) +:
+        ("operators" -> Json.arr(ops*)) +: ("columns"       -> Json.arr(columns*)) +:
         ("schema"    -> Json.arr(Json.obj("name" -> s("a"), "type" -> s("INTEGER")))) +:
-        ("result"    -> Json.arr(i(0))) +: ("hash"    -> s("")) +:
+        ("result"    -> Json.arr(i(0))) +: ("hash"          -> s("")) +: ("shares" -> shares) +:
         clock.map("clock" -> _).toList*
     )
 
@@ -658,3 +670,178 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
         Ints
       )
     ) shouldBe Left("CTE 0 is materialized twice")
+
+  /** Two ungrouped counts over `t`, each block an aggregate over a filter over a get, put together
+    * by a union, and one share: a cover counting under both predicates, each compensation a
+    * projection over a reference to it.
+    */
+  private def twoCounts(): (FactsBuilder, Node, Node, Node, List[Share]) =
+    val b    = new FactsBuilder
+    val cols = List("k" -> "BIGINT", "v" -> "BIGINT")
+    val a1   =
+      b.aggregate(b.filter(b.get("t", cols, 1000), 100), Nil, List(("count_star", None, false)), 1)
+    val a2 =
+      b.aggregate(b.filter(b.get("t", cols, 1000), 300), Nil, List(("count_star", None, false)), 1)
+    val root  = b.setOperation("union", all = true, List(a1, a2), 2)
+    val cover = b.aggregate(
+      b.filter(b.get("t", cols, 1000), 400),
+      Nil,
+      List(("count_star", None, false), ("count_star", None, false)),
+      1
+    )
+    val r1          = b.cteRef(0, cover)
+    val (c1, from1) = b.compensation(r1, a1, List(Some(r1.cols(0))))
+    val r2          = b.cteRef(0, cover)
+    val (c2, from2) = b.compensation(r2, a2, List(Some(r2.cols(1))))
+    val share       =
+      Share(
+        0,
+        0,
+        cover.op,
+        List(ShareConsumer(a1.op, c1.op, from1), ShareConsumer(a2.op, c2.op, from2))
+      )
+    (b, root, a1, a2, List(share))
+
+  it should "keep the format's rules with a share" in:
+    val (b, root, _, _, shares) = twoCounts()
+    val facts                   = b.buildShared(root, shares)
+    facts.cteDefinition(0) shouldBe Some(shares.head.cover)
+    facts.inStatement(root.op) shouldBe true
+    facts.inStatement(shares.head.cover) shouldBe false
+
+  it should "refuse a replacement that does not answer its consumer's columns" in:
+    val (b, root, _, _, shares) = twoCounts()
+    val wrong                   =
+      shares.map(s => s.copy(consumers = s.consumers.map(c => c.copy(replacement = s.cover))))
+    PlanFacts.check(b.uncheckedShared(root, wrong)).get should include("does not answer")
+
+  it should "refuse a share operator nothing reaches" in:
+    val (b, root, _, _, shares) = twoCounts()
+    val dropped                 = shares.map(s => s.copy(consumers = s.consumers.take(1)))
+    PlanFacts.check(b.uncheckedShared(root, dropped)).get should include(
+      "not the child of exactly one"
+    )
+
+  it should "refuse a consumer inside another consumer" in:
+    val (b, root, a1, _, shares) = twoCounts()
+    val inner                    = a1.op - 1 // a1's filter
+    val nested                   = shares.map(s =>
+      s.copy(consumers =
+        s.consumers :+ ShareConsumer(inner, s.consumers.head.replacement, List(None))
+      )
+    )
+    PlanFacts.check(b.uncheckedShared(root, nested)).get should include("lies inside")
+
+  it should "refuse a from column its replacement's child does not output" in:
+    val (b, root, _, _, shares) = twoCounts()
+    val off                     =
+      shares.map(s => s.copy(consumers = s.consumers.map(c => c.copy(from = List(Some(0))))))
+    PlanFacts.check(b.uncheckedShared(root, off)).get should include("copies a column")
+
+  it should "read a v5 document's shares" in:
+    val facts = described(
+      doc(
+        List(
+          op(0, "dummy_scan", Nil, List(0)),
+          op(1, "dummy_scan", Nil, List(1)),
+          op(2, "cross_product", List(0, 1), List(0, 1)),
+          op(3, "dummy_scan", Nil, List(2)),
+          op(4, "cte_ref", Nil, List(3), "cteId" -> i(0)),
+          op(5, "projection", List(4), List(0)),
+          op(6, "cte_ref", Nil, List(4), "cteId" -> i(0)),
+          op(7, "projection", List(6), List(1))
+        ),
+        (0 to 4).toList.map(col(_, "INTEGER")),
+        root = 2,
+        shares = Json.arr(
+          Json.obj(
+            "id"        -> i(0),
+            "cteId"     -> i(0),
+            "cover"     -> i(3),
+            "consumers" -> Json.arr(
+              Json.obj("op" -> i(0), "replacement" -> i(5), "from" -> Json.arr(i(3))),
+              Json.obj("op" -> i(1), "replacement" -> i(7), "from" -> Json.arr(i(-1)))
+            )
+          )
+        )
+      )
+    )
+    facts.shares shouldBe List(
+      Share(0, 0, 3, List(ShareConsumer(0, 5, List(Some(3))), ShareConsumer(1, 7, List(None))))
+    )
+    facts.cteDefinition(0) shouldBe Some(3)
+
+  it should "refuse a document whose operators after the root belong to no share" in:
+    PlanFacts
+      .read(
+        doc(
+          List(op(0, "dummy_scan", Nil, List(0)), op(1, "dummy_scan", Nil, List(0))),
+          Ints,
+          root = 0
+        )
+      )
+      .isLeft shouldBe true
+
+  it should "refuse shares out of order, a CTE defined twice, a cover in the statement, a consumer listed twice and one out of place" in:
+    val (b, root, _, _, shares)               = twoCounts()
+    def problem(changed: List[Share]): String =
+      PlanFacts.check(b.uncheckedShared(root, changed)).get
+    problem(shares.map(_.copy(id = 1))) shouldBe "share 0 has id 1"
+    problem(shares ++ shares.map(_.copy(id = 1))) shouldBe "CTE 0 is defined twice"
+    problem(shares.map(_.copy(cover = root.op))) shouldBe "share 0's cover is in the statement"
+    problem(shares.map(s => s.copy(consumers = s.consumers :+ s.consumers.head))) shouldBe
+      s"consumer ${shares.head.consumers.head.op} lies inside consumer ${shares.head.consumers.head.op}"
+    val cover = shares.head.cover
+    problem(
+      shares.map(s => s.copy(consumers = s.consumers.head.copy(op = cover) :: s.consumers.tail))
+    ) shouldBe s"share 0's consumer $cover is out of place"
+
+  it should "refuse a share holding an operator of the statement" in:
+    // The replacement reads the statement's operator 0, which the root does not reach.
+    PlanFacts.read(
+      doc(
+        List(
+          op(0, "dummy_scan", Nil, List(0)),
+          op(1, "dummy_scan", Nil, List(0)),
+          op(2, "dummy_scan", Nil, List(1)),
+          op(3, "projection", List(0), List(0))
+        ),
+        List(col(0, "INTEGER"), col(1, "INTEGER")),
+        root = 1,
+        shares = Json.arr(
+          Json.obj(
+            "id"        -> i(0),
+            "cteId"     -> i(0),
+            "cover"     -> i(2),
+            "consumers" -> Json.arr(
+              Json.obj("op" -> i(1), "replacement" -> i(3), "from" -> Json.arr(i(0)))
+            )
+          )
+        )
+      )
+    ) shouldBe Left("root 1 is not the last operator of the statement")
+
+  it should "refuse a share's cover that is an operator's child" in:
+    // The replacement reads the cover itself, not a reference to it.
+    PlanFacts.read(
+      doc(
+        List(
+          op(0, "dummy_scan", Nil, List(0)),
+          op(1, "filter", List(0), List(0), "terms" -> Json.arr()),
+          op(2, "dummy_scan", Nil, List(1)),
+          op(3, "projection", List(2), List(0))
+        ),
+        List(col(0, "INTEGER"), col(1, "INTEGER")),
+        root = 1,
+        shares = Json.arr(
+          Json.obj(
+            "id"        -> i(0),
+            "cteId"     -> i(0),
+            "cover"     -> i(2),
+            "consumers" -> Json.arr(
+              Json.obj("op" -> i(0), "replacement" -> i(3), "from" -> Json.arr(i(-1)))
+            )
+          )
+        )
+      )
+    ) shouldBe Left("operator 2, a share's cover or replacement, is a child")

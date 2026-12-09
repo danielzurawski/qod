@@ -30,7 +30,7 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
   it should "measure each get's bytes from the files it reads" in:
     val facts  = TpchFacts.load("q06", 10000L)
     val leaves = measure(facts).toOption.get
-    leaves.bytesRead shouldBe 96L * 256 * 1024 * 1024
+    leaves.statementBytes(facts) shouldBe 96L * 256 * 1024 * 1024
 
   it should "give a cut the bytes of each of its ranges and the column holding its value" in:
     val facts = TpchFacts.load("q06", 10000L)
@@ -39,6 +39,28 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
     cut.rangeBytes.sum shouldBe 96L * 256 * 1024 * 1024
     cut.spec.ranges.size shouldBe cut.tasks
     cut.spec.ranges.head shouldBe RangeSpec(None, Some(cut.bounds.head.text), true)
+
+  it should "count the statement's own gets as its bytes, never a share's cover" in:
+    val b     = new FactsBuilder
+    val cols  = List("l_orderkey" -> "BIGINT")
+    val own   = b.get("lineitem", cols, 10)
+    val count = b.aggregate(own, Nil, List(("count_star", None, false)), 1)
+    val root  = b.projection(count, count.cols)
+    val cover = b.aggregate(b.get("lineitem", cols, 10), Nil, List(("count_star", None, false)), 1)
+    val ref   = b.cteRef(0, cover)
+    val (replacement, from) = b.compensation(ref, count, List(Some(ref.cols(0))))
+    val facts               = b.buildShared(
+      root,
+      List(Share(0, 0, cover.op, List(ShareConsumer(count.op, replacement.op, from))))
+    )
+    val coverGet                   = facts.op(cover.op).children.head
+    def leaf(op: Int, bytes: Long) = Leaf(op, 1L, Nil, Nil, 0L, bytes, Nil, Nil)
+    val leaves                     =
+      Leaves(Map(own.op -> leaf(own.op, 100L), coverGet -> leaf(coverGet, 1000L)), Map.empty)
+    leaves.statementBytes(facts) shouldBe 100L
+    // A plan running the share reads the cover's get in place of the statement's own.
+    EnginePlanner.readBytes(facts, leaves, Set(0)) shouldBe 1000L
+    EnginePlanner.readBytes(facts, leaves, Set.empty) shouldBe 100L
 
   it should "refuse a get that is not a DuckLake table of the pool's catalog" in:
     val b = new FactsBuilder

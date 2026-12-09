@@ -18,7 +18,10 @@
 
 namespace qod {
 
-constexpr int64_t kPlanFactsVersion = 4;
+//! v5 adds `shares`: the shared-scan candidates of a second planning of the statement (FactsPlan::shares), each a
+//! cover and its consumers' compensations, described after the statement's root (plan A, as v4 describes it), each
+//! compensation's top answering its consumer's column ids.
+constexpr int64_t kPlanFactsVersion = 5;
 
 //! The one column a facts call answers under.
 constexpr const char *kPlanFactsColumn = "plan_facts";
@@ -32,11 +35,15 @@ std::string PlanFactsOperatorName(duckdb::LogicalOperatorType type, std::string 
 struct FactsIds {
 	std::vector<duckdb::LogicalOperator *> operators;
 	std::map<std::pair<duckdb::idx_t, duckdb::idx_t>, int64_t> columns;
+	//! Every CTE definition by its cte index: a materialized CTE's child 0, and each share's cover.
+	std::map<duckdb::idx_t, duckdb::LogicalOperator *> cte_definitions;
+	//! The described shares, by share id (the facts' `shares[i].id` is i): their index in FactsPlan::shares.
+	std::vector<size_t> shares;
 };
 
-//! The facts of `facts` as plan facts v4; `column_policies` are the caller's (masked columns) and `row_policies` the
+//! The facts of `facts` as plan facts v5; `column_policies` are the caller's (masked columns) and `row_policies` the
 //! caller's row policies (a get's "rowFiltered", which the hash leaves out). When `ids` is given and the facts are not
-//! refused, it receives what their ids name in `facts.plan`.
+//! refused, it receives what their ids name in `facts.plan` and, past the root, in `facts.shared_plan`.
 JsonValue DescribePlanFacts(duckdb::ClientContext &context, FactsPlan &facts,
                             const std::vector<ColumnPolicy> &column_policies,
                             const std::vector<RowPolicy> &row_policies, FactsIds *ids = nullptr);

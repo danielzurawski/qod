@@ -301,6 +301,10 @@ object EventsData:
       s"SELECT k FROM (SELECT account_code AS k FROM events WHERE ${pick(rnd, Events.preds)} UNION " +
         s"SELECT account_code FROM accounts WHERE tier = '${pick(rnd, List("basic", "plus", "gold"))}') u",
     key => s"SELECT amount FROM events WHERE event_id = $key",
+    // No shared family: its draws read TPC-H's sources (a part no row passes compares the first
+    // unique key with 0, a joined part reads join conditions written `ON a = b`), and the events'
+    // keys (a UUID among them) and USING joins are not of that form.
+    _ => Nil,
     Always
   )
 

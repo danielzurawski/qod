@@ -19,14 +19,15 @@
 
 namespace stage_test {
 
-//! Runs `tasks` (RenderStages' answer, stage by stage in graph order) on `con` as the tenant user u-1, each under
-//! the directive its stage needs: the facts' `clock`, a producer sends to every exchange its stage feeds, a reader
-//! reads its partition of every exchange its stage reads (the task's number for a hash exchange, else 0), counted
-//! from what the producers answered. Answers the final stage's rows. With `errors_answer`, a task that fails ends the
-//! run and its error is the answer (the stages' answer to a statement that fails), not a failure of the test.
+//! Runs `tasks` (RenderStages' answer, stage by stage in graph order) on `con` as `as` (its principal, row policies
+//! and column policies; by default the tenant user u-1 with none), each under the directive its stage needs: the
+//! facts' `clock`, a producer sends to every exchange its stage feeds, a reader reads its partition of every exchange
+//! its stage reads (the task's number for a hash exchange, else 0), counted from what the producers answered. Answers
+//! the final stage's rows. With `errors_answer`, a task that fails ends the run and its error is the answer (the
+//! stages' answer to a statement that fails), not a failure of the test.
 inline Answer RunStages(duckdb::Connection &con, const qod::StageGraph &graph, const std::vector<qod::StageTask> &tasks,
                         const std::string &run, const qod::StageClock &clock, const std::string &what,
-                        bool errors_answer = false) {
+                        bool errors_answer = false, const qod_test::MintSpec &as = {}) {
 	std::map<std::pair<int64_t, int64_t>, int64_t> sent;
 	Answer last;
 	for (auto &task : tasks) {
@@ -45,8 +46,14 @@ inline Answer RunStages(duckdb::Connection &con, const qod::StageGraph &graph, c
 			}
 		}
 		auto name = what + ": stage " + std::to_string(task.stage) + " task " + std::to_string(task.task);
-		Install(con, HandleFor("u-1", false, false, "stage", qod_test::StageDirectiveJson(run, sends, reads, clock)),
-		        name);
+		auto spec = as;
+		if (spec.principal_id.empty()) {
+			spec.principal_id = "u-1";
+		}
+		spec.exp = now_ms + 60000;
+		spec.task = "stage";
+		spec.stage = qod_test::StageDirectiveJson(run, sends, reads, clock);
+		Install(con, qod_test::MintWith(spec), name);
 		auto answer = errors_answer ? Run(con, task.sql) : ExpectOk(con, task.sql, name);
 		if (errors_answer && !answer.error.empty()) {
 			return answer;

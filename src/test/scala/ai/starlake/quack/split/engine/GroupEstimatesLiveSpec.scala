@@ -256,7 +256,7 @@ object GroupEstimatesLiveSpec:
   ): Either[String, Double] =
     Leaves.measure(facts, catalog, "lake", snapshot, Nodes, EngineSettings.Default).flatMap {
       leaves =>
-        val search = new Search(facts, leaves, EngineSettings.Default, Cost, Nodes)
+        val search = new Search(facts, leaves, EngineSettings.Default, Cost, Nodes, Set.empty)
         search.run().map((best, _) => search.total(best))
     }
 

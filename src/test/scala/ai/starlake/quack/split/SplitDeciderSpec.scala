@@ -1034,6 +1034,32 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     nothing.list.asScala shouldBe empty
   }
 
+  it should "note at ERROR a shared plan refused invalid_graph, though the plan with no share answers" in {
+    def shared(refusal: String): (Harness, ListAppender[ILoggingEvent]) =
+      val (log, out) = recording(s"test.split.shares.fallback.$refusal")
+      val h          = new Harness(
+        measured = true,
+        planned = Some(
+          EnginePlanning(Some(3 * 2.5), Right(Plan), Some(3 * Gib), sharedRefusal = Some(refusal))
+        ),
+        failureLog = new SplitDecider.FailureLog(log, () => System.currentTimeMillis(), 60000L)
+      )
+      (h, out)
+    val (h, out) = shared("invalid_graph")
+    // The answer is the plan with no share's, noted once within the log's interval.
+    h.decide().map(_.reason) shouldBe Some("would_split")
+    h.decide().map(_.reason) shouldBe Some("would_split")
+    out.list.asScala.map(e => (e.getLevel, e.getFormattedMessage)).toList shouldBe List(
+      ch.qos.logback.classic.Level.ERROR ->
+        ("split decision: planner with shared scans answered invalid_graph (a bug of the manager's); " +
+          "the plan with no share answers")
+    )
+    // A shared plan refused for another reason is the planner's own answer: nothing to note.
+    val (quiet, nothing) = shared("too_many_stages")
+    quiet.decide().map(_.reason) shouldBe Some("would_split")
+    nothing.list.asScala shouldBe empty
+  }
+
   it should "give a slow read half the planning bound, then plan without it" in {
     // A read of 1.5 s within a bound of 2 s: cut at 1 s, the plan still made in time.
     val h = new Harness(

@@ -160,7 +160,9 @@ int main() {
 
 	// ---- the envelope
 	auto constant = FactsOf(con, "SELECT 42 AS answer");
-	Expect(constant.object.at("v").integer == qod::kPlanFactsVersion, "version 4");
+	Expect(constant.object.at("v").integer == qod::kPlanFactsVersion && qod::kPlanFactsVersion == 5, "version 5");
+	Expect(constant.object.count("shares") && Text(constant.object.at("shares")) == "[]",
+	       "shares is always present, empty when nothing is shared");
 	Expect(RefusalOf(constant).empty(), "no refusal");
 	Expect(Text(constant.object.at("schema")) == R"([{"name":"answer","type":"INTEGER"}])", "the schema");
 	Expect(constant.object.at("result").array.size() == 1, "one result column");
@@ -431,16 +433,19 @@ int main() {
 	              "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM (SELECT k, CAST(name AS INTEGER) "
 	              "AS y FROM nn)) s ON t.k = s.x",
 	              "eliminable_join");
-	// A test that cannot raise itself still counts with a cast under it, an implicit one (a VARCHAR column compared
-	// with a number) and a TRY_CAST included, and a function call counts wherever it is.
+	// A test that cannot raise itself still counts with a cast DuckDB bound able to fail under it, an implicit one (a
+	// VARCHAR column compared with a number) and a narrowing one included, and a function call counts wherever it
+	// is. So does a CASE whose THEN may raise, though its WHEN holds on no row.
 	for (auto sql : {"SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE CAST(name AS INTEGER) "
 	                 "> 0) s ON t.k = s.x",
-	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE TRY_CAST(name AS "
-	                 "INTEGER) > 0) s ON t.k = s.x",
 	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE name = 3) s "
 	                 "ON t.k = s.x",
 	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE upper(name) = 'NAME 3') s "
-	                 "ON t.k = s.x"}) {
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT CAST(k AS TINYINT) AS x FROM nn) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x, CASE WHEN k > 100 THEN "
+	                 "CAST(name AS INTEGER) ELSE 0 END AS y FROM nn) s ON t.k = s.x"}) {
 		ExpectRefusal(con, sql, "eliminable_join");
 	}
 	// Admitted: the side read above the join, a side of columns only, the cast under an inner join, and a side whose
@@ -461,6 +466,19 @@ int main() {
 	                 "ON t.k = s.x",
 	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM u WHERE 3 BETWEEN k AND w) s "
 	                 "ON t.k = s.x"}) {
+		auto kept = FactsOf(con, sql);
+		Expect(RefusalOf(kept).empty(), std::string(sql) + ": refusal " + RefusalOf(kept));
+	}
+	// Admitted too: casts DuckDB bound unable to fail (a widening one, as the side's key and in a test, and a TRY_CAST
+	// of built-in types, which answers NULL where it fails), and a CASE whose parts raise nothing.
+	for (auto sql : {"SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT CAST(k AS BIGINT) AS x FROM nn) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE CAST(k AS "
+	                 "DECIMAL(18,2)) BETWEEN 2 AND 9) s ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE TRY_CAST(name AS "
+	                 "INTEGER) > 0) s ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x, CASE WHEN k > 3 THEN name ELSE "
+	                 "'none' END AS y FROM nn) s ON t.k = s.x"}) {
 		auto kept = FactsOf(con, sql);
 		Expect(RefusalOf(kept).empty(), std::string(sql) + ": refusal " + RefusalOf(kept));
 	}
@@ -950,7 +968,105 @@ int main() {
 		    [&] { text = qod::AnswerPlanFacts(*con.context, "SELECT 42 AS answer", {}, {}); });
 		return text;
 	}());
-	Expect(answer.object.at("v").integer == 4, "the answer text parses back");
+	Expect(answer.object.at("v").integer == qod::kPlanFactsVersion, "the answer text parses back");
+
+	// ---- shares (v5): plan A described exactly as with no share, the shares after its root, hashed
+	{
+		const std::string sql = "SELECT (SELECT count(*) FROM t WHERE k < 10) AS a, "
+		                        "(SELECT sum(v) FROM t WHERE k >= 30) AS b, (SELECT count(*) FROM t WHERE g = 3) AS c";
+		qod::JsonValue shared, alone;
+		try {
+			con.context->RunFunctionInTransaction([&] {
+				auto plan = qod::PlanForFacts(*con.context, sql);
+				qod::FactsIds ids;
+				shared = qod::DescribePlanFacts(*con.context, plan, {}, {}, &ids);
+				Expect(plan.shares.size() == 1, "three similar aggregates: one share planned");
+				Expect(ids.shares == std::vector<size_t> {0}, "ids: the share described");
+				if (plan.shares.size() == 1 && RefusalOf(shared).empty()) {
+					auto &share = plan.shares[0];
+					auto &described = shared.object.at("shares").array.at(0);
+					auto cover = described.object.at("cover").integer;
+					Expect(ids.operators.at(static_cast<size_t>(cover)) == share.cover, "ids: the cover's id");
+					Expect(ids.cte_definitions.count(share.cte_index.index) &&
+					           ids.cte_definitions.at(share.cte_index.index) == share.cover,
+					       "ids: the cover is its CTE's definition");
+					auto &consumers = described.object.at("consumers").array;
+					Expect(consumers.size() == share.consumers.size() && consumers.size() == 3, "three consumers");
+					for (size_t i = 0; i < consumers.size() && i < share.consumers.size(); i++) {
+						auto op = consumers[i].object.at("op").integer;
+						auto replacement = consumers[i].object.at("replacement").integer;
+						Expect(ids.operators.at(static_cast<size_t>(op)) == share.consumers[i].op,
+						       "ids: a consumer's id");
+						Expect(ids.operators.at(static_cast<size_t>(replacement)) == share.consumers[i].replacement,
+						       "ids: a compensation's id");
+						auto &consumer_op = shared.object.at("operators").array.at(static_cast<size_t>(op));
+						auto &output = consumer_op.object.at("output");
+						auto bindings = share.consumers[i].replacement->GetColumnBindings();
+						Expect(bindings.size() == output.array.size(), "a compensation as wide as its consumer");
+						for (size_t k = 0; k < bindings.size() && k < output.array.size(); k++) {
+							auto found = ids.columns.find(
+							    {bindings[k].table_index.index, bindings[k].column_index.GetIndex()});
+							Expect(found != ids.columns.end() && found->second == output.array[k].integer,
+							       "ids: a compensation's top binding names its consumer's column");
+						}
+					}
+				}
+				auto again = qod::PlanForFacts(*con.context, sql);
+				again.shares.clear();
+				alone = qod::DescribePlanFacts(*con.context, again, {}, {});
+			});
+		} catch (std::exception &error) {
+			Expect(false, "shares: " + std::string(error.what()));
+		}
+		Expect(RefusalOf(shared).empty() && RefusalOf(alone).empty(), "shares: described");
+		if (RefusalOf(shared).empty() && RefusalOf(alone).empty()) {
+			auto root = shared.object.at("root").integer;
+			auto &ops = shared.object.at("operators").array;
+			auto &alone_ops = alone.object.at("operators").array;
+			auto &columns = shared.object.at("columns").array;
+			auto &alone_columns = alone.object.at("columns").array;
+			Expect(Text(alone.object.at("shares")) == "[]", "no share planned: shares is empty");
+			Expect(alone.object.at("root").integer == root && alone_ops.size() == static_cast<size_t>(root) + 1,
+			       "plan A alone ends at its root");
+			Expect(Text(alone.object.at("result")) == Text(shared.object.at("result")) &&
+			           Text(alone.object.at("schema")) == Text(shared.object.at("schema")),
+			       "the same result and schema");
+			for (size_t i = 0; i < alone_ops.size() && i < ops.size(); i++) {
+				Expect(Text(ops[i]) == Text(alone_ops[i]),
+				       "plan A's operator " + std::to_string(i) + " is as with no share");
+			}
+			Expect(ops.size() > alone_ops.size(), "the share operators come after the root");
+			for (size_t i = 0; i < alone_columns.size() && i < columns.size(); i++) {
+				Expect(Text(columns[i]) == Text(alone_columns[i]),
+				       "plan A's column " + std::to_string(i) + " is as with no share");
+			}
+			Expect(shared.object.at("hash").string != alone.object.at("hash").string, "the shares are hashed");
+			auto &share = shared.object.at("shares").array.at(0);
+			Expect(share.object.at("id").integer == 0, "the share's id is its position");
+			Expect(share.object.at("cteId").integer == static_cast<int64_t>(Ops(alone, "materialized_cte").size()),
+			       "the share's cte id continues plan A's");
+			for (auto &consumer : share.object.at("consumers").array) {
+				auto replacement = consumer.object.at("replacement").integer;
+				for (auto &from : consumer.object.at("from").array) {
+					Expect(from.integer == -1 || from.integer >= static_cast<int64_t>(alone_columns.size()),
+					       "a compensation copies its own columns, never plan A's");
+				}
+				// The compensation reads the cover through a reference of the share's cte id.
+				auto id = replacement;
+				while (ops.at(static_cast<size_t>(id)).object.at("type").string != "cte_ref" &&
+				       !ops.at(static_cast<size_t>(id)).object.at("children").array.empty()) {
+					id = ops.at(static_cast<size_t>(id)).object.at("children").array.at(0).integer;
+				}
+				auto &reference = ops.at(static_cast<size_t>(id));
+				Expect(reference.object.at("type").string == "cte_ref" &&
+				           reference.object.at("cteId").integer == share.object.at("cteId").integer,
+				       "a compensation reads its cover's reference");
+			}
+			auto twice = FactsOf(con, sql);
+			Expect(twice.object.count("hash") && twice.object.at("hash").string == shared.object.at("hash").string,
+			       "the same statement, the same hash, shares included");
+		}
+	}
 
 	// ---- DuckLake: the kind, and time travel
 	auto loaded = con.Query("LOAD ducklake");

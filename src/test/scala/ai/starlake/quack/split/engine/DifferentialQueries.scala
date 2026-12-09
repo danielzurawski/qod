@@ -219,8 +219,9 @@ object DifferentialQueries:
   /** What the families draw from that a data set defines: its sources; the table the `semi` family
     * filters and groups and the conditions it may filter by (each given `NOT ` or nothing), whose
     * first draw is made by the condition itself; the `union` family's `UNION ALL` and `UNION`
-    * queries; the `scalar` family's lookup of one row by a key from 1 to 7; and the queries every
-    * run holds.
+    * queries; the `scalar` family's lookup of one row by a key from 1 to 7; the `shared` family's
+    * queries for a seed, drawn from a stream of their own (none where the data set draws none); and
+    * the queries every run holds.
     */
   final case class Schema(
       sources: List[Source],
@@ -229,11 +230,14 @@ object DifferentialQueries:
       unionAll: Random => String,
       union: Random => String,
       lookup: Int => String,
+      shared: Long => List[DiffQuery],
       always: List[DiffQuery]
   )
 
   /** `count` queries from `seed` over `schema` (TPC-H's by default), the families in turn, every
-    * draw from one generator, then the schema's queries every run holds ([[Always]] for TPC-H).
+    * draw from one generator, then the schema's `shared` family for `seed` (for TPC-H,
+    * [[SharedCount]] queries from their own stream, [[shared]]), then the schema's queries every
+    * run holds ([[Always]] for TPC-H).
     */
   def generate(seed: Long, count: Int, schema: Schema = Tpch): List[DiffQuery] =
     val rnd = new Random(seed)
@@ -241,7 +245,86 @@ object DifferentialQueries:
       val family         = Families((i - 1) % Families.size)
       val (sql, ordered) = query(family, rnd, schema)
       DiffQuery(f"d$i%04d", sql, ordered, family)
-    } ++ schema.always
+    } ++ schema.shared(seed) ++ schema.always
+
+  /** How many shared-family queries [[generate]] adds over TPC-H ([[Tpch]], `s0001`...):
+    * [[JoinedCount]] of them, the last, of the joined shape.
+    */
+  val SharedCount = 20
+
+  /** How many of the shared family's queries, the last ones, group joins ([[shared]]'s last shape).
+    * After the others, so that those draw from the stream as they did before the shape.
+    */
+  val JoinedCount = 4
+
+  /** Queries whose parts read one of TPC-H's sources under other predicates and calls: three shapes
+    * in turn, then [[JoinedCount]] of a fourth. Two to five scalar subqueries over it; two to four
+    * grouped subqueries on one key put together by full joins (a group one side's predicates empty
+    * stays absent on that side); two or three reads of the same columns, each under its own
+    * predicate, put together by UNION ALL (parts of selections, projections and joins only, no
+    * aggregate). Joined: two or three parts over one inner join of tables, each grouping its rows
+    * by the same keys listed in another order, with the same aggregate or with none, put together
+    * by UNION ALL; the keys hold every column of the join's conditions, which the join keeps
+    * whatever reads it, so every column the join answers is read above it, and the aggregates do
+    * not group while the joins under them do. A part's predicate is [[where]]'s, or sometimes the
+    * source's rare one or one no row passes ([[partWhere]]). From their own stream of the seed, so
+    * the other families do not move.
+    */
+  private def shared(seed: Long, n: Int): List[DiffQuery] =
+    val rnd = new Random(seed ^ 0x5348415245L)
+    (1 to n).toList.map { i =>
+      val s     = pick(rnd, Sources)
+      val shape = if i > n - JoinedCount then 3 else (i - 1) % 3
+      val sql   = shape match
+        case 0 =>
+          val blocks = (1 to 2 + rnd.nextInt(4)).toList.map(j =>
+            s"(SELECT ${aggregate(rnd, s)} FROM ${s.from}${partWhere(rnd, s)}) AS a$j"
+          )
+          "SELECT " + blocks.mkString(", ")
+        case 1 =>
+          val key   = pick(rnd, s.keys)
+          val sides = 2 + (if rnd.nextInt(3) == 0 then 1 + rnd.nextInt(2) else 0)
+          val parts = (1 to sides).toList.map(j =>
+            s"(SELECT $key AS k1, ${aggregate(rnd, s)} AS a$j FROM ${s.from}" +
+              s"${partWhere(rnd, s)} GROUP BY 1) t$j"
+          )
+          // Each side meets the key of the sides before it: the first of them present.
+          val joined = (2 to sides).foldLeft(parts.head) { (acc, j) =>
+            val before = (1 until j).map(k => s"t$k.k1")
+            val left   =
+              if before.size == 1 then before.head else before.mkString("COALESCE(", ", ", ")")
+            s"$acc FULL JOIN ${parts(j - 1)} ON $left IS NOT DISTINCT FROM t$j.k1"
+          }
+          val cols = (1 to sides).map(j => s"t$j.k1 AS k$j") ++ (1 to sides).map(j => s"t$j.a$j")
+          s"SELECT ${cols.mkString(", ")} FROM $joined"
+        case 2 =>
+          val cols = some(rnd, s.any, 1 + rnd.nextInt(2)).mkString(", ")
+          (1 to 2 + rnd.nextInt(2)).toList
+            .map(_ => s"SELECT $cols FROM ${s.from}${partWhere(rnd, s)}")
+            .mkString(" UNION ALL ")
+        case _ =>
+          val joined = pick(rnd, InnerJoins)
+          val on     =
+            Condition.findAllMatchIn(joined.from).toList.flatMap(m => List(m.group(1), m.group(2)))
+          val keys = on ++ some(rnd, joined.ints.filterNot(on.contains), 1 + rnd.nextInt(2))
+          val call = if rnd.nextBoolean() then List(s"${aggregate(rnd, joined)} AS a1") else Nil
+          // Part p lists the keys turned by p places, so no two parts list them alike.
+          (0 until 2 + rnd.nextInt(2)).toList
+            .map { p =>
+              val order = keys.drop(p) ++ keys.take(p)
+              s"SELECT ${(keyed(keys) ++ call).mkString(", ")} FROM ${joined.from}" +
+                s"${partWhere(rnd, joined)} GROUP BY ${order.mkString(", ")}"
+            }
+            .mkString(" UNION ALL ")
+      DiffQuery(f"s$i%04d", sql, false, "shared")
+    }
+
+  /** The sources that join tables with inner joins only. */
+  private lazy val InnerJoins: List[Source] =
+    Sources.filter(s => s.from.contains(" JOIN ") && !s.from.contains(" LEFT "))
+
+  /** A join condition of a source's FROM clause: its two columns. */
+  private val Condition = """ON (\w+) = (\w+)""".r
 
   /** Scalar subqueries that answer several rows, so that DuckDB's guard (`CASE WHEN count > 1 THEN
     * error(...) ELSE first END` over the subquery's rows) raises its error alone and composed
@@ -459,10 +542,169 @@ object DifferentialQueries:
       "source column c0")
   )
 
-  /** Queries every run holds, whatever its seed and count: [[Raising]], [[Rollups]], [[OneNode]],
-    * then [[Reruns]].
+  /** Statements whose facts offer shares, one per case the cover and its compensations must get
+    * right: other predicates and calls per part (sh1); NULLs, through a left join every part reads
+    * whole, under predicates that keep it a left join (sh2); a part no row passes, in a scalar
+    * subquery beside another over the same table and on one side of a grouped full join, whose
+    * groups must stay absent (sh3: two shares, the grouped pair then the scalar pair); a column
+    * only one part reads (sh4); grouped parts on one key with other predicates and calls (sh5); one
+    * subtree read twice (sh6, a join and an aggregate); parts joining three tables under other
+    * predicates on two of them (sh7); DECIMAL columns under BETWEEN with integer bounds, which
+    * DuckDB's binder casts to a wider DECIMAL, a cast that cannot fail (sh8); two parts grouping
+    * one join of lineitem and orders by the same keys listed in other orders, so that the
+    * aggregates do not group and the joins under them do, every column the join keeps read and all
+    * of them BIGINTs, with a count (sh9) and with none, one of them as GROUP BY ALL (sh10):
+    * BUILD_SIDE_PROBE_SIDE, after the shares are built, swaps one part's join and so moves its
+    * columns, which only their bindings tell apart; a lone count of distinct values over each
+    * part's compensation, which qod-node's writer splits only over an exchange of its own at the
+    * count's input (sh11). Each with how many consumers each share its facts offer has, in share id
+    * order, so that no case drops out unseen.
     */
-  val Always: List[DiffQuery] = Raising ++ Rollups ++ OneNode.map(_._1) ++ Reruns.map(_._1)
+  val Shared: List[(DiffQuery, List[Int])] = List(
+    DiffQuery(
+      "sh1",
+      "SELECT (SELECT count(*) FROM lineitem WHERE l_quantity < 10) AS a1, " +
+        "(SELECT sum(l_extendedprice) FROM lineitem WHERE l_quantity >= 10 AND l_quantity < 30) " +
+        "AS a2, (SELECT avg(l_discount) FROM lineitem WHERE l_shipmode = 'AIR') AS a3, " +
+        "(SELECT max(l_shipdate) FROM lineitem WHERE l_returnflag = 'R' AND l_linestatus = 'F') " +
+        "AS a4",
+      false,
+      "sharing"
+    ) -> List(4),
+    DiffQuery(
+      "sh2",
+      "WITH ol AS NOT MATERIALIZED (SELECT o_orderkey, l_quantity, l_tax FROM orders LEFT JOIN " +
+        "lineitem ON l_orderkey = o_orderkey AND l_linenumber = 7) SELECT (SELECT count(l_tax) " +
+        "FROM ol WHERE l_quantity IS NULL OR l_quantity < 10) AS a1, (SELECT sum(l_quantity) " +
+        "FROM ol WHERE l_quantity IS NULL OR l_quantity > 40) AS a2, (SELECT count(*) FROM ol " +
+        "WHERE l_tax IS NULL) AS a3",
+      false,
+      "sharing"
+    ) -> List(3),
+    DiffQuery(
+      "sh3",
+      "SELECT x.k1 AS k1, y.k1 AS k2, x.a1, y.a2, (SELECT count(*) FROM lineitem WHERE " +
+        "l_quantity < 0) AS a3, (SELECT sum(l_quantity) FROM lineitem WHERE l_quantity > 45) " +
+        "AS a4 FROM (SELECT l_returnflag AS k1, count(*) AS a1 FROM lineitem " +
+        "WHERE l_quantity < 0 GROUP BY l_returnflag) x FULL JOIN (SELECT l_returnflag AS k1, " +
+        "sum(l_quantity) AS a2 FROM lineitem WHERE l_quantity > 45 GROUP BY l_returnflag) y " +
+        "ON x.k1 = y.k1",
+      false,
+      "sharing"
+    ) -> List(2, 2),
+    DiffQuery(
+      "sh4",
+      "SELECT (SELECT sum(l_tax) FROM lineitem WHERE l_shipmode = 'MAIL') AS a1, (SELECT " +
+        "count(*) FROM lineitem WHERE l_shipmode = 'SHIP') AS a2, (SELECT max(l_comment) FROM " +
+        "lineitem WHERE l_shipmode = 'RAIL') AS a3",
+      false,
+      "sharing"
+    ) -> List(3),
+    DiffQuery(
+      "sh5",
+      "SELECT x.k1, x.a1, y.a2 FROM (SELECT l_suppkey AS k1, sum(l_extendedprice) AS a1 FROM " +
+        "lineitem WHERE l_shipdate < DATE '1995-01-01' GROUP BY l_suppkey) x JOIN (SELECT " +
+        "l_suppkey AS k1, count(*) AS a2 FROM lineitem WHERE l_shipdate >= DATE '1996-01-01' " +
+        "GROUP BY l_suppkey) y ON x.k1 = y.k1",
+      false,
+      "sharing"
+    ) -> List(2),
+    DiffQuery(
+      "sh6",
+      "SELECT a.k1, a.a1, b.a2 FROM (SELECT l_partkey AS k1, sum(l_quantity) AS a1 FROM " +
+        "lineitem JOIN orders ON l_orderkey = o_orderkey WHERE o_orderdate >= DATE '1995-01-01' " +
+        "GROUP BY l_partkey) a JOIN (SELECT k1 % 10 AS k2, max(a1) AS a2 FROM (SELECT l_partkey " +
+        "AS k1, sum(l_quantity) AS a1 FROM lineitem JOIN orders ON l_orderkey = o_orderkey " +
+        "WHERE o_orderdate >= DATE '1995-01-01' GROUP BY l_partkey) GROUP BY 1) b ON " +
+        "a.k1 % 10 = b.k2 WHERE a.a1 * 4 > b.a2",
+      false,
+      "sharing"
+    ) -> List(2),
+    DiffQuery(
+      "sh7",
+      "SELECT (SELECT count(*) FROM lineitem JOIN orders ON l_orderkey = o_orderkey JOIN " +
+        "customer ON o_custkey = c_custkey WHERE c_mktsegment = 'BUILDING' AND o_orderpriority " +
+        "= '1-URGENT') AS a1, (SELECT count(*) FROM lineitem JOIN orders ON l_orderkey = " +
+        "o_orderkey JOIN customer ON o_custkey = c_custkey WHERE c_mktsegment = 'MACHINERY' AND " +
+        "o_orderpriority = '2-HIGH') AS a2, (SELECT sum(l_quantity) FROM lineitem JOIN orders " +
+        "ON l_orderkey = o_orderkey JOIN customer ON o_custkey = c_custkey WHERE c_mktsegment = " +
+        "'AUTOMOBILE' AND o_orderpriority = '3-MEDIUM') AS a3",
+      false,
+      "sharing"
+    ) -> List(3),
+    DiffQuery(
+      "sh8",
+      "SELECT (SELECT count(*) FROM lineitem WHERE l_quantity BETWEEN l_linenumber AND 20) AS a1, " +
+        "(SELECT sum(l_extendedprice) FROM lineitem WHERE l_extendedprice BETWEEN l_partkey AND " +
+        "30000) AS a2, (SELECT avg(l_discount) FROM lineitem WHERE l_quantity BETWEEN 40 AND " +
+        "l_orderkey) AS a3",
+      false,
+      "sharing"
+    ) -> List(3),
+    DiffQuery(
+      "sh9",
+      "SELECT l_orderkey AS k1, o_orderkey AS k2, l_suppkey AS k3, o_custkey AS k4, count(*) AS " +
+        "a1 FROM lineitem JOIN orders ON l_orderkey = o_orderkey WHERE l_quantity < 24 GROUP BY " +
+        "l_orderkey, o_orderkey, l_suppkey, o_custkey UNION ALL SELECT l_orderkey AS k1, " +
+        "o_orderkey AS k2, l_suppkey AS k3, o_custkey AS k4, count(*) AS a1 FROM lineitem JOIN " +
+        "orders ON l_orderkey = o_orderkey WHERE l_returnflag = 'R' GROUP BY o_custkey, " +
+        "l_suppkey, o_orderkey, l_orderkey",
+      false,
+      "sharing"
+    ) -> List(2),
+    DiffQuery(
+      "sh10",
+      "SELECT l_orderkey AS k1, o_orderkey AS k2, l_suppkey AS k3, o_custkey AS k4 FROM lineitem " +
+        "JOIN orders ON l_orderkey = o_orderkey WHERE l_quantity < 24 GROUP BY ALL UNION ALL " +
+        "SELECT l_orderkey AS k1, o_orderkey AS k2, l_suppkey AS k3, o_custkey AS k4 FROM " +
+        "lineitem JOIN orders ON l_orderkey = o_orderkey WHERE l_returnflag = 'R' GROUP BY " +
+        "o_custkey, l_suppkey, o_orderkey, l_orderkey",
+      false,
+      "sharing"
+    ) -> List(2),
+    DiffQuery(
+      "sh11",
+      "SELECT (SELECT count(DISTINCT l_suppkey) FROM lineitem WHERE l_quantity < 10) AS a1, " +
+        "(SELECT count(DISTINCT l_suppkey) FROM lineitem WHERE l_quantity > 40) AS a2",
+      false,
+      "sharing"
+    ) -> List(2)
+  )
+
+  /** Statements whose facts must offer no share, with why: a predicate that may raise where the
+    * parts' predicates differ (D4: DuckDB fails closed on arithmetic), two tables, and a CASE whose
+    * THEN may raise, which a cover would run on another part's rows where its WHEN holds (D4).
+    */
+  val SharedNot: List[(DiffQuery, String)] = List(
+    DiffQuery(
+      "shn1",
+      "SELECT (SELECT count(*) FROM lineitem WHERE l_quantity < 10) AS a1, (SELECT count(*) " +
+        "FROM lineitem WHERE l_linenumber * 2 > 7) AS a2",
+      false,
+      "sharing"
+    ) -> "a predicate that may raise",
+    DiffQuery(
+      "shn2",
+      "SELECT (SELECT count(*) FROM lineitem WHERE l_quantity < 10) AS a1, (SELECT count(*) " +
+        "FROM orders WHERE o_totalprice < 1000) AS a2",
+      false,
+      "sharing"
+    ) -> "two tables",
+    DiffQuery(
+      "shn3",
+      "SELECT (SELECT sum(CASE WHEN p_size > 0 THEN CAST(p_container AS INTEGER) ELSE 0 END) " +
+        "FROM part WHERE p_size < 0) AS a1, (SELECT count(*) FROM part WHERE p_size > 10) AS a2",
+      false,
+      "sharing"
+    ) -> "a THEN that can raise on another part's rows (D4)"
+  )
+
+  /** Queries every run holds, whatever its seed and count: [[Raising]], [[Rollups]], [[OneNode]],
+    * [[Reruns]], [[Shared]], then [[SharedNot]].
+    */
+  val Always: List[DiffQuery] =
+    Raising ++ Rollups ++ OneNode.map(_._1) ++ Reruns.map(_._1) ++ Shared.map(_._1) ++
+      SharedNot.map(_._1)
 
   /** TPC-H's tables, as dbgen generates them. */
   lazy val Tpch: Schema = Schema(
@@ -489,6 +731,7 @@ object DifferentialQueries:
       s"SELECT k FROM ($inner) u"
     ,
     key => s"SELECT o_totalprice FROM orders WHERE o_orderkey = $key",
+    seed => shared(seed, SharedCount),
     Always
   )
 
@@ -506,6 +749,15 @@ object DifferentialQueries:
   private def where(rnd: Random, s: Source): String =
     if rnd.nextInt(3) == 0 then ""
     else " WHERE " + some(rnd, s.preds, 1 + rnd.nextInt(2)).mkString(" AND ")
+
+  /** A part's WHERE clause in the shared family: [[where]]'s, or one that keeps few rows (the
+    * source's rare predicate), or one no row passes (its first unique key below zero).
+    */
+  private def partWhere(rnd: Random, s: Source): String =
+    rnd.nextInt(6) match
+      case 0 => s" WHERE ${s.rare}"
+      case 1 => s" WHERE ${s.unique.head} < 0"
+      case _ => where(rnd, s)
 
   /** An aggregate over `s`'s columns, as DuckDB's binder accepts it. */
   private def aggregate(rnd: Random, s: Source): String =
