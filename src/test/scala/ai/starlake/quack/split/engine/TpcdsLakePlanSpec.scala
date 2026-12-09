@@ -65,6 +65,48 @@ class TpcdsLakePlanSpec extends AnyFlatSpec with Matchers:
       }
     }
 
+  it should "share store_sales among q09, q28 and q88, and pin q65 as offered no share" in
+    TpcdsSf1000.Schemas.foreach { s =>
+      val dir     = TpcdsSf1000.Dir.resolve(s)
+      val catalog =
+        new RecordedCatalog(RecordedCatalog.read(Files.readString(dir.resolve("catalog.json"))))
+      val (_, split, engine) = Profiles.find(_._1 == "default").get
+      List("q09", "q28", "q65", "q88").foreach { q =>
+        val text   = Files.readString(dir.resolve(s"$q.facts"))
+        val (d, _) = decide(
+          catalog,
+          text,
+          q,
+          s"USE lake.$s",
+          split,
+          engine,
+          BenchmarkNodes,
+          TpcdsSf1000.Texts.get(q)
+        )
+        val facts = PlanFacts.read(text) match
+          case Right(FactsAnswer.Described(f)) => f
+          case other                           => fail(s"$q: $other")
+        val g = d.plan
+          .filter(_ => d.decision == SplitDecision.Split)
+          .map(_.plan.graph)
+          .getOrElse(fail(s"$q one node: ${d.reason}"))
+        def table(op: Int): Option[String] = facts.op(op).body match
+          case OpBody.Get(_, _, t, _, _, _, _, _) => Some(t)
+          case _                                  => None
+        withClue(s"$s $q: ") {
+          if q == "q65" then
+            // A known limit: DuckDB's UNUSED_COLUMNS narrows one compensation of plan B below plan
+            // A's width, and the finder's width check drops the share. A fix that makes q65 share
+            // fails here, and this pin is then updated to the shared shape.
+            facts.shares shouldBe empty
+            g.shared shouldBe empty
+          else
+            g.shared should not be empty
+            g.stages.count(_.reads.exists(r => table(r.op).contains("store_sales"))) shouldBe 1
+        }
+      }
+    }
+
   it should "keep on one node at scale factor 1000 by default the queries the node does not describe" in
     TpcdsSf1000.Schemas.foreach { s =>
       val label   = s"sf1000 $s n$BenchmarkNodes"

@@ -232,11 +232,31 @@ final class FactsBuilder:
   def delimGet(types: List[String], estimate: Long): Node =
     add(Nil, estimate, types.map(column(_)), OpBody.DelimGet(0))
 
+  /** A projection outputting `consumer`'s own columns (a share's compensation root): no new column.
+    * `from` names, per position, the column of `child` it copies; answered with the node.
+    */
+  def compensation(
+      child: Node,
+      consumer: Node,
+      from: List[Option[Int]]
+  ): (Node, List[Option[Int]]) =
+    add(List(child), ops(consumer.op).estimate, consumer.cols, OpBody.Projection) -> from
+
   /** The facts, `root` (the last operator built) their root. */
   def build(root: Node): PlanFacts =
     val facts = unchecked(root)
     PlanFacts.check(facts).foreach(problem => throw new IllegalStateException(problem))
     facts
+
+  /** The facts, `root` their statement's root and `shares` built after it, checked. */
+  def buildShared(root: Node, shares: List[Share]): PlanFacts =
+    val facts = uncheckedShared(root, shares)
+    PlanFacts.check(facts).foreach(problem => throw new IllegalStateException(problem))
+    facts
+
+  /** [[buildShared]] without the check. */
+  def uncheckedShared(root: Node, shares: List[Share]): PlanFacts =
+    unchecked(root).copy(shares = shares)
 
   /** The facts as built, whether or not they keep [[PlanFacts.check]]: for the planner's own
     * refusal of facts that do not.
@@ -249,5 +269,6 @@ final class FactsBuilder:
       root.cols.map(c => SchemaColumn(s"c$c", typeOf(c))),
       root.cols,
       None,
-      ""
+      "",
+      Nil
     )

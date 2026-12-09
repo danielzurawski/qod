@@ -119,4 +119,13 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
       ),
       SplitConfig(smallTableBytes = 7L, maxOverlap = 1.25)
     )
-    settings shouldBe ai.starlake.quack.split.engine.EngineSettings(4, 3, 5L, 6L, 7L, 1.25, 8L)
+    settings shouldBe ai.starlake.quack.split.engine.EngineSettings(
+      4,
+      3,
+      5L,
+      6L,
+      7L,
+      1.25,
+      8L,
+      ai.starlake.quack.split.engine.ShareChoice.ByCost
+    )

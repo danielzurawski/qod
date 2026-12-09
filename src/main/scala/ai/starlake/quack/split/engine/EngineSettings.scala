@@ -4,7 +4,8 @@ import ai.starlake.quack.{EngineConfig, SplitConfig}
 
 /** What the planner reads of the configuration: the engine block (the dimension bound of key range
   * reads included) and the two split settings it shares with plan B (a small table's bytes, a cut's
-  * overlap).
+  * overlap); and which shares it runs, by cost from the configuration (no key or env var names it:
+  * [[ShareChoice.All]] is for tests only).
   */
 final case class EngineSettings(
     maxStages: Int,
@@ -13,7 +14,8 @@ final case class EngineSettings(
     targetPartitionBytes: Long,
     smallTableBytes: Long,
     maxOverlap: Double,
-    dimensionMaxBytes: Long
+    dimensionMaxBytes: Long,
+    shareChoice: ShareChoice
 )
 
 object EngineSettings:
@@ -25,7 +27,8 @@ object EngineSettings:
       engine.targetPartitionBytes,
       split.smallTableBytes,
       split.maxOverlap,
-      engine.dimensionMaxBytes
+      engine.dimensionMaxBytes,
+      ShareChoice.ByCost
     )
 
   /** The defaults of both blocks. */

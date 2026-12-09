@@ -196,18 +196,19 @@ know `qod_session` and is never routed to either. Nor is a node of an earlier no
 refuses every handle of another version, the probe's included (and a protocol 14 node refuses theirs).
 The handle carries a required `task` (`NodeTask`): `""` for an ordinary statement, and `"facts"` for
 the facts call of the distributed engine ("Distributed queries" below), which qod-node answers with the
-statement's plan facts (format 4, `kPlanFactsVersion`: each filter operator's
-column-against-constant conjuncts as `terms`, and each get's `rowFiltered`, which the hash leaves
-out; `plan_facts.hpp`: the statement planned again without the node's policy insertion, DuckDB's
+statement's plan facts (format 5, `kPlanFactsVersion`: each filter operator's
+column-against-constant conjuncts as `terms`, each get's `rowFiltered`, which the hash leaves out,
+and `shares`, the candidate shared scans ("Shared scans" below), described after the root;
+`plan_facts.hpp`: the statement planned again without the node's policy insertion, DuckDB's
 optimizer restricted to `FactsOptimizerHandling`'s allowlist) once it was decided like any
 statement, one row under the column `plan_facts`; a facts call does not run the statement. A handle
 naming `"plan"`, the earlier splitter's planning call, is refused: that call went with its `split_*`
 code and the `__qod_split` catalog every node attached at start (node protocol 13).
 `split.engine.PlanFacts` reads a facts answer and `split.engine.EnginePlanner` plans it into a
-`StageGraph` (format version 2: stages, the gets each reads whole or by range and the key ranges
-each read keeps, hash, broadcast, gather and range exchanges) or a reason to stay on one node,
-reading the `engine` block (`QOD_ENGINE_*`) plus `QOD_SPLIT_SMALL_TABLE_BYTES` and
-`QOD_SPLIT_MAX_OVERLAP` ("Distributed queries" below).
+`StageGraph` (format version 3: stages, the gets each reads whole or by range and the key ranges
+each read keeps, hash, broadcast, gather and range exchanges, and `shared`, the shares a run takes)
+or a reason to stay on one node, reading the `engine` block (`QOD_ENGINE_*`) plus
+`QOD_SPLIT_SMALL_TABLE_BYTES` and `QOD_SPLIT_MAX_OVERLAP` ("Distributed queries" below).
 `"stage"` runs one task of a distributed run under the handle's `stage` directive (`StageDirective`: the
 run, the exchanges it sends with their partitions, the partitions it reads with the rows each holds, and
 the facts call's `clock`, and the `compression` of the streams it sends), every statement of the
@@ -1219,11 +1220,42 @@ ranges splits answers the plan without ranges (`finish`: a range never makes a p
 none), and a ranged `invalid_graph` is still logged at ERROR. A graph of fewer than two stages is
 `one_node_cheaper` (`StageGraph.tooFewStages`, which the node refuses); a final stage that is not
 last is `invalid_graph`. One node's predicted seconds and the bytes read stay
-those of the whole fact, which favours splitting a narrowed statement; the gather guard judges the
-narrowed bytes (`EnginePlan.readBytes`). The search prices exchanges and the work after a narrowed
+those of the statement's own reads of the whole fact (`Leaves.statementBytes`), which favours
+splitting a narrowed statement; the gather guard judges the narrowed bytes of the reads the chosen
+plan runs (`EnginePlan.readBytes`: the gets it reaches, a chosen share's cover in place of the parts
+it covers). The search prices exchanges and the work after a narrowed
 read on DuckDB's estimates, which a range does not narrow, so a narrowed fact may be read whole by
 one task rather than cut (TPC-DS q17's catalog_sales). The decider's read is pinned to the run's
 snapshot, so a range holds every key the run's tasks meet. `0` turns the reads off.
+
+**Shared scans** (qod-node's `shared_scans.cpp`, `split.engine.Sharing`). The facts call groups the
+parts of a statement that read the same tables through the same joins and groupings, and differ only
+in their predicates, their aggregate calls or the columns they read. The parts are plain aggregates
+over inner joins, filters and projections, and those regions themselves. For each group it builds,
+on a second planning of the statement, a covering part: the shared predicates, the OR of the others,
+each part's calls under its own `FILTER`, and a count per part for grouped parts, whose groups no
+row of the part reaches stay absent. Each part gets a compensation that reads the cover. A group is
+offered only when everything a cover evaluates over rows a part never saw raises nothing
+(`MayRaise`). An aggregate call itself is exempt, as its `FILTER` keeps the part's own rows; its
+arguments, its `FILTER` and its `ORDER BY` keys are not, since DuckDB computes them over every row.
+At most 8 groups are offered. A part that is a materialized CTE's definition is never grouped, since
+it cannot be replaced, and a group is dropped when a later DuckDB pass narrows a compensation's
+columns below its part's width. A cover's references read its columns by position, so a projection
+over the cover keeps the order they had where it was built. A part's own columns can still move
+after the shares are built (a pass that swaps a join's children moves the join's columns, each
+keeping its binding), so each compensation is put in its part's final order, column by column
+through their bindings, and a group whose part's final columns are not the ones recorded before
+that pass is dropped. The planner adds shares greedily while one lowers the predicted time
+(`Sharing.choose`, each round the share that lowers it most); no setting turns sharing off or
+changes how shares are chosen. The
+one-node baseline counts the statement's own reads only, while the gather guard judges the reads the
+chosen plan runs (`EnginePlan.readBytes`). A chosen share's cover runs once, as a CTE definition in
+a stage of its own, and its compensations read its answer; the stage graph names the shares a run
+takes (`shared`). A refused shared plan falls back to the plan with no share, at the same key
+ranges, before the key ranges' own fallback and before one node (`EnginePlanning.sharedRefusal`; a
+shared `invalid_graph` is still logged at ERROR). The writer refuses a share the facts do not offer
+(`bad stage graph: shared`). Sharing never crosses a statement, so never a principal, a snapshot or
+a policy set. Each task applies the node's policies when it binds, the cover's scans included.
 
 **The run** (`split.engine.EngineRunner`, its node calls `edge.quack.QuackEngineNodes`). In order:
 the coordinator and idle nodes that exchange are claimed (`held`, which routing ignores; fewer than 2
@@ -1254,10 +1286,11 @@ open's, `max(planTimeoutMs, 10 s)`; an open that a node refused or failed reads
 `exchange_open_failed`, which cools): owner ruling, load is not the shape's fault. `run_timeout`
 does, and so does `gather_overrun`: a producer's answer that takes a gather closing a partial
 aggregate (its producing stage's root in `OpMode.Partial`, so a split aggregate's partials) past the
-most of 1 GiB, eight times the bytes the planner priced it at and a quarter of the bytes the plan
-reads (`GatherGuard`, over `EnginePlan.plannedBytes` and `EnginePlan.readBytes`, after key ranges)
-ends the run before the gather's one-task reader starts, with one WARN line naming the run, the
-exchange, the bytes and the limit; a gather of a result its producer runs whole is never judged. A
+most of 1 GiB, eight times the bytes the planner priced it at and a quarter of the bytes the chosen
+plan reads (`GatherGuard`, over `EnginePlan.plannedBytes` and `EnginePlan.readBytes`, after key
+ranges and shares) ends the run before the gather's one-task reader starts, with one WARN line
+naming the run, the exchange, the bytes and the limit; a gather of a result its producer runs whole
+is never judged. A
 kill during the writer, the opens or the stages ends the run there. A kill or the run's limit while
 the final stage runs has its node interrupt it:
 the door's call sends a CANCEL_REQUEST on its own connection, again every 200 ms until the call ends

@@ -86,7 +86,10 @@ object KeyRanges:
       term.values.forall(v => !v.contains('\u0000'))
 
   /** The asks of `facts`, measured as `leaves` on `nodes` nodes: none when `dimensionMaxBytes` is
-    * 0; else the largest facts first, at most [[MaxAsks]].
+    * 0; else at most [[MaxAsks]], every ask whose fact the statement's own plan reads before every
+    * ask whose fact a share's cover reads (a cover runs only when the planner shares it, so its ask
+    * never takes the place of one the statement's own plan needs), and among each the largest facts
+    * first.
     */
   def asks(
       facts: PlanFacts,
@@ -103,7 +106,16 @@ object KeyRanges:
           sides(r).flatMap(askOf(facts, leaves, catalog, nodes, settings, parents, r, _))
         )
         .distinct
-        .sortBy(a => (-leaves.byOp(a.fact).bytes, a.fact, a.factColumn.id, a.key.op, a.key.column))
+        .sortBy(a =>
+          (
+            !facts.inStatement(a.fact),
+            -leaves.byOp(a.fact).bytes,
+            a.fact,
+            a.factColumn.id,
+            a.key.op,
+            a.key.column
+          )
+        )
         .take(MaxAsks)
 
   /** For each ask's position in `asks` that `ranges` answers, the asks of one fact column

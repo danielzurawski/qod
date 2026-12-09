@@ -13,9 +13,11 @@
 #include "plan_facts.hpp"
 #include "plan_write.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <string>
@@ -79,7 +81,74 @@ std::string SplitGraph(const Facts &facts, const std::string &column, const std:
 	       "}],\"root\":" + std::to_string(aggregate) +
 	       ",\"tasks\":2},{\"id\":1,\"inputs\":[{\"exchange\":0,\"op\":" + std::to_string(aggregate) +
 	       ",\"slot\":0}],\"ops\":[" + above + "],\"outputs\":[],\"reads\":[],\"root\":" + std::to_string(root) +
-	       ",\"tasks\":1}],\"v\":2}";
+	       ",\"tasks\":1}],\"shared\":[],\"v\":3}";
+}
+
+//! The operator ids under `from` (itself included), in id order, each consumer in `swapped` walked as its
+//! compensation.
+std::vector<int64_t> Walk(const qod::JsonValue &facts, int64_t from,
+                          const std::map<int64_t, int64_t> &swapped = {}) {
+	auto &operators = facts.Get("operators", qod::JsonValue::Kind::ARRAY).array;
+	std::vector<int64_t> out;
+	std::function<void(int64_t)> walk = [&](int64_t id) {
+		auto found = swapped.find(id);
+		if (found != swapped.end()) {
+			walk(found->second);
+			return;
+		}
+		out.push_back(id);
+		for (auto &child : operators[static_cast<size_t>(id)].Get("children", qod::JsonValue::Kind::ARRAY).array) {
+			walk(child.integer);
+		}
+	};
+	walk(from);
+	std::sort(out.begin(), out.end());
+	return out;
+}
+
+//! The facts' first share taken: its cover whole in a stage of one task, gathered into a final stage that runs the
+//! statement with each consumer replaced by its compensation, each reading the gather at its cte_ref.
+std::string SharedGraph(const Facts &facts) {
+	auto &json = facts.json;
+	auto &operators = json.Get("operators", qod::JsonValue::Kind::ARRAY).array;
+	auto type_of = [&](int64_t id) {
+		return operators[static_cast<size_t>(id)].Get("type", qod::JsonValue::Kind::STRING).string;
+	};
+	auto &share = json.Get("shares", qod::JsonValue::Kind::ARRAY).array.at(0);
+	auto cover = share.Get("cover", qod::JsonValue::Kind::INTEGER).integer;
+	std::map<int64_t, int64_t> swapped;
+	std::string inputs;
+	for (auto &consumer : share.Get("consumers", qod::JsonValue::Kind::ARRAY).array) {
+		auto replacement = consumer.Get("replacement", qod::JsonValue::Kind::INTEGER).integer;
+		swapped[consumer.Get("op", qod::JsonValue::Kind::INTEGER).integer] = replacement;
+		auto ref = replacement;
+		while (type_of(ref) != "cte_ref") {
+			ref = operators[static_cast<size_t>(ref)].Get("children", qod::JsonValue::Kind::ARRAY).array.at(0).integer;
+		}
+		inputs += std::string(inputs.empty() ? "" : ",") + "{\"exchange\":0,\"op\":" + std::to_string(ref) +
+		          ",\"slot\":0}";
+	}
+	auto stage = [&](int64_t id, int64_t root, const std::vector<int64_t> &ops, const std::string &stage_inputs,
+	                 const std::string &outputs) {
+		std::string list;
+		std::string reads;
+		for (auto op : ops) {
+			list += std::string(list.empty() ? "" : ",") + "{\"mode\":\"whole\",\"op\":" + std::to_string(op) + "}";
+			if (type_of(op) == "get") {
+				reads += std::string(reads.empty() ? "" : ",") + "{\"cut\":null,\"keep\":[],\"op\":" +
+				         std::to_string(op) + "}";
+			}
+		}
+		return "{\"id\":" + std::to_string(id) + ",\"inputs\":[" + stage_inputs + "],\"ops\":[" + list +
+		       "],\"outputs\":" + outputs + ",\"reads\":[" + reads + "],\"root\":" + std::to_string(root) +
+		       ",\"tasks\":1}";
+	};
+	auto root = json.Get("root", qod::JsonValue::Kind::INTEGER).integer;
+	auto id = share.Get("id", qod::JsonValue::Kind::INTEGER).integer;
+	return "{\"exchanges\":[{\"cut\":null,\"from\":0,\"id\":0,\"keys\":[],\"kind\":\"gather\",\"partitions\":1,"
+	       "\"readers\":[1]}],\"final\":1,\"shared\":[" +
+	       std::to_string(id) + "],\"stages\":[" + stage(0, cover, Walk(json, cover), "", "[0]") + "," +
+	       stage(1, root, Walk(json, root, swapped), inputs, "[]") + "],\"v\":3}";
 }
 
 std::string ClockJson(const qod::JsonValue &facts, int64_t shift = 0) {
@@ -212,6 +281,58 @@ int main() {
 		Expect(SameRows(masked_answer.rows, expected.rows, true), "masked facts written with the masks compose");
 	}
 
+	// Shared scans under a row policy and a mask: the facts are planned without them, every task applies them, the
+	// cover's scan included, so the shared run answers what the statement answers under them, and that differs from
+	// what it answers without them. One part's predicate reads the masked column: the cover's OR of the predicates and
+	// that part's compensation read the masked value, as the statement does. `v < 2` holds for every row masked (v
+	// reads 1) and, of the rows the row policy keeps, only for k = 0 raw, so the rows only that part keeps (k from 300
+	// to 599, k % 5 <> 1) reach the cover through that predicate alone: a cover filtering on raw values would leave
+	// them out, and that part's count with them.
+	{
+		auto shared_sql = std::string("SELECT (SELECT count(*) FROM t WHERE k < 300) AS a, (SELECT sum(v) FROM t WHERE "
+		                              "k >= 600) AS b, (SELECT max(v) FROM t WHERE g = 'g1') AS c, (SELECT count(*) "
+		                              "FROM t WHERE v < 2) AS d");
+		qod_test::MintSpec policed;
+		policed.principal_id = "u-1";
+		policed.exp = now_ms + 60000;
+		policed.row_policies.push_back({"rl", "memory", "main", "t", "k % 2 = 0"});
+		policed.column_policies.push_back({"cp", "memory", "main", "t", "v", "mask", "CAST(1 AS DECIMAL(15,2))"});
+		auto facts_handle = policed;
+		facts_handle.task = "facts";
+		Install(user, qod_test::MintWith(facts_handle), "the policy holder's facts handle");
+		auto shared_facts = Read(ExpectOk(user, shared_sql, "the policy holder's facts call").rows.at(0).at(0));
+		auto &offered = shared_facts.json.Get("shares", qod::JsonValue::Kind::ARRAY).array;
+		Expect(offered.size() == 1,
+		       "the facts offer one share under a policy (" + std::to_string(offered.size()) + " offered)");
+		if (!offered.empty()) {
+			// Every part is a consumer, so none can drop out of the share unseen.
+			auto consumers = offered.at(0).Get("consumers", qod::JsonValue::Kind::ARRAY).array.size();
+			Expect(consumers == 4, "the share under a policy has the four parts as consumers (" +
+			                           std::to_string(consumers) + ")");
+			auto shared_spec = SpecFor(shared_sql, shared_facts, SharedGraph(shared_facts));
+			shared_spec.policies = "[{\"catalog\":\"memory\",\"column\":\"v\",\"schema\":\"main\",\"table\":\"t\"}]";
+			Install(system, HandleFor("system", false, true), "the shared writer's handle");
+			auto written = ExpectOk(system, WriteCall(shared_spec), "the shared writer call");
+			std::vector<qod::StageTask> tasks;
+			for (auto &row : written.rows) {
+				tasks.push_back({std::stoll(row[0]), std::stoll(row[1]), row[2]});
+			}
+			auto parsed = qod::ParseJson(shared_spec.clock);
+			qod::StageClock clock {parsed.Get("start", qod::JsonValue::Kind::INTEGER).integer,
+			                       parsed.Get("timeZone", qod::JsonValue::Kind::STRING).string,
+			                       parsed.Get("calendar", qod::JsonValue::Kind::STRING).string};
+			auto shared_answer =
+			    RunStages(user, qod::ReadStageGraph(qod::ParseJson(shared_spec.graph)), tasks, shared_spec.run, clock,
+			              "a shared run under a policy", false, policed);
+			auto ordinary = policed;
+			Install(user, qod_test::MintWith(ordinary), "the policy holder's ordinary handle");
+			auto alone = ExpectOk(user, shared_sql, "the statement alone under the policy");
+			auto unpoliced = ExpectOk(setup, shared_sql, "the statement alone without the policy");
+			Expect(SameRows(shared_answer.rows, alone.rows, false), "a shared run applies the row policy and the mask");
+			Expect(!SameRows(alone.rows, unpoliced.rows, false), "and the policy changes the answer");
+		}
+	}
+
 	// A failed re-plan is drift, and its error quotes neither a position nor the statement.
 	{
 		ExpectOk(setup, "CREATE TABLE d AS SELECT i::BIGINT AS k, (i % 3)::BIGINT AS g FROM range(100) r(i)", "table d");
@@ -290,8 +411,46 @@ int main() {
 	Install(system, HandleFor("system", false, true), "a spec that is no JSON");
 	ExpectRefused(system, "SELECT * FROM system.main.qod_plan_write('{')", "QoD: bad spec", "a spec that is no JSON");
 	auto bad_graph = spec;
-	bad_graph.graph = "{\"exchanges\":[],\"final\":0,\"stages\":[],\"v\":2}";
+	bad_graph.graph = "{\"exchanges\":[],\"final\":0,\"shared\":[],\"stages\":[],\"v\":3}";
 	Drifts(system, bad_graph, "QoD: bad stage graph", "an empty graph");
+	// A shared scan through the writer: the facts offer a share, the graph takes it, the writer re-plans both plans,
+	// checks the hash and splices it in; the cover reads t once, and the tasks answer what the statement answers.
+	{
+		auto shared_sql = std::string("SELECT (SELECT count(*) FROM t WHERE k < 100) AS a, (SELECT sum(v) FROM t WHERE "
+		                              "k >= 300 AND k < 600) AS b, (SELECT max(ts) FROM t WHERE g = 'g1') AS c");
+		auto shared_facts = FactsCall(user, shared_sql, "a statement offering a share");
+		auto offered = shared_facts.json.GetOptional("shares", qod::JsonValue::Kind::ARRAY);
+		Expect(offered && !offered->array.empty(), "a statement offering a share: the facts offer one");
+		if (offered && !offered->array.empty()) {
+			auto shared_spec = SpecFor(shared_sql, shared_facts, SharedGraph(shared_facts));
+			Install(system, HandleFor("system", false, true), "the shared writer's handle");
+			auto written = ExpectOk(system, WriteCall(shared_spec), "the shared writer call");
+			size_t reads = 0;
+			for (auto &row : written.rows) {
+				for (auto at = row[2].find("memory.main.t "); at != std::string::npos;
+				     at = row[2].find("memory.main.t ", at + 1)) {
+					reads++;
+				}
+			}
+			Expect(written.rows.size() == 2 && reads == 1, "the shared tasks read t once (" + std::to_string(reads) +
+			                                                    " reads in " + std::to_string(written.rows.size()) +
+			                                                    " tasks)");
+			shared_spec.run = NextRun();
+			auto shared_answer = Compose(system, user, shared_spec, "a shared scan through the writer");
+			auto shared_expected = ExpectOk(setup, shared_sql, "the shared statement alone");
+			Expect(!shared_expected.rows.empty() && SameRows(shared_answer.rows, shared_expected.rows, false),
+			       "a shared scan through the writer answers what the statement answers");
+		}
+	}
+	// A share the facts do not offer (the grouped statement offers none): refused before any task is written.
+	auto unoffered = spec;
+	unoffered.graph.replace(unoffered.graph.find("\"shared\":[]"), std::string("\"shared\":[]").size(),
+	                        "\"shared\":[0]");
+	Drifts(system, unoffered, "QoD: bad stage graph: shared", "a share the facts do not offer");
+	auto unsorted = spec;
+	unsorted.graph.replace(unsorted.graph.find("\"shared\":[]"), std::string("\"shared\":[]").size(),
+	                       "\"shared\":[1,0]");
+	Drifts(system, unsorted, "QoD: bad stage graph: shared", "shares out of order");
 	auto bad_cut = spec;
 	bad_cut.graph = SplitGraph(facts, "nope", "500");
 	Drifts(system, bad_cut, "QoD: unrenderable: a cut column the table lacks", "a cut on a column t lacks");
@@ -331,6 +490,27 @@ int main() {
 		                   "the table at the snapshot");
 		Expect(at.rows.size() == 3 && SameRows(lake_answer.rows, at.rows, true),
 		       "the tasks read the table as it was at the run's snapshot");
+		// A shared cover's read is pinned too: it is a get like any other.
+		{
+			auto lake_shared_sql = std::string("SELECT (SELECT count(*) FROM lake.main.l WHERE k < 30) AS a, (SELECT "
+			                                   "sum(k) FROM lake.main.l WHERE k >= 60) AS b");
+			auto lake_shared = FactsCall(user, lake_shared_sql, "a DuckLake statement offering a share");
+			auto offered = lake_shared.json.GetOptional("shares", qod::JsonValue::Kind::ARRAY);
+			Expect(offered && !offered->array.empty(), "a DuckLake statement offering a share: the facts offer one");
+			if (offered && !offered->array.empty()) {
+				auto lake_shared_spec = SpecFor(lake_shared_sql, lake_shared, SharedGraph(lake_shared));
+				lake_shared_spec.snapshot = lake_spec.snapshot;
+				auto shared_answer = Compose(system, user, lake_shared_spec, "a shared DuckLake run at a snapshot");
+				auto shared_at = ExpectOk(setup,
+				                          "SELECT (SELECT count(*) FROM lake.main.l AT (VERSION => " +
+				                              lake_spec.snapshot + ") WHERE k < 30) AS a, (SELECT sum(k) FROM "
+				                              "lake.main.l AT (VERSION => " + lake_spec.snapshot +
+				                              ") WHERE k >= 60) AS b",
+				                          "the shared statement at the snapshot");
+				Expect(shared_at.rows.size() == 1 && SameRows(shared_answer.rows, shared_at.rows, false),
+				       "a shared cover reads the table as it was at the run's snapshot");
+			}
+		}
 		auto travel_sql = "SELECT g, count(*) AS c FROM lake.main.l AT (VERSION => " + lake_spec.snapshot +
 		                  ") GROUP BY g ORDER BY g";
 		auto travel = FactsCall(user, travel_sql, "a caller's time travel");
@@ -339,6 +519,42 @@ int main() {
 		auto travel_spec = lake_spec;
 		travel_spec.sql = travel_sql;
 		Drifts(system, travel_spec, "QoD: caller_time_travel", "the writer refuses a caller's time travel");
+		// A share never spans two snapshots: a statement reading one table at two snapshots is refused before any
+		// share is offered, and a shared run reads its cover at the run's snapshot.
+		auto two_snapshots = "SELECT (SELECT count(*) FROM lake.main.l WHERE k < 10) AS a, (SELECT count(*) FROM "
+		                     "lake.main.l AT (VERSION => " + lake_spec.snapshot + ") WHERE k > 50) AS b";
+		auto two = FactsCall(user, two_snapshots, "one table at two snapshots");
+		Expect(two.json.Get("refusal", qod::JsonValue::Kind::STRING).string == "caller_time_travel",
+		       "one table at two snapshots is refused caller_time_travel");
+		auto lake_shared_sql = std::string("SELECT (SELECT count(*) FROM lake.main.l WHERE k < 10) AS a, "
+		                                   "(SELECT sum(k) FROM lake.main.l WHERE g = 7) AS b");
+		auto lake_shared = FactsCall(user, lake_shared_sql, "a shared DuckLake statement");
+		auto lake_offered = lake_shared.json.GetOptional("shares", qod::JsonValue::Kind::ARRAY);
+		Expect(lake_offered && lake_offered->array.size() == 1,
+		       "a shared DuckLake statement: the facts offer one share");
+		if (lake_offered && !lake_offered->array.empty()) {
+			auto lake_shared_spec = SpecFor(lake_shared_sql, lake_shared, SharedGraph(lake_shared));
+			lake_shared_spec.snapshot = lake_spec.snapshot;
+			Install(system, HandleFor("system", false, true), "the shared DuckLake writer's handle");
+			auto lake_written = ExpectOk(system, WriteCall(lake_shared_spec), "the shared DuckLake writer call");
+			bool pinned_cover = !lake_written.rows.empty();
+			for (auto &row : lake_written.rows) {
+				if (row[0] == "0") {
+					pinned_cover =
+					    pinned_cover && row[2].find("AT (VERSION => " + lake_spec.snapshot + ")") != std::string::npos;
+				}
+			}
+			Expect(pinned_cover, "the cover reads at the run's snapshot");
+			lake_shared_spec.run = NextRun();
+			auto lake_shared_answer = Compose(system, user, lake_shared_spec, "a shared DuckLake run");
+			auto at_snapshot =
+			    ExpectOk(setup,
+			             "SELECT (SELECT count(*) FROM lake.main.l AT (VERSION => " + lake_spec.snapshot +
+			                 ") WHERE k < 10) AS a, (SELECT sum(k) FROM lake.main.l AT (VERSION => " +
+			                 lake_spec.snapshot + ") WHERE g = 7) AS b",
+			             "the statement at the snapshot");
+			Expect(SameRows(lake_shared_answer.rows, at_snapshot.rows, false), "a shared run answers at its snapshot");
+		}
 		// With no snapshot each task would read the table as it is when the task runs: refused.
 		auto unpinned_spec = lake_spec;
 		unpinned_spec.snapshot = "null";

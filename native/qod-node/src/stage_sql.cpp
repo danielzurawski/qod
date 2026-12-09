@@ -1,6 +1,7 @@
 #include "stage_sql.hpp"
 
 #include "handle.hpp"
+#include "shared_scans.hpp"
 #include "stage_functions.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -197,6 +198,24 @@ GraphStage ReadStage(const JsonValue &json) {
 		stage.outputs.push_back(output.integer);
 	}
 	return stage;
+}
+
+//! The shares a graph runs shared: share ids below kMaxShareGroups, strictly increasing (sorted, each once). The
+//! member must be there, an array, even when empty.
+std::vector<int64_t> ReadShared(const JsonValue &json) {
+	auto found = json.object.find("shared");
+	if (found == json.object.end() || found->second.kind != JsonValue::Kind::ARRAY) {
+		Bad("shared");
+	}
+	std::vector<int64_t> shared;
+	for (auto &id : found->second.array) {
+		if (id.kind != JsonValue::Kind::INTEGER || id.integer < 0 ||
+		    id.integer >= static_cast<int64_t>(kMaxShareGroups) || (!shared.empty() && id.integer <= shared.back())) {
+			Bad("shared");
+		}
+		shared.push_back(id.integer);
+	}
+	return shared;
 }
 
 GraphExchange ReadExchange(const JsonValue &json) {
@@ -659,15 +678,13 @@ private:
 		return found->second;
 	}
 
-	//! The definition of the CTE `ref` reads.
+	//! The definition of the CTE `ref` reads: a materialized CTE's child 0, or a share's cover.
 	LogicalOperator &Definition(const LogicalCTERef &ref) const {
-		for (auto op : ids_.operators) {
-			if (op->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
-			    op->Cast<LogicalMaterializedCTE>().table_index.index == ref.cte_index.index) {
-				return *op->children[0];
-			}
+		auto found = ids_.cte_definitions.find(ref.cte_index.index);
+		if (found == ids_.cte_definitions.end() || !found->second) {
+			throw StageRefusal("unrenderable", "a cte_ref without its definition");
 		}
-		throw StageRefusal("unrenderable", "a cte_ref without its definition");
+		return *found->second;
 	}
 
 	//! The operator a stage whose rows `input` carries is rooted at (Assembly.rootOf): the final half's own
@@ -1485,10 +1502,11 @@ private:
 StageGraph ReadStageGraph(const JsonValue &json) {
 	StageGraph graph;
 	try {
-		Members(json, {"exchanges", "final", "stages", "v"}, "the graph");
+		Members(json, {"exchanges", "final", "shared", "stages", "v"}, "the graph");
 		if (Int(json, "v") != kStageGraphVersion) {
 			Bad("version");
 		}
+		graph.shared = ReadShared(json);
 		for (auto &stage : json.Get("stages", JsonValue::Kind::ARRAY).array) {
 			graph.stages.push_back(ReadStage(stage));
 		}
@@ -1757,6 +1775,9 @@ std::vector<StageTask> RenderStages(ClientContext &context, FactsPlan &facts, co
 	if (!facts.plan) {
 		throw StageRefusal("unrenderable", "no plan");
 	}
+	// The shares the graph takes, spliced in before anything reads the plan: each consumer runs through its
+	// compensation, whose cte_ref reads the cover from its own stage.
+	ApplyShares(facts, ids, normalized.shared);
 	return Renderer(context, facts, ids, normalized, run, snapshot).Render();
 }
 

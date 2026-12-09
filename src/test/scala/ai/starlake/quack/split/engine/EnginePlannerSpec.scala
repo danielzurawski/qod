@@ -1247,7 +1247,8 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
         )
       ),
       Nil,
-      0
+      0,
+      Nil
     )
     StageGraph.check(one) shouldBe Some("a graph of fewer than two stages")
     EnginePlanner.judge(facts, one, 1.0, 100.0, EngineSettings.Default, Map.empty, 5L) shouldBe
@@ -1323,11 +1324,19 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
   private def bestOf(prepared: Prepared, ranges: Map[Int, KeyRange]): (StageGraph, Double) =
     val p      = prepared
     val search =
-      new Search(p.facts, EnginePlanner.narrowedLeaves(p, ranges), p.settings, p.cost, p.nodes)
+      new Search(
+        p.facts,
+        EnginePlanner.narrowedLeaves(p, ranges),
+        p.settings,
+        p.cost,
+        p.nodes,
+        Set.empty
+      )
     val keeps = KeyRanges.keepsOf(KeyRanges.byFact(p.asks, ranges))
     search.run() match
-      case Right((best, ctes)) => (Assembly.graph(best.plan, ctes, keeps), search.total(best))
-      case Left(reason)        => fail(s"no plan: $reason")
+      case Right((best, ctes)) =>
+        (Assembly.graph(best.plan, ctes, keeps, Set.empty), search.total(best))
+      case Left(reason) => fail(s"no plan: $reason")
 
   // ---- partitions of a hash exchange ----
 
@@ -1423,7 +1432,7 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       KeyRange.Within(Bound(BigDecimal(1001), "1001"), Bound(BigDecimal(4200), "4200"))
     val planning = EnginePlanner.finish(prepared, Map(0 -> range))
     // One node is priced on the unnarrowed leaves: the fact's 16 GiB and the 1 MiB days.
-    val whole = prepared.leaves.bytesRead
+    val whole = prepared.leaves.statementBytes(prepared.facts)
     whole shouldBe 64L * 256 * 1024 * 1024 + 1024 * 1024
     planning.bytesRead shouldBe Some(whole)
     planning.oneNodeSec shouldBe Some(whole.toDouble / ShapeStats.Gib * Cost.secPerGib)
@@ -1452,11 +1461,12 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     val range =
       KeyRange.Within(Bound(BigDecimal(1001), "1001"), Bound(BigDecimal(4200), "4200"))
     val ranged   = EnginePlanner.finish(prepared, Map(0 -> range))
-    val narrowed = EnginePlanner.narrowedLeaves(prepared, Map(0 -> range)).bytesRead
-    val read     = ranged.outcome.fold(r => fail(s"refused: $r"), _.readBytes)
+    val narrowed =
+      EnginePlanner.narrowedLeaves(prepared, Map(0 -> range)).statementBytes(prepared.facts)
+    val read = ranged.outcome.fold(r => fail(s"refused: $r"), _.readBytes)
     read shouldBe narrowed
     read should be < ranged.bytesRead.get
-    ranged.bytesRead shouldBe Some(prepared.leaves.bytesRead)
+    ranged.bytesRead shouldBe Some(prepared.leaves.statementBytes(prepared.facts))
     val whole = EnginePlanner.finish(prepared, Map.empty)
     whole.outcome.fold(r => fail(s"refused: $r"), _.readBytes) shouldBe whole.bytesRead.get
 
@@ -1506,9 +1516,9 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     )
     val (best, predicted) = bestOf(prepared, ranges)
     best.stages.map(_.tasks) shouldBe List(1)
-    val oneNode = prepared.leaves.bytesRead / ShapeStats.Gib * Cost.secPerGib
+    val oneNode = prepared.leaves.statementBytes(prepared.facts) / ShapeStats.Gib * Cost.secPerGib
     predicted should be < oneNode
-    val narrowed = EnginePlanner.narrowedLeaves(prepared, ranges).bytesRead
+    val narrowed = EnginePlanner.narrowedLeaves(prepared, ranges).statementBytes(prepared.facts)
     EnginePlanner.judge(
       prepared.facts,
       best,
@@ -1526,7 +1536,7 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     val plan = planning.outcome.fold(r => fail(s"refused: $r"), identity)
     plan.graph.stages.size should be >= 2
     plan.graph.stages.flatMap(_.reads).foreach(_.keep shouldBe Nil)
-    plan.readBytes shouldBe prepared.leaves.bytesRead
+    plan.readBytes shouldBe prepared.leaves.statementBytes(prepared.facts)
     planning.oneNodeSec shouldBe Some(oneNode)
 
   it should "answer the narrowed plan, its reads keeping the range, when it splits" in:
@@ -1545,7 +1555,9 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       .outcome
       .fold(r => fail(s"refused: $r"), identity)
     plan.graph shouldBe bestOf(prepared, ranges)._1
-    plan.readBytes shouldBe EnginePlanner.narrowedLeaves(prepared, ranges).bytesRead
+    plan.readBytes shouldBe EnginePlanner
+      .narrowedLeaves(prepared, ranges)
+      .statementBytes(prepared.facts)
     val reads = plan.graph.stages.flatMap(_.reads).filter(_.op == 0)
     reads should not be empty
     reads.foreach(_.keep shouldBe List(KeepSpec("s_day", "BIGINT", Some("1001"), Some("4200"))))
@@ -1565,7 +1577,7 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     EnginePlanner.finish(prepared, Map.empty).outcome shouldBe Left("too_many_stages")
     val planning = EnginePlanner.finish(prepared, Map(0 -> KeyRange.NoKeys))
     planning.outcome shouldBe Left("one_node_cheaper")
-    planning.bytesRead shouldBe Some(prepared.leaves.bytesRead)
+    planning.bytesRead shouldBe Some(prepared.leaves.statementBytes(prepared.facts))
     // The narrowed plan's refusal is the answer itself, not a refusal it fell back from.
     planning.rangedRefusal shouldBe None
 
@@ -1636,8 +1648,9 @@ object EnginePlannerSpec:
     * 10 MiB in one file; then a small table of numbers (a DOUBLE and a DECIMAL), a table of 8 GiB
     * with an INTEGER key written in order of another column, two tables of 8 GiB with a collated
     * text column, written in order of their number, and two of 8 GiB with a DOUBLE and a VARCHAR
-    * column (orders written in order of its key, lineitem in no order), and a table of 800 MiB in
-    * one file whose one BIGINT column a join needs (`wide`).
+    * column (orders written in order of its key, lineitem in no order), a table of 800 MiB in one
+    * file whose one BIGINT column a join needs (`wide`), and a table of 10 MiB in one file with
+    * big's columns (`small_sums`, for shared scans of a small table).
     */
   val Catalog: FakeCatalog = new FakeCatalog(
     List(
@@ -1739,6 +1752,15 @@ object EnginePlannerSpec:
         List("id" -> "int64", "blob" -> "varchar"),
         Some("id"),
         WideRows
+      ),
+      FakeCatalog.Table(
+        "small_sums",
+        SmallRows,
+        1,
+        10 * Mib,
+        List("k" -> "int64", "g" -> "int64", "v" -> "decimal(15,2)", "x" -> "int64"),
+        Some("k"),
+        SmallRows
       )
     )
   )

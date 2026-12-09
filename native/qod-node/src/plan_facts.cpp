@@ -295,8 +295,7 @@ public:
 		JudgeCollations(op);
 		int64_t cte = -1;
 		if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
-			cte = next_cte_++;
-			cte_of_[op.Cast<LogicalMaterializedCTE>().table_index.index] = cte;
+			cte = RegisterCte(op.Cast<LogicalMaterializedCTE>().table_index.index);
 		}
 		int64_t delim = -1;
 		idx_t delim_side = 0;
@@ -344,6 +343,36 @@ public:
 				keys.push_back(JsonString(name));
 			}
 			operators[static_cast<size_t>(get)]["keys"] = JsonArray(std::move(keys));
+		}
+	}
+
+	//! The next cte id, given to the CTE of table index `index`: a materialized CTE's, or a share's.
+	int64_t RegisterCte(idx_t index) {
+		auto cte = next_cte_++;
+		cte_of_[index] = cte;
+		return cte;
+	}
+
+	//! The id `op` was described under, or -1.
+	int64_t IdOfOperator(const LogicalOperator *op) const {
+		for (size_t i = 0; i < visited.size(); i++) {
+			if (visited[i] == op) {
+				return static_cast<int64_t>(i);
+			}
+		}
+		return -1;
+	}
+
+	//! The id the walker gave `binding`, or -1; never makes one.
+	int64_t ColumnIdOf(const ColumnBinding &binding) const {
+		auto found = ids_.find(std::make_pair(binding.table_index.index, binding.column_index.GetIndex()));
+		return found == ids_.end() ? -1 : found->second;
+	}
+
+	//! `from[k]` is described as the column `ids[k]`: a compensation's top answers its consumer's columns.
+	void Alias(const std::vector<ColumnBinding> &from, const std::vector<int64_t> &ids) {
+		for (size_t k = 0; k < from.size() && k < ids.size(); k++) {
+			aliases_[std::make_pair(from[k].table_index.index, from[k].column_index.GetIndex())] = ids[k];
 		}
 	}
 
@@ -427,6 +456,11 @@ private:
 		if (found != ids_.end()) {
 			return found->second;
 		}
+		auto alias = aliases_.find(key);
+		if (alias != aliases_.end()) {
+			ids_[key] = alias->second;
+			return alias->second;
+		}
 		auto id = static_cast<int64_t>(columns.size());
 		ids_[key] = id;
 		columns.push_back({{"id", JsonInt(id)}, {"type", JsonString(type.ToString())}});
@@ -444,8 +478,11 @@ private:
 	}
 
 	//! `binding` is exactly `expr` when it is a bare column reference: "from" and the lineage carry over.
+	//! An aliased binding is its consumer's own column: its "from" and lineage stay as plan A describes them, and the
+	//! share's `from` carries what the compensation copies.
 	void PassThrough(const ColumnBinding &binding, const Expression &expr) {
-		if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+		    aliases_.count(std::make_pair(binding.table_index.index, binding.column_index.GetIndex()))) {
 			return;
 		}
 		auto out = IdOf(binding, expr.GetReturnType());
@@ -923,6 +960,8 @@ private:
 	//! The session's default_collation: every string the plan reads compares under it when not empty.
 	std::string default_collation_;
 	std::map<std::pair<idx_t, idx_t>, int64_t> ids_;
+	//! A compensation's top bindings, each to its consumer's column id (Alias).
+	std::map<std::pair<idx_t, idx_t>, int64_t> aliases_;
 	std::map<int64_t, Lineage> lineage_;
 	std::map<int64_t, std::set<std::string>> key_columns_;
 	std::vector<int64_t> gets_;
@@ -999,6 +1038,54 @@ JsonValue DescribePlanFacts(ClientContext &context, FactsPlan &facts,
 	if (!walker.refusal.empty()) {
 		return Refused(walker.refusal);
 	}
+	// The shares after the root, plan A's ids untouched: each cover, then each of its compensations, whose top is
+	// described with its consumer's output ids.
+	std::vector<JsonValue> shares;
+	std::vector<size_t> share_index;
+	for (size_t s = 0; s < facts.shares.size(); s++) {
+		auto &share = facts.shares[s];
+		auto cte = walker.RegisterCte(share.cte_index.index); // the next cte id, as a materialized CTE gets
+		auto cover = walker.Visit(*share.cover);
+		std::vector<JsonValue> consumers;
+		for (auto &consumer : share.consumers) {
+			auto op = walker.IdOfOperator(consumer.op); // its id in plan A
+			auto &top = *consumer.replacement;
+			auto bindings = top.GetColumnBindings();
+			if (op < 0 || op > root || top.type != LogicalOperatorType::LOGICAL_PROJECTION ||
+			    top.expressions.size() != bindings.size() ||
+			    walker.operators[static_cast<size_t>(op)]["output"].array.size() != bindings.size()) {
+				return Refused("unknown_operator");
+			}
+			std::vector<int64_t> ids;
+			for (auto &column : walker.operators[static_cast<size_t>(op)]["output"].array) {
+				ids.push_back(column.integer);
+			}
+			walker.Alias(bindings, ids);
+			auto replacement = walker.Visit(top);
+			// Per output position, the column of the replacement root's child it copies (-1: computed). Search
+			// follows these edges, as it follows a column's `from`, to carry a hashed reference's partitioning to the
+			// consumer's parent: the root's outputs are the consumer's own columns, whose `from` points into the
+			// statement's plan.
+			std::vector<JsonValue> from;
+			for (auto &expr : top.expressions) {
+				int64_t copied = -1;
+				if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+					copied = walker.ColumnIdOf(expr->Cast<BoundColumnRefExpression>().Binding());
+				}
+				from.push_back(JsonInt(copied));
+			}
+			consumers.push_back(JsonObject(
+			    {{"op", JsonInt(op)}, {"replacement", JsonInt(replacement)}, {"from", JsonArray(std::move(from))}}));
+		}
+		shares.push_back(JsonObject({{"id", JsonInt(static_cast<int64_t>(s))},
+		                             {"cteId", JsonInt(cte)},
+		                             {"cover", JsonInt(cover)},
+		                             {"consumers", JsonArray(std::move(consumers))}}));
+		share_index.push_back(s);
+	}
+	if (!walker.refusal.empty()) {
+		return Refused(walker.refusal);
+	}
 	walker.FillGetKeys();
 	auto result = walker.operators[static_cast<size_t>(root)]["output"];
 	if (result.array.size() != facts.names.size()) {
@@ -1007,6 +1094,16 @@ JsonValue DescribePlanFacts(ClientContext &context, FactsPlan &facts,
 	if (ids) {
 		ids->operators = walker.visited;
 		ids->columns = walker.ColumnIds();
+		ids->cte_definitions.clear();
+		for (auto op : walker.visited) {
+			if (op->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+				ids->cte_definitions[op->Cast<LogicalMaterializedCTE>().table_index.index] = op->children[0].get();
+			}
+		}
+		for (auto &share : facts.shares) {
+			ids->cte_definitions[share.cte_index.index] = share.cover;
+		}
+		ids->shares = share_index;
 	}
 	std::vector<JsonValue> operators;
 	for (auto &op : walker.operators) {
@@ -1043,6 +1140,7 @@ JsonValue DescribePlanFacts(ClientContext &context, FactsPlan &facts,
 	                                         {"columns", JsonArray(std::move(columns))},
 	                                         {"schema", JsonArray(std::move(schema))},
 	                                         {"result", std::move(result)},
+	                                         {"shares", JsonArray(std::move(shares))},
 	                                         {"timeValues", JsonArray(std::move(time_values))}};
 	answer["hash"] = JsonString(Hex(Sha256(CanonicalJson(WithoutUnhashed(JsonObject(answer))))));
 	return JsonObject(std::move(answer));

@@ -78,28 +78,89 @@ object CostModel:
 
 /** The planner's search ("Planner" in the design): bottom-up over the operators (ids are
   * post-order), each keeping its cheapest alternative per distribution; the root's cheapest
-  * alternative in one task wins.
+  * alternative in one task wins. The facts' shares in `shared` run (design, "Search"): each
+  * consumer of one takes its compensation's alternatives, and its cover is planned once, as a CTE
+  * definition its compensations read, its seconds counted once at the root.
   */
 final class Search(
     facts: PlanFacts,
     leaves: Leaves,
     settings: EngineSettings,
     cost: CostModel,
-    nodes: Int
+    nodes: Int,
+    shared: Set[Int]
 ):
   import Search.*
+
+  require(
+    shared.forall(id => facts.share(id).isDefined),
+    s"shares the facts do not offer: ${shared.filterNot(facts.share(_).isDefined).toList.sorted}"
+  )
 
   private val table = mutable.Map[Int, List[Alt]]()
   private val ctes  = mutable.Map[Int, CteDef]()
 
+  /** The shares the plan runs. */
+  private val sharedShares: List[Share] = facts.shares.filter(s => shared(s.id))
+
+  /** Each consumer of a share in `shared`, by its operator: the root of its compensation. */
+  private val replacedBy: Map[Int, Int] =
+    sharedShares.flatMap(_.consumers.map(c => c.op -> c.replacement)).toMap
+
+  /** For a compensation root: its output columns and the child columns each copies. */
+  private val shareEdges: Map[Int, List[(Int, Int)]] =
+    facts.shares
+      .flatMap(_.consumers.map { c =>
+        c.replacement -> facts
+          .op(c.replacement)
+          .output
+          .zip(c.from)
+          .collect { case (o, Some(from)) => from -> o }
+      })
+      .toMap
+
+  /** Each column a compensation root outputs, and the child columns it copies. */
+  private val shareFrom: Map[Int, List[Int]] =
+    shareEdges.values.flatten.toList.groupMap(_._2)(_._1)
+
+  /** Each column a compensation root's child outputs, and the root's columns that copy it. */
+  private val shareTo: Map[Int, List[Int]] =
+    shareEdges.values.flatten.toList.groupMap(_._1)(_._2)
+
+  /** Every operator under a cover or a compensation root of a share in `shared`, those roots
+    * included: a walk with an explicit stack, so no recursion follows the plan's depth.
+    */
+  private val reachedFromShared: Set[Int] =
+    val reached = mutable.Set[Int]()
+    var pending = sharedShares.flatMap(s => s.cover :: s.consumers.map(_.replacement))
+    while pending.nonEmpty do
+      val id = pending.head
+      pending = pending.tail
+      if reached.add(id) then pending = facts.op(id).children ++ pending
+    reached.toSet
+
+  /** The share operators of `shared` (each cover and compensation, children first), then the
+    * statement's own: a consumer of a shared share takes its compensation's alternatives, and the
+    * operators under it are planned and left unread.
+    */
+  private def order: List[FactOp] =
+    val sharedOps = facts.operators.filter(o => !facts.inStatement(o.id) && reachedFromShared(o.id))
+    (sharedOps ++ facts.operators.filter(o => facts.inStatement(o.id))).toList
+
   /** The cheapest plan in one task and every CTE definition it reads, or why none is planned. */
   def run(): Either[String, (Alt, Map[Int, CteDef])] =
-    facts.operators
+    order
       .foldLeft(Right(()): Either[String, Unit]) { (acc, op) =>
-        acc.flatMap(_ => alternatives(op).map(alts => table(op.id) = prune(alts)))
+        acc.flatMap(_ =>
+          replacedBy.get(op.id) match
+            case Some(r) => Right(table(op.id) = table(r))
+            case None    => alternatives(op).map(alts => table(op.id) = prune(alts))
+        )
       }
       .flatMap { _ =>
+        val covers = sharedShares.flatMap(s => ctes.get(s.cteId)).map(_.seconds).sum
         table(facts.root)
+          .map(a => a.copy(closedSec = a.closedSec + covers))
           .collect {
             case a if a.dist == Dist.Single     => a
             case a if a.dist == Dist.Replicated => asSingle(a)
@@ -289,11 +350,13 @@ final class Search(
 
   // ---- CTEs ----
 
-  /** The definition of `cteId`, planned once: its cheapest alternative through its own stage. */
+  /** The definition of `cteId` (a materialized CTE's, or a share's cover), planned once: its
+    * cheapest alternative through its own stage.
+    */
   private def cteDef(cteId: Int): CteDef =
     ctes.getOrElseUpdate(
       cteId, {
-        val definition = facts.cteOf(cteId).get.children.head
+        val definition = facts.cteDefinition(cteId).get
         val best       = table(definition).sortBy(total).head
         CteDef(best, tasksOf(best.dist), total(best))
       }
@@ -311,7 +374,7 @@ final class Search(
   ): Option[Alt] =
     val cteId = ref.body.asInstanceOf[OpBody.CteRef].cteId
     cteDef(cteId)
-    val definition = facts.op(facts.cteOf(cteId).get.children.head)
+    val definition = facts.op(facts.cteDefinition(cteId).get)
     val position   = ref.output.zipWithIndex.toMap
     val defKeys    =
       keys.flatMap(k => position.get(k.col).map(i => k.copy(col = definition.output(i))))
@@ -335,7 +398,8 @@ final class Search(
     }
 
   /** Columns some operator partitions on (an equality join's, a group's, a window partition's, a
-    * distinct's), and every column one of them comes from.
+    * distinct's), and every column one of them comes from: a consumer's output column comes from
+    * the column of its compensation's child it copies.
     */
   private lazy val keyColumns: Set[Int] =
     def col(k: FactKey): Option[Int] = k match
@@ -350,7 +414,8 @@ final class Search(
         case OpBody.Distinct(_, on, _)         => on.flatMap(col)
         case _                                 => Nil
     }.toSet
-    def ancestors(c: Int): List[Int] = c :: facts.column(c).from.toList.flatMap(ancestors)
+    def ancestors(c: Int): List[Int] =
+      c :: (facts.column(c).from.toList ++ shareFrom.getOrElse(c, Nil)).flatMap(ancestors)
     direct.flatMap(ancestors)
 
   // ---- operators ----
@@ -410,8 +475,11 @@ final class Search(
       case Dist.Spread(t, p) => Dist.Spread(t, Placement.carry(p, op.output.toSet, edges))
       case other             => other
 
+  /** The columns `op` copies, each paired with its output column: a compensation root's from its
+    * share's consumer, any other operator's from its columns' lineage.
+    */
   private def fromEdges(op: FactOp): List[(Int, Int)] =
-    op.output.flatMap(o => facts.column(o).from.map(_ -> o))
+    shareEdges.getOrElse(op.id, op.output.flatMap(o => facts.column(o).from.map(_ -> o)))
 
   private def get(op: FactOp): List[Alt] =
     val leaf  = leaves.byOp(op.id)
@@ -810,9 +878,12 @@ final class Search(
     }
     gathered.toList ++ broadcast.toList ++ hashes
 
-  /** Whether `col`, or a column that comes from it, is a key some operator partitions on. */
+  /** Whether `col`, or a column that comes from it (a compensation root's copy of it included), is
+    * a key some operator partitions on.
+    */
   private def keyColumnsFrom(col: Int): Boolean =
-    keyColumns(col) || facts.columns.exists(c => c.from.contains(col) && keyColumnsFrom(c.id))
+    keyColumns(col) || facts.columns.exists(c => c.from.contains(col) && keyColumnsFrom(c.id)) ||
+      shareTo.getOrElse(col, Nil).exists(keyColumnsFrom)
 
 object Search:
 

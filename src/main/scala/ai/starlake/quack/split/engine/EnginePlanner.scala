@@ -5,9 +5,11 @@ import ai.starlake.quack.split.{ShapeStats, SplitCatalogReads}
 /** A distributed plan: its stage graph, the seconds the cost model predicts for it, the bytes it
   * priced each exchange at by exchange id ([[Assembly.plannedBytes]]; none for an exchange a CTE
   * definition feeds), which the run holds every gather closing a partial aggregate to
-  * ([[GatherGuard]]), and `readBytes`, the bytes of files the plan reads: those of the leaves its
-  * search ran over, after pruning and after its key ranges (with no range, the leaves as measured,
-  * so [[EnginePlanning.bytesRead]]), which the guard judges those gathers' share against.
+  * ([[GatherGuard]]), and `readBytes`, the bytes of files the distributed run reads: those of the
+  * gets its plan reaches ([[EnginePlanner.readBytes]]: the statement's own, a chosen share's cover
+  * in place of its consumers) in the leaves its search ran over, after pruning and after its key
+  * ranges, which the guard judges those gathers' share against. With no share and no range, that is
+  * [[EnginePlanning.bytesRead]].
   */
 final case class EnginePlan(
     graph: StageGraph,
@@ -17,23 +19,25 @@ final case class EnginePlan(
 )
 
 /** The planner's answer: the predicted seconds on one node (None when the statement's tables could
-  * not be measured), the bytes its gets read after pruning and before any key range, the whole
-  * facts one node reads (None likewise), and the plan, or why there is none: a refusal code of the
-  * facts, `facts_unreadable` (an answer that could not be read, or facts that break the format's
-  * invariants), `plan_too_deep` (operators or column lineage deeper than [[PlanFacts.MaxDepth]]),
-  * `facts_too_large` (text past [[PlanFacts.MaxTextBytes]], or a join past
-  * [[PlanFacts.MaxJoinConditions]] conditions), `nodes_busy`, `unknown_size`, `multi_catalog`,
+  * not be measured), the bytes the statement's own gets read after pruning and before any key range
+  * ([[Leaves.statementBytes]]), what one node reads (None likewise), and the plan, or why there is
+  * none: a refusal code of the facts, `facts_unreadable` (an answer that could not be read, or
+  * facts that break the format's invariants), `plan_too_deep` (operators or column lineage deeper
+  * than [[PlanFacts.MaxDepth]]), `facts_too_large` (text past [[PlanFacts.MaxTextBytes]], or a join
+  * past [[PlanFacts.MaxJoinConditions]] conditions), `nodes_busy`, `unknown_size`, `multi_catalog`,
   * `delim_join`, `no_plan`, `too_many_stages`, `invalid_graph` (a graph breaking the format's rules
   * or not running the facts whole) or `one_node_cheaper`. Each is a refusal: the statement stays on
   * one node. `rangedRefusal`: when the answer is the plan with no key range because the plan its
   * ranges narrowed was refused ([[EnginePlanner.finish]]), that refusal, so that an `invalid_graph`
-  * only a range's keeps bring is still reported.
+  * only a range's keeps bring is still reported. `sharedRefusal`: likewise when the answer is the
+  * plan with no share because the plan running the chosen shares was refused.
   */
 final case class EnginePlanning(
     oneNodeSec: Option[Double],
     outcome: Either[String, EnginePlan],
     bytesRead: Option[Long] = None,
-    rangedRefusal: Option[String] = None
+    rangedRefusal: Option[String] = None,
+    sharedRefusal: Option[String] = None
 )
 
 /** What the planner measured before the key range read: the checked facts, their gets measured at
@@ -156,18 +160,20 @@ object EnginePlanner:
 
   /** The second step: the facts' leaves narrowed to the key ranges `ranges` answers (by the ask's
     * position in `prepared.asks`, as [[KeyRangeSql.read]] answers), searched and judged, every read
-    * of a fact keeping its ranges; one node's seconds and the bytes read are the unnarrowed leaves'
-    * (one node reads the whole facts), the plan's [[EnginePlan.readBytes]] the narrowed leaves'
-    * (what the distributed run reads). With no range it searches the leaves as measured and no read
-    * keeps anything. A key range never makes a plan worse than none: when `ranges` holds one and
-    * the narrowed plan is refused (any reason) while the plan with no range splits, it answers the
-    * plan with no range, exactly as `finish(prepared, Map.empty)` answers it (no read keeping
-    * anything, its `readBytes` unnarrowed), since the search prices the work after a narrowed read
-    * on DuckDB's unnarrowed estimates and can then find one task cheapest, a graph no node runs.
-    * That answer carries the narrowed plan's refusal as its `rangedRefusal`, so that the caller
-    * still reports an `invalid_graph` only the ranges' keeps bring. When both are refused it
-    * answers the narrowed plan's refusal. A failure of the catalog while narrowing is not an
-    * answer: it throws out of [[Leaves.narrowed]], for the caller to map.
+    * of a fact keeping its ranges; one node's seconds and the bytes read are those of the
+    * statement's own gets in the unnarrowed leaves (what one node reads,
+    * [[Leaves.statementBytes]]), the plan's [[EnginePlan.readBytes]] those of the gets its plan
+    * reaches in the narrowed leaves (what the distributed run reads, [[readBytes]]). With no range
+    * it searches the leaves as measured and no read keeps anything. A key range never makes a plan
+    * worse than none: when `ranges` holds one and the narrowed plan is refused (any reason) while
+    * the plan with no range splits, it answers the plan with no range, exactly as
+    * `finish(prepared, Map.empty)` answers it (no read keeping anything, its `readBytes` read in
+    * the unnarrowed leaves), since the search prices the work after a narrowed read on DuckDB's
+    * unnarrowed estimates and can then find one task cheapest, a graph no node runs. That answer
+    * carries the narrowed plan's refusal as its `rangedRefusal`, so that the caller still reports
+    * an `invalid_graph` only the ranges' keeps bring. When both are refused it answers the narrowed
+    * plan's refusal. A failure of the catalog while narrowing is not an answer: it throws out of
+    * [[Leaves.narrowed]], for the caller to map.
     */
   def finish(prepared: Prepared, ranges: Map[Int, KeyRange]): EnginePlanning =
     val ranged = finishWith(prepared, ranges)
@@ -177,13 +183,21 @@ object EnginePlanner:
       if unranged.outcome.isRight then unranged.copy(rangedRefusal = ranged.outcome.left.toOption)
       else ranged
 
-  /** The predicted seconds on one node: the whole facts as measured, before any key range, at the
-    * pool's rate. Every answer of [[finish]] for `prepared` carries it, whatever the ranges.
+  /** The predicted seconds on one node: the statement's own gets as measured
+    * ([[Leaves.statementBytes]]: a share's cover is a way to run the statement, not part of what
+    * one node reads), before any key range, at the pool's rate. Every answer of [[finish]] for
+    * `prepared` carries it, whatever the ranges.
     */
   def oneNodeSec(prepared: Prepared): Double =
-    prepared.leaves.bytesRead / ShapeStats.Gib * prepared.cost.secPerGib
+    prepared.leaves.statementBytes(prepared.facts) / ShapeStats.Gib * prepared.cost.secPerGib
 
-  /** [[finish]] over exactly `ranges`, with no fallback. */
+  /** [[finish]] over exactly `ranges`, with no key range fallback: the shares chosen as the
+    * settings say ([[Sharing.choose]]), each set searched over the narrowed leaves, and the chosen
+    * plan judged. When it runs a share and is refused (any reason: a cover's stage can take a plan
+    * past `maxStages`) while the plan with no share splits, that plan is the answer, carrying the
+    * chosen plan's refusal as its `sharedRefusal`; when both are refused, the chosen plan's refusal
+    * is the answer.
+    */
   private def finishWith(prepared: Prepared, ranges: Map[Int, KeyRange]): EnginePlanning =
     val p       = prepared
     val oneNode = oneNodeSec(p)
@@ -191,21 +205,35 @@ object EnginePlanner:
     val keeps   = KeyRanges.keepsOf(byFact)
     val leaves  =
       Leaves.narrowed(p.facts, p.leaves, byFact, p.catalog, p.nodes, p.settings)
-    val search  = new Search(p.facts, leaves, p.settings, p.cost, p.nodes)
-    val outcome = search.run().flatMap { (best, ctes) =>
-      val graph     = Assembly.graph(best.plan, ctes, keeps)
-      val predicted = search.total(best)
+    def judged(s: Shared): Either[String, EnginePlan] =
       judge(
         p.facts,
-        graph,
-        predicted,
+        Assembly.graph(s.best.plan, s.ctes, keeps, s.shared),
+        s.seconds,
         oneNode,
         p.settings,
-        Assembly.plannedBytes(best.plan, ctes, keeps),
-        leaves.bytesRead
+        Assembly.plannedBytes(s.best.plan, s.ctes, keeps),
+        readBytes(p.facts, leaves, s.shared)
       )
-    }
-    EnginePlanning(Some(oneNode), outcome, Some(p.leaves.bytesRead))
+    val choice = Sharing.choose(
+      p.facts,
+      p.settings.shareChoice,
+      s => new Search(p.facts, leaves, p.settings, p.cost, p.nodes, s)
+    )
+    val (outcome, sharedRefusal) = choice match
+      case Left(reason) => (Left(reason), None)
+      case Right(c)     =>
+        val chosen = judged(c.chosen)
+        if chosen.isRight || c.chosen.shared.isEmpty then (chosen, None)
+        else
+          val unshared = judged(c.unshared)
+          if unshared.isRight then (unshared, chosen.left.toOption) else (chosen, None)
+    EnginePlanning(
+      Some(oneNode),
+      outcome,
+      Some(p.leaves.statementBytes(p.facts)),
+      sharedRefusal = sharedRefusal
+    )
 
   /** The leaves [[finish]] searches over for `ranges`. A failure of the catalog throws, for the
     * caller to map.
@@ -244,32 +272,59 @@ object EnginePlanner:
     else if predictedSec >= oneNodeSec then Left("one_node_cheaper")
     else Right(EnginePlan(graph, predictedSec, plannedBytes, readBytes))
 
-  /** Whether `graph` runs the facts whole, as the first gap: every operator the statement reaches
-    * runs in exactly one stage whole, or partial in one stage and final in a later one; nothing
-    * else runs (no materialized CTE, nor an operator of a definition no staged reference reads);
-    * and each staged CTE reference reads, at its slot 0, an exchange fed by the stage whose root is
-    * its CTE's definition. The operators reached are the root's subtree, a materialized CTE
-    * contributing its body only, and a reference its CTE's definition. Assumes facts that keep
-    * [[PlanFacts.check]].
+  /** The operators a plan running the facts' shares `shared` (each one the facts offer) reaches:
+    * the root's subtree, a materialized CTE contributing its body only, a consumer of a share in
+    * `shared` its compensation instead (the consumer itself not reached), and a reference its CTE's
+    * definition (a share's cover for a share's CTE). Assumes facts that keep [[PlanFacts.check]].
     */
-  private[engine] def runsWhole(facts: PlanFacts, graph: StageGraph): Option[String] =
-    def definitionOf(cteId: Int): Option[Int] = facts.cteOf(cteId).map(_.children.head)
-    val reached                               = scala.collection.mutable.Set[Int]()
-    val readCtes                              = scala.collection.mutable.Set[Int]()
-    var pending                               = List(facts.root)
+  private[engine] def reached(facts: PlanFacts, shared: Iterable[Int]): Set[Int] =
+    val replaced = shared
+      .flatMap(facts.share(_).toList)
+      .flatMap(_.consumers.map(c => c.op -> c.replacement))
+      .toMap
+    val found    = scala.collection.mutable.Set[Int]()
+    val readCtes = scala.collection.mutable.Set[Int]()
+    var pending  = List(facts.root)
     while pending.nonEmpty do
       val id = pending.head
       pending = pending.tail
       val op = facts.op(id)
       op.body match
-        case OpBody.MaterializedCte(_) => pending = op.children(1) :: pending
-        case OpBody.CteRef(cteId)      =>
-          reached += id
-          if readCtes.add(cteId) then pending = definitionOf(cteId).toList ++ pending
+        case _ if replaced.contains(id) => pending = replaced(id) :: pending
+        case OpBody.MaterializedCte(_)  => pending = op.children(1) :: pending
+        case OpBody.CteRef(cteId)       =>
+          found += id
+          if readCtes.add(cteId) then pending = facts.cteDefinition(cteId).toList ++ pending
         case _ =>
-          reached += id
+          found += id
           pending = op.children ++ pending
-    val runs = graph.stages
+    found.toSet
+
+  /** The bytes a plan running the facts' shares `shared` reads: those of the gets it [[reached]],
+    * as `leaves` holds them (after pruning, and after the key ranges `leaves` were narrowed to). A
+    * shared plan reads each chosen cover's gets in place of its consumers'.
+    */
+  private[engine] def readBytes(facts: PlanFacts, leaves: Leaves, shared: Iterable[Int]): Long =
+    reached(facts, shared).iterator.flatMap(leaves.byOp.get).map(_.bytes).sum
+
+  /** Whether `graph` runs the facts whole, as the first gap: every share it names is one the facts
+    * offer; every operator the plan running those shares reaches ([[reached]]) runs in exactly one
+    * stage whole, or partial in one stage and final in a later one; nothing else runs (no
+    * materialized CTE, nor an operator of a definition no staged reference reads, nor a consumer of
+    * a share the graph names); and each staged CTE reference reads, at its slot 0, an exchange fed
+    * by the stage whose root is its CTE's definition. Assumes facts that keep [[PlanFacts.check]].
+    */
+  private[engine] def runsWhole(facts: PlanFacts, graph: StageGraph): Option[String] =
+    graph.shared.find(facts.share(_).isEmpty) match
+      case Some(id) => Some(s"the graph shares $id, which the facts do not offer")
+      case None     => runsReached(facts, graph, reached(facts, graph.shared))
+
+  /** [[runsWhole]] once the graph's shares are known to be the facts' own, `reached` the operators
+    * its plan reaches.
+    */
+  private def runsReached(facts: PlanFacts, graph: StageGraph, reached: Set[Int]): Option[String] =
+    def definitionOf(cteId: Int): Option[Int] = facts.cteDefinition(cteId)
+    val runs                                  = graph.stages
       .flatMap(s => s.ops.map(o => o.op -> (o.mode, s.id)))
       .groupMap(_._1)(_._2)
     def once(uses: List[(OpMode, Int)]): Boolean = uses match

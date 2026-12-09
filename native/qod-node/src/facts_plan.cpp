@@ -1,6 +1,8 @@
 #include "facts_plan.hpp"
 
 #include "describer.hpp"
+#include "facts_expressions.hpp"
+#include "shared_scans.hpp"
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/error_data.hpp"
@@ -128,7 +130,9 @@ FactsOptimizer FactsOptimizerHandling(OptimizerType type) {
 }
 
 unique_ptr<LogicalOperator> OptimizeForFacts(Binder &binder, ClientContext &context, unique_ptr<LogicalOperator> plan,
-                                             const std::function<void(LogicalOperator &)> &at_join_elimination) {
+                                             const std::function<void(LogicalOperator &)> &at_join_elimination,
+                                             const std::function<void(unique_ptr<LogicalOperator> &)> &at_shares,
+                                             const std::function<void(LogicalOperator &)> &before_build_side) {
 	// The optimizer object only holds the context, the binder and the expression rewriter's rules: nothing here
 	// goes through Optimizer::Optimize, whose disabled_optimizers check reads the database's global setting.
 	Optimizer optimizer(binder, context);
@@ -197,6 +201,9 @@ unique_ptr<LogicalOperator> OptimizeForFacts(Binder &binder, ClientContext &cont
 	});
 	// Where the node runs JOIN_ELIMINATION, which the facts leave out: after JOIN_ORDER, before UNUSED_COLUMNS.
 	at_join_elimination(*plan);
+	// Where the shared scans' groups are found (plan A) and their covers built (plan B): after JOIN_ORDER, before
+	// UNUSED_COLUMNS, so a cover's columns are pruned to what its references read.
+	at_shares(plan);
 	run(OptimizerType::UNUSED_COLUMNS, [&] {
 		RemoveUnusedColumns unused(optimizer);
 		unused.VisitOperator(plan);
@@ -205,6 +212,10 @@ unique_ptr<LogicalOperator> OptimizeForFacts(Binder &binder, ClientContext &cont
 		RemoveDuplicateGroups remove(optimizer);
 		remove.VisitOperator(*plan);
 	});
+	// Where plan A's blocks record their column order: UNUSED_COLUMNS and DUPLICATE_GROUPS have cut their columns to
+	// what is read and numbered them as they stay, and BUILD_SIDE_PROBE_SIDE may now swap a join's children, which
+	// moves its columns, each keeping its binding.
+	before_build_side(*plan);
 	run(OptimizerType::BUILD_SIDE_PROBE_SIDE, [&] {
 		BuildProbeSideOptimizer build_probe(context, *plan);
 		build_probe.VisitOperator(*plan);
@@ -695,141 +706,6 @@ bool HoldsGroupedExactAverage(LogicalOperator &op) {
 	return false;
 }
 
-//! What the side walk looks for: whether one expression, its children aside, is of the kind asked.
-using ExpressionTest = std::function<bool(const Expression &)>;
-
-//! Whether `expr` or an expression under it is one `test` answers true for.
-bool Holds(const Expression &expr, const ExpressionTest &test) {
-	if (test(expr)) {
-		return true;
-	}
-	bool found = false;
-	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { found = found || Holds(child, test); });
-	return found;
-}
-
-//! Whether `expr` is a call of a VOLATILE function.
-bool IsVolatileCall(const Expression &expr) {
-	return expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-	       expr.Cast<BoundFunctionExpression>().Function().GetStability() == FunctionStability::VOLATILE;
-}
-
-//! Whether `expr`, its children aside, is a test that raises nothing over operands that raise nothing: a comparison
-//! (IS [NOT] DISTINCT FROM included), BETWEEN, AND, OR, NOT, IS NULL or IS NOT NULL. DuckDB 2.0.1 binds a comparison
-//! and BETWEEN as functions, of their own expression types.
-bool IsRaiseFreeTest(const Expression &expr) {
-	switch (expr.GetExpressionClass()) {
-	case ExpressionClass::BOUND_CONJUNCTION:
-		return expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
-		       expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR;
-	case ExpressionClass::BOUND_OPERATOR:
-		return expr.GetExpressionType() == ExpressionType::OPERATOR_NOT ||
-		       expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
-		       expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL;
-	case ExpressionClass::BOUND_FUNCTION:
-		return BoundComparisonExpression::IsComparison(expr) ||
-		       expr.GetExpressionType() == ExpressionType::COMPARE_BETWEEN;
-	default:
-		return false;
-	}
-}
-
-//! Whether `expr` is a column reference, a constant or a test IsRaiseFreeTest names: an operand such a test reads
-//! without raising.
-bool IsRaiseFreeOperand(const Expression &expr) {
-	switch (expr.GetExpressionClass()) {
-	case ExpressionClass::BOUND_COLUMN_REF:
-	case ExpressionClass::BOUND_REF:
-	case ExpressionClass::BOUND_CONSTANT:
-		return true;
-	default:
-		return IsRaiseFreeTest(expr);
-	}
-}
-
-//! Whether `expr` may raise when it runs, its children aside (Holds looks at them): anything but a column reference, a
-//! constant, a TRY_CAST, which answers NULL where its cast fails, and a test IsRaiseFreeTest names whose operands are
-//! all IsRaiseFreeOperand. Fail closed: every other expression counts, whatever it calls, a cast that cannot fail
-//! included, and so does such a test over anything else, a TRY_CAST or an implicit cast included.
-bool MayRaise(const Expression &expr) {
-	switch (expr.GetExpressionClass()) {
-	case ExpressionClass::BOUND_COLUMN_REF:
-	case ExpressionClass::BOUND_REF:
-	case ExpressionClass::BOUND_CONSTANT:
-		return false;
-	default:
-		break;
-	}
-	if (IsRaiseFreeTest(expr)) {
-		bool operands_raise_free = true;
-		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-			operands_raise_free = operands_raise_free && IsRaiseFreeOperand(child);
-		});
-		return !operands_raise_free;
-	}
-	return !(BoundCastExpression::IsCast(expr) && BoundCastExpression::IsTryCast(expr.Cast<BoundFunctionExpression>()));
-}
-
-//! Whether an expression of `op` itself, a scan's pushed filters included, holds one `test` answers true for. A
-//! filter of another kind than an expression counts as one that does.
-bool OperatorHolds(LogicalOperator &op, const ExpressionTest &test) {
-	bool found = false;
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
-		found = found || Holds(**expr, test);
-	});
-	if (found || op.type != LogicalOperatorType::LOGICAL_GET) {
-		return found;
-	}
-	auto filter_holds = [&](const TableFilter &filter) {
-		return filter.filter_type != TableFilterType::EXPRESSION_FILTER ||
-		       Holds(*ExpressionFilter::GetExpressionFilter(filter, "plan facts").expr, test);
-	};
-	auto &filters = op.Cast<LogicalGet>().table_filters;
-	for (auto &entry : filters) {
-		if (filter_holds(entry.Filter())) {
-			return true;
-		}
-	}
-	for (auto &filter : filters.GetMultiColumnFilters()) {
-		if (filter_holds(*filter)) {
-			return true;
-		}
-	}
-	return false;
-}
-
-//! Whether `op`, an operator under it or a CTE they read (by its index, in `ctes`: a materialized CTE's definition, a
-//! recursive CTE's both parts) holds an expression `test` answers true for (OperatorHolds). A CTE read whose CTE is
-//! not in `ctes` counts as one that does.
-bool SubtreeHolds(LogicalOperator &op, const unordered_map<TableIndex, LogicalOperator *> &ctes,
-                  unordered_set<TableIndex> &read, const ExpressionTest &test) {
-	if (OperatorHolds(op, test)) {
-		return true;
-	}
-	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
-		auto index = op.Cast<LogicalCTERef>().cte_index;
-		auto definition = ctes.find(index);
-		if (definition == ctes.end()) {
-			return true;
-		}
-		if (read.insert(index).second) {
-			auto &cte = *definition->second;
-			auto parts = cte.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ? 1 : cte.children.size();
-			for (idx_t i = 0; i < parts; i++) {
-				if (SubtreeHolds(*cte.children[i], ctes, read, test)) {
-					return true;
-				}
-			}
-		}
-	}
-	for (auto &child : op.children) {
-		if (SubtreeHolds(*child, ctes, read, test)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 //! Adds to `tables` the table index of every column the expressions of `op` itself read, as DuckDB 2.0.1's
 //! JoinElimination collects its ref_table_ids (VisitOperatorExpressions, children of expressions included).
 void ReadTables(LogicalOperator &op, unordered_set<TableIndex> &tables) {
@@ -1201,6 +1077,9 @@ FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 	if (!facts.refusal.empty()) {
 		return facts;
 	}
+	// tests/shared_scans_engine_test.cpp's PlanAOf copies the steps from here to the OptimizeForFacts call below (the
+	// decorrelation, the optimizers and the three hooks) to hand PlanShares groups and gets it alters: keep it in step
+	// with any change to them.
 	auto plan = std::move(bound.plan);
 	// As Planner::CreatePlan does after its post-bind extensions, which this bind never ran.
 	RecursiveDependentJoinPlanner::Plan(*facts.binder, plan);
@@ -1215,8 +1094,19 @@ FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 	// A side the node may remove because nothing reads it is looked for where the node runs JoinElimination, before
 	// UNUSED_COLUMNS drops what reads it, and after the facts optimizers.
 	bool raising_side = false;
-	plan = OptimizeForFacts(*facts.binder, context, std::move(plan),
-	                        [&](LogicalOperator &at) { raising_side = RaisingOnUnreadEliminableSide(at); });
+	// Plan A's groups, found where plan B builds their covers (PlanShares): plan A itself is only read.
+	std::vector<ShareGroup> groups;
+	std::map<idx_t, ScanOf> gets;
+	plan = OptimizeForFacts(
+	    *facts.binder, context, std::move(plan),
+	    [&](LogicalOperator &at) { raising_side = RaisingOnUnreadEliminableSide(at); },
+	    [&](unique_ptr<LogicalOperator> &at) {
+		    groups = FindShareGroups(context, *at);
+		    if (!groups.empty()) {
+			    gets = PlanGets(*at);
+		    }
+	    },
+	    [&](LogicalOperator &at) { RecordBlockOrders(at, groups); });
 	if (VolatileOnEliminableSide(*plan)) {
 		facts.refusal = "volatile_function";
 		return facts;
@@ -1228,6 +1118,9 @@ FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 	facts.time_values = std::move(functions.values);
 	facts.plan = std::move(plan);
 	facts.plan->ResolveOperatorTypes();
+	if (!groups.empty()) {
+		PlanShares(context, sql, facts, groups, gets);
+	}
 	return facts;
 }
 

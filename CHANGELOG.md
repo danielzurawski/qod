@@ -9,9 +9,10 @@
   included, so it is never routed to until it restarts; on Kubernetes pull this release's node
   image, and fleet servers need this release's `qod fleet join`. Only a node of this protocol reads
   the task a handle now carries, which is why an older one may not serve. A protocol 14 node of an
-  earlier snapshot build answers plan facts format 2 or 3 (started before grouping sets were
-  distributed, or before key ranges), so its statements run on one node (`facts_unreadable`) until
-  it restarts; this release's stage graphs are format 2, which carry the key range each read keeps.
+  earlier snapshot build answers plan facts format 2, 3 or 4 (started before grouping sets were
+  distributed, before key ranges, or before shared scans), so its statements run on one node
+  (`facts_unreadable`) until it restarts; this release's plan facts are format 5 and its stage
+  graphs format 3, which carry the key range each read keeps and the shares a run takes.
 - **Liquibase 0062 names every stored row policy and is one way.** Each policy becomes `<role>_all`
   (the role name lowercased, cut to 50 characters; `_2`, `_3` on a clash within a table). Rolling
   back needs a restore, so back up the control-plane database first.
@@ -86,6 +87,9 @@
   default 64 MiB, `0` turns the reads off) bounds the dimension read. A read that fails, is refused
   or takes too long, or a range that would keep the statement from splitting, plans the statement as
   before.
+- **Distributed queries read a table once for parts of one statement that read it under other
+  predicates, other calls or other columns (shared scans).** The planner decides by cost which
+  parts to share. A shared part runs once, in a stage of its own, and every part reads its answer.
 - **How a statement ran, in the console.** A click on a statement in Audit > Statements or Profile >
   Recent statements opens a detail drawer: who ran it, its timings and error, its SQL as sent (a
   "show as sent" box, checked by default, lays it out on several lines when cleared; a copy button)
@@ -116,6 +120,9 @@
 
 ### Changed
 
+- **The console's pages take the whole width beside the sidebar.** They were held to 1280 px and
+  centered, which left empty margins on a wide screen while tables and stage graphs scrolled.
+  Quick Connect keeps its own 960 px column.
 - **HA refuses to boot with `QOD_LEADER_RETRY_SEC` outside 1 to 60 seconds.** The HA lock
   sessions' timeouts are multiples of it (see Fixed), and 0 left them without one.
 - **HA needs PostgreSQL 14 or later for the control plane.** The coordinator's heartbeat deadline
