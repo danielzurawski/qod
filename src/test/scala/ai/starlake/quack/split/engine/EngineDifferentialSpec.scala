@@ -32,11 +32,17 @@ import scala.sys.process.{Process, ProcessLogger}
   * one node) is listed with its reason, not failed. An ordered query is compared in order, but for
   * the ones in [[TpcdsTies]], compared on what they determine.
   *
-  * `QOD_DIFF_SEED` (default 1) and `QOD_DIFF_COUNT` (default 160) pick the generated queries (every
-  * run also holds [[DifferentialQueries.Always]]), `QOD_DIFF_TPCDS` (comma-separated names, default
-  * all 99) the TPC-DS ones. Needs `stage_sql_diff_test` (a qod-node build with
-  * `-DQOD_NODE_TESTS=ON`: beside `QOD_NODE_BIN`, or `QOD_NODE_DIFF_TEST`) and DuckDB's `tpch` and
-  * `tpcds` extensions; cancels without them.
+  * The same families are generated over [[EventsData]], a data set unlike TPC's (a hot key, NULL
+  * keys, UUID and case-sensitive VARCHAR join keys, a `NOT IN` list holding a NULL), built by
+  * `--setup` and planned over each of its two layouts ([[EventsData.Layouts]]: files in key order,
+  * and in arrival order, where no join key cuts), under both profiles.
+  *
+  * `QOD_DIFF_SEED` (default 1) and `QOD_DIFF_COUNT` (default 160) pick the generated queries, over
+  * TPC-H and over the events alike (every run also holds [[DifferentialQueries.Always]], and
+  * [[EventsData.Always]] over the events), `QOD_DIFF_TPCDS` (comma-separated names, default all 99)
+  * the TPC-DS ones. Needs `stage_sql_diff_test` (a qod-node build with `-DQOD_NODE_TESTS=ON`:
+  * beside `QOD_NODE_BIN`, or `QOD_NODE_DIFF_TEST`) and DuckDB's `tpch` and `tpcds` extensions;
+  * cancels without them.
   */
 class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
   import EngineDifferentialSpec.*
@@ -45,6 +51,8 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
   private lazy val count = sys.env.get("QOD_DIFF_COUNT").map(_.toInt).getOrElse(160)
 
   private lazy val queries = DifferentialQueries.generate(seed, count)
+
+  private lazy val eventsQueries = DifferentialQueries.generate(seed, count, EventsData.Queries)
 
   private lazy val tpcdsNames: List[String] = sys.env
     .get("QOD_DIFF_TPCDS")
@@ -257,6 +265,91 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
       }
   }
 
+  behavior of "the generated queries over a data set unlike TPC's (EventsData)"
+
+  they should "be the same for a seed, uniquely named, of every family" in {
+    DifferentialQueries.generate(seed, count, EventsData.Queries) shouldBe eventsQueries
+    eventsQueries.map(_.name).distinct.size shouldBe count + EventsData.Always.size
+    eventsQueries.take(count).map(_.family).toSet shouldBe DifferentialQueries.Families.toSet
+    all(eventsQueries.map(_.sql)) should not include "\n"
+  }
+
+  they should "all bind, each answering its facts" in withEventsFacts { (_, dir) =>
+    val refused = eventsQueries.flatMap(q => refusal(dir, q.name).map(r => (q, r)))
+    withClue(refused.map((q, r) => s"${q.name}: $r\n  ${q.sql}").mkString("\n", "\n", "\n")) {
+      refused shouldBe empty
+    }
+  }
+
+  for
+    (layout, catalog)            <- EventsData.Layouts
+    (profile, settings, cost, _) <- Profiles
+  do
+    they should s"answer, composed from the planner's stages, what each answers alone ($layout, $profile)" in
+      withEventsFacts { (tsv, dir) =>
+        val out     = Files.createDirectories(dir.resolve(s"$layout-$profile"))
+        val planned = eventsQueries.map(q =>
+          q -> plan(
+            Files.readString(dir.resolve(s"${q.name}.facts")),
+            settings,
+            cost,
+            catalog,
+            EventsData.Scale
+          )
+        )
+        planned.foreach {
+          case (q, Right((hash, graph))) =>
+            Files.writeString(
+              out.resolve(s"${q.name}.graph"),
+              s"hash $hash\ngraph ${StageGraph.json(graph)}\n"
+            )
+          case _ => ()
+        }
+        val split         = planned.collect { case (q, Right((_, g))) => q -> g }
+        val (code, lines) = diffTest(binary.get, "--compose", tsv, out, eventsData(dir))
+        info(
+          s"$layout, $profile: ${split.size} of ${eventsQueries.size} split; " + coverage(
+            split.map(_._2)
+          )
+        )
+        planned
+          .collect { case (q, Left(reason)) => reason -> q.name }
+          .groupMap(_._1)(_._2)
+          .toList
+          .sorted
+          .foreach((reason, qs) =>
+            info(s"$layout, $profile: not split, $reason: ${qs.mkString(" ")}")
+          )
+        withClue(
+          lines
+            .filter(l => l.startsWith("DIFFERS") || l.startsWith("  "))
+            .mkString("\n", "\n", "\n")
+        ) {
+          lines.filter(_.startsWith("DIFFERS ")) shouldBe empty
+        }
+        lines.last shouldBe s"stage_sql_diff: composed ${split.size}, differ 0"
+        lines.filter(l => l.startsWith("FAIL: ") || l.endsWith(" failure(s)")) shouldBe empty
+        code shouldBe 0
+        // The gate is only as good as what it splits: three fifths of the queries, fewer than
+        // over TPC-H, as in `clustered` half of events' files hold one user, so the range holding
+        // it makes one task read half the table and the planner keeps more queries on one node (a
+        // hash on the key cannot spread one key either): 66 % split at seed 2, 74 % at seed 1;
+        // every fixed query where no cut is skewed (`arrival`) under `eager`; and both halves of
+        // an aggregate.
+        split.size should be >= eventsQueries.size * 3 / 5
+        if profile == "eager" && layout == "arrival" then
+          split.map(_._1.name) should contain allElementsOf EventsData.Always.map(_.name)
+          // distinct1's count itself is split, not only the join under it: its partial half reads
+          // a hash exchange at its own input and its final half a gather, as the writer requires.
+          val distinct1 = split.collectFirst { case (q, g) if q.name == "distinct1" => g }
+          withClue("distinct1's graph: " + distinct1.map(StageGraph.json)) {
+            distinct1.exists(countDistinctSplit) shouldBe true
+          }
+        val graphs = split.map(_._2)
+        graphs.flatMap(_.stages.flatMap(_.ops.map(_.mode))).toSet shouldBe OpMode.values.toSet
+        graphs.flatMap(_.exchanges.map(_.kind)).toSet should contain(ExchangeKind.Hash)
+      }
+
   they should "be compared in order, or for a tied one on its keys and the LIMIT that cuts it" in
     withTpcdsFacts { (_, dir) =>
       assume(
@@ -303,6 +396,26 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
           case _  =>
             throw new IllegalStateException(s"--facts exited $code:\n${lines.mkString("\n")}")
     }
+
+  /** The events queries file and their facts, written once per run by `--facts` over the data set
+    * [[EventsData.Setup]] builds.
+    */
+  private lazy val eventsFacts: Either[String, (Path, Path)] =
+    binary.toRight("stage_sql_diff_test (a qod-node build with -DQOD_NODE_TESTS=ON)").map { bin =>
+      val dir = Files.createTempDirectory("qod-engine-diff-events").toRealPath()
+      Files.writeString(dir.resolve("setup.sql"), EventsData.Setup)
+      val tsv = dir.resolve("queries.tsv")
+      Files.writeString(tsv, DifferentialQueries.tsv(eventsQueries))
+      val (code, lines) = diffTest(bin, "--facts", tsv, dir, eventsData(dir))
+      if code != 0 then
+        throw new IllegalStateException(s"--facts exited $code:\n${lines.mkString("\n")}")
+      (tsv, dir)
+    }
+
+  private def withEventsFacts(test: (Path, Path) => Any): Any =
+    eventsFacts match
+      case Left(missing)     => cancel(s"the differential test needs $missing")
+      case Right((tsv, dir)) => test(tsv, dir)
 
   private def withFacts(test: (Path, Path) => Any): Any =
     facts match
@@ -386,6 +499,26 @@ object EngineDifferentialSpec:
     */
   val TpchData: Seq[String]  = Nil
   val TpcdsData: Seq[String] = Seq("--data", "tpcds", "--scale", TpcdsSf)
+
+  /** Whether `graph` splits an aggregate as a lone count of distinct values is split: run partial
+    * in a stage that reads its input from a hash exchange at the aggregate itself, and final in a
+    * stage that reads the partial counts from a gather there.
+    */
+  def countDistinctSplit(graph: StageGraph): Boolean =
+    def fed(op: Int, mode: OpMode, kind: ExchangeKind): Boolean =
+      graph.stages.exists(s =>
+        s.ops.contains(StageOp(op, mode)) &&
+          s.inputs.exists(i => i.op == op && graph.exchange(i.exchange).kind == kind)
+      )
+    graph.stages
+      .flatMap(_.ops)
+      .collect { case StageOp(op, OpMode.Partial) => op }
+      .exists(op =>
+        fed(op, OpMode.Partial, ExchangeKind.Hash) && fed(op, OpMode.Final, ExchangeKind.Gather)
+      )
+
+  /** `stage_sql_diff_test`'s data set options for [[EventsData]]: its setup file, in `dir`. */
+  def eventsData(dir: Path): Seq[String] = Seq("--setup", dir.resolve("setup.sql").toString)
 
   /** What the estimates are multiplied by: SF0.01 to TPC-H's SF100, and [[TpcdsSf]] to TPC-DS's
     * SF1000 (the recording's, [[TpcdsSf1000.Sf]]).

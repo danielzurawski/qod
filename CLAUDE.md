@@ -1333,7 +1333,10 @@ compares it with one node's answer, for a user under a row policy and a mask too
 stream (a relay in front of each node's exchange port, `ExchangeRelays`), freezes a worker past the
 run's time and kills one mid-stage: each ends in `engine_rerun` with the right answer, and the
 nodes' `exchange_runs` and `exchange_partitions` return to 0. `EngineDifferentialSpec` (qod-node.yml's
-Linux leg) is the differential test, a gate before `distributed` is released.
+Linux leg) is the differential test, a gate before `distributed` is released. It generates its queries over
+TPC-H and over `EventsData`, a data set unlike TPC's built by `stage_sql_diff_test --setup` (a key holding half
+the rows, NULL keys, UUID and case-sensitive VARCHAR join keys, a `NOT IN` list holding a NULL), planned over two
+layouts: files in key order with the hot key's real file bounds, and in arrival order, where no join key cuts.
 `TpchLakePlanSpec` plans recorded DuckLake TPC-H facts and catalogs without nodes, on idle pools,
 under the product's settings and the forcing ones, and pins each answer with the planner's predicted
 times (`one_node_sec`, `split_sec`, `gain`): `TpchLake`'s layout at SF1 on four nodes
