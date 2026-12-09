@@ -113,7 +113,8 @@ int main() {
 	Expect(joined.skeleton.size() == 2 && joined.skeleton[0] != joined.skeleton[1],
 	       "another join condition, another skeleton");
 
-	// A constant's type is part of it: 1 and 1.0 are other predicates.
+	// Two literals of other types against one DECIMAL column (DuckDB binds both to the column's type): the call only
+	// has to answer, whether they print alike is DuckDB's binding.
 	auto typed =
 	    Of(con, "SELECT (SELECT count(*) FROM t WHERE v > 1) AS a, (SELECT count(*) FROM t WHERE v > 1.0) AS b");
 	Expect(typed.full.size() == 2, "two aggregates with typed constants");
@@ -141,6 +142,46 @@ int main() {
 	                     "(SELECT count(*) FROM t JOIN u ON t.k = u.k AND t.k + u.w > 4) AS b");
 	Expect(other.skeleton.size() == 2 && other.skeleton[0] != other.skeleton[1],
 	       "another such condition, another skeleton");
+
+	// Names print quoted: x."y.z" and "x.y".z are other tables, though their raw parts joined by dots read alike.
+	con.Query("CREATE SCHEMA x");
+	con.Query("CREATE TABLE x.\"y.z\" (k BIGINT)");
+	con.Query("CREATE SCHEMA \"x.y\"");
+	con.Query("CREATE TABLE \"x.y\".z (k BIGINT)");
+	auto dotted = Of(con, "SELECT (SELECT count(*) FROM x.\"y.z\") AS a, (SELECT count(*) FROM \"x.y\".z) AS b");
+	Expect(dotted.skeleton.size() == 2 && dotted.skeleton[0] != dotted.skeleton[1],
+	       "tables whose dotted names read alike have other skeletons");
+	Expect(dotted.full.size() == 2 && dotted.full[0] != dotted.full[1], "and other full signatures");
+
+	// An aggregate call's FILTER and DISTINCT are part of the call: left out of the skeleton, printed in full.
+	auto filtered = Of(con, "SELECT (SELECT sum(v) FROM t WHERE k < 100) AS a, "
+	                        "(SELECT sum(v) FILTER (WHERE v > 5) FROM t WHERE k < 100) AS b");
+	Expect(filtered.skeleton.size() == 2 && filtered.skeleton[0] == filtered.skeleton[1],
+	       "a call's FILTER is left out of the skeleton");
+	Expect(filtered.full.size() == 2 && filtered.full[0] != filtered.full[1], "and changes the full signature");
+	auto distinct = Of(con, "SELECT (SELECT sum(v) FROM t WHERE k < 100) AS a, "
+	                        "(SELECT sum(DISTINCT v) FROM t WHERE k < 100) AS b");
+	Expect(distinct.skeleton.size() == 2 && distinct.skeleton[0] == distinct.skeleton[1],
+	       "a call's DISTINCT is left out of the skeleton");
+	Expect(distinct.full.size() == 2 && distinct.full[0] != distinct.full[1], "and changes the full signature");
+
+	// A volatile expression is never read: two blocks holding one are never equal. PlanForFacts refuses such a
+	// statement, so it is planned whole here.
+	con.Query("CREATE TABLE d AS SELECT i::DOUBLE AS x FROM range(10) r(i)");
+	{
+		con.BeginTransaction();
+		auto plan = con.ExtractPlan("SELECT (SELECT count(*) FROM d WHERE random() < 0.5) AS a, "
+		                            "(SELECT count(*) FROM d WHERE random() < 0.5) AS b");
+		std::vector<std::string> skeleton;
+		std::vector<std::string> full;
+		for (auto *aggregate : Aggregates(*plan)) {
+			skeleton.push_back(qod::BlockSignature(*aggregate, qod::SignatureForm::SKELETON));
+			full.push_back(qod::BlockSignature(*aggregate, qod::SignatureForm::FULL));
+		}
+		Expect(full.size() == 2 && full[0] != full[1], "blocks with a volatile call differ in full");
+		Expect(skeleton.size() == 2 && skeleton[0] != skeleton[1], "and in their skeletons");
+		con.Rollback();
+	}
 
 	// A conjunct prints a get's column as the table's own, over its block: k < 5 and w < 5 are other conjuncts
 	// although each scan reads its one column at position 0, and k < 5 is one conjunct where the scans read k at

@@ -22,9 +22,10 @@ enum class SignatureForm { SKELETON, FULL };
 //! A get's column prints as the table's own column (`#<table>.p<column>`), so scans of one table reading other
 //! columns print alike. SKELETON leaves out the columns a get reads, every get's table filters, the expressions of
 //! every filter operator (its position stays) and every aggregate call (its groups stay). FULL prints all of it, a
-//! get's columns as a set. A part the printer does not read fully (a function with bind data, a
-//! subquery expression, an operator outside the list below) prints a token unique to this call: no two subtrees
-//! holding one are ever equal.
+//! get's columns as a set. Names (catalog, schema, table, function) print double-quoted, their quotes doubled. A part
+//! the printer does not read fully (a function with bind data, a volatile expression, in either form, a subquery
+//! expression, an operator outside the list below) prints a token unique to this call: no two subtrees holding one
+//! are ever equal.
 //! Read fully: LOGICAL_GET (catalog, schema, table, function name; FULL: the columns read and the table filters through
 //! TableFilter::ToExpression), LOGICAL_FILTER, LOGICAL_PROJECTION, LOGICAL_COMPARISON_JOIN (join type, conditions),
 //! LOGICAL_CROSS_PRODUCT, LOGICAL_AGGREGATE_AND_GROUP_BY with at most one grouping set and no GROUPING calls.

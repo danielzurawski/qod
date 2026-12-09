@@ -4,6 +4,7 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/enum_util.hpp"
+#include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -31,6 +32,12 @@ std::string Unique() {
 	return "?" + std::to_string(next++);
 }
 
+//! `name` double-quoted, its quotes doubled: a name holding a dot, a colon or a quote never reads as two parts or
+//! as another name.
+std::string Quoted(const std::string &name) {
+	return KeywordHelper::WriteQuotedAndEscaped(name, '"');
+}
+
 //! Whether `column` names a whole column of the table by its number: not a field of one (a struct or variant field
 //! the scan extracts), which the printer does not read.
 bool IsWholeColumn(const ColumnIndex &column) {
@@ -45,6 +52,16 @@ bool ReadsMoreThanItsFilters(const LogicalGet &get) {
 	return get.at_clause || extra.sample_options || !extra.file_filters.empty() || extra.file_filter_expressions ||
 	       extra.total_files.IsValid() || !get.scan_partition_indices.empty() || get.has_pushed_projection ||
 	       !get.children.empty();
+}
+
+//! Whether one of `expressions` is volatile (Expression::IsVolatile looks at the children).
+bool AnyVolatile(const vector<unique_ptr<Expression>> &expressions) {
+	for (auto &expr : expressions) {
+		if (expr->IsVolatile()) {
+			return true;
+		}
+	}
+	return false;
 }
 
 class Printer {
@@ -73,6 +90,10 @@ public:
 			own = Get(op.Cast<LogicalGet>());
 			break;
 		case LogicalOperatorType::LOGICAL_FILTER:
+			// SKELETON leaves the expressions out, but not a volatile one, which Expression would not read either.
+			if (form_ == SignatureForm::SKELETON && AnyVolatile(op.expressions)) {
+				return Unique();
+			}
 			own = "filter";
 			if (form_ == SignatureForm::FULL) {
 				own += Expressions(op.expressions);
@@ -101,7 +122,8 @@ public:
 			break;
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			auto &aggregate = op.Cast<LogicalAggregate>();
-			if (aggregate.grouping_sets.size() > 1 || !aggregate.grouping_functions.empty()) {
+			if (aggregate.grouping_sets.size() > 1 || !aggregate.grouping_functions.empty() ||
+			    (form_ == SignatureForm::SKELETON && AnyVolatile(aggregate.expressions))) {
 				return Unique();
 			}
 			own = "aggregate" + Expressions(aggregate.groups);
@@ -117,6 +139,10 @@ public:
 	}
 
 	std::string Expression(const duckdb::Expression &expr) {
+		// A volatile expression answers anew each time it runs: never equal to another, as in DuckDB's PlanSignature.
+		if (expr.IsVolatile()) {
+			return Unique();
+		}
 		switch (expr.GetExpressionClass()) {
 		case ExpressionClass::BOUND_COLUMN_REF: {
 			auto binding = expr.Cast<BoundColumnRefExpression>().Binding();
@@ -147,15 +173,15 @@ public:
 			if (call.BindInfo()) {
 				return Unique();
 			}
-			return "f:" + call.Function().GetName().GetIdentifierName() + ":" + expr.GetReturnType().ToString() +
-			       Children(expr);
+			return "f:" + Quoted(call.Function().GetName().GetIdentifierName()) + ":" +
+			       expr.GetReturnType().ToString() + Children(expr);
 		}
 		case ExpressionClass::BOUND_AGGREGATE: {
 			auto &call = expr.Cast<BoundAggregateExpression>();
 			if (call.BindInfo()) {
 				return Unique();
 			}
-			std::string out = "a:" + call.Function().GetName().GetIdentifierName() + ":" +
+			std::string out = "a:" + Quoted(call.Function().GetName().GetIdentifierName()) + ":" +
 			                  expr.GetReturnType().ToString() + (call.IsDistinct() ? ":distinct" : "") + Children(expr);
 			if (call.GetFilter()) {
 				out += "filter(" + Expression(*call.GetFilter()) + ")";
@@ -165,13 +191,13 @@ public:
 			}
 			return out;
 		}
-		// DuckDB 2.0 binds casts, comparisons and BETWEEN as functions; the legacy classes stay for older plans.
-		case ExpressionClass::LEGACY_BOUND_CAST:
+		// DuckDB 2.0 binds casts, comparisons and BETWEEN as functions; the legacy classes stay for older plans. A
+		// legacy cast (TRY or not) and a legacy BETWEEN (its bounds inclusive or not) carry more than their type and
+		// children, so they fall to the default: not read.
 		case ExpressionClass::BOUND_CONJUNCTION:
 		case ExpressionClass::BOUND_OPERATOR:
 		case ExpressionClass::BOUND_CASE:
 		case ExpressionClass::LEGACY_BOUND_COMPARISON:
-		case ExpressionClass::LEGACY_BOUND_BETWEEN:
 			return EnumUtil::ToString(expr.GetExpressionType()) + ":" + expr.GetReturnType().ToString() +
 			       Children(expr);
 		default:
@@ -207,9 +233,10 @@ private:
 				return Unique();
 			}
 		}
-		std::string out = "get:" + table->ParentCatalog().GetName().GetIdentifierName() + "." +
-		                  table->ParentSchema().name.GetIdentifierName() + "." + table->name.GetIdentifierName() +
-		                  ":" + get.function.GetQualifiedName().Name().GetIdentifierName();
+		std::string out = "get:" + Quoted(table->ParentCatalog().GetName().GetIdentifierName()) + "." +
+		                  Quoted(table->ParentSchema().name.GetIdentifierName()) + "." +
+		                  Quoted(table->name.GetIdentifierName()) + ":" +
+		                  Quoted(get.function.GetQualifiedName().Name().GetIdentifierName());
 		if (form_ == SignatureForm::FULL) {
 			// The columns read, as a set of the table's own columns: a cover reads their union (Task 4).
 			std::set<idx_t> columns;
