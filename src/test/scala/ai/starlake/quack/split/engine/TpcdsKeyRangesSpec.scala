@@ -127,34 +127,43 @@ class TpcdsKeyRangesSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "choose the pinned stage graph for every query on eight nodes by default" in {
-    TpcdsSf1000.Queries.foreach(q =>
-      pin(
-        TpcdsKeyRangesSpec.Dir.resolve("graphs-ranges").resolve(s"$q.json"),
-        TpcdsLakePlanSpec.graph(graphs(q))
-      )
-    )
+    // Every graph decided before any is pinned, so a read the fixture does not hold fails as stale
+    // and no graph planned without its range is written.
+    val shown = TpcdsSf1000.Queries.map(q => q -> TpcdsLakePlanSpec.graph(graphs(q)))
     noStale()
+    shown.foreach((q, graph) =>
+      pin(TpcdsKeyRangesSpec.Dir.resolve("graphs-ranges").resolve(s"$q.json"), graph)
+    )
   }
 
   it should "ask q17's catalog_sales and q72's inventory a range on their date key, kept by every task" in
     List("q17" -> ("catalog_sales", "cs_sold_date_sk"), "q72" -> ("inventory", "inv_date_sk"))
       .foreach { case (q, (table, column)) =>
         val (p, sql) = prepared(q)
-        p.asks.map(a => tableOf(p.facts, a.fact) -> a.factColumn.name) should contain(
-          (table, column)
-        )
+        // The target's own ask: its range has bounds, and every read of the table keeps exactly
+        // them on that column (another ask's range, or a keep to no row, does not count).
+        val i =
+          p.asks.indexWhere(a => tableOf(p.facts, a.fact) == table && a.factColumn.name == column)
+        withClue(
+          s"$q asks ${p.asks.map(a => s"${tableOf(p.facts, a.fact)}.${a.factColumn.name}")}: "
+        ) {
+          i should be >= 0
+        }
         val ranges = KeyRangeSql.read(
           known.getOrElse(sha256(sql), fail(s"$q's read is not in the fixture")),
           p.asks
         )
-        ranges.values.collect { case r: KeyRange.Within => r } should not be empty
+        val (lo, hi) = ranges.get(i) match
+          case Some(KeyRange.Within(lo, hi)) => (lo, hi)
+          case other => fail(s"$q's ask $i on $table.$column read $other, not a range with bounds")
         val d = graphs(q)
         d.decision shouldBe SplitDecision.Split
         val reads = d.plan.get.plan.graph.stages
           .flatMap(_.reads)
           .filter(r => tableOf(p.facts, r.op) == table)
         reads should not be empty
-        all(reads.map(_.keep.map(_.column))) shouldBe List(column)
+        val keep = KeepSpec(column, p.asks(i).splitType.duckdb, Some(lo.text), Some(hi.text))
+        all(reads.map(_.keep)) shouldBe List(keep)
       }
 
   it should "cut evenly every narrowed read of catalog_sales, catalog_returns and inventory: its slowest range at most twice the median, or no range holding more files than an even split of its files gives it" in {
@@ -166,8 +175,12 @@ class TpcdsKeyRangesSpec extends AnyFlatSpec with Matchers:
     // catalog_returns, 11 files over 8 ranges, two files against one, 2.0018 times the median).
     // The files are counted from the narrowed leaves, the kept files each range opens, only for a
     // read past twice the median; one whose kept files open in several ranges has no count per
-    // range, and fails. A read the planner keeps whole (q17's narrowed catalog_sales in one task,
-    // q72's narrowed inventory in every task) has no ranges and is pinned by its graph.
+    // range, and fails. The median is the upper middle of an even count, `sorted(size / 2)`: the
+    // fifth smallest of eight ranges. A read the planner keeps whole (q17's narrowed catalog_sales
+    // in one task, q72's narrowed inventory in every task) has no ranges and is pinned by its
+    // graph. Reads of each of the three tables must be judged, and how many: 36 today, 31 of
+    // catalog_sales, 3 of catalog_returns (q77, q81, q91) and 2 of inventory (q22, q39), so a
+    // re-pin that loses a table's keeps or cuts fails here instead of passing it vacuously.
     val cut = for
       q <- TpcdsSf1000.Queries
       d = graphs(q)
@@ -187,7 +200,11 @@ class TpcdsKeyRangesSpec extends AnyFlatSpec with Matchers:
         .find(_.spec == r.cut.get)
         .getOrElse(fail(s"$q: no narrowed cut of op ${r.op} matches its read's cut"))
     yield (q, table, p, leaves.byOp(r.op), leafCut)
-    cut should not be empty
+    val byTable = cut.groupMapReduce(_._2)(_ => 1)(_ + _).toList.sorted
+    withClue(s"reads judged by table: ${byTable.map((t, n) => s"$t $n").mkString(", ")}: ") {
+      cut.map(_._2).toSet shouldBe FactTables
+      cut.size shouldBe 36
+    }
     cut.foreach { (q, table, p, leaf, leafCut) =>
       val bytes  = leafCut.rangeBytes
       val sorted = bytes.sorted
@@ -344,7 +361,8 @@ object WriteTpcdsKeyRanges:
     } ++ counts
     val out  = Files.createTempDirectory("qod-tpcds-key-ranges").toRealPath()
     val rows =
-      EngineDifferentialSpec.readRows(bin, reads, out, Seq("--data", "tpcds", "--scale", "1"))
+      try EngineDifferentialSpec.readRows(bin, reads, out, Seq("--data", "tpcds", "--scale", "1"))
+      finally deleteTree(out)
     val recorded =
       record.tables.filter(_.schema == "by_key").map(t => t.name -> t.stats.recordCount).toMap
     FixedTables.foreach { t =>
@@ -368,3 +386,9 @@ object WriteTpcdsKeyRanges:
     }
     Files.writeString(File, lines.mkString("", "\n", "\n"))
     println(s"wrote ${lines.size} lines for ${asked.size} reads to $File")
+
+  /** Removes `dir` and everything under it. */
+  private def deleteTree(dir: Path): Unit =
+    val paths = Files.walk(dir)
+    try paths.sorted(java.util.Comparator.reverseOrder()).forEach(p => Files.delete(p))
+    finally paths.close()

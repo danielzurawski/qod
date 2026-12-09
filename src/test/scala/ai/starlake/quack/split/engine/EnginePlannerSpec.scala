@@ -1456,7 +1456,7 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     val whole = EnginePlanner.finish(prepared, Map.empty)
     whole.outcome.fold(r => fail(s"refused: $r"), _.readBytes) shouldBe whole.bytesRead.get
 
-  it should "keep a fact whose range holds no key to no row" in:
+  it should "keep the narrowed search's reads of a fact with no key to no row, and answer the plan with no range" in:
     val answer   = Right(FactsAnswer.Described(KeyRangeFixture.joined()))
     val prepared =
       EnginePlanner.prepare(
