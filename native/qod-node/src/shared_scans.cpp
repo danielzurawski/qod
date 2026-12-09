@@ -199,11 +199,26 @@ std::vector<ShareGroup> FindShareGroups(ClientContext &context, LogicalOperator 
 		}
 	};
 	walk(root, nullptr);
+	std::set<const LogicalOperator *> definitions;
+	std::function<void(LogicalOperator &)> find_definitions = [&](LogicalOperator &op) {
+		if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+			definitions.insert(op.children[0].get());
+		}
+		for (auto &child : op.children) {
+			find_definitions(*child);
+		}
+	};
+	find_definitions(root);
 
 	std::map<std::string, std::vector<LogicalOperator *>> by_skeleton;
 	std::vector<std::string> order;
 	for (auto *block : blocks) {
 		if (HoldsForbidden(*block)) {
+			continue;
+		}
+		// Never a materialized CTE's definition: the writer (FactsIds::cte_definitions) and the planner (the facts'
+		// materialized_cte's first child) name that operator, which a splice would leave detached.
+		if (definitions.count(block)) {
 			continue;
 		}
 		auto skeleton = BlockSignature(*block, SignatureForm::SKELETON);

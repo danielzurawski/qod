@@ -11,6 +11,7 @@
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <iostream>
 #include <utility>
 #include <vector>
@@ -461,6 +462,96 @@ int main() {
 	// skeletons differ and there is no group.
 	same_answers("SELECT (SELECT count(*) FROM m WHERE k < w) a, (SELECT count(*) FROM m WHERE k > 1500) b", 0,
 	             "a multi-column predicate in one block only");
+
+	// A materialized CTE's definition is never a block of a group: the writer and the planner name that operator, so
+	// it stays in plan A. A block inside a definition, below its root, may still group.
+	struct InDefinitions {
+		size_t groups = 0;
+		size_t definitions = 0; // blocks of a group that are a materialized CTE's definition
+		size_t inside = 0;      // blocks of a group under a materialized CTE's definition, not its root
+	};
+	auto in_definitions = [&](const std::string &sql) {
+		con.BeginTransaction();
+		auto facts = qod::PlanForFacts(*con.context, sql);
+		InDefinitions out;
+		if (facts.refusal.empty()) {
+			std::vector<duckdb::LogicalOperator *> definitions;
+			std::function<void(duckdb::LogicalOperator &)> walk = [&](duckdb::LogicalOperator &op) {
+				if (op.type == duckdb::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+					definitions.push_back(op.children[0].get());
+				}
+				for (auto &child : op.children) {
+					walk(*child);
+				}
+			};
+			walk(*facts.plan);
+			std::function<bool(duckdb::LogicalOperator &, const duckdb::LogicalOperator *)> reaches =
+			    [&](duckdb::LogicalOperator &from, const duckdb::LogicalOperator *target) {
+				    if (&from == target) {
+					    return true;
+				    }
+				    for (auto &child : from.children) {
+					    if (reaches(*child, target)) {
+						    return true;
+					    }
+				    }
+				    return false;
+			    };
+			for (auto &group : qod::FindShareGroups(*con.context, *facts.plan)) {
+				out.groups++;
+				for (auto *block : group.blocks) {
+					for (auto *definition : definitions) {
+						if (block == definition) {
+							out.definitions++;
+						} else if (reaches(*definition, block)) {
+							out.inside++;
+						}
+					}
+				}
+			}
+			for (auto &share : facts.shares) {
+				for (auto &consumer : share.consumers) {
+					for (auto *definition : definitions) {
+						Expect(consumer.op != definition, sql + ": no consumer is a materialized CTE's definition");
+					}
+				}
+			}
+		}
+		con.Rollback();
+		return out;
+	};
+	for (auto materialized : {true, false}) {
+		auto with = std::string(materialized ? " AS MATERIALIZED (" : " AS (");
+		auto sql = "WITH a" + with + "SELECT k FROM t WHERE k < 10), b" + with +
+		           "SELECT k FROM t WHERE k > 990) SELECT * FROM a UNION ALL SELECT * FROM b";
+		auto found = in_definitions(sql);
+		Expect(found.definitions == 0, sql + ": no group is made of the CTE definitions");
+	}
+	{
+		auto sql = std::string("WITH a AS MATERIALIZED (SELECT k FROM t WHERE k < 10), b AS MATERIALIZED (SELECT k "
+		                       "FROM t WHERE k > 990) SELECT * FROM a UNION ALL SELECT * FROM b");
+		Expect(in_definitions(sql).groups == 0, "two materialized definitions alike: no group");
+		same_answers(sql, 0, "two materialized definitions alike");
+	}
+	for (auto &sql : std::vector<std::string> {
+	         "WITH a AS MATERIALIZED (SELECT count(*) AS c FROM t WHERE k < 100), b AS MATERIALIZED (SELECT sum(v) "
+	         "AS s FROM t WHERE k > 900) SELECT * FROM a, b",
+	         "WITH a AS MATERIALIZED (SELECT g, count(*) AS c FROM t WHERE k < 100 GROUP BY g), b AS MATERIALIZED "
+	         "(SELECT g, sum(v) AS s FROM t WHERE k > 900 GROUP BY g) SELECT * FROM a JOIN b USING (g)",
+	         "WITH a AS MATERIALIZED (SELECT count(*) AS c FROM t WHERE k < 100) SELECT a.c, (SELECT sum(v) FROM t "
+	         "WHERE k > 900) AS s FROM a, a a2"}) {
+		Expect(in_definitions(sql).definitions == 0, sql + ": no group holds a CTE definition");
+	}
+	{
+		// The definition's root is a union, so its two scans are blocks below it: they group, and the share answers
+		// what one node answers.
+		auto sql = std::string("WITH a AS MATERIALIZED (SELECT k FROM t WHERE k < 10 UNION ALL SELECT k FROM t "
+		                       "WHERE k > 990) SELECT * FROM a");
+		auto found = in_definitions(sql);
+		Expect(found.groups == 1 && found.inside == 2 && found.definitions == 0,
+		       "blocks inside a CTE definition, below its root: one group of two");
+		same_answers(sql, 1, "blocks inside a CTE definition, below its root");
+	}
 
 	if (failures) {
 		std::cerr << failures << " failure(s)" << std::endl;
