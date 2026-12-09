@@ -154,10 +154,23 @@ object EnginePlanner:
     * of a fact keeping its ranges; one node's seconds and the bytes read are the unnarrowed leaves'
     * (one node reads the whole facts), the plan's [[EnginePlan.readBytes]] the narrowed leaves'
     * (what the distributed run reads). With no range it searches the leaves as measured and no read
-    * keeps anything. A failure of the catalog while narrowing is not an answer: it throws out of
-    * [[Leaves.narrowed]], for the caller to map.
+    * keeps anything. A key range never makes a plan worse than none: when `ranges` holds one and
+    * the narrowed plan is refused (any reason) while the plan with no range splits, it answers the
+    * plan with no range, exactly as `finish(prepared, Map.empty)` answers it (no read keeping
+    * anything, its `readBytes` unnarrowed), since the search prices the work after a narrowed read
+    * on DuckDB's unnarrowed estimates and can then find one task cheapest, a graph no node runs.
+    * When both are refused it answers the narrowed plan's refusal. A failure of the catalog while
+    * narrowing is not an answer: it throws out of [[Leaves.narrowed]], for the caller to map.
     */
   def finish(prepared: Prepared, ranges: Map[Int, KeyRange]): EnginePlanning =
+    val ranged = finishWith(prepared, ranges)
+    if ranges.isEmpty || ranged.outcome.isRight then ranged
+    else
+      val unranged = finishWith(prepared, Map.empty)
+      if unranged.outcome.isRight then unranged else ranged
+
+  /** [[finish]] over exactly `ranges`, with no fallback. */
+  private def finishWith(prepared: Prepared, ranges: Map[Int, KeyRange]): EnginePlanning =
     val p       = prepared
     val oneNode = p.leaves.bytesRead / ShapeStats.Gib * p.cost.secPerGib
     val byFact  = KeyRanges.byFact(p.asks, ranges)
