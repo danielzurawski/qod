@@ -1,7 +1,7 @@
 package ai.starlake.quack.split
 
 import ai.starlake.quack.{EngineConfig, SplitConfig}
-import ai.starlake.quack.edge.adapter.PlanningAnswer
+import ai.starlake.quack.edge.adapter.{PlanningAnswer, SystemRows}
 import ai.starlake.quack.edge.authz.NodePrincipal
 import ai.starlake.quack.model.{PoolKey, RunningNode, SplitSettings, StatementKind}
 import ai.starlake.quack.observability.metrics.SplitInstruments
@@ -13,11 +13,15 @@ import ai.starlake.quack.split.engine.{
   EnginePlanning,
   EngineReasons,
   EngineSettings,
+  EngineStep,
   ExchangeRates,
   ExchangeTypes,
   FactsAnswer,
+  KeyRange,
+  KeyRangeSql,
   OpBody,
-  PlanFacts
+  PlanFacts,
+  Prepared
 }
 import ai.starlake.sql.{IdentifierFold, TooDeep}
 import cats.effect.IO
@@ -135,9 +139,14 @@ object SplitDecisions:
   *      [[PlanFacts.read]]: text past [[PlanFacts.MaxTextBytes]] is `facts_too_large`, never
   *      parsed; an answer it cannot read is `facts_unreadable` (quiet: the check compares type
   *      names as text, so an alias can over-refuse); a refusal of the node's is its code.
-  *   3. The engine's planner ([[EnginePlanner.plan]]) at the catalog's current snapshot, on the
-  *      idle nodes, with the pool's cost model ([[ExchangeRates.model]]), inside [[TooDeep.orElse]]
-  *      (`plan_too_deep`): a catalog read that throws is `plan_failed`.
+  *   3. The engine's planner in two steps: [[EnginePlanner.prepare]] at the catalog's current
+  *      snapshot, on the idle nodes, with the pool's cost model ([[ExchangeRates.model]]), under
+  *      the catalog's permit; when it asks one, the key range read ([[engine.KeyRangeSql]]) on the
+  *      coordinator as the system principal, within half of what is left of the planning bound and
+  *      never more than half of `QOD_SPLIT_PLAN_TIMEOUT_MS` (a read that fails, is refused or times
+  *      out leaves the plan without ranges); then [[EnginePlanner.finish]], under the permit again
+  *      when it narrows a fact (busy: without ranges). Each step inside [[TooDeep.orElse]]
+  *      (`plan_too_deep`); a catalog read that throws is `plan_failed`.
   *   4. The rule, in the spec's order: cooling down; then a refusal of the planner's
   *      (`invalid_graph`, a planner bug, logged at ERROR); then a column a producer stage would
   *      send that the exchange cannot carry (`exchange_type`, [[ExchangeTypes.uncarried]]); then
@@ -173,8 +182,11 @@ final class SplitDecider(
     stats: ShapeStats,
     callers: SplitCallers,
     instruments: SplitInstruments,
-    planner: SplitDecider.Planner = EnginePlanner.plan,
-    failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.default
+    keyRanges: SplitDecider.KeyRangeRead,
+    planner: SplitDecider.Planner = EnginePlanner.prepare,
+    finisher: SplitDecider.Finisher = EnginePlanner.finish,
+    failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.default,
+    rangeLog: SplitDecider.FailureLog = SplitDecider.FailureLog.keyRanges
 ) extends SplitDecisions:
   import SplitDecider.*
   import SplitDecision.oneNode
@@ -296,24 +308,29 @@ final class SplitDecider(
       cat: SplitCatalogAccess,
       rate: Rate
   ): IO[SplitDecision] =
-    val planned = IO
-      .defer(
-        planning(r.node, r.use, r.sql, r.principal, within, e => failureLog("facts_call", e))
-      )
-      .handleError { e =>
-        failureLog("facts_call", e)
-        PlanningAnswer.Failed
-      }
-      .flatMap {
-        case PlanningAnswer.Refused        => IO.pure(oneNode(PlanRefused))
-        case PlanningAnswer.Failed         => IO.pure(oneNode(PlanFailed))
-        case PlanningAnswer.TimedOut       => IO.pure(oneNode(Timeout))
-        case PlanningAnswer.Answered(text) =>
-          PlanFacts.read(text) match
-            case Left(_)                             => IO.pure(oneNode(FactsUnreadable))
-            case Right(FactsAnswer.Refused(code))    => IO.pure(oneNode(code))
-            case Right(FactsAnswer.Described(facts)) => measure(r, alias, cat, rate, facts)
-      }
+    // The deadline the facts call and both of the planner's steps share: the key range read is
+    // bounded by what is left of it.
+    val planned = IO.monotonic.flatMap { start =>
+      IO
+        .defer(
+          planning(r.node, r.use, r.sql, r.principal, within, e => failureLog("facts_call", e))
+        )
+        .handleError { e =>
+          failureLog("facts_call", e)
+          PlanningAnswer.Failed
+        }
+        .flatMap {
+          case PlanningAnswer.Refused        => IO.pure(oneNode(PlanRefused))
+          case PlanningAnswer.Failed         => IO.pure(oneNode(PlanFailed))
+          case PlanningAnswer.TimedOut       => IO.pure(oneNode(Timeout))
+          case PlanningAnswer.Answered(text) =>
+            PlanFacts.read(text) match
+              case Left(_)                             => IO.pure(oneNode(FactsUnreadable))
+              case Right(FactsAnswer.Refused(code))    => IO.pure(oneNode(code))
+              case Right(FactsAnswer.Described(facts)) =>
+                measure(r, alias, cat, rate, facts, start + within)
+        }
+    }
     val onError: Throwable => SplitDecision = e =>
       failureLog("planning", e)
       oneNode(PlanFailed)
@@ -331,37 +348,100 @@ final class SplitDecider(
       ).handleError(e => failureLog("count", e))
     yield d
 
-  /** The planner at the catalog's current snapshot, read after the facts call, on the idle nodes
-    * and the pool's cost model. The planner recurses over the facts, so it runs inside
-    * [[TooDeep.orElse]] on the thread that recurses; a throw (a catalog read of [[engine.Leaves]])
-    * is `plan_failed`.
+  /** The planner in two steps around the key range read ([[engine.KeyRanges]]): at the catalog's
+    * current snapshot, read after the facts call, on the idle nodes and the pool's cost model. Each
+    * step recurses over the facts, so each runs inside [[TooDeep.orElse]] on the thread that
+    * recurses; a throw (a catalog read of [[engine.Leaves]]) is `plan_failed`.
     */
   private def measure(
       r: SplitRequest,
       alias: String,
       cat: SplitCatalogAccess,
       rate: Rate,
-      facts: PlanFacts
+      facts: PlanFacts,
+      deadline: FiniteDuration
   ): IO[SplitDecision] =
-    val idle = idleNodes(r.snapshot)
-    val cost = rates.model(r.poolKey, rate.secPerGib)
+    val idle   = idleNodes(r.snapshot)
+    val cost   = rates.model(r.poolKey, rate.secPerGib)
+    val answer = Right(FactsAnswer.Described(facts))
     IO.blocking {
-      withPermit[Either[String, (Long, EnginePlanning)]](r.poolKey) {
+      withPermit[Either[String, (Long, Either[EnginePlanning, (Prepared, String)])]](r.poolKey) {
         cat.currentSnapshot() match
           case None           => Left(UnknownSize)
           case Some(snapshot) =>
-            val answer = Right(FactsAnswer.Described(facts))
-            Right(snapshot -> TooDeep.orElse(EnginePlanning(None, Left(PlanFacts.TooDeep))) {
-              planner(answer, cat, alias, snapshot, idle, settings, cost)
-            })
+            Right(snapshot -> deep {
+              planner(answer, cat, alias, snapshot, idle, settings, cost) match
+                case EngineStep.Done(planning)         => Left(planning)
+                case EngineStep.Measured(p, None)      => Left(finisher(p, Map.empty))
+                case EngineStep.Measured(p, Some(sql)) => Right(p -> sql)
+            }(Left(EnginePlanning(None, Left(PlanFacts.TooDeep)))))
       }.getOrElse(Left(PlannerBusy))
     }.handleError { e =>
       failureLog("planner", e)
       Left(PlanFailed)
+    }.flatMap {
+      case Left(reason)                       => IO.pure(Left(reason))
+      case Right((snapshot, Left(planning)))  => IO.pure(Right(snapshot -> planning))
+      case Right((snapshot, Right((p, sql)))) =>
+        ranges(r, p, sql, deadline)
+          .flatMap(found => finished(r, p, found))
+          .map(_.map(snapshot -> _))
     }.map {
       case Left(reason)            => oneNode(reason)
       case Right((snapshot, plan)) =>
         rule(r, rate, facts, snapshot, idle, plan, pipelineBreaker(facts))
+    }
+
+  /** `body` inside [[TooDeep.orElse]], `tooDeep` past the depth bound. */
+  private def deep[A](body: => A)(tooDeep: => A): A = TooDeep.orElse(tooDeep)(body)
+
+  /** The key range read on the coordinator as the system principal, within half of what is left of
+    * the planning deadline and never more than half of `QOD_SPLIT_PLAN_TIMEOUT_MS`: the ranges it
+    * answers by ask. A read that fails, is refused (noted: the read is the manager's own SQL),
+    * times out or answers rows it cannot read gives no range. Never fails.
+    */
+  private def ranges(
+      r: SplitRequest,
+      p: Prepared,
+      sql: String,
+      deadline: FiniteDuration
+  ): IO[Map[Int, KeyRange]] =
+    IO.monotonic.flatMap { now =>
+      val bound = (within / 2).min((deadline - now) / 2)
+      if bound <= Duration.Zero then IO.pure(Map.empty[Int, KeyRange])
+      else
+        IO.defer(keyRanges(r.node, None, sql, bound, e => rangeLog("key_ranges", e)))
+          .timeoutTo(bound, IO.pure(SystemRows.TimedOut))
+          .map {
+            case SystemRows.Answered(rows) => KeyRangeSql.read(rows, p.asks)
+            case SystemRows.Refused(_)     =>
+              rangeLog.note("key_ranges", "refused")
+              Map.empty[Int, KeyRange]
+            case _ => Map.empty[Int, KeyRange]
+          }
+          .handleError { e =>
+            rangeLog("key_ranges", e)
+            Map.empty[Int, KeyRange]
+          }
+    }
+
+  /** The planner's second step: with no range at once, as it reads no catalog; with ranges under
+    * the catalog's permit (narrowing reads statistics), or with no range when another decision
+    * holds it. A throw is `plan_failed`.
+    */
+  private def finished(
+      r: SplitRequest,
+      p: Prepared,
+      found: Map[Int, KeyRange]
+  ): IO[Either[String, EnginePlanning]] =
+    def run(ranges: Map[Int, KeyRange]): EnginePlanning =
+      deep(finisher(p, ranges))(EnginePlanning(None, Left(PlanFacts.TooDeep)))
+    IO.blocking {
+      if found.isEmpty then Right(run(Map.empty))
+      else Right(withPermit(r.poolKey)(run(found)).getOrElse(run(Map.empty)))
+    }.handleError { e =>
+      failureLog("planner", e)
+      Left(PlanFailed)
     }
 
   /** Step 4, in the spec's order (owner, 2026-12-02): the cool-down; then a refusal of the
@@ -499,6 +579,18 @@ object SplitDecider:
         EveryMs
       )
 
+    /** The key range read's: a read that fails or that the node refuses leaves the plan without key
+      * ranges, which only plans the statement as it was planned before key ranges.
+      */
+    lazy val keyRanges: FailureLog =
+      new FailureLog(
+        org.slf4j.LoggerFactory.getLogger(classOf[SplitDecider]),
+        () => System.currentTimeMillis(),
+        EveryMs,
+        "key range read",
+        "the planner plans without key ranges"
+      )
+
     /** The engine run's. A failure the run cannot go past (a claim, the writer, an open, a task,
       * the final stage) ends it: the nodes, the caller and the pin are given back, the exchanges
       * closed, and before the answer's first byte the statement runs on one node. One it goes past
@@ -540,7 +632,7 @@ object SplitDecider:
         Throwable => Unit
     ) => IO[PlanningAnswer]
 
-  /** [[EnginePlanner.plan]]'s signature. */
+  /** [[EnginePlanner.prepare]]'s signature. */
   type Planner =
     (
         Either[String, FactsAnswer],
@@ -550,7 +642,17 @@ object SplitDecider:
         Int,
         EngineSettings,
         CostModel
-    ) => EnginePlanning
+    ) => EngineStep
+
+  /** [[EnginePlanner.finish]]'s signature. */
+  type Finisher = (Prepared, Map[Int, KeyRange]) => EnginePlanning
+
+  /** The key range read: the coordinator, a USE prelude (None: the read names every table in full),
+    * the read, its bound, where a failure is reported
+    * ([[ai.starlake.quack.edge.adapter.QuackHttpAdapter.systemRows]], as the system principal).
+    */
+  type KeyRangeRead =
+    (RunningNode, Option[String], String, FiniteDuration, Throwable => Unit) => IO[SystemRows]
 
   val NotALoneSelect = "not_a_lone_select"
   val NodesBusy      = "nodes_busy"

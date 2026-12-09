@@ -1,7 +1,7 @@
 package ai.starlake.quack.split
 
 import ai.starlake.quack.{EngineConfig, SplitConfig}
-import ai.starlake.quack.edge.adapter.PlanningAnswer
+import ai.starlake.quack.edge.adapter.{EngineCell, PlanningAnswer, SystemRows}
 import ai.starlake.quack.edge.authz.NodePrincipal
 import ai.starlake.quack.model.{PoolKey, Role, RunningNode, SplitSettings, StatementKind}
 import ai.starlake.quack.observability.metrics.SplitInstruments
@@ -12,17 +12,24 @@ import ai.starlake.quack.split.engine.{
   EnginePlanned,
   EnginePlanning,
   EngineSettings,
+  EngineStep,
   ExchangeRates,
   FactsAnswer,
   FactsBuilder,
+  GetColumn,
+  KeyAsk,
+  KeyRange,
+  Leaves,
   PlanFacts,
+  Prepared,
+  ReadTerm,
   ScheduleSpec,
   TpchStageGraphsSpec
 }
 import ch.qos.logback.classic.Logger as LogbackLogger
 import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
-import cats.effect.IO
+import cats.effect.{FiberIO, IO}
 import cats.effect.unsafe.implicits.global
 import io.micrometer.core.instrument.{DistributionSummary, Meter}
 import io.micrometer.core.instrument.config.MeterFilter
@@ -33,9 +40,10 @@ import org.slf4j.LoggerFactory
 
 import java.nio.file.Files
 import java.time.Instant
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import java.util.concurrent.{CopyOnWriteArrayList, CountDownLatch, TimeUnit}
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 
 import SplitDecision.oneNode
 
@@ -58,6 +66,23 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
   private val Facts        = TpchStageGraphsSpec.facts("q01")
   private val Plan         = EnginePlan(ScheduleSpec.golden("q01"), 1.0, Map.empty)
   private val RefusedFacts = s"""{"v":${PlanFacts.Version},"refusal":"caller_time_travel"}"""
+
+  // One ask on an int64 key: KeyRangeSql.read reads its answer's bounds as that type's keys.
+  private val Ask = KeyAsk(
+    0,
+    CatalogColumn(100, "k", "int64"),
+    SplitType.of("int64").get,
+    3,
+    GetColumn(1, "d"),
+    List(1),
+    Nil,
+    List(ReadTerm(GetColumn(1, "y"), "=", "INTEGER", List("2000")))
+  )
+  private val RangeSql = "SELECT 0 AS ask, CAST(system.main.min(t1.\"d\") AS VARCHAR) AS lo, ..."
+  private val Answered10To20 =
+    SystemRows.Answered(
+      List(List(EngineCell.Num(0), EngineCell.Text("10"), EngineCell.Text("20"), EngineCell.Num(5)))
+    )
 
   /** A catalog whose only reads are the gate's sizes and the current snapshot. `cached`: its size
     * cache holds every name, so the gate opens no connection.
@@ -110,11 +135,23 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         60000L
       ),
       settingsOf: Option[PoolKey => Option[SplitSettings]] = None,
-      throwingCounts: Boolean = false
+      throwingCounts: Boolean = false,
+      measured: Boolean = false,
+      rangeSql: Option[String] = None,
+      keyRows: IO[SystemRows] = IO.pure(SystemRows.Failed),
+      finisherThrows: Boolean = false,
+      finisherOverflows: Boolean = false,
+      finisherDelayMs: Long = 0L,
+      rangeLog: SplitDecider.FailureLog = new SplitDecider.FailureLog(
+        LoggerFactory.getLogger("test.split.harness.ranges"),
+        () => System.currentTimeMillis(),
+        60000L
+      )
   ):
     val stats          = new ShapeStats()
     val rates          = new ExchangeRates()
     val plannerEntered = new CountDownLatch(1)
+    val finishEntered  = new CountDownLatch(1)
     val callers        = new SplitCallers
     val registry       = new SimpleMeterRegistry
     if throwingCounts then
@@ -130,7 +167,10 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     @volatile var plannerArgs
         : Option[(Either[String, FactsAnswer], String, Long, Int, EngineSettings, CostModel)] =
       None
-    val decider = new SplitDecider(
+    @volatile var keyRangeArgs: Option[(RunningNode, Option[String], String, FiniteDuration)] =
+      None
+    val finishedWith = new CopyOnWriteArrayList[Map[Int, KeyRange]]()
+    val decider      = new SplitDecider(
       cfg = cfg.copy(gateTimeoutMs = gateTimeoutMs),
       engine = EngineConfig(),
       settingsOf = settingsOf.getOrElse((k: PoolKey) => Option.when(k == Key)(split)),
@@ -152,10 +192,38 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         if plannerDelayMs > 0 then Thread.sleep(plannerDelayMs)
         if plannerThrows then throw new IllegalStateException("secret_planner_text")
         if plannerOverflows then throw new StackOverflowError()
-        planned.getOrElse(
+        val planning = planned.getOrElse(
           EnginePlanning(bytes.map(_ / ShapeStats.Gib * cost.secPerGib), outcome, bytes)
         )
-      }
+        if measured then
+          EngineStep.Measured(
+            Prepared(
+              Facts,
+              Leaves(Map.empty, Map.empty),
+              List(Ask),
+              catalog,
+              snapshot,
+              idle,
+              settings,
+              cost
+            ),
+            rangeSql
+          )
+        else EngineStep.Done(planning)
+      },
+      keyRanges = (n, use, sql, within, _) =>
+        IO { keyRangeArgs = Some((n, use, sql, within)) } *> keyRows,
+      finisher = (p, ranges) => {
+        finishedWith.add(ranges)
+        finishEntered.countDown()
+        if finisherDelayMs > 0 then Thread.sleep(finisherDelayMs)
+        if finisherThrows then throw new IllegalStateException("secret_finisher_text")
+        if finisherOverflows then throw new StackOverflowError()
+        planned.getOrElse(
+          EnginePlanning(bytes.map(_ / ShapeStats.Gib * p.cost.secPerGib), outcome, bytes)
+        )
+      },
+      rangeLog = rangeLog
     )
     def decide(r: SplitRequest = request()): Option[SplitDecision] =
       decider.decide(r).unsafeRunSync()
@@ -826,6 +894,142 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     val counting = new Harness(throwingCounts = true)
     counting.decider.decide(request()).attempt.unsafeRunSync().map(_.map(_.decision)) shouldBe
       Right(Some("split"))
+  }
+
+  "SplitDecider with key ranges" should "finish a plan that asks no read at once, with no range" in {
+    val h = new Harness(measured = true)
+    h.decide().map(_.reason) shouldBe Some("would_split")
+    h.finishedWith.asScala.toList shouldBe List(Map.empty)
+    h.keyRangeArgs shouldBe None
+  }
+
+  it should "read the key ranges on the coordinator, as asked, and finish with what it answers" in {
+    val h =
+      new Harness(measured = true, rangeSql = Some(RangeSql), keyRows = IO.pure(Answered10To20))
+    h.decide().map(_.reason) shouldBe Some("would_split")
+    val (n, use, sql, within) = h.keyRangeArgs.get
+    n shouldBe request().node
+    use shouldBe None
+    sql shouldBe RangeSql
+    within should be <= (SplitConfig().planTimeoutMs / 2).millis
+    h.finishedWith.asScala.toList shouldBe List(
+      Map(0 -> KeyRange.Within(Bound(BigDecimal(10), "10"), Bound(BigDecimal(20), "20")))
+    )
+  }
+
+  it should "plan with no range when the read is refused, fails, times out, throws or answers what it cannot read" in {
+    val reads = List[IO[SystemRows]](
+      IO.pure(SystemRows.Refused("Binder Error: secret_read_text")),
+      IO.pure(SystemRows.Failed),
+      IO.pure(SystemRows.TimedOut),
+      IO.raiseError(new IllegalStateException("secret_read_text")),
+      IO.pure(SystemRows.Answered(List(List(EngineCell.Other("Utf8")))))
+    )
+    reads.foreach { read =>
+      val (log, out) = recording(s"test.split.ranges.${reads.indexOf(read)}")
+      val h          = new Harness(
+        measured = true,
+        rangeSql = Some(RangeSql),
+        keyRows = read,
+        rangeLog = new SplitDecider.FailureLog(
+          log,
+          () => System.currentTimeMillis(),
+          60000L,
+          "key range read",
+          "the planner plans without key ranges"
+        )
+      )
+      h.decide().map(_.reason) shouldBe Some("would_split")
+      h.finishedWith.asScala.toList shouldBe List(Map.empty)
+      out.list.asScala.foreach(_.getFormattedMessage should not include "secret")
+    }
+    val (log, out) = recording("test.split.ranges.refused")
+    new Harness(
+      measured = true,
+      rangeSql = Some(RangeSql),
+      keyRows = IO.pure(SystemRows.Refused("x")),
+      rangeLog = new SplitDecider.FailureLog(
+        log,
+        () => System.currentTimeMillis(),
+        60000L,
+        "key range read",
+        "the planner plans without key ranges"
+      )
+    ).decide()
+    out.list.asScala.map(_.getFormattedMessage) shouldBe List(
+      "key range read: key_ranges answered refused, a bug of the manager's; the planner plans without key ranges"
+    )
+  }
+
+  it should "give a slow read half the planning bound, then plan without it" in {
+    // A read of 1.5 s within a bound of 2 s: cut at 1 s, the plan still made in time.
+    val h = new Harness(
+      cfg = SplitConfig(planTimeoutMs = 2000),
+      measured = true,
+      rangeSql = Some(RangeSql),
+      keyRows = IO.sleep(1500.millis).as(Answered10To20)
+    )
+    val start = System.nanoTime()
+    h.decide().map(_.reason) shouldBe Some("would_split")
+    (System.nanoTime() - start).nanos should be < 1900.millis
+    h.keyRangeArgs.get._4 should be <= 1000.millis
+    h.finishedWith.asScala.toList shouldBe List(Map.empty)
+  }
+
+  it should "answer plan_too_deep and plan_failed for the finish as for the planner" in {
+    new Harness(measured = true, finisherOverflows = true).decide() shouldBe
+      Some(oneNode("plan_too_deep", pipelineBreaker = true))
+    new Harness(measured = true, finisherThrows = true).decide() shouldBe Some(
+      oneNode("plan_failed")
+    )
+  }
+
+  it should "answer plan_too_deep and plan_failed for the finish after a read, with ranges or none" in
+    List(IO.pure(Answered10To20), IO.pure(SystemRows.Failed)).zipWithIndex.foreach { (read, i) =>
+      new Harness(
+        measured = true,
+        rangeSql = Some(RangeSql),
+        keyRows = read,
+        finisherOverflows = true
+      ).decide() shouldBe Some(oneNode("plan_too_deep", pipelineBreaker = true))
+      val (log, out) = recording(s"test.split.ranges.finish.$i")
+      new Harness(
+        measured = true,
+        rangeSql = Some(RangeSql),
+        keyRows = read,
+        finisherThrows = true,
+        failureLog = new SplitDecider.FailureLog(log, () => System.currentTimeMillis(), 60000L)
+      ).decide() shouldBe Some(oneNode("plan_failed"))
+      val logged = out.list.asScala.map(_.getFormattedMessage).toList
+      logged.size shouldBe 1
+      logged.head should include("planner failed with java.lang.IllegalStateException")
+      logged.head should not include "secret"
+    }
+
+  it should "finish without its ranges, not planner_busy, while another decision holds the catalog's permit" in {
+    val first           = new java.util.concurrent.atomic.AtomicBoolean(true)
+    val other           = new AtomicReference[FiberIO[Option[SplitDecision]]]()
+    lazy val h: Harness = new Harness(
+      cfg = SplitConfig(planTimeoutMs = 10000),
+      measured = true,
+      rangeSql = Some(RangeSql),
+      // The first read starts another decision of the catalog and answers once that decision
+      // finishes with its own ranges, holding the permit for a second.
+      keyRows = IO.defer {
+        if first.getAndSet(false) then
+          h.decider.decide(request(shape = Some("other"))).start.flatMap { f =>
+            IO(other.set(f)) *>
+              IO.blocking(h.finishEntered.await(5, TimeUnit.SECONDS)).as(Answered10To20)
+          }
+        else IO.pure(Answered10To20)
+      },
+      finisherDelayMs = 1000L
+    )
+    h.decide().map(_.reason) shouldBe Some("would_split")
+    val found = Map(0 -> KeyRange.Within(Bound(BigDecimal(10), "10"), Bound(BigDecimal(20), "20")))
+    // the other decision's finish, under the permit, then this one's, without it and its ranges
+    h.finishedWith.asScala.toList shouldBe List(found, Map.empty)
+    other.get.joinWithNever.unsafeRunSync().map(_.reason) shouldBe Some("would_split")
   }
 
   "SplitDecider.tablesIn" should "keep the reads of the session's catalog, as (schema, table)" in {
