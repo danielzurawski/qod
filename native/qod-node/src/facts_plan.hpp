@@ -194,7 +194,11 @@ struct FactsPlan {
 	FactsClock clock;
 	//! The binder that bound `plan`: kept as long as the plan.
 	duckdb::shared_ptr<duckdb::Binder> binder;
-	//! Non-null exactly when `refusal` is empty; its operator types are resolved.
+	//! The binder that bound `shared_plan`, a child of `binder` (their table indexes never collide). ApplyShares
+	//! moves plan B's compensations into `plan`, so it is declared before `plan`: it outlives both plans.
+	duckdb::shared_ptr<duckdb::Binder> shared_binder;
+	//! Non-null exactly when `refusal` is empty; its operator types are resolved. Once ApplyShares ran, it owns the
+	//! taken shares' compensations (plan B's operators) in place of their blocks.
 	duckdb::unique_ptr<duckdb::LogicalOperator> plan;
 	//! Whether the bound plan, before any optimizer, holds a grouped average of an exact type (an integer or a
 	//! DECIMAL). DuckDB may rewrite one to SUM / COUNT, whose double differs, on whether its argument can be NULL,
@@ -206,14 +210,12 @@ struct FactsPlan {
 	//! The shares plan B offers, in rank order (FindShareGroups'): empty when plan A offers no group or plan B could
 	//! build none.
 	std::vector<SharePlan> shares;
-	//! The binder that bound `shared_plan`, a child of `binder` (their table indexes never collide): kept as long as
-	//! the plan.
-	duckdb::shared_ptr<duckdb::Binder> shared_binder;
 	//! Plan B rewritten: a chain of materialized CTEs, one per cover built, over the statement, every block of a cover
 	//! replaced by its compensation. Owns every cover and compensation, those of covers dropped after the passes too
-	//! (which `shares` does not list); null when `shares` is empty.
+	//! (which `shares` does not list), but the compensations ApplyShares moved into `plan`, whose slots here it left
+	//! empty; null when `shares` is empty.
 	duckdb::unique_ptr<duckdb::LogicalOperator> shared_plan;
-	//! Blocks the writer spliced out of `plan` (Task 6).
+	//! The blocks ApplyShares spliced out of `plan`, kept because FactsIds still names them.
 	std::vector<duckdb::unique_ptr<duckdb::LogicalOperator>> detached;
 };
 

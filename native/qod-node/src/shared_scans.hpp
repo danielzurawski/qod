@@ -71,7 +71,9 @@ void PlanShares(duckdb::ClientContext &context, const std::string &sql, FactsPla
 //! Puts each shared group's compensations in place of its blocks in facts.plan (plan A), and rebinds every operator
 //! above a block from the block's columns to its compensation's (DuckDB's ColumnBindingReplacer); keeps each block in
 //! facts.detached, as `ids` still names it. Throws StageRefusal("bad stage graph", "shared") for an id the facts do
-//! not hold, before anything is moved. Call once, before rendering.
+//! not hold, before anything is moved; that check alone comes first: a later refusal (a block or compensation not
+//! found, one of another width or types) can leave the facts half-spliced. Either way the facts serve no other
+//! rendering: call once, before rendering.
 void ApplyShares(FactsPlan &facts, const FactsIds &ids, const std::vector<int64_t> &shared);
 
 } // namespace qod
