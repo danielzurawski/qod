@@ -3,7 +3,7 @@ package ai.starlake.quack.split.engine
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-/** The stage graph format (version 2): its JSON and the rules every graph keeps. */
+/** The stage graph format (version 3): its JSON and the rules every graph keeps. */
 class StageGraphSpec extends AnyFlatSpec with Matchers:
 
   private val ranges =
@@ -30,11 +30,12 @@ class StageGraphSpec extends AnyFlatSpec with Matchers:
       Exchange(0, ExchangeKind.Hash, 0, List(ExchangeKey(3, "BIGINT")), 2, List(1)),
       Exchange(1, ExchangeKind.Gather, 1, Nil, 1, List(2))
     ),
-    2
+    2,
+    Nil
   )
 
   private val golden =
-    """{"exchanges":[{"cut":null,"from":0,"id":0,"keys":[{"col":3,"type":"BIGINT"}],"kind":"hash","partitions":2,"readers":[1]},{"cut":null,"from":1,"id":1,"keys":[],"kind":"gather","partitions":1,"readers":[2]}],"final":2,"stages":[{"id":0,"inputs":[],"ops":[{"mode":"whole","op":0},{"mode":"partial","op":1}],"outputs":[0],"reads":[{"cut":{"column":"k","ranges":[{"hi":"100","lo":null,"nulls":true},{"hi":null,"lo":"100","nulls":false}],"type":"BIGINT"},"keep":[],"op":0}],"root":1,"tasks":2},{"id":1,"inputs":[{"exchange":0,"op":1,"slot":0}],"ops":[{"mode":"final","op":1}],"outputs":[1],"reads":[],"root":1,"tasks":2},{"id":2,"inputs":[{"exchange":1,"op":2,"slot":0}],"ops":[{"mode":"whole","op":2}],"outputs":[],"reads":[],"root":2,"tasks":1}],"v":2}"""
+    """{"exchanges":[{"cut":null,"from":0,"id":0,"keys":[{"col":3,"type":"BIGINT"}],"kind":"hash","partitions":2,"readers":[1]},{"cut":null,"from":1,"id":1,"keys":[],"kind":"gather","partitions":1,"readers":[2]}],"final":2,"shared":[],"stages":[{"id":0,"inputs":[],"ops":[{"mode":"whole","op":0},{"mode":"partial","op":1}],"outputs":[0],"reads":[{"cut":{"column":"k","ranges":[{"hi":"100","lo":null,"nulls":true},{"hi":null,"lo":"100","nulls":false}],"type":"BIGINT"},"keep":[],"op":0}],"root":1,"tasks":2},{"id":1,"inputs":[{"exchange":0,"op":1,"slot":0}],"ops":[{"mode":"final","op":1}],"outputs":[1],"reads":[],"root":1,"tasks":2},{"id":2,"inputs":[{"exchange":1,"op":2,"slot":0}],"ops":[{"mode":"whole","op":2}],"outputs":[],"reads":[],"root":2,"tasks":1}],"v":3}"""
 
   "StageGraph.json" should "write the format's keys, sorted, and read back the same graph" in:
     val text = StageGraph.json(graph)
@@ -43,14 +44,25 @@ class StageGraphSpec extends AnyFlatSpec with Matchers:
     )
     text should include(""""cut":{"column":"k","ranges":[{"hi":"100","lo":null,"nulls":true}""")
     text should include(""""final":2""")
-    text should include(""""v":2""")
+    text should include(""""shared":[]""")
+    text should include(""""v":3""")
     StageGraph.parse(text) shouldBe Right(graph)
+
+  it should "write the shares it runs and read them back" in:
+    val shared = graph.copy(shared = List(0, 2))
+    val text   = StageGraph.json(shared)
+    text should include(""""final":2,"shared":[0,2],"stages":""")
+    StageGraph.parse(text) shouldBe Right(shared)
+    StageGraph.check(shared) shouldBe None
 
   it should "pin every key and value of the format" in:
     StageGraph.json(graph) shouldBe golden
 
   it should "refuse another version" in:
-    StageGraph.parse(StageGraph.json(graph).replace(""""v":2""", """"v":3""")).isLeft shouldBe true
+    StageGraph.parse(StageGraph.json(graph).replace(""""v":3""", """"v":2""")).isLeft shouldBe true
+
+  it should "refuse a graph with no shared member" in:
+    StageGraph.parse(StageGraph.json(graph).replace(""""shared":[],""", "")).isLeft shouldBe true
 
   "StageGraph.json" should "write a read's keeps, a range or none, and read them back" in:
     val kept = graph.copy(stages =
@@ -97,13 +109,19 @@ class StageGraphSpec extends AnyFlatSpec with Matchers:
   "StageGraph.check" should "accept a graph keeping every rule" in:
     StageGraph.check(graph) shouldBe None
 
+  it should "refuse shares that are not sorted, distinct ids" in:
+    StageGraph.check(graph.copy(shared = List(2, 0))).get should include("shared")
+    StageGraph.check(graph.copy(shared = List(0, 0))).get should include("shared")
+    StageGraph.check(graph.copy(shared = List(-1))).get should include("shared")
+
   it should "refuse a graph of one stage and a final stage that is not the last, as qod-node does" in:
     // qod-node reads no graph of fewer than two stages, nor one whose final stage is not the last
     // (stage_sql.cpp, ReadStageGraph).
     val one = StageGraph(
       List(Stage(0, 0, 1, List(StageOp(0, OpMode.Whole)), List(StageRead(0, None)), Nil, Nil)),
       Nil,
-      0
+      0,
+      Nil
     )
     StageGraph.check(one) shouldBe Some("a graph of fewer than two stages")
     StageGraph.check(one.copy(stages = Nil)) shouldBe Some("a graph of fewer than two stages")
@@ -239,7 +257,8 @@ class StageGraphSpec extends AnyFlatSpec with Matchers:
         Exchange(0, ExchangeKind.Broadcast, 0, Nil, 1, readers),
         Exchange(1, ExchangeKind.Gather, 1, Nil, 1, List(2))
       ),
-      2
+      2,
+      Nil
     )
 
   it should "accept a broadcast read by a stage of two tasks" in:
@@ -293,7 +312,8 @@ class StageGraphSpec extends AnyFlatSpec with Matchers:
         ),
         Exchange(1, ExchangeKind.Gather, 1, Nil, 1, List(2))
       ),
-      2
+      2,
+      Nil
     )
 
   "a range exchange" should "keep the format's rules and round-trip with its cut" in:

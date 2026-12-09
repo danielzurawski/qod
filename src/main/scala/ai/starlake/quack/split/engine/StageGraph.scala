@@ -101,10 +101,17 @@ final case class Exchange(
     cut: Option[ExchangeCut] = None
 )
 
-/** The planner's answer (format version 2): stages in graph order, producers before their readers,
-  * the final stage last.
+/** The planner's answer (format version 3): stages in graph order, producers before their readers,
+  * the final stage last, and `shared`, the ids of the facts' shares the plan runs (sorted, each
+  * once): the writer puts each one's compensations in its consumers' places and renders its cover
+  * as a CTE definition, which a stage of the graph runs.
   */
-final case class StageGraph(stages: List[Stage], exchanges: List[Exchange], finalStage: Int):
+final case class StageGraph(
+    stages: List[Stage],
+    exchanges: List[Exchange],
+    finalStage: Int,
+    shared: List[Int]
+):
   def stage(id: Int): Stage                           = stages(id)
   def exchange(id: Int): Exchange                     = exchanges(id)
   def taskCount: Int                                  = stages.map(_.tasks).sum
@@ -113,7 +120,7 @@ final case class StageGraph(stages: List[Stage], exchanges: List[Exchange], fina
 object StageGraph:
 
   /** The format version this manager writes and qod-node's writer reads. */
-  val Version = 2
+  val Version = 3
 
   /** Most tasks in one stage: qod-node's kMaxStagePartitions. */
   val MaxTasks = 256
@@ -209,7 +216,8 @@ object StageGraph:
       "v"         -> Version.asJson,
       "stages"    -> g.stages.asJson,
       "exchanges" -> g.exchanges.asJson,
-      "final"     -> g.finalStage.asJson
+      "final"     -> g.finalStage.asJson,
+      "shared"    -> g.shared.asJson
     )
   }
   given Decoder[StageGraph] = Decoder.instance { c =>
@@ -220,7 +228,8 @@ object StageGraph:
           stages    <- c.get[List[Stage]]("stages")
           exchanges <- c.get[List[Exchange]]("exchanges")
           last      <- c.get[Int]("final")
-        yield StageGraph(stages, exchanges, last)
+          shared    <- c.get[List[Int]]("shared")
+        yield StageGraph(stages, exchanges, last, shared)
     }
   }
 
@@ -239,7 +248,8 @@ object StageGraph:
 
   /** The structural rules every graph keeps (the format's invariants), as the first one broken;
     * None when it keeps them all. Among them, a read's keep with both bounds or none, at most
-    * [[MaxKeeps]] of them.
+    * [[MaxKeeps]] of them, and shares named as sorted, distinct ids (which share each names is the
+    * facts' to say: [[EnginePlanner.runsWhole]]).
     */
   def check(g: StageGraph): Option[String] =
     val n                   = g.stages.size
@@ -257,6 +267,10 @@ object StageGraph:
       () =>
         Option.when(g.exchanges.zipWithIndex.exists((e, i) => e.id != i))(
           "exchange ids are not 0..n-1"
+        ),
+      () =>
+        Option.when(g.shared != g.shared.distinct.sorted || g.shared.exists(_ < 0))(
+          "the shared shares are not sorted, distinct ids"
         ),
       () => Option.when(tooFewStages(g))("a graph of fewer than two stages"),
       () => Option.when(g.finalStage != n - 1)("the final stage is not the last"),

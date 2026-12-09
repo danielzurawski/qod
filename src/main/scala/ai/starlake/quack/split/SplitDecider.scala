@@ -34,11 +34,11 @@ import scala.util.control.NonFatal
   * with the reason it does not split, or `split` (reason `would_split`) with the engine's plan,
   * which the engine runs ([[engine.EngineRunner]]). `basis` is the rate it was judged by, for
   * `qod_split_decisions_total`; `bytesRead` the bytes the planner measured after pruning and before
-  * any key range (the whole facts one node reads), which history keeps and the shape learns from.
-  * `pipelineBreaker`: the node answers the statement only once it has read every row it reads
-  * ([[SplitDecider.pipelineBreaker]]), so its latency to the first answer is the run's duration;
-  * only such a decision teaches a rate (owner, 2026-12-02). False for every decision made before
-  * the facts.
+  * any key range (the statement's own gets, what one node reads), which history keeps and the shape
+  * learns from. `pipelineBreaker`: the node answers the statement only once it has read every row
+  * it reads ([[SplitDecider.pipelineBreaker]]), so its latency to the first answer is the run's
+  * duration; only such a decision teaches a rate (owner, 2026-12-02). False for every decision made
+  * before the facts.
   */
 final case class SplitDecision(
     decision: String,

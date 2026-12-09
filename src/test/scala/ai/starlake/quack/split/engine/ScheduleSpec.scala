@@ -223,7 +223,8 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
         Exchange(0, ExchangeKind.Range, 0, List(ExchangeKey(0, "BIGINT")), 2, List(1), Some(cut)),
         Exchange(1, ExchangeKind.Gather, 1, Nil, 1, List(2))
       ),
-      2
+      2,
+      Nil
     )
     StageGraph.check(g) shouldBe None
     val s = Schedule(g, 2)

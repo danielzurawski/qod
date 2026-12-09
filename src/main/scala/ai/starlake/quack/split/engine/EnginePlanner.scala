@@ -5,9 +5,10 @@ import ai.starlake.quack.split.{ShapeStats, SplitCatalogReads}
 /** A distributed plan: its stage graph, the seconds the cost model predicts for it, the bytes it
   * priced each exchange at by exchange id ([[Assembly.plannedBytes]]; none for an exchange a CTE
   * definition feeds), which the run holds every gather closing a partial aggregate to
-  * ([[GatherGuard]]), and `readBytes`, the bytes of files the plan reads: those of the leaves its
-  * search ran over, after pruning and after its key ranges (with no range, the leaves as measured,
-  * so [[EnginePlanning.bytesRead]]), which the guard judges those gathers' share against.
+  * ([[GatherGuard]]), and `readBytes`, the bytes of files the statement's own gets read
+  * ([[Leaves.statementBytes]]) in the leaves its search ran over, after pruning and after its key
+  * ranges (with no range, the leaves as measured, so [[EnginePlanning.bytesRead]]), which the guard
+  * judges those gathers' share against.
   */
 final case class EnginePlan(
     graph: StageGraph,
@@ -17,12 +18,12 @@ final case class EnginePlan(
 )
 
 /** The planner's answer: the predicted seconds on one node (None when the statement's tables could
-  * not be measured), the bytes its gets read after pruning and before any key range, the whole
-  * facts one node reads (None likewise), and the plan, or why there is none: a refusal code of the
-  * facts, `facts_unreadable` (an answer that could not be read, or facts that break the format's
-  * invariants), `plan_too_deep` (operators or column lineage deeper than [[PlanFacts.MaxDepth]]),
-  * `facts_too_large` (text past [[PlanFacts.MaxTextBytes]], or a join past
-  * [[PlanFacts.MaxJoinConditions]] conditions), `nodes_busy`, `unknown_size`, `multi_catalog`,
+  * not be measured), the bytes the statement's own gets read after pruning and before any key range
+  * ([[Leaves.statementBytes]]), what one node reads (None likewise), and the plan, or why there is
+  * none: a refusal code of the facts, `facts_unreadable` (an answer that could not be read, or
+  * facts that break the format's invariants), `plan_too_deep` (operators or column lineage deeper
+  * than [[PlanFacts.MaxDepth]]), `facts_too_large` (text past [[PlanFacts.MaxTextBytes]], or a join
+  * past [[PlanFacts.MaxJoinConditions]] conditions), `nodes_busy`, `unknown_size`, `multi_catalog`,
   * `delim_join`, `no_plan`, `too_many_stages`, `invalid_graph` (a graph breaking the format's rules
   * or not running the facts whole) or `one_node_cheaper`. Each is a refusal: the statement stays on
   * one node. `rangedRefusal`: when the answer is the plan with no key range because the plan its
@@ -177,13 +178,17 @@ object EnginePlanner:
       if unranged.outcome.isRight then unranged.copy(rangedRefusal = ranged.outcome.left.toOption)
       else ranged
 
-  /** The predicted seconds on one node: the whole facts as measured, before any key range, at the
-    * pool's rate. Every answer of [[finish]] for `prepared` carries it, whatever the ranges.
+  /** The predicted seconds on one node: the statement's own gets as measured
+    * ([[Leaves.statementBytes]]: a share's cover is a way to run the statement, not part of what
+    * one node reads), before any key range, at the pool's rate. Every answer of [[finish]] for
+    * `prepared` carries it, whatever the ranges.
     */
   def oneNodeSec(prepared: Prepared): Double =
-    prepared.leaves.bytesRead / ShapeStats.Gib * prepared.cost.secPerGib
+    prepared.leaves.statementBytes(prepared.facts) / ShapeStats.Gib * prepared.cost.secPerGib
 
-  /** [[finish]] over exactly `ranges`, with no fallback. */
+  /** [[finish]] over exactly `ranges`, with no fallback: the shares chosen as the settings say
+    * ([[Sharing.choose]]), each set searched over the narrowed leaves.
+    */
   private def finishWith(prepared: Prepared, ranges: Map[Int, KeyRange]): EnginePlanning =
     val p       = prepared
     val oneNode = oneNodeSec(p)
@@ -191,21 +196,25 @@ object EnginePlanner:
     val keeps   = KeyRanges.keepsOf(byFact)
     val leaves  =
       Leaves.narrowed(p.facts, p.leaves, byFact, p.catalog, p.nodes, p.settings)
-    val search  = new Search(p.facts, leaves, p.settings, p.cost, p.nodes, Set.empty)
-    val outcome = search.run().flatMap { (best, ctes) =>
-      val graph     = Assembly.graph(best.plan, ctes, keeps)
-      val predicted = search.total(best)
-      judge(
+    val outcome = Sharing
+      .choose(
         p.facts,
-        graph,
-        predicted,
-        oneNode,
-        p.settings,
-        Assembly.plannedBytes(best.plan, ctes, keeps),
-        leaves.bytesRead
+        p.settings.shareChoice,
+        s => new Search(p.facts, leaves, p.settings, p.cost, p.nodes, s)
       )
-    }
-    EnginePlanning(Some(oneNode), outcome, Some(p.leaves.bytesRead))
+      .flatMap { chosen =>
+        val graph = Assembly.graph(chosen.best.plan, chosen.ctes, keeps, chosen.shared)
+        judge(
+          p.facts,
+          graph,
+          chosen.seconds,
+          oneNode,
+          p.settings,
+          Assembly.plannedBytes(chosen.best.plan, chosen.ctes, keeps),
+          leaves.statementBytes(p.facts)
+        )
+      }
+    EnginePlanning(Some(oneNode), outcome, Some(p.leaves.statementBytes(p.facts)))
 
   /** The leaves [[finish]] searches over for `ranges`. A failure of the catalog throws, for the
     * caller to map.
@@ -244,16 +253,35 @@ object EnginePlanner:
     else if predictedSec >= oneNodeSec then Left("one_node_cheaper")
     else Right(EnginePlan(graph, predictedSec, plannedBytes, readBytes))
 
-  /** Whether `graph` runs the facts whole, as the first gap: every operator the statement reaches
-    * runs in exactly one stage whole, or partial in one stage and final in a later one; nothing
-    * else runs (no materialized CTE, nor an operator of a definition no staged reference reads);
-    * and each staged CTE reference reads, at its slot 0, an exchange fed by the stage whose root is
-    * its CTE's definition. The operators reached are the root's subtree, a materialized CTE
-    * contributing its body only, and a reference its CTE's definition. Assumes facts that keep
-    * [[PlanFacts.check]].
+  /** Whether `graph` runs the facts whole, as the first gap: every share it names is one the facts
+    * offer; every operator the statement reaches runs in exactly one stage whole, or partial in one
+    * stage and final in a later one; nothing else runs (no materialized CTE, nor an operator of a
+    * definition no staged reference reads, nor a consumer of a share the graph names); and each
+    * staged CTE reference reads, at its slot 0, an exchange fed by the stage whose root is its
+    * CTE's definition. The operators reached are the root's subtree, a materialized CTE
+    * contributing its body only, a consumer of a share the graph names its compensation instead,
+    * and a reference its CTE's definition (a share's cover for a share's CTE). Assumes facts that
+    * keep [[PlanFacts.check]].
     */
   private[engine] def runsWhole(facts: PlanFacts, graph: StageGraph): Option[String] =
-    def definitionOf(cteId: Int): Option[Int] = facts.cteOf(cteId).map(_.children.head)
+    graph.shared.find(facts.share(_).isEmpty) match
+      case Some(id) => Some(s"the graph shares $id, which the facts do not offer")
+      case None     =>
+        val replaced = graph.shared
+          .flatMap(facts.share(_).toList)
+          .flatMap(_.consumers.map(c => c.op -> c.replacement))
+          .toMap
+        runsWholeSharing(facts, graph, replaced)
+
+  /** [[runsWhole]] once the graph's shares are known to be the facts' own, `replaced` mapping each
+    * of their consumers to its compensation's root.
+    */
+  private def runsWholeSharing(
+      facts: PlanFacts,
+      graph: StageGraph,
+      replaced: Map[Int, Int]
+  ): Option[String] =
+    def definitionOf(cteId: Int): Option[Int] = facts.cteDefinition(cteId)
     val reached                               = scala.collection.mutable.Set[Int]()
     val readCtes                              = scala.collection.mutable.Set[Int]()
     var pending                               = List(facts.root)
@@ -262,8 +290,9 @@ object EnginePlanner:
       pending = pending.tail
       val op = facts.op(id)
       op.body match
-        case OpBody.MaterializedCte(_) => pending = op.children(1) :: pending
-        case OpBody.CteRef(cteId)      =>
+        case _ if replaced.contains(id) => pending = replaced(id) :: pending
+        case OpBody.MaterializedCte(_)  => pending = op.children(1) :: pending
+        case OpBody.CteRef(cteId)       =>
           reached += id
           if readCtes.add(cteId) then pending = definitionOf(cteId).toList ++ pending
         case _ =>

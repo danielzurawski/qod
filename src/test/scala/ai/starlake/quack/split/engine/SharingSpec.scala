@@ -1,5 +1,6 @@
 package ai.starlake.quack.split.engine
 
+import ai.starlake.quack.split.ShapeStats
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -43,7 +44,7 @@ class SharingSpec extends AnyFlatSpec with Matchers:
   "Search" should "plan a shared consumer through its compensation and read the cover once" in:
     val (facts, blocks) = sums("big", 4)
     val (best, ctes)    = searchWith(facts, Set(0)).run().fold(r => fail(r), identity)
-    val graph           = Assembly.graph(best.plan, ctes, Map.empty)
+    val graph           = Assembly.graph(best.plan, ctes, Map.empty, Set(0))
     val cover           = facts.share(0).get.cover
     // The cover, an aggregate over big, is split over its get's tasks: its partial stage and its
     // final stage both have it as root. Once is one stage finishing it and one reading its get.
@@ -57,19 +58,45 @@ class SharingSpec extends AnyFlatSpec with Matchers:
   it should "run no share operator when no share is chosen" in:
     val (facts, _)   = sums("big", 4)
     val (best, ctes) = searchWith(facts, Set.empty).run().fold(r => fail(r), identity)
-    val graph        = Assembly.graph(best.plan, ctes, Map.empty)
+    val graph        = Assembly.graph(best.plan, ctes, Map.empty, Set.empty)
     graph.stages.forall(_.ops.forall(o => facts.inStatement(o.op))) shouldBe true
 
   it should "carry the cover's hash partitioning through a compensation" in:
     val (facts, joined) = groupedPair()
     val (best, ctes)    = searchWith(facts, Set(0)).run().fold(r => fail(r), identity)
-    val graph           = Assembly.graph(best.plan, ctes, Map.empty)
+    val graph           = Assembly.graph(best.plan, ctes, Map.empty, Set(0))
     val stage           = holding(graph, joined.op)
     keyed(graph, stage).map(_._1).toSet shouldBe Set(ExchangeKind.Hash)
     // Carried: the join's stage reads the cover at the share's references, with no exchange of its
     // own between a compensation and the join.
     val refs = facts.operators.collect { case o if o.body == OpBody.CteRef(0) => o.id }.toSet
     stage.inputs.map(_.op).toSet shouldBe refs
+
+  "EnginePlanner.runsWhole" should "follow a shared consumer to its compensation" in:
+    val (facts, _)   = sums("big", 4)
+    val (best, ctes) = searchWith(facts, Set(0)).run().fold(r => fail(r), identity)
+    val graph        = Assembly.graph(best.plan, ctes, Map.empty, Set(0))
+    EnginePlanner.runsWhole(facts, graph) shouldBe None
+    EnginePlanner.runsWhole(facts, graph.copy(shared = Nil)).isDefined shouldBe true
+    EnginePlanner.runsWhole(facts, graph.copy(shared = List(5))).get should include("share")
+
+  "EnginePlanner.oneNodeSec" should "count the statement's own reads only" in:
+    val (facts, _) = sums("big", 4)
+    val p          = prepared(facts)
+    facts.gets.count(g => facts.inStatement(g.id)) shouldBe 4
+    facts.gets.size shouldBe 5
+    EnginePlanner.oneNodeSec(p) shouldBe
+      p.leaves.statementBytes(facts) / ShapeStats.Gib * p.cost.secPerGib
+
+  "EnginePlanner.plan" should "share by cost and say so in the graph" in:
+    val (facts, _) = sums("big", 8)
+    graph(facts).shared shouldBe List(0)
+
+  it should "plan a statement whose facts offer no share as before" in:
+    val b    = new FactsBuilder
+    val big  = b.get("big", BigCols, BigRows)
+    val root = summed(b, b.filter(big, BigRows / 2), big.cols(2))
+    graph(b.build(root)).shared shouldBe Nil
 
   "Leaves" should "never put a share's get and a statement's get in one co-cut family" in:
     val facts    = joinedPair()

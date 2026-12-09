@@ -30,7 +30,7 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
   it should "measure each get's bytes from the files it reads" in:
     val facts  = TpchFacts.load("q06", 10000L)
     val leaves = measure(facts).toOption.get
-    leaves.bytesRead shouldBe 96L * 256 * 1024 * 1024
+    leaves.statementBytes(facts) shouldBe 96L * 256 * 1024 * 1024
 
   it should "give a cut the bytes of each of its ranges and the column holding its value" in:
     val facts = TpchFacts.load("q06", 10000L)
@@ -58,7 +58,7 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
     val leaves                     =
       Leaves(Map(own.op -> leaf(own.op, 100L), coverGet -> leaf(coverGet, 1000L)), Map.empty)
     leaves.statementBytes(facts) shouldBe 100L
-    leaves.bytesRead shouldBe 1100L
+    leaves.byOp.values.map(_.bytes).sum shouldBe 1100L
 
   it should "refuse a get that is not a DuckLake table of the pool's catalog" in:
     val b = new FactsBuilder

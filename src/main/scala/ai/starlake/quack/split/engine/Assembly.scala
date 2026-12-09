@@ -11,10 +11,17 @@ import scala.collection.mutable
 object Assembly:
 
   /** The stage graph of `root`, every read of get `op` keeping `keeps(op)` (none for a get `keeps`
-    * does not name).
+    * does not name), running the facts' shares `shared`: the shares the search that built `root`
+    * ran, whose covers `ctes` defines and whose compensations `root` reads in their consumers'
+    * places. A cover is a CTE definition, staged as one.
     */
-  def graph(root: PNode, ctes: Map[Int, CteDef], keeps: Map[Int, List[KeepSpec]]): StageGraph =
-    built(root, ctes, keeps).result()
+  def graph(
+      root: PNode,
+      ctes: Map[Int, CteDef],
+      keeps: Map[Int, List[KeepSpec]],
+      shared: Set[Int]
+  ): StageGraph =
+    built(root, ctes, keeps).result().copy(shared = shared.toList.sorted)
 
   /** The bytes the planner priced each exchange of [[graph]]'s answer at, by exchange id: every
     * exchange a [[PNode.Move]] closes (a broadcast [[graph]] turns into a gather keeps its figure).
@@ -128,4 +135,4 @@ object Assembly:
       val built   = stages.toList.map { s =>
         Stage(s.id, s.root, s.tasks, s.ops, s.reads, s.inputs, outputs.getOrElse(s.id, Nil))
       }
-      StageGraph(built, exchanges.toList, built.size - 1)
+      StageGraph(built, exchanges.toList, built.size - 1, Nil)
