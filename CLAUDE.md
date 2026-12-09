@@ -71,7 +71,7 @@ UI dev loop (proxies `/api/*` to `localhost:20900`):
 cd ui && npm install && npm run dev
 ```
 
-The UI is built into `src/main/resources/ui` by [project/UiBuild.scala](project/UiBuild.scala) as a resourceGenerator, so `sbt compile`/`sbt assembly` will run `npm ci` + `npm run build` automatically. There is no manual UI build step for a regular Scala compile.
+The UI is built into `src/main/resources/ui` by [project/UiBuild.scala](project/UiBuild.scala) as a resourceGenerator, so `sbt compile`/`sbt assembly` will run `npm ci` + `npm run build` automatically. `npm ci` runs when `ui/node_modules` holds no install or one older than `ui/package-lock.json` (npm's record of it, `node_modules/.package-lock.json`), so a pull or branch switch that changes the UI's dependencies installs them. There is no manual UI build step for a regular Scala compile.
 
 ## JVM forking (don't disable it)
 
