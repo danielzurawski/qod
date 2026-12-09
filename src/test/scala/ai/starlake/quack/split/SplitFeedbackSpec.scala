@@ -93,7 +93,7 @@ class SplitFeedbackSpec extends AnyFlatSpec with Matchers:
     stats.coolingDown(Key, "s") shouldBe false
   }
 
-  "ended" should "cool a shape down on a failure, a writer refusal, a failed exchange or a run past its time limit, never on a refusal of the caller or a call past its bound" in {
+  "ended" should "cool a shape down on a failure, a writer refusal, a failed exchange, a run past its time limit or a gather past its plan, never on a refusal of the caller or a call past its bound" in {
     for reason <- List(
         engine.EngineReasons.TaskFailed,
         SplitDecider.PlanRefused,
@@ -102,7 +102,8 @@ class SplitFeedbackSpec extends AnyFlatSpec with Matchers:
         engine.EngineReasons.ExchangeSendFailed,
         engine.EngineReasons.ExchangeOpen,
         engine.EngineReasons.ExchangeType,
-        engine.EngineReasons.RunTimeout
+        engine.EngineReasons.RunTimeout,
+        engine.EngineReasons.GatherOverrun
       )
     do
       val stats = fresh

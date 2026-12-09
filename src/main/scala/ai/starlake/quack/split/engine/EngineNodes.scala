@@ -60,6 +60,12 @@ object EngineReasons:
     */
   val RunTimeout = "run_timeout"
 
+  /** A gather past its limit ([[GatherGuard]]): its one-task reader would do far more than the plan
+    * was chosen for. Cools the shape, since its next run would pay its producers' time again before
+    * its rerun.
+    */
+  val GatherOverrun = "gather_overrun"
+
   /** Whether a node's error text is DuckDB's interrupt: a cancel of the statement on its node,
     * which a send blocked on a peer surfaces too (plan 4: a cancelled send stays an interrupt,
     * never `exchange_send_failed`). Read on the text's prefix, the exception type the wire carries

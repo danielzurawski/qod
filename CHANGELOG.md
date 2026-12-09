@@ -129,7 +129,13 @@
   more tasks than nodes reads a whole table several times per node.
 - **ROLLUP, CUBE and GROUPING SETS queries distribute.** A grouping-sets aggregate runs whole in one
   task above a distributed input, or is split at its finest grouping, each task's partial gathered
-  into one final task that makes the sets.
+  into one final task that makes the sets. Since nothing tells the planner how many groups a key
+  holds, a split rollup whose partials do not shrink sends nearly all its rows to that one task:
+  a run now ends at the first producer answer that takes a gather closing a partial aggregate past
+  the most of 1 GiB, eight times the bytes it was planned at and a quarter of the bytes the
+  statement reads, logged at WARN, and the statement runs on one node (`gather_overrun`, which
+  cools its shape for `QOD_SPLIT_COOLDOWN_MIN`). A gather of a result its producer runs whole is
+  never judged.
 - Restart every node after upgrading: node protocol 14.
 
 ### Fixed

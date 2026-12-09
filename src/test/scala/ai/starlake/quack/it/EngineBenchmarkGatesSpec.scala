@@ -1,6 +1,7 @@
 package ai.starlake.quack.it
 
 import ai.starlake.quack.split.engine.{TpchLake, TpchLakePlans, TpchSf1000}
+import io.circe.Json
 import io.circe.parser.parse
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -452,6 +453,47 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
       "acceptance: 1 pass, 2 fail, 2 not compared (not compared: q03, q05) (failed: q01, q02)"
     acceptanceLine(List("q01" -> Verdict.Pass)) shouldBe
       "acceptance: 1 pass, 0 fail, 0 not compared"
+  }
+
+  "a run's history row" should "be the one row past the ids known before it, never a guess by count" in {
+    def row(id: String) = parse(s"""{"id":"$id","runMode":"engine"}""").toOption.get
+    val rows            = List(row("312"), row("311"), row("310"))
+    arrived(rows, Set("310", "311")) shouldBe List(row("312"))
+    runRow(arrived(rows, Set("310", "311"))) shouldBe Right(row("312"))
+    // q67 at SF1000: a row of an earlier statement landed late, so the newest-row-by-count read
+    // labelled each run with the row before its own. Two new rows are a failure, never a guess.
+    runRow(arrived(rows, Set("310"))) shouldBe Left("2 new history rows, expected 1")
+    runRow(arrived(rows, Set("310", "311", "312"))) shouldBe Left("0 new history rows, expected 1")
+    historyId(parse("""{"id":309}""").toOption.get) shouldBe Some("309")
+  }
+
+  "a statement owing a history row" should "fail every later measured run's label, never take a row that may be the late one" in {
+    def row(id: String) = parse(s"""{"id":"$id","runMode":"engine"}""").toOption.get
+
+    /** The labels of measured runs reading `fresh`, after warm-ups that expected `warmups` rows and
+      * saw `warmedUp`, threading what the statement owes as the benchmark does.
+      */
+    def labels(warmups: Int, warmedUp: Int, fresh: List[List[Json]]): List[Either[String, Json]] =
+      fresh
+        .foldLeft((owes(false, warmups, warmedUp), List.empty[Either[String, Json]])) {
+          case ((owed, out), f) => (owes(owed, 1, f.size), out :+ measuredRow(owed, f))
+        }
+        ._2
+    // The clean case: every warm-up's row arrived, each run reads its own.
+    labels(2, 2, List(List(row("3")), List(row("4")))) shouldBe List(
+      Right(row("3")),
+      Right(row("4"))
+    )
+    // A short warm-up wait: the warm-up row still owed could be the first run's one new row.
+    labels(2, 1, List(List(row("3")), List(row("4")))) shouldBe
+      List(Left(EngineBenchmark.RowOwed), Left(EngineBenchmark.RowOwed))
+    // A run that read no row: its row may land in the next run's wait, so every later run fails.
+    labels(1, 1, List(List(row("3")), Nil, List(row("4")), List(row("5")))) shouldBe List(
+      Right(row("3")),
+      Left("0 new history rows, expected 1"),
+      Left(EngineBenchmark.RowOwed),
+      Left(EngineBenchmark.RowOwed)
+    )
   }
 
   "the summary" should "give each statement's medians, decision time and streams, then the drifts and the bases" in {

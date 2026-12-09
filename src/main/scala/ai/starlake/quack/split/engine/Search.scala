@@ -5,7 +5,8 @@ import ai.starlake.quack.split.ShapeStats
 import scala.collection.mutable
 
 /** How a subtree is built: operators of the open stage, a get it reads, an exchange closing the
-  * stage below it (run in `tasks` tasks), or a CTE reference reading its definition's exchange.
+  * stage below it (run in `tasks` tasks) that the cost model priced at `bytes`, or a CTE reference
+  * reading its definition's exchange.
   */
 enum PNode:
   case Op(op: Int, mode: OpMode, children: List[PNode])
@@ -16,6 +17,7 @@ enum PNode:
       partitions: Int,
       tasks: Int,
       below: PNode,
+      bytes: Double,
       cut: Option[ExchangeCut] = None
   )
   case CteRead(ref: Int, cteId: Int, kind: ExchangeKind, keys: List[ExchangeKey], partitions: Int)
@@ -177,7 +179,7 @@ final class Search(
       "a range move needs its cut and placement"
     )
     val tasks = tasksOf(a.dist)
-    val plan  = PNode.Move(kind, keys, if kind.partitioned then p else 1, tasks, a.plan, cut)
+    val plan  = PNode.Move(kind, keys, if kind.partitioned then p else 1, tasks, a.plan, b, cut)
     kind match
       case ExchangeKind.Gather =>
         Alt(Dist.Single, total(a) + transferSec(b), b, 0, plan)

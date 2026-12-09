@@ -56,7 +56,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
   private val Accepted =
     Files.readString(TpchStageGraphsSpec.FactsDir.resolve("q01.facts"))
   private val Facts        = TpchStageGraphsSpec.facts("q01")
-  private val Plan         = EnginePlan(ScheduleSpec.golden("q01"), 1.0)
+  private val Plan         = EnginePlan(ScheduleSpec.golden("q01"), 1.0, Map.empty)
   private val RefusedFacts = s"""{"v":${PlanFacts.Version},"refusal":"caller_time_travel"}"""
 
   /** A catalog whose only reads are the gate's sizes and the current snapshot. `cached`: its size

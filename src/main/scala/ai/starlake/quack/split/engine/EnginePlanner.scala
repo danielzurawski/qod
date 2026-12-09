@@ -2,8 +2,12 @@ package ai.starlake.quack.split.engine
 
 import ai.starlake.quack.split.{ShapeStats, SplitCatalogReads}
 
-/** A distributed plan: its stage graph and the seconds the cost model predicts for it. */
-final case class EnginePlan(graph: StageGraph, predictedSec: Double)
+/** A distributed plan: its stage graph, the seconds the cost model predicts for it, and the bytes
+  * it priced each exchange at by exchange id ([[Assembly.plannedBytes]]; none for an exchange a CTE
+  * definition feeds), which the run holds every gather closing a partial aggregate to
+  * ([[GatherGuard]]).
+  */
+final case class EnginePlan(graph: StageGraph, predictedSec: Double, plannedBytes: Map[Int, Double])
 
 /** The planner's answer: the predicted seconds on one node (None when the statement's tables could
   * not be measured), the bytes its gets read after pruning (None likewise), and the plan, or why
@@ -68,7 +72,14 @@ object EnginePlanner:
           val outcome = search.run().flatMap { (best, ctes) =>
             val graph     = Assembly.graph(best.plan, ctes)
             val predicted = search.total(best)
-            judge(facts, graph, predicted, oneNode, settings)
+            judge(
+              facts,
+              graph,
+              predicted,
+              oneNode,
+              settings,
+              Assembly.plannedBytes(best.plan, ctes)
+            )
           }
           EnginePlanning(Some(oneNode), outcome, Some(leaves.bytesRead))
 
@@ -80,13 +91,14 @@ object EnginePlanner:
       graph: StageGraph,
       predictedSec: Double,
       oneNodeSec: Double,
-      settings: EngineSettings
+      settings: EngineSettings,
+      plannedBytes: Map[Int, Double]
   ): Either[String, EnginePlan] =
     if graph.stages.size > settings.maxStages then Left("too_many_stages")
     else if StageGraph.check(graph).isDefined || runsWhole(facts, graph).isDefined then
       Left("invalid_graph")
     else if predictedSec >= oneNodeSec then Left("one_node_cheaper")
-    else Right(EnginePlan(graph, predictedSec))
+    else Right(EnginePlan(graph, predictedSec, plannedBytes))
 
   /** Whether `graph` runs the facts whole, as the first gap: every operator the statement reaches
     * runs in exactly one stage whole, or partial in one stage and final in a later one; nothing

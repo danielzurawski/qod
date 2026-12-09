@@ -14,6 +14,15 @@ object Assembly:
     b.stage(root, 1)
     b.result()
 
+  /** The bytes the planner priced each exchange of [[graph]]'s answer at, by exchange id: every
+    * exchange a [[PNode.Move]] closes (a broadcast [[graph]] turns into a gather keeps its figure).
+    * An exchange a CTE definition feeds has none.
+    */
+  def plannedBytes(root: PNode, ctes: Map[Int, CteDef]): Map[Int, Double] =
+    val b = new Builder(ctes)
+    b.stage(root, 1)
+    b.planned.toMap
+
   private final case class Open(
       id: Int,
       root: Int,
@@ -28,6 +37,7 @@ object Assembly:
     private val exchanges   = mutable.ArrayBuffer[Exchange]()
     private val cteStages   = mutable.Map[Int, Int]()
     private val cteExchange = mutable.Map[(Int, ExchangeKind, List[ExchangeKey], Int), Int]()
+    val planned             = mutable.Map[Int, Double]()
 
     /** Builds the stage running `plan` in `tasks` tasks after every stage it reads; its id. */
     def stage(plan: PNode, tasks: Int): Int =
@@ -49,10 +59,12 @@ object Assembly:
           case PNode.Read(get, cut) =>
             ops += StageOp(get, OpMode.Whole)
             reads += StageRead(get, cut.map(_.spec))
-          case PNode.Move(kind, keys, partitions, belowTasks, below, cut) =>
+          case PNode.Move(kind, keys, partitions, belowTasks, below, bytes, cut) =>
             val (op, slot) = parent.getOrElse(sys.error("an exchange with no operator above it"))
             val from       = stage(below, belowTasks)
-            inputs += StageInput(exchange(kind, from, keys, partitions, cut), op, slot)
+            val ex         = exchange(kind, from, keys, partitions, cut)
+            planned(ex) = bytes
+            inputs += StageInput(ex, op, slot)
           case PNode.CteRead(ref, cteId, kind, keys, partitions) =>
             val d    = ctes(cteId)
             val from = cteStages.getOrElseUpdate(cteId, stage(d.alt.plan, d.tasks))
