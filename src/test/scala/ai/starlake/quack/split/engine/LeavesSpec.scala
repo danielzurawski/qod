@@ -58,7 +58,9 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
     val leaves                     =
       Leaves(Map(own.op -> leaf(own.op, 100L), coverGet -> leaf(coverGet, 1000L)), Map.empty)
     leaves.statementBytes(facts) shouldBe 100L
-    leaves.byOp.values.map(_.bytes).sum shouldBe 1100L
+    // A plan running the share reads the cover's get in place of the statement's own.
+    EnginePlanner.readBytes(facts, leaves, Set(0)) shouldBe 1000L
+    EnginePlanner.readBytes(facts, leaves, Set.empty) shouldBe 100L
 
   it should "refuse a get that is not a DuckLake table of the pool's catalog" in:
     val b = new FactsBuilder

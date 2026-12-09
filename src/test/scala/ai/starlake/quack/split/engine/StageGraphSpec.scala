@@ -114,6 +114,13 @@ class StageGraphSpec extends AnyFlatSpec with Matchers:
     StageGraph.check(graph.copy(shared = List(0, 0))).get should include("shared")
     StageGraph.check(graph.copy(shared = List(-1))).get should include("shared")
 
+  it should "refuse a share id past the most a statement offers, as qod-node does" in:
+    // qod-node reads share ids below kMaxShareGroups only (stage_sql.cpp, ReadShared).
+    StageGraph.MaxShares shouldBe 8
+    StageGraph.check(graph.copy(shared = List(0, StageGraph.MaxShares - 1))) shouldBe None
+    StageGraph.check(graph.copy(shared = List(0, StageGraph.MaxShares))) shouldBe
+      Some("the shared ids are not all below 8")
+
   it should "refuse a graph of one stage and a final stage that is not the last, as qod-node does" in:
     // qod-node reads no graph of fewer than two stages, nor one whose final stage is not the last
     // (stage_sql.cpp, ReadStageGraph).

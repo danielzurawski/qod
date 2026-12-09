@@ -129,6 +129,11 @@ object StageGraph:
     */
   val MaxKeeps = 8
 
+  /** Most shares one statement offers, so every share id a graph names is below it: qod-node's
+    * kMaxShareGroups.
+    */
+  val MaxShares = 8
+
   given Encoder[StageOp] =
     Encoder.instance(o => Json.obj("op" -> o.op.asJson, "mode" -> o.mode.wire.asJson))
   given Decoder[StageOp] = Decoder.instance { c =>
@@ -248,8 +253,8 @@ object StageGraph:
 
   /** The structural rules every graph keeps (the format's invariants), as the first one broken;
     * None when it keeps them all. Among them, a read's keep with both bounds or none, at most
-    * [[MaxKeeps]] of them, and shares named as sorted, distinct ids (which share each names is the
-    * facts' to say: [[EnginePlanner.runsWhole]]).
+    * [[MaxKeeps]] of them, and shares named as sorted, distinct ids below [[MaxShares]] (which
+    * share each names is the facts' to say: [[EnginePlanner.runsWhole]]).
     */
   def check(g: StageGraph): Option[String] =
     val n                   = g.stages.size
@@ -272,6 +277,9 @@ object StageGraph:
         Option.when(g.shared != g.shared.distinct.sorted || g.shared.exists(_ < 0))(
           "the shared shares are not sorted, distinct ids"
         ),
+      () =>
+        Option
+          .when(g.shared.exists(_ >= MaxShares))(s"the shared ids are not all below $MaxShares"),
       () => Option.when(tooFewStages(g))("a graph of fewer than two stages"),
       () => Option.when(g.finalStage != n - 1)("the final stage is not the last"),
       () =>

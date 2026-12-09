@@ -39,7 +39,22 @@ class SharingSpec extends AnyFlatSpec with Matchers:
       ShareChoice.ByCost,
       s => searchWith(facts, s.intersect(Set(0, 1)).take(1))
     )
-    first.map(_.shared) shouldBe Right(Set(0))
+    first.map(_.chosen.shared) shouldBe Right(Set(0))
+
+  it should "answer the plan with no share beside the chosen one" in:
+    val (facts, _) = sums("big", 8)
+    for choice <- List(ShareChoice.ByCost, ShareChoice.All) do
+      val c = Sharing.choose(facts, choice, s => searchWith(facts, s)).fold(r => fail(r), identity)
+      c.chosen.shared shouldBe Set(0)
+      c.unshared.shared shouldBe empty
+      c.unshared.seconds shouldBe secondsWith(facts, Set.empty)
+    // A choice that runs no share answers that plan twice.
+    val (small, _) = sums("small_sums", 2)
+    val none       =
+      Sharing
+        .choose(small, ShareChoice.ByCost, s => searchWith(small, s))
+        .fold(r => fail(r), identity)
+    none.chosen shouldBe theSameInstanceAs(none.unshared)
 
   "Search" should "plan a shared consumer through its compensation and read the cover once" in:
     val (facts, blocks) = sums("big", 4)
@@ -80,6 +95,13 @@ class SharingSpec extends AnyFlatSpec with Matchers:
     EnginePlanner.runsWhole(facts, graph.copy(shared = Nil)).isDefined shouldBe true
     EnginePlanner.runsWhole(facts, graph.copy(shared = List(5))).get should include("share")
 
+  it should "refuse a graph that names a share its plan does not run" in:
+    val (facts, _)   = sums("big", 4)
+    val (best, ctes) = searchWith(facts, Set.empty).run().fold(r => fail(r), identity)
+    val graph        = Assembly.graph(best.plan, ctes, Map.empty, Set.empty)
+    EnginePlanner.runsWhole(facts, graph) shouldBe None
+    EnginePlanner.runsWhole(facts, graph.copy(shared = List(0))).isDefined shouldBe true
+
   "EnginePlanner.oneNodeSec" should "count the statement's own reads only" in:
     val (facts, _) = sums("big", 4)
     val p          = prepared(facts)
@@ -97,6 +119,61 @@ class SharingSpec extends AnyFlatSpec with Matchers:
     val big  = b.get("big", BigCols, BigRows)
     val root = summed(b, b.filter(big, BigRows / 2), big.cols(2))
     graph(b.build(root)).shared shouldBe Nil
+
+  it should "read a chosen share's cover once, and none of its consumers' gets" in:
+    val (facts, _) = sums("big", 8)
+    val p          = prepared(facts)
+    val coverGets  = facts.gets.collect { case g if !facts.inStatement(g.id) => g.id }
+    coverGets.size shouldBe 1
+    val cover    = p.leaves.byOp(coverGets.head).bytes
+    val planning = plan(facts)
+    val chosen   = planning.outcome.fold(r => fail(r), identity)
+    chosen.graph.shared shouldBe List(0)
+    chosen.readBytes shouldBe cover
+    // One node reads the statement's own gets, eight reads of the same table (D11).
+    p.leaves.statementBytes(facts) shouldBe 8 * cover
+    planning.bytesRead shouldBe Some(p.leaves.statementBytes(facts))
+
+  it should "read a statement's own gets when its facts offer no share" in:
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, BigRows)
+    val facts = b.build(summed(b, b.filter(big, BigRows / 2), big.cols(2)))
+    plan(facts).outcome.fold(r => fail(r), _.readBytes) shouldBe
+      prepared(facts).leaves.statementBytes(facts)
+
+  it should "hold a shared plan's gathers to the bytes it reads, not the statement's" in:
+    val (facts, _) = sums("big", 8)
+    val planning   = plan(facts)
+    val chosen     = planning.outcome.fold(r => fail(r), identity)
+    // Half of what the plan reads: past the quarter the guard allows of it, within a quarter of
+    // the statement's own gets, which one node reads.
+    val sent = chosen.readBytes / 2
+    sent.toDouble should be > GatherGuard.FloorBytes.toDouble
+    val all = chosen.graph.exchanges.map(_.id -> sent).toMap
+    GatherGuard.overrun(chosen.graph, chosen.plannedBytes, chosen.readBytes, all) should not be None
+    GatherGuard.overrun(chosen.graph, chosen.plannedBytes, planning.bytesRead.get, all) shouldBe
+      None
+
+  it should "judge the plan with no share when the shared plan is refused" in:
+    // The share is chosen by cost, and its cover's stage makes three stages where the plan with no
+    // share runs in two: at most two stages, the shared plan is refused too_many_stages.
+    val facts                     = joinedPair()
+    def graphOf(shared: Set[Int]) =
+      val (best, ctes) = searchWith(facts, shared).run().fold(r => fail(r), identity)
+      Assembly.graph(best.plan, ctes, Map.empty, shared)
+    chosen(facts, ShareChoice.ByCost).shared shouldBe Set(0)
+    graphOf(Set(0)).stages.size shouldBe 3
+    graphOf(Set.empty).stages.size shouldBe 2
+    val planning = plan(facts, settings = EngineSettings.Default.copy(maxStages = 2))
+    val answered = planning.outcome.fold(r => fail(r), identity)
+    answered.graph shouldBe graphOf(Set.empty)
+    answered.graph.shared shouldBe Nil
+    answered.predictedSec shouldBe secondsWith(facts, Set.empty)
+    planning.sharedRefusal shouldBe Some("too_many_stages")
+    // Both refused: the statement stays on one node, with the shared plan's refusal.
+    val none = plan(facts, settings = EngineSettings.Default.copy(maxStages = 1))
+    none.outcome shouldBe Left("too_many_stages")
+    none.sharedRefusal shouldBe None
 
   "Leaves" should "never put a share's get and a statement's get in one co-cut family" in:
     val facts    = joinedPair()
@@ -280,4 +357,4 @@ object SharingSpec:
   def chosen(facts: PlanFacts, choice: ShareChoice): Shared =
     Sharing
       .choose(facts, choice, s => searchWith(facts, s))
-      .fold(r => throw new IllegalStateException(r), identity)
+      .fold(r => throw new IllegalStateException(r), _.chosen)

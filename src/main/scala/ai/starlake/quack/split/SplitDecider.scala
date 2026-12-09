@@ -487,6 +487,14 @@ final class SplitDecider(
           InvalidGraphMeaning,
           "the plan with no key range answers"
         )
+      // Likewise for the plan running the chosen shares, the plan with no share answering.
+      if p.sharedRefusal.contains(InvalidGraph) then
+        failureLog.note(
+          "planner with shared scans",
+          InvalidGraph,
+          InvalidGraphMeaning,
+          "the plan with no share answers"
+        )
       p.outcome match
         case Left(reason) =>
           if reason == InvalidGraph then
