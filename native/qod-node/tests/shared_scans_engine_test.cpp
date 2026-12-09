@@ -4,16 +4,21 @@
 #include "shared_scans.hpp"
 
 #include "duckdb.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/logical_plan_statement.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/logical_plan_sql_exporter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
+#include "duckdb/planner/subquery/flatten_dependent_join.hpp"
+#include "duckdb/planner/subquery/recursive_dependent_join_planner.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -298,6 +303,62 @@ Pairing PairingOf(duckdb::Connection &con, const std::string &sql) {
 	}
 	con.Rollback();
 	return out;
+}
+
+//! Plan A of `sql` as PlanForFacts plans it (bound by `facts.binder`, decorrelated, through OptimizeForFacts), with the
+//! groups and gets PlanShares is given, read where PlanForFacts reads them. The statements given hold nothing
+//! PlanForFacts refuses or folds, so its function and session checks are left out.
+struct PlanA {
+	qod::FactsPlan facts;
+	std::vector<qod::ShareGroup> groups;
+	std::map<duckdb::idx_t, qod::ScanOf> gets;
+};
+PlanA PlanAOf(duckdb::ClientContext &context, const std::string &sql) {
+	PlanA a;
+	duckdb::Parser parser(context);
+	parser.ParseQuery(sql);
+	a.facts.binder = duckdb::Binder::CreateBinder(context);
+	auto bound = a.facts.binder->Bind(*parser.statements[0]);
+	a.facts.names = bound.names;
+	a.facts.types = bound.types;
+	auto plan = std::move(bound.plan);
+	duckdb::RecursiveDependentJoinPlanner::Plan(*a.facts.binder, plan);
+	plan = duckdb::FlattenDependentJoins::DecorrelateIndependent(*a.facts.binder, std::move(plan));
+	plan = qod::OptimizeForFacts(
+	    *a.facts.binder, context, std::move(plan), [](duckdb::LogicalOperator &) {},
+	    [&](duckdb::unique_ptr<duckdb::LogicalOperator> &at) {
+		    a.groups = qod::FindShareGroups(context, *at);
+		    a.gets = qod::PlanGets(*at);
+	    },
+	    [&](duckdb::LogicalOperator &at) { qod::RecordBlockOrders(at, a.groups); });
+	a.facts.plan = std::move(plan);
+	a.facts.plan->ResolveOperatorTypes();
+	return a;
+}
+
+using Change = std::function<void(std::vector<qod::ShareGroup> &, std::map<duckdb::idx_t, qod::ScanOf> &)>;
+
+//! How many shares PlanShares keeps for `sql` when plan A's groups and gets are first passed through `change`.
+size_t SharesWith(duckdb::Connection &con, const std::string &sql, const Change &change) {
+	con.BeginTransaction();
+	size_t shares = 0;
+	{
+		auto a = PlanAOf(*con.context, sql);
+		change(a.groups, a.gets);
+		qod::PlanShares(*con.context, sql, a.facts, a.groups, a.gets);
+		shares = a.facts.shares.size();
+	}
+	con.Rollback();
+	return shares;
+}
+
+//! Swaps block `i` of `a` and block `j` of `b` with everything recorded of each: where it is, its gets, its FULL
+//! signature and its column order.
+void SwapBlocks(qod::ShareGroup &a, size_t i, qod::ShareGroup &b, size_t j) {
+	std::swap(a.blocks[i], b.blocks[j]);
+	std::swap(a.gets[i], b.gets[j]);
+	std::swap(a.fulls[i], b.fulls[j]);
+	std::swap(a.before_build_side[i], b.before_build_side[j]);
 }
 } // namespace
 
@@ -728,6 +789,45 @@ int main() {
 		// put in the flipped order.
 		Expect(PairingOf(con, query.first).moved > 0, query.second + ": a consumer's columns moved after the hook");
 	}
+
+	// The identity guard: plan B's groups, gets and blocks are paired with plan A's only when they are the same ones of
+	// the statement. Each change below leaves plan A's record describing a plan A that is not the one PlanShares meets,
+	// in a way the types cannot tell (every block answers one BIGINT), so only the guard keeps the share away.
+	auto two_groups = std::string("SELECT (SELECT count(*) FROM t WHERE k < 100) a, (SELECT count(*) FROM t WHERE "
+	                              "k >= 900) b, (SELECT count(*) FROM u WHERE w = 1) c, (SELECT count(*) FROM u WHERE "
+	                              "w = 2) d");
+	auto one_group = std::string("SELECT (SELECT count(*) FROM t WHERE k < 100) a, (SELECT count(*) FROM t WHERE "
+	                             "k >= 900) b");
+	auto unchanged = [](std::vector<qod::ShareGroup> &, std::map<duckdb::idx_t, qod::ScanOf> &) {};
+	Expect(SharesWith(con, two_groups, unchanged) == 2, "two groups as recorded: two shares");
+	Expect(SharesWith(con, one_group, unchanged) == 1, "one group as recorded: one share");
+	Expect(SharesWith(con, two_groups,
+	                  [](std::vector<qod::ShareGroup> &groups, std::map<duckdb::idx_t, qod::ScanOf> &) {
+		                  // Each group keeps its skeleton and `identical`, so SameGroups reads them as before.
+		                  for (size_t i = 0; i < groups[0].blocks.size(); i++) {
+			                  SwapBlocks(groups[0], i, groups[1], i);
+		                  }
+	                  }) == 0,
+	       "two groups' blocks swapped, with their gets, FULL signatures and orders: no share (SameBlocks)");
+	Expect(SharesWith(con, one_group,
+	                  [](std::vector<qod::ShareGroup> &groups, std::map<duckdb::idx_t, qod::ScanOf> &) {
+		                  SwapBlocks(groups[0], 0, groups[0], 1);
+	                  }) == 0,
+	       "one group's blocks reordered, with their gets, FULL signatures and orders: no share (SameBlocks)");
+	Expect(SharesWith(con, one_group,
+	                  [](std::vector<qod::ShareGroup> &, std::map<duckdb::idx_t, qod::ScanOf> &gets) {
+		                  std::map<duckdb::idx_t, qod::ScanOf> shifted;
+		                  for (auto &entry : gets) {
+			                  shifted[entry.first + 1] = entry.second;
+		                  }
+		                  gets = std::move(shifted);
+	                  }) == 0,
+	       "plan A's gets shifted by one: no share (SameGets)");
+	Expect(SharesWith(con, two_groups,
+	                  [](std::vector<qod::ShareGroup> &groups, std::map<duckdb::idx_t, qod::ScanOf> &) {
+		                  std::swap(groups[0].skeleton, groups[1].skeleton);
+	                  }) == 0,
+	       "two groups' skeletons swapped, their blocks left: no share (SameGroups)");
 
 	if (failures) {
 		std::cerr << failures << " failure(s)" << std::endl;

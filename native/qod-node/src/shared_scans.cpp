@@ -1187,6 +1187,10 @@ bool SameGroups(const std::vector<ShareGroup> &b, const std::vector<ShareGroup> 
 }
 
 //! Whether plan B's gets are plan A's, each index shifted by `offset`, each scanning what A's scans.
+//! One offset holds for every get when plan B draws from the shared table index counter exactly as plan A did, in the
+//! same order, from the start of its bind to the hook: the same statement bound, decorrelated and optimized the same
+//! way. Nothing else draws from facts.binder in between: plan A's hooks only read its plan, and FunctionFacts
+//! evaluates through the client context, never a binder.
 bool SameGets(const std::map<idx_t, ScanOf> &b, const std::map<idx_t, ScanOf> &a, idx_t offset) {
 	if (b.size() != a.size()) {
 		return false;
