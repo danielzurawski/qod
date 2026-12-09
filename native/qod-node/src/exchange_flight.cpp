@@ -475,7 +475,13 @@ public:
 			}
 			ArrowArray array;
 			array.release = nullptr;
-			writer.Rows(chunk, array);
+			try {
+				writer.Rows(chunk, array);
+			} catch (...) {
+				// Without the final row count the receiver discards this stream, including earlier batches.
+				(void)put.writer->Close();
+				throw;
+			}
 			auto batch = arrow::ImportRecordBatch(&array, schema);
 			if (!batch.ok()) {
 				fail(batch.status());

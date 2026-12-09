@@ -2,9 +2,13 @@
 
 #include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/arrow/arrow_wrapper.hpp"
+#include "duckdb/common/type_visitor.hpp"
+#include "duckdb/common/types/interval.hpp"
+#include "duckdb/common/vector/vector_iterator.hpp"
 #include "duckdb/function/table/arrow/arrow_duck_schema.hpp"
 #include "duckdb/main/client_context.hpp"
 
+#include <limits>
 #include <stdexcept>
 
 namespace qod {
@@ -31,11 +35,56 @@ vector<string> ColumnNames(idx_t count) {
 	return names;
 }
 
+//! DuckDB exports the time component of a month-day-nano interval as micros * 1000 in an int64.
+void CheckInterval(interval_t interval) {
+	constexpr auto min_micros = std::numeric_limits<int64_t>::min() / Interval::NANOS_PER_MICRO;
+	constexpr auto max_micros = std::numeric_limits<int64_t>::max() / Interval::NANOS_PER_MICRO;
+	if (interval.micros < min_micros || interval.micros > max_micros) {
+		throw OutOfRangeException("QoD: INTERVAL time component exceeds the Arrow exchange's nanosecond range");
+	}
+}
+
+void CheckNestedIntervals(const Value &value) {
+	if (value.IsNull()) {
+		return;
+	}
+	const vector<Value> *children;
+	switch (value.type().id()) {
+	case LogicalTypeId::INTERVAL:
+		CheckInterval(IntervalValue::Get(value));
+		return;
+	case LogicalTypeId::UNION:
+		CheckNestedIntervals(UnionValue::GetValue(value));
+		return;
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE:
+		children = &StructValue::GetChildren(value);
+		break;
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::MAP:
+		children = &ListValue::GetChildren(value);
+		break;
+	case LogicalTypeId::ARRAY:
+		children = &ArrayValue::GetChildren(value);
+		break;
+	default:
+		return;
+	}
+	for (const auto &child : *children) {
+		CheckNestedIntervals(child);
+	}
+}
+
 } // namespace
 
 ArrowRowWriter::ArrowRowWriter(ClientContext &context, const vector<LogicalType> &types)
     : properties_(ExchangeProperties(context)), types_(types),
       extensions_(ArrowTypeExtensionData::GetExtensionTypes(context, types)) {
+	for (idx_t i = 0; i < types.size(); i++) {
+		if (TypeVisitor::Contains(types[i], LogicalTypeId::INTERVAL)) {
+			interval_columns_.push_back(i);
+		}
+	}
 }
 
 void ArrowRowWriter::Schema(ArrowSchema &out) {
@@ -43,6 +92,18 @@ void ArrowRowWriter::Schema(ArrowSchema &out) {
 }
 
 void ArrowRowWriter::Rows(DataChunk &chunk, ArrowArray &out) {
+	for (auto column : interval_columns_) {
+		const auto &values = chunk.data[column];
+		if (values.GetType().id() == LogicalTypeId::INTERVAL) {
+			for (const auto &entry : values.ValidValues<interval_t>()) {
+				CheckInterval(entry.GetValue());
+			}
+		} else {
+			for (idx_t row = 0; row < chunk.size(); row++) {
+				CheckNestedIntervals(values.GetValue(row));
+			}
+		}
+	}
 	ArrowConverter::ToArrowArray(chunk, &out, properties_, extensions_);
 }
 

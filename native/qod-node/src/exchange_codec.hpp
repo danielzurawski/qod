@@ -27,6 +27,7 @@ public:
 private:
 	duckdb::ClientProperties properties_;
 	duckdb::vector<duckdb::LogicalType> types_;
+	duckdb::vector<duckdb::idx_t> interval_columns_;
 	duckdb::unordered_map<duckdb::idx_t, const duckdb::shared_ptr<duckdb::ArrowTypeExtensionData>> extensions_;
 };
 
