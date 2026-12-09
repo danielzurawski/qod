@@ -2,7 +2,7 @@ package ai.starlake.quack.edge
 
 import io.grpc.{Attributes, Grpc}
 import io.grpc.netty.{GrpcHttp2ConnectionHandler, InternalProtocolNegotiator}
-import io.netty.buffer.ByteBuf
+import io.netty.buffer.{ByteBuf, Unpooled}
 import io.netty.channel.{
   Channel,
   ChannelDuplexHandler,
@@ -10,7 +10,7 @@ import io.netty.channel.{
   ChannelHandler,
   ChannelHandlerContext
 }
-import io.netty.handler.codec.http2.{Http2ConnectionAdapter, Http2Settings, Http2Stream}
+import io.netty.handler.codec.http2.{Http2ConnectionAdapter, Http2Error, Http2Settings, Http2Stream}
 import io.netty.util.AsciiString
 import io.netty.util.concurrent.ScheduledFuture
 
@@ -57,7 +57,8 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
   * stream it refused, so DATA on one reads as a stream that never existed and closes the connection
   * (GOAWAY, PROTOCOL_ERROR). That is what a real client's next call does past the stream total, as
   * its message follows its HEADERS at once: it reads UNAVAILABLE and reconnects. Past the read
-  * budget that DATA is never read, and the client waits for the timer.
+  * budget the connection sends GOAWAY after the server side of every decoded stream finishes. An
+  * authentication check that is still running may lift the pause first.
   *
   * A credential ends probation at once. A connection that has shown one has no limit on its streams
   * and does not count, so a flood can neither count it nor limit it, and a large deployment meets
@@ -124,15 +125,41 @@ final class ConnectionProbation(
     private var bytesRead                 = 0L
     private var paused                    = false
     private var streamsCreated            = 0
+    private val drainCheck: Runnable      = () => drainIfSpent()
 
     /** Past the total, every later HEADERS is refused in the same read. An ACK of the first
       * SETTINGS can set 8 again, once, and the next stream added sets 0 again: 17 at most.
       */
-    private val streamTotal = new Http2ConnectionAdapter:
+    private val streamLifecycle = new Http2ConnectionAdapter:
       override def onStreamAdded(stream: Http2Stream): Unit =
         streamsCreated += 1
         if streamsCreated >= ConnectionProbation.MaxTotalStreams then
           grpcHandler.connection().remote().maxActiveStreams(0)
+
+      override def onStreamHalfClosed(stream: Http2Stream): Unit =
+        if !stream.state().localSideOpen() then scheduleDrainCheck()
+
+      override def onStreamClosed(stream: Http2Stream): Unit =
+        scheduleDrainCheck()
+
+    private def scheduleDrainCheck(): Unit =
+      if paused then channel.eventLoop().execute(drainCheck)
+
+    private def drainIfSpent(): Unit =
+      val connection = grpcHandler.connection()
+      if paused && !ended.get() && !connection.goAwaySent() &&
+        connection.forEachActiveStream(stream => !stream.state().localSideOpen()) == null
+      then
+        val ctx = channel.pipeline().context(grpcHandler)
+        if ctx != null then
+          grpcHandler.goAway(
+            ctx,
+            connection.remote().lastStreamCreated(),
+            Http2Error.NO_ERROR.code(),
+            Unpooled.EMPTY_BUFFER,
+            ctx.newPromise()
+          )
+          ctx.flush()
 
     /** Over either limit it closes, and neither TLS nor HTTP/2 ever start. */
     override def handlerAdded(ctx: ChannelHandlerContext): Unit =
@@ -150,7 +177,7 @@ final class ConnectionProbation(
           end()
           timer.cancel(false)
         channel.closeFuture().addListener(closed)
-        grpcHandler.connection().addListener(streamTotal)
+        grpcHandler.connection().addListener(streamLifecycle)
         ctx.pipeline().addAfter(ctx.name(), null, inner.newHandler(grpcHandler))
 
     override def channelRead(ctx: ChannelHandlerContext, message: Object): Unit =
@@ -170,6 +197,7 @@ final class ConnectionProbation(
     private def pause(): Unit =
       paused = true
       channel.config().setAutoRead(false)
+      scheduleDrainCheck()
 
     override def read(ctx: ChannelHandlerContext): Unit =
       if !paused then ctx.read()
@@ -201,7 +229,7 @@ final class ConnectionProbation(
     private def lift(): Unit =
       timer.cancel(false)
       if channel.isActive then
-        grpcHandler.connection().removeListener(streamTotal)
+        grpcHandler.connection().removeListener(streamLifecycle)
         grpcHandler.connection().remote().maxActiveStreams(Int.MaxValue)
         val ctx = channel.pipeline().context(grpcHandler)
         if ctx != null then

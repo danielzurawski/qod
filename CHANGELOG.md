@@ -155,6 +155,11 @@
 
 ### Fixed
 
+- A FlightSQL connection that uses its pre-authentication read budget on refused calls now sends
+  HTTP/2 GOAWAY after the server side of the decoded calls finishes. This lets clients reconnect
+  after a stale session bearer. A credential check already in progress can still resume reads on
+  the original connection.
+
 - Distributed queries retry on one node if an exchanged `INTERVAL` has a time component outside
   Arrow's signed 64-bit nanosecond range. Previously the exchange could silently change its value,
   including intervals inside nested columns.
