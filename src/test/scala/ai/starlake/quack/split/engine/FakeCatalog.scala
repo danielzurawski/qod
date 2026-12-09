@@ -48,7 +48,7 @@ final class FakeCatalog(val tables: List[FakeCatalog.Table]) extends SplitCatalo
         val i        = (f.id - tableId * 10000).toInt
         val (lo, hi) =
           if t.sorted.contains(name) && t.bounds.nonEmpty then
-            (t.bounds(i)._1.toString, t.bounds(i)._2.toString)
+            (t.bounds(i).lo.map(_.toString).orNull, t.bounds(i).hi.map(_.toString).orNull)
           else if t.sorted.contains(name) then
             val per = t.keys / t.files
             ((i * per + 1).toString, ((i + 1) * per).toString)
@@ -58,7 +58,9 @@ final class FakeCatalog(val tables: List[FakeCatalog.Table]) extends SplitCatalo
               case d if d.startsWith("decimal") => ("0.00", "1000000.00")
               case "int32" | "int64"            => ("0", "1000000000")
               case _                            => (null, null)
-        FileStat(f.id, Option(lo), Option(hi), exact = lo != null, nullCount = Some(0L))
+        val nulls =
+          if t.sorted.contains(name) && t.bounds.nonEmpty then t.bounds(i).nulls else 0L
+        FileStat(f.id, Option(lo), Option(hi), exact = lo != null, nullCount = Some(nulls))
       }
     }.toMap
 
@@ -68,10 +70,15 @@ final class FakeCatalog(val tables: List[FakeCatalog.Table]) extends SplitCatalo
 
 object FakeCatalog:
 
+  /** A file's least and greatest value of a column (None when it holds only NULLs there) and its
+    * NULLs in it.
+    */
+  final case class FileBounds(lo: Option[Long], hi: Option[Long], nulls: Long)
+
   /** A table: its rows, its files and their bytes, its columns with their DuckLake types, the
     * column its files are written in order of and how many values that column takes; and, when not
-    * empty, the least and greatest value of that column in each file, in file order (a skewed key
-    * spans several files), instead of even ranges.
+    * empty, that column's statistics in each file, in file order (a skewed key spans several files,
+    * the NULLs sort last), instead of even ranges and no NULL.
     */
   final case class Table(
       name: String,
@@ -81,7 +88,7 @@ object FakeCatalog:
       columns: List[(String, String)],
       sorted: Option[String],
       keys: Long,
-      bounds: Vector[(Long, Long)] = Vector.empty
+      bounds: Vector[FileBounds] = Vector.empty
   ):
     require(bounds.isEmpty || bounds.size == files, s"$name: one pair of bounds per file")
 

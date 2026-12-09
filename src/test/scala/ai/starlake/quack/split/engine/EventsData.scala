@@ -75,7 +75,7 @@ object EventsData:
       "kind = 'purchase'",
       "amount > 500",
       "user_id = 1",
-      "user_id IS NULL OR user_id > 100",
+      "(user_id IS NULL OR user_id > 100)",
       "account_code LIKE 'AC-001%'",
       "ts >= TIMESTAMP '2024-07-01'",
       "score < 250"
@@ -314,7 +314,7 @@ object EventsData:
       columns: String,
       sorted: Option[String],
       keys: Long,
-      bounds: Vector[(Long, Long)] = Vector.empty
+      bounds: Vector[FakeCatalog.FileBounds] = Vector.empty
   ): FakeCatalog.Table =
     // Split before each `name:`, as a type such as decimal(12,2) holds a comma.
     val cols = columns.trim.split("\\s*,\\s*(?=[a-z_]+:)").toList.map { c =>
@@ -323,23 +323,30 @@ object EventsData:
     }
     FakeCatalog.Table(name, rows, files, fileBytes, cols, sorted, keys, bounds)
 
-  /** Each file's least and greatest user key, `lo-hi` blank-separated, read as pairs. */
-  private def pairs(text: String): Vector[(Long, Long)] =
+  /** Each file's statistics of the user key, blank-separated: `lo-hi`, followed by `/n` when the
+    * file holds n NULLs there; `-/n` for a file of NULLs only, which has no least or greatest.
+    */
+  private def pairs(text: String): Vector[FakeCatalog.FileBounds] =
     text.trim.split("\\s+").toVector.map { p =>
-      val Array(lo, hi) = p.split("-")
-      (lo.toLong, hi.toLong)
+      val (range, nulls) = p.split("/") match
+        case Array(r, n) => (r, n.toLong)
+        case Array(r)    => (r, 0L)
+      val Array(lo, hi) = range.split("-", -1)
+      FakeCatalog.FileBounds(lo.toLongOption, hi.toLongOption, nulls)
     }
 
-  /** The user keys of `events`' 100 files and of `sessions`' 20, written in key order: what `SELECT
-    * f, min(user_id), max(user_id) FROM (SELECT user_id, ntile(100) OVER (ORDER BY user_id,
-    * event_id) f FROM events WHERE user_id IS NOT NULL) GROUP BY f` answers over [[Setup]]'s data
-    * (`ntile(20)` and `session_id` for sessions). User 1 fills 49 of events' files and 10 of
-    * sessions': a cut on the key cannot spread it, as it could not on such a table in DuckLake.
+  /** The user keys of `events`' 100 files and of `sessions`' 20, every row written in key order,
+    * the NULLs last: what `SELECT f, min(user_id), max(user_id), count(*) - count(user_id) FROM
+    * (SELECT user_id, ntile(100) OVER (ORDER BY user_id NULLS LAST, event_id) f FROM events) GROUP
+    * BY f` answers over [[Setup]]'s data (`ntile(20)` and `session_id` for sessions, which hold no
+    * NULL). User 1 fills 48 of events' files and 10 of sessions': a cut on the key cannot spread
+    * it, as it could not on such a table in DuckLake. Events' 4,255 NULLs fill its last two files
+    * and part of the one before, which the range holding the NULLs must read.
     */
   private val EventsByUser = pairs(
-    ("1-1 " * 49) + "1-2 " + ("2-2 " * 16) + "2-3 " + ("3-3 " * 7) + "3-4 " + ("4-4 " * 4) +
-      "4-5 5-5 5-5 5-5 5-6 6-6 6-7 7-7 7-8 8-9 9-10 10-11 11-12 12-14 14-16 16-20 20-25 25-33 " +
-      "33-50 50-100 100-2000"
+    ("1-1 " * 48) + "1-2 " + ("2-2 " * 16) + "2-3 " + ("3-3 " * 7) + "3-4 " + ("4-4 " * 4) +
+      "4-5 5-5 5-5 5-6 6-6 6-7 7-7 7-8 8-9 9-10 10-11 11-12 12-14 14-16 16-20 20-25 25-34 " +
+      "34-52 52-111 111-2000/255 -/2000 -/2000"
   )
   private val SessionsByUser = pairs(
     ("1-1 " * 10) + "1-2 2-2 2-2 2-3 3-4 4-4 4-6 6-10 10-20 20-2000"
@@ -348,9 +355,9 @@ object EventsData:
   private def tables(
       eventsSorted: Option[String],
       eventsKeys: Long,
-      eventsBounds: Vector[(Long, Long)],
+      eventsBounds: Vector[FakeCatalog.FileBounds],
       sessionsSorted: Option[String],
-      sessionsBounds: Vector[(Long, Long)]
+      sessionsBounds: Vector[FakeCatalog.FileBounds]
   ): List[FakeCatalog.Table] =
     List(
       table(

@@ -276,6 +276,12 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         split.size should be >= eventsQueries.size * 3 / 5
         if profile == "eager" && layout == "arrival" then
           split.map(_._1.name) should contain allElementsOf EventsData.Always.map(_.name)
+          // distinct1's count itself is split, not only the join under it: its partial half reads
+          // a hash exchange at its own input and its final half a gather, as the writer requires.
+          val distinct1 = split.collectFirst { case (q, g) if q.name == "distinct1" => g }
+          withClue("distinct1's graph: " + distinct1.map(StageGraph.json)) {
+            distinct1.exists(countDistinctSplit) shouldBe true
+          }
         val graphs = split.map(_._2)
         graphs.flatMap(_.stages.flatMap(_.ops.map(_.mode))).toSet shouldBe OpMode.values.toSet
         graphs.flatMap(_.exchanges.map(_.kind)).toSet should contain(ExchangeKind.Hash)
@@ -386,6 +392,23 @@ object EngineDifferentialSpec:
     */
   val TpchData: Seq[String]  = Nil
   val TpcdsData: Seq[String] = Seq("--data", "tpcds", "--scale", TpcdsSf)
+
+  /** Whether `graph` splits an aggregate as a lone count of distinct values is split: run partial
+    * in a stage that reads its input from a hash exchange at the aggregate itself, and final in a
+    * stage that reads the partial counts from a gather there.
+    */
+  def countDistinctSplit(graph: StageGraph): Boolean =
+    def fed(op: Int, mode: OpMode, kind: ExchangeKind): Boolean =
+      graph.stages.exists(s =>
+        s.ops.contains(StageOp(op, mode)) &&
+          s.inputs.exists(i => i.op == op && graph.exchange(i.exchange).kind == kind)
+      )
+    graph.stages
+      .flatMap(_.ops)
+      .collect { case StageOp(op, OpMode.Partial) => op }
+      .exists(op =>
+        fed(op, OpMode.Partial, ExchangeKind.Hash) && fed(op, OpMode.Final, ExchangeKind.Gather)
+      )
 
   /** `stage_sql_diff_test`'s data set options for [[EventsData]]: its setup file, in `dir`. */
   def eventsData(dir: Path): Seq[String] = Seq("--setup", dir.resolve("setup.sql").toString)
