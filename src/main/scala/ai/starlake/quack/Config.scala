@@ -1337,8 +1337,8 @@ final case class SplitConfig(
   require(gateTimeoutMs >= 1 && gateTimeoutMs <= 60000, "split: gateTimeoutMs must be in 1..60000")
 
 /** Tuning of the distributed SELECT engine (design: distributed SELECT engine, "Planner" and
-  * "Run"): the planner's bounds, the run's time limit and how exchange streams are compressed, and
-  * the largest dimension a key range read reads.
+  * "Run"): the planner's bounds, the run's time limit, how exchange streams are compressed and the
+  * largest dimension the planner reads a key range from.
   */
 final case class EngineConfig(
     @field @ConfigField(

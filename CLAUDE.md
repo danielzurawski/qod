@@ -196,16 +196,18 @@ know `qod_session` and is never routed to either. Nor is a node of an earlier no
 refuses every handle of another version, the probe's included (and a protocol 14 node refuses theirs).
 The handle carries a required `task` (`NodeTask`): `""` for an ordinary statement, and `"facts"` for
 the facts call of the distributed engine ("Distributed queries" below), which qod-node answers with the
-statement's plan facts (format 3, `kPlanFactsVersion`; `plan_facts.hpp`: the statement planned again without the node's policy insertion,
-DuckDB's optimizer restricted to `FactsOptimizerHandling`'s allowlist) once it was decided like any
-statement, one row under the column `plan_facts`; a facts call does not run the statement. A handle
-naming `"plan"`, the earlier splitter's planning call, is refused: that call went with its `split_*`
-code and the `__qod_split` catalog every node attached at start (node protocol 13).
+statement's plan facts (format 4, `kPlanFactsVersion`: each filter operator's conjuncts as `terms`,
+each get's `rowFiltered`, outside the hash; `plan_facts.hpp`: the statement planned again without
+the node's policy insertion, DuckDB's optimizer restricted to `FactsOptimizerHandling`'s allowlist)
+once it was decided like any statement, one row under the column `plan_facts`; a facts call does not
+run the statement. A handle naming `"plan"`, the earlier splitter's planning call, is refused: that
+call went with its `split_*` code and the `__qod_split` catalog every node attached at start (node
+protocol 13).
 `split.engine.PlanFacts` reads a facts answer and `split.engine.EnginePlanner` plans it into a
-`StageGraph` (format version 1: stages, the gets each reads whole or by range, hash, broadcast,
-gather and range exchanges) or a reason to stay on one node, reading the `engine` block
-(`QOD_ENGINE_*`) plus `QOD_SPLIT_SMALL_TABLE_BYTES` and `QOD_SPLIT_MAX_OVERLAP` ("Distributed
-queries" below).
+`StageGraph` (format version 2: stages, the gets each reads whole or by range and the key ranges
+each read keeps, hash, broadcast, gather and range exchanges) or a reason to stay on one node,
+reading the `engine` block (`QOD_ENGINE_*`) plus `QOD_SPLIT_SMALL_TABLE_BYTES` and
+`QOD_SPLIT_MAX_OVERLAP` ("Distributed queries" below).
 `"stage"` runs one task of a distributed run under the handle's `stage` directive (`StageDirective`: the
 run, the exchanges it sends with their partitions, the partitions it reads with the rows each holds, and
 the facts call's `clock`, and the `compression` of the streams it sends), every statement of the
@@ -1144,29 +1146,30 @@ Then the facts call on the router's pick (the coordinator) as the caller (`Quack
 read by `split.engine.PlanFacts`: text past 16 MiB (`MaxTextBytes`, the FlightSQL edge's default
 message limit) is `facts_too_large`, never parsed; an answer it cannot read, text nesting past 64
 levels included, is `facts_unreadable` (quiet: types compare as text, so an alias can
-over-refuse), and facts deeper than 128 operators read as `plan_too_deep`. Then
-`split.engine.EnginePlanner.plan` at the catalog's current snapshot inside `TooDeep.orElse`
-(`plan_too_deep`), on the idle nodes, with the pool's cost model; facts holding a join past 256
-conditions are `facts_too_large`, and a catalog read that throws
-(`Leaves.measure`) is `plan_failed`. Then the rule, in order: cooling down; a refusal of the
-planner's (`invalid_graph` is a manager bug, logged at ERROR by code); a column a producer stage would
-send that the exchange cannot carry (`exchange_type`: an ENUM, `split.engine.ExchangeTypes`, refused
-before the run since an ENUM reads back as VARCHAR; a named ENUM type prints its name, so the node's
-`qod_exchange_send` refusal at the task's bind is the backstop and reruns the statement on one node);
-a predicted one-node time under `QOD_SPLIT_MIN_SECONDS`, or under the predicted distributed time
-times `QOD_SPLIT_MIN_GAIN` (`not_worth_it`); then split. Two bounds, in ms (1 to 60000, refused at
-boot otherwise): `QOD_SPLIT_GATE_TIMEOUT_MS` (`split.gateTimeoutMs`, default 50) bounds the gate's
-read of table sizes not read in the last 10 s (`SplitCatalog.SizeSeconds`), which every lone SELECT
-of a split pool may wait, those that never distribute included, so it stays small;
-`QOD_SPLIT_PLAN_TIMEOUT_MS` (`split.planTimeoutMs`, default 500) bounds the facts call and the
-planner together, for statements past the gate only. Past either the statement runs on one node
-(`timeout`) and its shape does not cool (owner ruling): its next statement is decided again, so a
-shape whose decisions always time out pays up to the bounds on every statement.
+over-refuse), and facts deeper than 128 operators read as `plan_too_deep`. Then the planner in two
+steps (`EnginePlanner.prepare`, then `finish`, each inside `TooDeep.orElse`, `plan_too_deep`) at the
+catalog's current snapshot, on the idle nodes, with the pool's cost model, the key range read
+between them ("Key ranges" below); facts holding a join past 256 conditions are `facts_too_large`,
+and a catalog read that throws (`Leaves.measure`, `Leaves.narrowed`) is `plan_failed`. Then the
+rule, in order: cooling down; a refusal of the planner's (`invalid_graph` is a manager bug, logged
+at ERROR by code); a column a producer stage would send that the exchange cannot carry
+(`exchange_type`: an ENUM, `split.engine.ExchangeTypes`, refused before the run since an ENUM reads
+back as VARCHAR; a named ENUM type prints its name, so the node's `qod_exchange_send` refusal at the
+task's bind is the backstop and reruns the statement on one node); a predicted one-node time under
+`QOD_SPLIT_MIN_SECONDS`, or under the predicted distributed time times `QOD_SPLIT_MIN_GAIN`
+(`not_worth_it`); then split. Two bounds, in ms (1 to 60000, refused at boot otherwise):
+`QOD_SPLIT_GATE_TIMEOUT_MS` (`split.gateTimeoutMs`, default 50) bounds the gate's read of table
+sizes not read in the last 10 s (`SplitCatalog.SizeSeconds`), which every lone SELECT of a split
+pool may wait, those that never distribute included, so it stays small; `QOD_SPLIT_PLAN_TIMEOUT_MS`
+(`split.planTimeoutMs`, default 500) bounds the facts call, the key range read and the planner
+together, for statements past the gate only. Past either the statement runs on one node (`timeout`)
+and its shape does not cool (owner ruling): its next statement is decided again, so a shape whose
+decisions always time out pays up to the bounds on every statement.
 `qod_split_decide_duration_ms{tenant, pool, outcome}` (`split` or `one_node`, buckets 1 ms to 60 s)
-times the facts call and the planner together, for statements past the gate only (nothing for one the
-gate decided), so the bound can be set from what statements take. A DuckLake cut
-column's type travels to the writer as DuckDB prints it (`SplitType`: `TIMESTAMP WITH TIME ZONE` for
-DuckLake's `timestamptz`, the spelling the stage writer renders; it reads `TIMESTAMPTZ` too).
+times the facts call, the key range read and the planner together, for statements past the gate only
+(nothing for one the gate decided), so the bound can be set from what statements take. A DuckLake
+cut column's type travels to the writer as DuckDB prints it (`SplitType`: `TIMESTAMP WITH TIME ZONE`
+for DuckLake's `timestamptz`, the spelling the stage writer renders; it reads `TIMESTAMPTZ` too).
 
 **The cost model** (`split.engine.CostModel`, `ExchangeRates`). A stage costs the bytes its busiest
 node reads at the shape's rate (`secPerGib`) plus a fixed 0.25 s; an exchange moves each node's bytes
@@ -1193,6 +1196,31 @@ its finest grouping and its final's work over the sets is not, so a rollup over 
 tuple (TPC-DS q67) gathers about every row into its one final task, which may take longer than one
 node would. A cut whose every file holds NULLs saves nothing, so such a statement stays on one node
 (`one_node_cheaper`).
+
+**Key ranges** (`split.engine.KeyRanges`, `KeyRangeSql`, `Leaves.narrowed`). For each equality join
+that restricts a large fact get (above `QOD_SPLIT_SMALL_TABLE_BYTES`, its key a plain unmasked
+integral, decimal or date column that cuts well) to a small filtered dimension (its gets within
+`QOD_ENGINE_DIMENSION_MAX_BYTES`, default 64 MiB, none row-filtered, at least one filter term),
+along a path on which a fact row whose key matches no dimension row cannot reach the answer (inner
+joins, the preserved side of outer, semi, anti and mark joins, non-rolled aggregates; see
+`KeyRanges`' scaladoc), the planner asks the least and the greatest key the dimension keeps: at most
+8 asks, one `UNION ALL` read of at most 64 KiB, every table named `AT (VERSION => N)` at the
+planner's snapshot, run by the decider on the coordinator as the system principal
+(`QuackHttpAdapter.systemRows`) within half of what is left of `QOD_SPLIT_PLAN_TIMEOUT_MS` and never
+more than half of it. The answer narrows the fact's files (`>= lo`, `<= hi` on the column's
+statistics) before the search, the cuts are found again on what remains, and every read of the fact
+in the stage graph carries `keep` (`col >= lo AND col <= hi`, `false` when the read found no key),
+which qod-node's stage writer adds to every task. A read that fails, is refused (logged: it is the
+manager's own SQL) or times out plans the statement without ranges; so does a busy catalog permit at
+the second step. A ranged plan the planner would refuse while the plan without ranges splits answers
+the plan without ranges (`finish`: a range never makes a plan worse than none). A graph of fewer
+than two stages, or whose final stage is not last, is `one_node_cheaper` (`StageGraph.tooSmall`, the
+node's own rule). One node's predicted seconds and the bytes read stay those of the whole fact,
+which favours splitting a narrowed statement; the gather guard judges the narrowed bytes
+(`EnginePlan.readBytes`). The search prices exchanges and the work after a narrowed read on DuckDB's
+estimates, which a range does not narrow, so a narrowed fact may be read whole by one task rather
+than cut (TPC-DS q17's catalog_sales). The decider's read is pinned to the run's snapshot, so a
+range holds every key the run's tasks meet. `0` turns the reads off.
 
 **The run** (`split.engine.EngineRunner`, its node calls `edge.quack.QuackEngineNodes`). In order:
 the coordinator and idle nodes that exchange are claimed (`held`, which routing ignores; fewer than 2
@@ -1223,11 +1251,12 @@ open's, `max(planTimeoutMs, 10 s)`; an open that a node refused or failed reads
 `exchange_open_failed`, which cools): owner ruling, load is not the shape's fault. `run_timeout`
 does, and so does `gather_overrun`: a producer's answer that takes a gather closing a partial
 aggregate (its producing stage's root in `OpMode.Partial`, so a split aggregate's partials) past the
-most of 1 GiB, eight times the bytes the planner priced it at and a quarter of the statement's bytes
-read (`GatherGuard`, over `EnginePlan.plannedBytes`) ends the run before the gather's one-task
-reader starts, with one WARN line naming the run, the exchange, the bytes and the limit; a gather of
-a result its producer runs whole is never judged. A kill during the writer, the opens or the stages
-ends the run there. A kill or the run's limit while the final stage runs has its node interrupt it:
+most of 1 GiB, eight times the bytes the planner priced it at and a quarter of the bytes the plan
+reads (`GatherGuard`, over `EnginePlan.plannedBytes` and `EnginePlan.readBytes`, after key ranges)
+ends the run before the gather's one-task reader starts, with one WARN line naming the run, the
+exchange, the bytes and the limit; a gather of a result its producer runs whole is never judged. A
+kill during the writer, the opens or the stages ends the run there. A kill or the run's limit while
+the final stage runs has its node interrupt it:
 the door's call sends a CANCEL_REQUEST on its own connection, again every 200 ms until the call ends
 (`NodeInterrupt`, the `interrupt` of `FlightSqlRouter.NodeSend`, `EngineRunning.FinalStage`), and
 the run ends through the node's answer, killed or `run_timeout`, an answer that arrived meanwhile
