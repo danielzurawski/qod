@@ -25,13 +25,36 @@ final case class EnginePlanning(
     bytesRead: Option[Long] = None
 )
 
+/** What the planner measured before the key range read: the checked facts, their gets measured at
+  * `snapshot` for `nodes` nodes (already capped at `maxWorkers`), the asks the read holds (in its
+  * order) and what the search needs.
+  */
+final case class Prepared(
+    facts: PlanFacts,
+    leaves: Leaves,
+    asks: List[KeyAsk],
+    catalog: SplitCatalogReads,
+    snapshot: Long,
+    nodes: Int,
+    settings: EngineSettings,
+    cost: CostModel
+)
+
+/** The planner's first step: an answer already (a refusal), or the gets measured, with the key
+  * range read to run before [[EnginePlanner.finish]] when the plan asks one.
+  */
+enum EngineStep:
+  case Done(planning: EnginePlanning)
+  case Measured(prepared: Prepared, sql: Option[String])
+
 /** The distributed SELECT engine's planner (design: distributed SELECT engine, "Planner"). */
 object EnginePlanner:
 
   /** Plans `answer` (the facts call's answer, read by [[PlanFacts.read]]) on `nodes` idle nodes of
-    * the pool, the gets measured in `catalog` at `snapshot`. Facts that break [[PlanFacts.check]]
-    * are `facts_unreadable` (or `plan_too_deep`), however they were built. A failure of the catalog
-    * is not an answer: it throws out of [[Leaves.measure]], for the caller to map.
+    * the pool, the gets measured in `catalog` at `snapshot`, with no key range: [[prepare]], then
+    * [[finish]] with none. Facts that break [[PlanFacts.check]] are `facts_unreadable` (or
+    * `plan_too_deep`), however they were built. A failure of the catalog is not an answer: it
+    * throws out of [[Leaves.measure]], for the caller to map.
     */
   def plan(
       answer: Either[String, FactsAnswer],
@@ -42,46 +65,125 @@ object EnginePlanner:
       settings: EngineSettings,
       cost: CostModel
   ): EnginePlanning =
-    answer match
-      case Left(_)                             => EnginePlanning(None, Left("facts_unreadable"))
-      case Right(FactsAnswer.Refused(code))    => EnginePlanning(None, Left(code))
-      case Right(FactsAnswer.Described(facts)) =>
-        PlanFacts.check(facts) match
-          case Some(PlanFacts.TooDeep)           => EnginePlanning(None, Left(PlanFacts.TooDeep))
-          case Some(_)                           => EnginePlanning(None, Left("facts_unreadable"))
-          case None if PlanFacts.tooLarge(facts) => EnginePlanning(None, Left(PlanFacts.TooLarge))
-          case None => planChecked(facts, catalog, catalogAlias, snapshot, nodes, settings, cost)
+    prepare(answer, catalog, catalogAlias, snapshot, nodes, settings, cost) match
+      case EngineStep.Done(planning) => planning
+      case EngineStep.Measured(p, _) => finish(p, Map.empty)
 
-  private def planChecked(
-      facts: PlanFacts,
+  /** The first step of [[plan]]: the refusals, or the gets measured and the key range read the plan
+    * asks ([[KeyRanges.asks]]), its tables pinned to `snapshot`. A failure of the catalog throws,
+    * as in [[plan]].
+    */
+  def prepare(
+      answer: Either[String, FactsAnswer],
       catalog: SplitCatalogReads,
       catalogAlias: String,
       snapshot: Long,
       nodes: Int,
       settings: EngineSettings,
       cost: CostModel
-  ): EnginePlanning =
+  ): EngineStep =
+    prepareNamed(
+      answer,
+      catalog,
+      catalogAlias,
+      snapshot,
+      nodes,
+      settings,
+      cost,
+      KeyRangeSql.Naming.Pinned(snapshot)
+    )
+
+  /** [[prepare]], the read naming its tables by `naming` (the differential test reads bare names).
+    */
+  def prepareNamed(
+      answer: Either[String, FactsAnswer],
+      catalog: SplitCatalogReads,
+      catalogAlias: String,
+      snapshot: Long,
+      nodes: Int,
+      settings: EngineSettings,
+      cost: CostModel,
+      naming: KeyRangeSql.Naming
+  ): EngineStep =
+    answer match
+      case Left(_) => EngineStep.Done(EnginePlanning(None, Left("facts_unreadable")))
+      case Right(FactsAnswer.Refused(code))    => EngineStep.Done(EnginePlanning(None, Left(code)))
+      case Right(FactsAnswer.Described(facts)) =>
+        PlanFacts.check(facts) match
+          case Some(PlanFacts.TooDeep) =>
+            EngineStep.Done(EnginePlanning(None, Left(PlanFacts.TooDeep)))
+          case Some(_) => EngineStep.Done(EnginePlanning(None, Left("facts_unreadable")))
+          case None if PlanFacts.tooLarge(facts) =>
+            EngineStep.Done(EnginePlanning(None, Left(PlanFacts.TooLarge)))
+          case None =>
+            measured(facts, catalog, catalogAlias, snapshot, nodes, settings, cost, naming)
+
+  private def measured(
+      facts: PlanFacts,
+      catalog: SplitCatalogReads,
+      catalogAlias: String,
+      snapshot: Long,
+      nodes: Int,
+      settings: EngineSettings,
+      cost: CostModel,
+      naming: KeyRangeSql.Naming
+  ): EngineStep =
     val n = math.min(nodes, settings.maxWorkers)
-    if n < 2 then EnginePlanning(None, Left("nodes_busy"))
+    if n < 2 then EngineStep.Done(EnginePlanning(None, Left("nodes_busy")))
     else
       Leaves.measure(facts, catalog, catalogAlias, snapshot, n, settings) match
-        case Left(reason)  => EnginePlanning(None, Left(reason))
+        case Left(reason)  => EngineStep.Done(EnginePlanning(None, Left(reason)))
         case Right(leaves) =>
-          val oneNode = leaves.bytesRead / ShapeStats.Gib * cost.secPerGib
-          val search  = new Search(facts, leaves, settings, cost, n)
-          val outcome = search.run().flatMap { (best, ctes) =>
-            val graph     = Assembly.graph(best.plan, ctes)
-            val predicted = search.total(best)
-            judge(
-              facts,
-              graph,
-              predicted,
-              oneNode,
-              settings,
-              Assembly.plannedBytes(best.plan, ctes)
-            )
-          }
-          EnginePlanning(Some(oneNode), outcome, Some(leaves.bytesRead))
+          val read =
+            KeyRangeSql.render(facts, KeyRanges.asks(facts, leaves, catalog, n, settings), naming)
+          EngineStep.Measured(
+            Prepared(facts, leaves, read.fold(Nil)(_._1), catalog, snapshot, n, settings, cost),
+            read.map(_._2)
+          )
+
+  /** The second step: the facts' leaves narrowed to the key ranges `ranges` answers (by the ask's
+    * position in `prepared.asks`, as [[KeyRangeSql.read]] answers), searched and judged, every read
+    * of a fact keeping its ranges; one node's seconds and the bytes read are the unnarrowed leaves'
+    * (one node reads the whole facts). With no range it searches the leaves as measured and no read
+    * keeps anything. A failure of the catalog while narrowing is not an answer: it throws out of
+    * [[Leaves.narrowed]], for the caller to map.
+    */
+  def finish(prepared: Prepared, ranges: Map[Int, KeyRange]): EnginePlanning =
+    val p       = prepared
+    val oneNode = p.leaves.bytesRead / ShapeStats.Gib * p.cost.secPerGib
+    val byFact  = KeyRanges.byFact(p.asks, ranges)
+    val keeps   = KeyRanges.keepsOf(byFact)
+    val leaves  =
+      Leaves.narrowed(p.facts, p.leaves, byFact, p.catalog, p.snapshot, p.nodes, p.settings)
+    val search  = new Search(p.facts, leaves, p.settings, p.cost, p.nodes)
+    val outcome = search.run().flatMap { (best, ctes) =>
+      val graph     = Assembly.graph(best.plan, ctes, keeps)
+      val predicted = search.total(best)
+      judge(
+        p.facts,
+        graph,
+        predicted,
+        oneNode,
+        p.settings,
+        Assembly.plannedBytes(best.plan, ctes, keeps)
+      )
+    }
+    EnginePlanning(Some(oneNode), outcome, Some(p.leaves.bytesRead))
+
+  /** The leaves [[finish]] searches over for `ranges`. A failure of the catalog throws, for the
+    * caller to map.
+    */
+  def narrowedLeaves(prepared: Prepared, ranges: Map[Int, KeyRange]): Leaves =
+    val p = prepared
+    Leaves.narrowed(
+      p.facts,
+      p.leaves,
+      KeyRanges.byFact(p.asks, ranges),
+      p.catalog,
+      p.snapshot,
+      p.nodes,
+      p.settings
+    )
 
   /** What follows assembly, in this order: too many stages, a graph that does not run the facts
     * whole or breaks the graph's own rules, a plan no cheaper than one node.

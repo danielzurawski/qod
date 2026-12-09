@@ -121,6 +121,19 @@ object KeyRanges:
       .groupMap(_._1)(_._2)
       .map((fact, ranges) => fact -> ranges.sortBy(_.column.id))
 
+  /** The keeps every read of each fact carries: its ranges' bounds as the read wrote them, or no
+    * row at all for a range holding no key.
+    */
+  def keepsOf(byFact: Map[Int, List[ColumnRange]]): Map[Int, List[KeepSpec]] =
+    byFact.map { (fact, ranges) =>
+      fact -> ranges.map { r =>
+        r.range match
+          case KeyRange.NoKeys         => KeepSpec(r.column.name, r.splitType.duckdb, None, None)
+          case KeyRange.Within(lo, hi) =>
+            KeepSpec(r.column.name, r.splitType.duckdb, Some(lo.text), Some(hi.text))
+      }
+    }
+
   /** The keys both ranges hold. */
   def intersect(a: KeyRange, b: KeyRange): KeyRange =
     (a, b) match

@@ -263,3 +263,13 @@ class KeyRangesSpec extends AnyFlatSpec with Matchers:
       Map(0 -> List(ColumnRange(SDay, Int64, within(30, 80))))
     KeyRanges.byFact(two, Map.empty) shouldBe Map.empty
     KeyRanges.intersect(within(1, 5), within(5, 9)) shouldBe within(5, 5)
+
+  "KeyRanges.keepsOf" should "keep a fact's reads to its range, or to no row" in:
+    val sDay  = CatalogColumn(100, "s_day", "int64")
+    val int64 = SplitType.of("int64").get
+    val range = KeyRange.Within(Bound(BigDecimal(1001), "1001"), Bound(BigDecimal(1365), "1365"))
+    KeyRanges.keepsOf(Map(0 -> List(ColumnRange(sDay, int64, range)))) shouldBe
+      Map(0 -> List(KeepSpec("s_day", "BIGINT", Some("1001"), Some("1365"))))
+    KeyRanges.keepsOf(Map(3 -> List(ColumnRange(sDay, int64, KeyRange.NoKeys)))) shouldBe
+      Map(3 -> List(KeepSpec("s_day", "BIGINT", None, None)))
+    KeyRanges.keepsOf(Map.empty) shouldBe Map.empty
