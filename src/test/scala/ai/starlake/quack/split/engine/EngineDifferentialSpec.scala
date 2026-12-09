@@ -94,14 +94,14 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
           )
         )
         planned.foreach {
-          case (q, Planned(Right((hash, graph)), _)) =>
+          case (q, Planned(Right((hash, graph)), _, _)) =>
             Files.writeString(
               out.resolve(s"${q.name}.graph"),
               s"hash $hash\ngraph ${StageGraph.json(graph)}\n"
             )
           case _ => ()
         }
-        val split         = planned.collect { case (q, Planned(Right((_, g)), _)) => q -> g }
+        val split         = planned.collect { case (q, Planned(Right((_, g)), _, _)) => q -> g }
         val (code, lines) = diffTest(binary.get, "--compose", tsv, out, TpchData)
         // A query of DifferentialQueries.Reruns differs as it must, with its own error, and only
         // such a query.
@@ -120,24 +120,26 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         ) {
           differs shouldBe empty
         }
-        // Under share-all, each Shared query's graph runs a share and its answer is the query's own;
-        // the generated shared family keeps the share rule ([[sharesRun]]).
+        // Under share-all, each Shared query's graph runs every share its facts offer and its
+        // answer is the query's own; the generated shared family keeps the share rule
+        // ([[sharesRun]]), and no query loses to its shares a split the default choice keeps.
         if profile == "shared" then
           val graphs = split.map((q, g) => q.name -> g).toMap
-          DifferentialQueries.Shared.foreach((q, _) =>
+          DifferentialQueries.Shared.foreach((q, consumers) =>
             withClue(q.name) {
-              graphs.get(q.name).map(_.shared.nonEmpty) shouldBe Some(true)
+              graphs.get(q.name).map(_.shared.size) shouldBe Some(consumers.size)
               lines.exists(_.startsWith(s"${q.name}: same, ")) shouldBe true
             }
           )
-          sharesRun(
-            "shared, generated",
-            planned.collect {
-              case (q, p) if q.family == "shared" => (q.name, sharesOffered(dir, q.name), p)
-            },
-            floor = true
+          val cases = planned.map((q, p) =>
+            val facts     = Files.readString(dir.resolve(s"${q.name}.facts"))
+            val byDefault =
+              plan(facts, defaultChoice(settings), cost, TpchStageGraphsSpec.catalog, TpchScale)
+            ShareCase(q.name, sharesOffered(dir, q.name), p, byDefault)
           )
-          sharesRefused("shared", planned.map((q, p) => q.name -> p))
+          val generated = queries.filter(_.family == "shared").map(_.name).toSet
+          sharesRun("shared, generated", cases.filter(c => generated(c.name)), floor = true)
+          sharesRefused("shared", cases)
         withClue("a query of DifferentialQueries.Reruns that does not differ so moved: ") {
           reran.map(_.stripPrefix("DIFFERS ").takeWhile(_ != ':')).sorted shouldBe reruns.sorted
         }
@@ -172,30 +174,29 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
   Profiles.foreach { (profile, settings, cost, kinds) =>
     they should s"answer, composed from the planner's stages, what each answers alone ($profile)" in
       withTpcdsFacts { (tsv, dir) =>
-        val out     = Files.createDirectories(dir.resolve(profile))
-        val planned = tpcdsNames.map { q =>
+        val out = Files.createDirectories(dir.resolve(profile))
+        def planOf(q: String, s: EngineSettings): Planned =
           val facts = dir.resolve(s"$q.facts")
-          q -> (
-            if Files.exists(facts) then
-              plan(Files.readString(facts), settings, cost, tpcdsCatalog, TpcdsScale)
-            else
-              Planned(Left("no_facts " + Files.readString(dir.resolve(s"$q.nofacts")).trim), None)
-          )
-        }
+          if Files.exists(facts) then
+            plan(Files.readString(facts), s, cost, tpcdsCatalog, TpcdsScale)
+          else
+            val reason = "no_facts " + Files.readString(dir.resolve(s"$q.nofacts")).trim
+            Planned(Left(reason), None, None)
+        val planned = tpcdsNames.map(q => q -> planOf(q, settings))
         planned.foreach {
-          case (q, Planned(Right((hash, graph)), _)) =>
+          case (q, Planned(Right((hash, graph)), _, _)) =>
             Files.writeString(
               out.resolve(s"$q.graph"),
               s"hash $hash\ngraph ${StageGraph.json(graph)}\n"
             )
           case _ => ()
         }
-        val split         = planned.collect { case (q, Planned(Right((_, g)), _)) => q -> g }
+        val split         = planned.collect { case (q, Planned(Right((_, g)), _, _)) => q -> g }
         val (code, lines) = diffTest(binary.get, "--compose", tsv, out, TpcdsData)
         val differs       = lines.filter(_.startsWith("DIFFERS ")).toList
         info(s"$profile: ${split.size} of ${tpcdsNames.size} split; " + coverage(split.map(_._2)))
         planned
-          .collect { case (q, Planned(Left(reason), _)) => reason -> q }
+          .collect { case (q, Planned(Left(reason), _, _)) => reason -> q }
           .groupMap(_._1)(_._2)
           .toList
           .sorted
@@ -216,15 +217,14 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         }
         lines.last shouldBe s"stage_sql_diff: composed ${split.size}, differ 0"
         code shouldBe 0
-        // Under share-all, the share rule ([[sharesRun]]); `differs shouldBe empty` above covers
-        // the answers.
+        // Under share-all, the share rules ([[sharesRun]], [[sharesRefused]]); `differs shouldBe
+        // empty` above covers the answers.
         if profile == "shared" then
-          sharesRun(
-            "shared",
-            planned.map((q, p) => (q, if p.outcome.isRight then sharesOffered(dir, q) else 0, p)),
-            floor = tpcdsNames == TpcdsSf1000.Queries
+          val cases = planned.map((q, p) =>
+            ShareCase(q, offeredBy(dir, q), p, planOf(q, defaultChoice(settings)))
           )
-          sharesRefused("shared", planned)
+          sharesRun("shared", cases, floor = tpcdsNames == TpcdsSf1000.Queries)
+          sharesRefused("shared", cases)
         // As for the generated queries, on a run of all 99: most split, every exchange kind the
         // profile allows and both halves of an aggregate.
         if tpcdsNames == TpcdsSf1000.Queries then
@@ -272,20 +272,15 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         }
         lines.last shouldBe s"stage_sql_diff: composed ${split.size}, differ 0"
         code shouldBe 0
-        // Under share-all, the share rule ([[sharesRun]]), ranges and shares together being the
-        // decider's path.
+        // Under share-all, the share rules ([[sharesRun]], [[sharesRefused]]), ranges and shares
+        // together being the decider's path.
         if profile == "shared" then
-          val plannings = ranged.map(r => r.name -> Planned(r.outcome, r.sharedRefusal))
-          sharesRun(
-            "shared ranged",
-            plannings.map((q, p) => (q, if p.outcome.isRight then sharesOffered(dir, q) else 0, p)),
-            floor = tpcdsNames == TpcdsSf1000.Queries
-          )
-          sharesRefused("shared ranged", plannings)
-          val narrowedRefused = ranged.collect {
-            case r if r.rangedRefusal.isDefined =>
-              s"${r.name} ${r.rangedRefusal.get}"
-          }
+          val cases =
+            ranged.map(r => ShareCase(r.name, offeredBy(dir, r.name), r.planned, r.byDefault))
+          sharesRun("shared ranged", cases, floor = tpcdsNames == TpcdsSf1000.Queries)
+          sharesRefused("shared ranged", cases)
+          val narrowedRefused =
+            ranged.flatMap(r => r.planned.rangedRefusal.map(w => s"${r.name} $w"))
           info(
             "shared ranged: answered with no range, the narrowed plan refused: " +
               (if narrowedRefused.isEmpty then "none" else narrowedRefused.mkString(", "))
@@ -294,7 +289,7 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         // asks each statement of KeyRangeQueries is there for.
         keeps.exists(_.lo.isDefined) shouldBe true
         // kr01 splits in every profile, its catalog_sales reads kept to no row.
-        ranged.find(_.name == "kr01").map(_.outcome.isRight) shouldBe Some(true)
+        ranged.find(_.name == "kr01").map(_.planned.outcome.isRight) shouldBe Some(true)
         keeps.exists(k => k.lo.isEmpty && k.hi.isEmpty) shouldBe true
         if profile == "default" then
           val byName = ranged.map(r => r.name -> r).toMap
@@ -328,16 +323,15 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
     }
 
   /** The share rule of the `shared` profile (every share the facts offer, [[ShareChoice.All]]) over
-    * `plannings`, each query's name, how many shares its facts offer and its planning: each query
-    * whose facts offer a share and whose planning splits runs a share, unless the plan running its
-    * shares was refused [[ToleratedSharedRefusal]] (its covers can cost more than one node: a cover
-    * reads every row any part reads), in which case the planner answers the plan with no share
-    * (`EnginePlanner.finishWith`); with `floor`, at least one runs a share. Says who ran a share
-    * and who split without one.
+    * `cases`: each query whose facts offer a share and whose planning splits runs a share, unless
+    * the plan running its shares was refused [[ToleratedSharedRefusal]] (its covers can cost more
+    * than one node: a cover reads every row any part reads), in which case the planner answers the
+    * plan with no share (`EnginePlanner.finishWith`); with `floor`, at least one runs a share. Says
+    * who ran a share and who split without one.
     */
-  private def sharesRun(what: String, plannings: List[(String, Int, Planned)], floor: Boolean) =
-    val split = plannings.collect {
-      case (q, offered, Planned(Right((_, g)), refusal)) if offered > 0 =>
+  private def sharesRun(what: String, cases: List[ShareCase], floor: Boolean) =
+    val split = cases.collect {
+      case ShareCase(q, offered, Planned(Right((_, g)), refusal, _), _) if offered > 0 =>
         (q, g, refusal)
     }
     val ran     = split.collect { case (q, g, _) if g.shared.nonEmpty => q }
@@ -357,15 +351,41 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
     }
     if floor then withClue(s"$what: no query ran a share: ")(ran should not be empty)
 
-  /** Under the `shared` profile, no planning of `plannings` (name, planning) answers the plan with
-    * no share because the plan running its shares was refused for another reason than
-    * [[ToleratedSharedRefusal]] (`invalid_graph`, `too_many_stages`, ...).
+  /** Under the `shared` profile, no share failure goes unseen in `cases`; the one refusal tolerated
+    * is [[ToleratedSharedRefusal]], wherever it shows. It fails on:
+    *   - a planning that answers the plan with no share because the plan running its shares was
+    *     refused for any other reason (`sharedRefusal`: `invalid_graph`, `too_many_stages`, ...);
+    *   - a query whose facts offer a share and whose planning answers no plan, for any other
+    *     reason, while the planning of the same facts with the default share choice splits (a
+    *     failed search over every share answers the whole choice, `Sharing.choose`, and a refused
+    *     plan running shares whose plan with no share is refused too answers the former's reason
+    *     with no `sharedRefusal`, `EnginePlanner.finishWith`);
+    *   - a query whose facts offer a share and whose planning answers the plan with no key range
+    *     because the narrowed plan was refused for any other reason (`rangedRefusal`,
+    *     `EnginePlanner.finish`), while the default choice's planning answers no such refusal.
     */
-  private def sharesRefused(what: String, plannings: List[(String, Planned)]) =
-    val others = plannings.collect {
-      case (q, Planned(_, Some(r))) if r != ToleratedSharedRefusal => s"$q: $r"
+  private def sharesRefused(what: String, cases: List[ShareCase]) =
+    def other(r: String) = r != ToleratedSharedRefusal
+    val refused          = cases.flatMap { c =>
+      val shared = c.planned.sharedRefusal.filter(other).map(r => s"${c.name}: shares refused, $r")
+      val offers = c.offered > 0
+      val whole  = c.planned.outcome.left.toOption
+        .filter(r => offers && other(r) && c.byDefault.outcome.isRight)
+        .map(r => s"${c.name}: no plan, $r, while the default choice splits")
+      val narrowed = c.planned.rangedRefusal
+        .filter(r => offers && other(r) && c.byDefault.rangedRefusal.isEmpty)
+        .map(r => s"${c.name}: no key range, $r, while the default choice keeps its ranges")
+      shared.toList ++ whole ++ narrowed
     }
-    withClue(s"$what: a plan running shares refused for another reason: ")(others shouldBe empty)
+    val unplanned = cases.collect {
+      case ShareCase(q, offered, Planned(Left(r), _, _), byDefault) if offered > 0 =>
+        s"$q $r (default choice: ${byDefault.outcome.fold(identity, _ => "splits")})"
+    }
+    info(
+      s"$what: offer a share and answer no plan: " +
+        (if unplanned.isEmpty then "none" else unplanned.mkString(", "))
+    )
+    withClue(s"$what: a share failure: ")(refused shouldBe empty)
 
   /** The queries file and their facts, written once per run by `--facts`. */
   private lazy val facts: Either[String, (Path, Path)] =
@@ -522,13 +542,39 @@ object EngineDifferentialSpec:
   val ToleratedSharedRefusal: String = "one_node_cheaper"
 
   /** A query's planning as the differential test reads it: the facts' hash and the graph, or the
-    * refusal or the planner's reason, and, when the answer is the plan with no share because the
-    * plan running the chosen shares was refused, that refusal ([[EnginePlanning.sharedRefusal]]).
+    * refusal or the planner's reason; when the answer is the plan with no share because the plan
+    * running the chosen shares was refused, that refusal ([[EnginePlanning.sharedRefusal]]); when
+    * the answer is the plan with no key range because the narrowed plan was refused, that refusal
+    * ([[EnginePlanning.rangedRefusal]]).
     */
   final case class Planned(
       outcome: Either[String, (String, StageGraph)],
-      sharedRefusal: Option[String]
+      sharedRefusal: Option[String],
+      rangedRefusal: Option[String]
   )
+
+  object Planned:
+    /** `planning`, its graph beside the facts' `hash`. */
+    def of(hash: String, planning: EnginePlanning): Planned =
+      Planned(
+        planning.outcome.map(p => (hash, p.graph)),
+        planning.sharedRefusal,
+        planning.rangedRefusal
+      )
+
+  /** A query under the `shared` profile: its name, how many shares its facts offer, its planning,
+    * and the planning of the same facts under [[defaultChoice]] of the profile's settings, with the
+    * profile's cost model.
+    */
+  final case class ShareCase(name: String, offered: Int, planned: Planned, byDefault: Planned)
+
+  /** `settings` with the default share choice ([[EngineSettings.Default]]'s), all else kept. */
+  def defaultChoice(settings: EngineSettings): EngineSettings =
+    settings.copy(shareChoice = EngineSettings.Default.shareChoice)
+
+  /** How many shares the facts of `name` in `dir` offer, none when it has no facts file. */
+  def offeredBy(dir: Path, name: String): Int =
+    if Files.exists(dir.resolve(s"$name.facts")) then sharesOffered(dir, name) else 0
 
   /** Why the node gave `name` no plan: the facts call's error (`<name>.nofacts` in `dir`) or the
     * refusal its facts answer; None when it has facts.
@@ -610,24 +656,20 @@ object EngineDifferentialSpec:
       scale: Long
   ): Planned =
     scaled(text, scale) match
-      case Left(code)            => Planned(Left(code), None)
+      case Left(code)            => Planned(Left(code), None, None)
       case Right((hash, answer)) =>
-        val planning = EnginePlanner.plan(answer, catalog, "memory", 1L, 8, settings, cost)
-        Planned(planning.outcome.map(p => (hash, p.graph)), planning.sharedRefusal)
+        Planned.of(hash, EnginePlanner.plan(answer, catalog, "memory", 1L, 8, settings, cost))
 
   /** A query planned in two steps: the asks of its key range read, the ranges the read answered,
-    * the outcome (the facts' hash and the graph, or the reason) and the refusal of the plan running
-    * its chosen shares when the plan with no share answers ([[EnginePlanning.sharedRefusal]]), and
-    * the refusal of the plan its ranges narrowed when the plan with no range answers
-    * ([[EnginePlanning.rangedRefusal]]).
+    * its planning, and the planning of the same step and ranges under [[defaultChoice]] of the
+    * settings (the planning itself when they already hold it).
     */
   final case class Ranged(
       name: String,
       asks: List[KeyAsk],
       ranges: Map[Int, KeyRange],
-      outcome: Either[String, (String, StageGraph)],
-      sharedRefusal: Option[String],
-      rangedRefusal: Option[String]
+      planned: Planned,
+      byDefault: Planned
   )
 
   /** The queries of `names` that have facts in `dir`, planned as the decider plans them: prepared
@@ -669,15 +711,24 @@ object EngineDifferentialSpec:
       q -> sql
     }
     val rows = if reads.isEmpty then Map.empty else readRows(bin, reads, out, data)
+    // The share choice is read only when the plan is searched (EnginePlanner.finish), so a step
+    // the planner answered at once answers the same under the default choice, and a measured step
+    // asks the same reads.
+    val byDefault = defaultChoice(settings)
     steps.map {
-      case (q, Left(reason)) => Ranged(q, Nil, Map.empty, Left(reason), None, None)
+      case (q, Left(reason)) =>
+        val planned = Planned(Left(reason), None, None)
+        Ranged(q, Nil, Map.empty, planned, planned)
       case (q, Right((hash, EngineStep.Done(d)))) =>
-        Ranged(q, Nil, Map.empty, d.outcome.map(p => (hash, p.graph)), d.sharedRefusal, None)
+        val planned = Planned.of(hash, d)
+        Ranged(q, Nil, Map.empty, planned, planned)
       case (q, Right((hash, EngineStep.Measured(p, _)))) =>
-        val ranges = KeyRangeSql.read(rows.getOrElse(q, Nil), p.asks)
-        val done   = EnginePlanner.finish(p, ranges)
-        val graph  = done.outcome.map(r => (hash, r.graph))
-        Ranged(q, p.asks, ranges, graph, done.sharedRefusal, done.rangedRefusal)
+        val ranges  = KeyRangeSql.read(rows.getOrElse(q, Nil), p.asks)
+        val planned = Planned.of(hash, EnginePlanner.finish(p, ranges))
+        val other   =
+          if byDefault == settings then planned
+          else Planned.of(hash, EnginePlanner.finish(p.copy(settings = byDefault), ranges))
+        Ranged(q, p.asks, ranges, planned, other)
     }
 
   /** Runs `reads` (name, read) in one `--rows` call over `data`, its files in `out`: each read's
@@ -717,7 +768,7 @@ object EngineDifferentialSpec:
 
   /** Writes each split query's graph to `out` as `--compose` reads it: the split ones, by name. */
   def writeGraphs(out: Path, ranged: List[Ranged]): List[(String, StageGraph)] =
-    ranged.collect { case Ranged(q, _, _, Right((hash, graph)), _, _) =>
+    ranged.collect { case Ranged(q, _, _, Planned(Right((hash, graph)), _, _), _) =>
       Files.writeString(out.resolve(s"$q.graph"), s"hash $hash\ngraph ${StageGraph.json(graph)}\n")
       q -> graph
     }
