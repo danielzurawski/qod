@@ -24,7 +24,8 @@
 #     QOD_BENCH_TENANT, QOD_BENCH_DATABASE, QOD_BENCH_POOL
 #     and optionally QOD_BENCH_FLIGHT, QOD_BENCH_FLIGHT_TLS, QOD_BENCH_FLIGHT_VERIFY,
 #     QOD_BENCH_SCHEMA, QOD_BENCH_EXPECT, QOD_BENCH_PASS, QOD_BENCH_SF, QOD_BENCH_RUNS,
-#     QOD_BENCH_WARMUPS, QOD_BENCH_ONE_NODE_BOUND_SEC, QOD_BENCH_STATEMENTS (EngineBenchmark.Remote).
+#     QOD_BENCH_WARMUPS, QOD_BENCH_ONE_NODE_BOUND_SEC, QOD_BENCH_STATEMENTS, QOD_BENCH_ONE_NODE,
+#     QOD_BENCH_ONE_NODE_BASELINE (EngineBenchmark.Remote).
 #     The runbook (scripts/dev/engine-benchmark.md) runs it once per schema and pass.
 #
 # Both: QOD_BENCH_OUT, the CSV (default: target/engine-benchmark/<date>.csv). Times depend on the

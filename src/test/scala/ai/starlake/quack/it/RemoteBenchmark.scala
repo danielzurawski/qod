@@ -37,7 +37,9 @@ import scala.util.Try
   * statement whose id appeared after it (the warm-ups' rows set aside first); then, with the pool's
   * split turned off (`POST /api/pool/setSplit`) and back on whatever happens, the same runs on one
   * node, each held to `boundSec`: past it the statement is killed (`POST /api/statement/kill`) and
-  * its runs are not compared. Answers are compared run by run ([[EngineBenchmark.compared]]), a
+  * its runs are not compared. With `oneNode` false that pass is skipped, the split never turned
+  * off, nothing compared, and `baseline`, an earlier run's CSV read before any query runs, gives
+  * the one-node times instead. Answers are compared run by run ([[EngineBenchmark.compared]]), a
   * TPC-DS answer in another order only noted; the decisions are judged by `expect`
   * ([[EngineBenchmark.decisionMisses]]). Before the runs it checks the database's default schema is
   * `schema`, that the pool's split is on and, for the pinned decisions, that the pool runs the
@@ -305,10 +307,18 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
     val tpch = TpchLake.Queries.toSet
     // Every TPC-DS query's answer is kept in memory to be compared: most end in LIMIT 100, but
     // those that do not can be thousands of rows at scale factor 1 (q02 2513, q71 1018, q98 2516),
-    // and some grow with the data (q34, q98).
-    def keeps(name: String): Boolean = r.suite == Suite.Tpcds || tpch.contains(name)
-    val pool                         = nodes()
-    val failure                      = ListBuffer.empty[String]
+    // and some grow with the data (q34, q98). With no one-node pass nothing is compared.
+    def keeps(name: String): Boolean =
+      r.oneNode && (r.suite == Suite.Tpcds || tpch.contains(name))
+    // Read before any query runs, so that a baseline that cannot be used costs no run.
+    val oneNodeFrom: Map[String, Long] = r.baseline.fold(Map.empty[String, Long]) { path =>
+      Try(Files.readString(path).linesIterator.toList).toEither.left
+        .map(e => s"cannot read $path: ${e.getMessage}")
+        .flatMap(baseline(_, r.scale, r.schema))
+        .fold(e => throw new IllegalStateException(s"QOD_BENCH_ONE_NODE_BASELINE: $e"), identity)
+    }
+    val pool    = nodes()
+    val failure = ListBuffer.empty[String]
     defaultSchema() match
       case Some(s) if s == r.schema => ()
       case other                    =>
@@ -340,6 +350,9 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
           case Suite.Tpcds => fileLineOf(files, TpcdsTables)
         }"
     )
+    if !r.oneNode then
+      lines += "one node: not run (QOD_BENCH_ONE_NODE=false), no answer compared" +
+        r.baseline.fold("")(p => s"; one-node times of ${oneNodeFrom.size} statements from $p")
     lines.foreach(log)
 
     // Distributed, with the pool as it is.
@@ -386,26 +399,27 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
 
     // On one node: the same pool with its split off, back on whatever happens.
     val one = scala.collection.mutable.Map.empty[String, List[Option[Timed]]]
-    setSplit(false)
-    try
-      chosen.foreach { (name, sql) =>
-        val keep = keeps(name)
-        var past = false
-        one(name) = (1 to r.runs).toList.map { run =>
-          if past then None
-          else
-            query(sql, keep, Some(r.boundSec)) match
-              case Outcome.Done(t)   => Some(t)
-              case Outcome.PastBound =>
-                past = true
-                log(s"$name on one node: past ${r.boundSec} s, not compared")
-                None
-              case Outcome.Failed(m) =>
-                failure += s"$name run $run on one node: $m"
-                None
+    if r.oneNode then
+      setSplit(false)
+      try
+        chosen.foreach { (name, sql) =>
+          val keep = keeps(name)
+          var past = false
+          one(name) = (1 to r.runs).toList.map { run =>
+            if past then None
+            else
+              query(sql, keep, Some(r.boundSec)) match
+                case Outcome.Done(t)   => Some(t)
+                case Outcome.PastBound =>
+                  past = true
+                  log(s"$name on one node: past ${r.boundSec} s, not compared")
+                  None
+                case Outcome.Failed(m) =>
+                  failure += s"$name run $run on one node: $m"
+                  None
+          }
         }
-      }
-    finally setSplit(true)
+      finally setSplit(true)
 
     val answers   = scala.collection.mutable.Map.empty[String, List[String]]
     val orderOnly = scala.collection.mutable.LinkedHashMap.empty[String, List[Int]]
@@ -448,7 +462,8 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
           EngineTpchWorld.bytesRead(s.row),
           None,
           meterOf.getOrElse(name, StatementMeters.Empty),
-          s.t.rows
+          s.t.rows,
+          oneNodeFrom.get(name)
         )
       }
     }

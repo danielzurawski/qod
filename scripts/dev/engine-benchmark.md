@@ -168,7 +168,13 @@ checks that the database's default schema is the one it names and that the pool'
 times every query distributed (one warm-up, then three runs), then turns the pool's split off,
 runs every query as many times on one node, and turns split back on whatever happens. A one-node
 run is held to `QOD_BENCH_ONE_NODE_BOUND_SEC` (an hour by default) and killed past it; its query is
-then "not compared", which is never a pass. After the 22 TPC-H queries come the shapes of
+then "not compared", which is never a pass. A change that leaves one node's work as it was (the
+engine's planner, its exchanges) can skip the one-node pass with `QOD_BENCH_ONE_NODE=false`, and
+with `QOD_BENCH_ONE_NODE_BASELINE=<an earlier run's CSV>` take each query's one-node time from
+that run, at the same scale and schema, for the summary and the CSV's `baseline_one_ms`. Nothing
+is compared then, so every query is "not compared" and no answer is checked: time one node again
+after a DuckDB or node bump, another instance type or a change to the data. After the 22 TPC-H
+queries come the shapes of
 `TpchLake.Shapes` (among them GROUP BYs on nearly unique keys), whose answers are compared and
 whose decisions are reported, never judged; `QOD_BENCH_STATEMENTS` (comma-separated names) narrows
 a run. The run fails when:
