@@ -104,7 +104,9 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
           statements = None,
           out = Paths.get("target/engine-benchmark-remote.csv"),
           suite = Suite.Tpch,
-          splitBoundSec = None
+          splitBoundSec = None,
+          oneNode = true,
+          baseline = None
         )
       )
     )
@@ -126,7 +128,9 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
         "QOD_BENCH_ONE_NODE_BOUND_SEC" -> "60",
         "QOD_BENCH_SPLIT_BOUND_SEC"    -> "600",
         "QOD_BENCH_STATEMENTS"         -> "q01,q14",
-        "QOD_BENCH_OUT"                -> "/tmp/r.csv"
+        "QOD_BENCH_OUT"                -> "/tmp/r.csv",
+        "QOD_BENCH_ONE_NODE"           -> "false",
+        "QOD_BENCH_ONE_NODE_BASELINE"  -> "/tmp/one.csv"
       )
     ) shouldBe Some(
       Right(
@@ -149,7 +153,9 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
           Some(List("q01", "q14")),
           Paths.get("/tmp/r.csv"),
           Suite.Tpcds,
-          Some(600)
+          Some(600),
+          false,
+          Some(Paths.get("/tmp/one.csv"))
         )
       )
     )
@@ -168,13 +174,23 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
       "QOD_BENCH_WARMUPS"            -> "-1",
       "QOD_BENCH_ONE_NODE_BOUND_SEC" -> "0",
       "QOD_BENCH_SPLIT_BOUND_SEC"    -> "0",
-      "QOD_BENCH_STATEMENTS"         -> "q23"
+      "QOD_BENCH_STATEMENTS"         -> "q23",
+      "QOD_BENCH_ONE_NODE"           -> "maybe"
     ).foreach { (name, value) =>
       withClue(s"$name=$value: ") {
         remote(pool + (name -> value)).flatMap(_.left.toOption).getOrElse(fail("accepted")) should
           include(name)
       }
     }
+
+  they should "take a one-node baseline only when the one-node pass is skipped" in {
+    remote(pool + ("QOD_BENCH_ONE_NODE_BASELINE" -> "/tmp/one.csv"))
+      .flatMap(_.left.toOption)
+      .getOrElse(fail("accepted")) should include("QOD_BENCH_ONE_NODE=false")
+    remote(pool + ("QOD_BENCH_ONE_NODE" -> "false"))
+      .flatMap(_.toOption)
+      .map(r => (r.oneNode, r.baseline)) shouldBe Some((false, None))
+  }
 
   they should "require the pool" in
     List("QOD_BENCH_TENANT", "QOD_BENCH_DATABASE", "QOD_BENCH_POOL").foreach { name =>
@@ -195,6 +211,40 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
     remote(tpcds + ("QOD_BENCH_EXPECT" -> "distribute") + ("QOD_BENCH_SCHEMA" -> "main"))
       .flatMap(_.toOption)
       .map(_.schema) shouldBe Some("main")
+  }
+
+  "a one-node baseline" should "be each statement's median one-node time at the run's scale and schema" in {
+    val lines = Header :: List(
+      row("q01", 1, 100, Some(200), "engine", None),
+      row("q01", 2, 100, Some(220), "engine", None),
+      row("q01", 3, 100, Some(210), "engine", None),
+      row("q02", 1, 100, None, "engine", None),
+      row("q03", 1, 100, Some(999), "engine", None).copy(schema = "by_date"),
+      row("q04", 1, 100, Some(999), "engine", None).copy(scale = "100")
+    ).map(csv)
+    baseline(lines, "1000", "by_key") shouldBe Right(Map("q01" -> 210L))
+  }
+
+  it should "find its columns by name, in a CSV of any earlier layout" in {
+    val lines = List(
+      "statement,one_ms,schema,scale",
+      "q05,300,by_key,1000",
+      "q05,320,by_key,1000",
+      "q06,,by_key,1000"
+    )
+    baseline(lines, "1000", "by_key") shouldBe Right(Map("q05" -> 300L))
+  }
+
+  it should "refuse a CSV with no one-node time to give" in {
+    baseline(List("statement,scale,schema", "q01,1000,by_key"), "1000", "by_key").left.toOption
+      .getOrElse(fail("accepted")) should include("one_ms")
+    baseline(Nil, "1000", "by_key").isLeft shouldBe true
+    baseline(
+      Header :: List(csv(row("q01", 1, 100, Some(200), "engine", None))),
+      "1000",
+      "by_date"
+    ).left.toOption
+      .getOrElse(fail("accepted")) should include("schema by_date")
   }
 
   "the TPC-DS suite" should "be the 99 queries, each opened by the comment naming it" in {
@@ -365,11 +415,14 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
     )
     csv(r) shouldBe
       "local,1.0,main,forced,,4,65536,2.000,q01,1,812,1500,true,quack--t--lake--split--2,engine,," +
-      "2,5,123,456,31.250,5,6.000,512.500,4"
+      "2,5,123,456,31.250,5,6.000,512.500,4,"
     csv(r).split(",", -1).length shouldBe Header.split(",").length
-    csv(row("q14", 1, 900, None, "one_node", Some("one_node_cheaper"))) shouldBe
+    Header should endWith(",rows,baseline_one_ms")
+    csv(
+      row("q14", 1, 900, None, "one_node", Some("one_node_cheaper")).copy(baselineMs = Some(870))
+    ) shouldBe
       "remote,1000,by_key,,learn-off,4,,0.000,q14,1,900,,false,n1,one_node,one_node_cheaper,2,5,,," +
-      ",0,,,1"
+      ",0,,,1,870"
   }
 
   "the decisions" should "be judged run by run against the expectation" in {
@@ -504,16 +557,18 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
         row("q01", 2, 120, Some(220), "engine", None, q01, rtt = 2),
         row("q01", 3, 110, Some(210), "engine", None, q01, rtt = 2),
         row("q02", 1, 300, None, "one_node", Some("plan_drift"), rtt = 2),
-        row("q03", 1, 50, Some(50), "one_node", None)
+        row("q03", 1, 50, Some(50), "one_node", None),
+        row("q04", 1, 100, None, "engine", None).copy(baselineMs = Some(300))
       ),
       Map("gate" -> 1.0, "default_rate" -> 3.0)
     )
     lines shouldBe List(
       "rtt 0.00 ms q03: split 50 ms, one node 50 ms, x1.00, engine 0/1, one_node 1",
+      "rtt 0.00 ms q04: split 100 ms, one node 300 ms (baseline), x3.00, engine 1/1",
       "rtt 2.00 ms q01: split 110 ms, one node 210 ms, x1.91, engine 3/3, decide 40.0 ms (3), " +
         "streams 4.0 a run at 50.0 MiB/s (window 2000 MiB/s)",
       "rtt 2.00 ms q02: split 300 ms, one node not compared, engine 0/1, one_node plan_drift 1",
-      "plan_drift: 1 of 5 runs",
+      "plan_drift: 1 of 6 runs",
       "decision bases: default_rate 3, gate 1"
     )
     summary(Nil, Map.empty) shouldBe List("plan_drift: 0 of 0 runs", "decision bases: none")

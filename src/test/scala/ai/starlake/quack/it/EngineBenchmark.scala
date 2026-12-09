@@ -73,7 +73,10 @@ object EngineBenchmark:
     * the bound of a distributed run `QOD_BENCH_SPLIT_BOUND_SEC` [none], which holds the warm-ups
     * too (one past it is killed and ignored) and fails a measured run past it (killed, never
     * compared); `QOD_BENCH_STATEMENTS`, names of the suite's statements [all]; `QOD_BENCH_OUT`
-    * [target/engine-benchmark-remote.csv].
+    * [target/engine-benchmark-remote.csv]; `QOD_BENCH_ONE_NODE`, false to skip the one-node pass
+    * [true], which leaves every statement not compared, its answers unchecked; with it,
+    * `QOD_BENCH_ONE_NODE_BASELINE`, the CSV of an earlier run whose one-node times ([[baseline]])
+    * the summary and the CSV's `baseline_one_ms` give instead [none].
     */
   final case class Remote(
       url: String,
@@ -94,7 +97,9 @@ object EngineBenchmark:
       statements: Option[List[String]],
       out: Path,
       suite: Suite = Suite.Tpch,
-      splitBoundSec: Option[Int] = None
+      splitBoundSec: Option[Int] = None,
+      oneNode: Boolean = true,
+      baseline: Option[Path] = None
   )
 
   /** The query set a remote run measures: `QOD_BENCH_SUITE`, `tpch` [the default] or `tpcds`. */
@@ -234,6 +239,16 @@ object EngineBenchmark:
         )
         statements <- read.statementsIn(statementsOf(suite))
         out        <- read.path("target/engine-benchmark-remote.csv")
+        oneNode    <- read.bool("QOD_BENCH_ONE_NODE", true)
+        baseline   <- read("QOD_BENCH_ONE_NODE_BASELINE", Option.empty[Path])(v =>
+          Try(Paths.get(v)).toOption.map(Some(_))
+        )
+        _ <- Either.cond(
+          baseline.isEmpty || !oneNode,
+          (),
+          "QOD_BENCH_ONE_NODE_BASELINE gives one-node times to a run that skips its own: " +
+            "set QOD_BENCH_ONE_NODE=false"
+        )
       yield Remote(
         base.toString,
         flight._1,
@@ -253,7 +268,9 @@ object EngineBenchmark:
         statements,
         out,
         suite,
-        splitBound
+        splitBound,
+        oneNode,
+        baseline
       )
     }
 
@@ -274,7 +291,9 @@ object EngineBenchmark:
     val Empty: StatementMeters = StatementMeters(None, 0L, None, None)
 
   /** One measured run of one statement, distributed and on one node. `oneMs` is None when the
-    * one-node run did not finish within the bound (remote mode): the run is not compared.
+    * one-node run did not finish within the bound or did not run (remote mode): the run is not
+    * compared. `baselineMs` is the statement's one-node time from an earlier run's CSV, when the
+    * remote run skipped its own one-node pass ([[baseline]]).
     */
   final case class Row(
       mode: String,
@@ -297,13 +316,14 @@ object EngineBenchmark:
       bytesRead: Option[Long],
       wireBytes: Option[Long],
       meters: StatementMeters,
-      rows: Long
+      rows: Long,
+      baselineMs: Option[Long] = None
   )
 
   val Header: String =
     "mode,scale,schema,profile,pass,nodes,target_partition_bytes,rtt_ms,statement,run,split_ms," +
       "one_ms,compared,node,run_mode,reason,stages,tasks,bytes_read,wire_bytes,decide_ms," +
-      "decisions,streams_per_run,stream_mib_per_sec,rows"
+      "decisions,streams_per_run,stream_mib_per_sec,rows,baseline_one_ms"
 
   private def num(d: Double): String = f"$d%.3f"
 
@@ -333,8 +353,37 @@ object EngineBenchmark:
       r.meters.decisions.toString,
       r.meters.streamsPerRun.fold("")(num),
       r.meters.streamMibPerSec.fold("")(num),
-      r.rows.toString
+      r.rows.toString,
+      r.baselineMs.fold("")(_.toString)
     ).mkString(",")
+
+  /** Each statement's one-node time from the CSV of an earlier run (`QOD_BENCH_ONE_NODE_BASELINE`),
+    * for a remote run that skips its own one-node pass: the median of the statement's runs with a
+    * one-node time at `scale` and `schema`. Its columns are found by name, so a CSV of an earlier
+    * layout reads too. A baseline compares no answer: its statements stay not compared.
+    */
+  def baseline(
+      lines: List[String],
+      scale: String,
+      schema: String
+  ): Either[String, Map[String, Long]] =
+    lines match
+      case Nil            => Left("the baseline CSV is empty")
+      case header :: body =>
+        val cols    = header.split(",", -1).map(_.trim).zipWithIndex.toMap
+        val missing = List("statement", "one_ms", "scale", "schema").filterNot(cols.contains)
+        if missing.nonEmpty then Left(s"the baseline CSV has no ${missing.mkString(", ")} column")
+        else
+          val times = body.flatMap { line =>
+            val cells              = line.split(",", -1)
+            def cell(name: String) = cells.lift(cols(name)).getOrElse("")
+            if cell("scale") == scale && cell("schema") == schema then
+              cell("one_ms").toLongOption.map(cell("statement") -> _)
+            else None
+          }
+          if times.isEmpty then
+            Left(s"the baseline CSV has no one-node time at scale $scale, schema $schema")
+          else Right(times.groupMap(_._1)(_._2).view.mapValues(median).toMap)
 
   /** The unmeasured runs of each statement before its measured ones in the local mode, on the split
     * pool and on the one-node pool: one per node, so each node has seen the statement (its verdicts
@@ -629,13 +678,15 @@ object EngineBenchmark:
     */
   def summary(rows: List[Row], bases: Map[String, Double]): List[String] =
     val per = rows.groupBy(r => (r.rttMs, r.statement)).toList.sortBy((k, _) => k).map { (k, rs) =>
-      val split = median(rs.map(_.splitMs))
-      val ones  = rs.flatMap(_.oneMs)
-      val one   =
-        if ones.isEmpty then "one node not compared"
-        else
-          val o = median(ones)
-          f"one node $o ms, x${o.toDouble / math.max(split, 1L).toDouble}%.2f"
+      val split                                  = median(rs.map(_.splitMs))
+      val ones                                   = rs.flatMap(_.oneMs)
+      val base                                   = rs.flatMap(_.baselineMs)
+      def against(o: Long, from: String): String =
+        f"one node $o ms$from, x${o.toDouble / math.max(split, 1L).toDouble}%.2f"
+      val one =
+        if ones.nonEmpty then against(median(ones), "")
+        else if base.nonEmpty then against(median(base), " (baseline)")
+        else "one node not compared"
       val engine = rs.count(_.runMode == "engine")
       val others = rs
         .filter(_.runMode != "engine")

@@ -1366,7 +1366,11 @@ on one node with the pool's split off (`pool/setSplit`, turned back on whatever 
 run held to `QOD_BENCH_ONE_NODE_BOUND_SEC` and killed past it, its statement then `not compared`, never
 a pass; every compared answer must equal one node's, and `QOD_BENCH_EXPECT` judges the decisions
 (`pinned`: the SF1000 pins of `QOD_BENCH_SCHEMA` on eight nodes, on a pool of eight, and no learned
-rate; `distribute`; `report`: none).
+rate; `distribute`; `report`: none). `QOD_BENCH_ONE_NODE=false` skips the one-node pass (the split
+stays on, every statement is `not compared`, no answer is checked), and with it
+`QOD_BENCH_ONE_NODE_BASELINE` names an earlier run's CSV whose one-node medians, at the run's scale
+and schema (`EngineBenchmark.baseline`, columns by name), the summary and the CSV's `baseline_one_ms`
+give instead; it is read before any query runs.
 `EngineBenchmarkFleetSpec` (`QOD_BENCH_FLEET=1`) runs the remote mode on one machine: an SF 0.1 catalog
 in both schemas on a local S3-compatible store (`weed`), dumped, restored and registered by a
 superuser, served by a fleet pool of two `qod fleet join` nodes. The SF1000 runbook on cloud machines
