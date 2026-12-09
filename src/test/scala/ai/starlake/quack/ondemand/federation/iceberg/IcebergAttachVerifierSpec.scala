@@ -92,12 +92,15 @@ class IcebergAttachVerifierSpec extends AnyFlatSpec with Matchers with OptionVal
     )
     val rec = new Recorder
     val reg = new AttachStatusRegistry()
-    val v = new IcebergAttachVerifier(
+    val v   = new IcebergAttachVerifier(
       sourcesOf = _ => IO.pure(List(orphan)),
       ownCatalogAliasOf = _ => IO.pure(Some("acme_db")),
       renderOne = s =>
         IO.raiseError(
-          new ai.starlake.quack.ondemand.federation.SourceProviderMissing(s.alias, "unloaded_plugin")
+          new ai.starlake.quack.ondemand.federation.SourceProviderMissing(
+            s.alias,
+            "unloaded_plugin"
+          )
         ),
       runOnNode = rec.run(Right(())),
       listCatalogs = _ => IO.pure(Right(Set("acme_db"))),

@@ -680,7 +680,7 @@ class AttachErrorRedactorSpec extends AnyFlatSpec with Matchers:
           _ => IO.pure(List(FederatedSecret("sec-pw", src.id, "PW", Some("pw'SENTINEL1"), None))),
         resolver = new PostgresSecretResolver(),
         catalogAliasOf = _ => IO.pure(None),
-      tenantOf = _ => IO.pure(Some("t1"))
+        tenantOf = _ => IO.pure(Some("t1"))
       ).buildOne(src).unsafeRunSync()
       withClue(block.sql) {
         AttachErrorRedactor.credentialsIn(block.sql) shouldBe Set("pw'SENTINEL1")
