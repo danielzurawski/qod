@@ -175,12 +175,31 @@ object EventsData:
     SessionsUsers
   )
 
+  /** Fixed queries whose facts offer shares, each with how many consumers each share its facts
+    * offer has, in share id order, as [[DifferentialQueries.Shared]] pins them over TPC-H, so that
+    * the share rules hold something over the events at every seed: four scalar parts over `events`
+    * (share1), on NULL keys, the hot key with a UUID counted distinct, and two account codes equal
+    * but for case, which the cover's OR of the parts' predicates holds together and each part's
+    * FILTER must keep apart.
+    */
+  val Shared: List[(DiffQuery, List[Int])] = List(
+    DiffQuery(
+      "share1",
+      "SELECT (SELECT count(*) FROM events WHERE user_id IS NULL) AS a1, (SELECT count(DISTINCT " +
+        "session_id) FROM events WHERE user_id = 1) AS a2, (SELECT count(*) FROM events WHERE " +
+        "account_code = 'ac-00050') AS a3, (SELECT sum(amount) FROM events WHERE account_code = " +
+        "'AC-00050') AS a4",
+      true,
+      "global"
+    ) -> List(4)
+  )
+
   /** Fixed queries on what the data set holds and TPC's do not: the hot key through a join, a
     * window and a FULL join; `NOT IN` over a list holding a NULL (no row) and without it; a UUID
     * counted distinct and grouped through its join; a lone count of distinct values over a join
     * already hashed on the counted key (`distinct1`, which the planner once planned on that
     * placement and qod-node's writer refused) and over a materialized CTE; VARCHAR keys equal but
-    * for case, which match nothing; DOUBLE sums; and an ordered top-n.
+    * for case, which match nothing; DOUBLE sums; an ordered top-n; and [[Shared]].
     */
   val Always: List[DiffQuery] = List(
     DiffQuery(
@@ -277,7 +296,7 @@ object EventsData:
       true,
       "topn"
     )
-  )
+  ) ++ Shared.map(_._1)
 
   /** The events data set as [[DifferentialQueries.generate]] draws from it. */
   val Queries: Schema = Schema(
