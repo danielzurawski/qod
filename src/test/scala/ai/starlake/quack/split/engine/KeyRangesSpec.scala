@@ -258,6 +258,48 @@ class KeyRangesSpec extends AnyFlatSpec with Matchers:
       t.build(t.join("inner", first, kept2, List(whole.cols.head -> kept2.cols.head), 365L))
     asks(facts).map(_.fact) shouldBe List(whole.op, half.op)
 
+  it should "ask the statement's own facts first, a share's cover after them" in:
+    // `n` blocks, each the sales of its own half (32 of the 64 files) joined to the days of one
+    // year, put together by a union: n asks of the statement. One share covers them: the whole
+    // sales (64 files, the largest fact) joined to the days of every year, one more ask.
+    def shared(n: Int): (PlanFacts, List[Int]) =
+      val b      = new FactsBuilder
+      val blocks = (1 to n).toList.map { y =>
+        val sales = b.get(
+          "sales",
+          Sales,
+          320000000L,
+          filters = List(GetFilter("s_day", "<=", "BIGINT", List("3200")))
+        )
+        val days = b.get("days", Days, 6400L)
+        val kept = b.filter(days, 365L, List(year(days, 1990 + y)))
+        val join = b.join("inner", sales, kept, List(sales.cols.head -> kept.cols.head), 36500L)
+        sales.op -> b.aggregate(join, Nil, List(("count_star", None, false)), 1)
+      }
+      val root  = b.setOperation("union", all = true, blocks.map(_._2), n.toLong)
+      val sales = b.get("sales", Sales, 640000000L)
+      val days  = b.get("days", Days, 6400L)
+      val kept  =
+        b.filter(days, 2920L, List(FilterTerm(days.cols(1), ">=", "INTEGER", List("1991"))))
+      val join      = b.join("inner", sales, kept, List(sales.cols.head -> kept.cols.head), 292000L)
+      val cover     = b.aggregate(join, Nil, blocks.map(_ => ("count_star", None, false)), 1)
+      val consumers = blocks.map(_._2).zipWithIndex.map { (block, i) =>
+        val ref         = b.cteRef(0, cover)
+        val (top, from) = b.compensation(ref, block, List(Some(ref.cols(i))))
+        ShareConsumer(block.op, top.op, from)
+      }
+      (b.buildShared(root, List(Share(0, 0, cover.op, consumers))), blocks.map(_._1))
+    // With room for every ask, the cover's is kept, after the statement's.
+    val (seven, sevenFacts) = shared(KeyRanges.MaxAsks - 1)
+    val roomy               = asks(seven)
+    roomy.map(_.fact).take(KeyRanges.MaxAsks - 1) shouldBe sevenFacts
+    roomy.map(a => seven.inStatement(a.fact)) shouldBe
+      List.fill(KeyRanges.MaxAsks - 1)(true) :+ false
+    // With as many statement asks as a read holds, every one is kept and the cover's is left out,
+    // although its fact is the largest.
+    val (eight, eightFacts) = shared(KeyRanges.MaxAsks)
+    asks(eight).map(_.fact) shouldBe eightFacts
+
   // ---- guards: each shape below would change an answer if a rule admitted it ----
 
   /** sales JOIN (d2 JOIN d1 ON d2.d_week = d1.d_week WHERE d1.d_year = 1999) ON s_day = d2.d_day,
