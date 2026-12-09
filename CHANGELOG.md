@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.17.0
 
 ### Upgrading
 
@@ -155,6 +155,16 @@
 
 ### Fixed
 
+- Distributed queries retry on one node if an exchanged `INTERVAL` has a time component outside
+  Arrow's signed 64-bit nanosecond range. Previously the exchange could silently change its value,
+  including intervals inside nested columns.
+
+- **A lone `count(DISTINCT x)` over a join already hashed on `x` is distributed again.** The
+  planner reused the join's placement (and over a CTE reference, read the reference hashed), which
+  qod-node's stage writer refuses: it accepts such a count only over an exchange at its own input,
+  so the statement ran on one node (`writer_refused`). The planner now gives the count an exchange
+  of its own, and runs it on one node over a CTE reference. Found by the differential test's new
+  non-TPC data set (`EventsData`: a hot key, NULL keys, UUID and case-sensitive VARCHAR joins).
 - **An Iceberg source's `credential_chain` secret renews its credentials.** It was created without
   `REFRESH 'auto'`, so a node resolved the AWS credential chain once, at its start, and kept those
   credentials: with temporary credentials (an ECS task role, an instance profile, SSO, a

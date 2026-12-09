@@ -9,7 +9,8 @@ import org.scalatest.matchers.should.Matchers
   * tenant ([[EngineBenchmark.Remote]] lists the other settings). It prints its progress as it goes,
   * then the summary and the acceptance, and fails on a decision `QOD_BENCH_EXPECT` refuses, a
   * different answer, a failed run, or a pinned pass that used learned rates; a statement whose
-  * one-node run outlasts `QOD_BENCH_ONE_NODE_BOUND_SEC` is reported as not compared.
+  * one-node run outlasts `QOD_BENCH_ONE_NODE_BOUND_SEC` is reported as not compared, as is every
+  * statement under `QOD_BENCH_ONE_NODE=false`.
   */
 class EngineBenchmarkRemoteSpec extends AnyFlatSpec with Matchers:
 

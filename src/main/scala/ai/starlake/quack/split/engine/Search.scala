@@ -295,6 +295,18 @@ final class Search(
           case _ => move(a, bytes(c), ExchangeKind.Hash, keys, p)
       })
 
+  /** `c`'s rows hashed on `keys` into `p` partitions through an exchange of their own, right below
+    * the operator reading `c`, never a placement they already have: what qod-node's writer requires
+    * below a lone count of distinct values (stage_sql.cpp's CheckPartialAggregate reads only the
+    * exchange at the aggregate's own input). Reusing the placement of an inner join hashed on the
+    * counted column, as [[hashed]] would, or reading a CTE reference hashed (its exchange feeds the
+    * reference, not the aggregate), plans a graph the writer refuses, and the statement runs on one
+    * node. None for a CTE reference.
+    */
+  private def freshlyHashed(c: FactOp, keys: List[ExchangeKey], p: Int): Option[Alt] =
+    if isCteRef(c) then None
+    else cheapest(table(c.id).map(a => move(a, bytes(c), ExchangeKind.Hash, keys, p)))
+
   /** The cut of `family` (every leaf of a family shares its bounds), if the plan reads one. */
   private def familyCut(family: Int): Option[LeafCut] =
     leaves.cuts.valuesIterator.flatten.find(_.family == family)
@@ -679,7 +691,7 @@ final class Search(
     val countDistinct = (groups, calls) match
       case (Nil, List(AggregateCall(_, "count", true, false, false, List(FactKey.Col(x, cast))))) =>
         keysOf(List(FactKey.Col(x, cast))).toList.flatMap { keys =>
-          hashed(c, keys, partitions(bytes(c))).toList.map { a =>
+          freshlyHashed(c, keys, partitions(bytes(c))).toList.map { a =>
             val partial = a.copy(plan = PNode.Op(op.id, OpMode.Partial, List(a.plan)))
             val counts  = math.min(rows(c), tasksOf(a.dist).toDouble) * width(op.output)
             val m       = move(partial, counts, ExchangeKind.Gather, Nil, 1)

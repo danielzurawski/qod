@@ -1054,7 +1054,21 @@ int TestMain() {
 
 	// ---- credentials over the wire: a stream is taken only with a credential this receiver admits.
 	const std::string run2 = "22222222222222222222222222222222";
-	Open(b, run2, {{1, {0, 1}, {a.id}}});
+	Open(b, run2, {{1, {0, 1}, {a.id}}, {20, {0}, {a.id}}});
+	// The last row overflows Arrow's interval; earlier batches of the same stream must be discarded.
+	Install(a, "u", ProducerHandle(a, run2, 20, 1, {To(b, a, run2, 20, {0})}), "an interval producer");
+	Refused(a, "u",
+	        "SELECT * FROM system.main.qod_exchange_send((SELECT to_microseconds(CASE WHEN i = 4096 THEN "
+	        "10000000000000000 ELSE i END) AS c0, 0::BIGINT AS p FROM range(4097) t(i)), " +
+	            Quoted(run2) + ", [20])",
+	        std::string(qod::kExchangeSendFailed) + ": " + b.id + ": QoD: INTERVAL time component",
+	        "an interval outside the Arrow range triggers a failed send");
+	Install(b, "u", ConsumerHandle(b, run2, 20, 0, {{a.id, 0}}), "the refused interval's consumer");
+	auto empty = Ok(b, "u",
+	                "SELECT count(*) FROM system.main.qod_input(" + Quoted(run2) +
+	                    ", 20, 0, CAST(NULL AS STRUCT(c0 INTERVAL)))",
+	                "the incomplete interval stream");
+	Expect(empty.rows == std::vector<std::vector<std::string>> {{"0"}}, "the refused interval stream published no rows");
 	LocalRows local;
 	CredentialSpec granted {run2, 1, {0}};
 	auto taken = TransportSend(local, b, Credential(b, a.id, granted), 0,

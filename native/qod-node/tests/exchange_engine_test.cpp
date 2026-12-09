@@ -244,6 +244,29 @@ void RoundTrip(duckdb::Connection &con, const std::string &sql, const std::strin
 	}
 }
 
+//! An unsupported interval must end the send before an Arrow batch is produced.
+void ExpectIntervalRefusal(duckdb::Connection &con, const std::string &expression) {
+	auto result = con.Query("SELECT " + expression + " FROM (SELECT to_microseconds(i::BIGINT) AS v FROM "
+	                        "(VALUES (NULL), (1), (9223372036854776), (-9223372036854776)) t(i))");
+	if (result->HasError()) {
+		Expect(false, expression + ": " + result->GetError());
+		return;
+	}
+	qod::ArrowRowWriter writer(*con.context, result->GetTypes());
+	auto chunk = result->Fetch();
+	ArrowArray array {};
+	bool refused = false;
+	try {
+		writer.Rows(*chunk, array);
+	} catch (const duckdb::OutOfRangeException &error) {
+		refused = duckdb::ErrorData(error).RawMessage().find("INTERVAL") != std::string::npos;
+	}
+	Expect(refused && !array.release, expression + ": refuses an interval outside Arrow's nanosecond range");
+	if (array.release) {
+		array.release(&array);
+	}
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -271,6 +294,15 @@ int main(int argc, char **argv) {
 	          "TIMESTAMP_MS '2024-01-01' AS g, TIMESTAMP_S '2024-01-01' AS h, TIMETZ '01:02:03+04' AS j "
 	          "FROM range(3000) t(i)",
 	          "dates and times");
+	RoundTrip(plain,
+	          "SELECT v, {'items': [NULL, v]} FROM (SELECT to_months(2) + to_days(3) + "
+	          "to_microseconds(i::BIGINT) AS v FROM (VALUES (NULL), (9223372036854775), (-9223372036854775)) t(i))",
+	          "intervals at the Arrow nanosecond limits");
+	for (auto expression : {"v", "CASE WHEN v < INTERVAL '0' THEN v END", "[v]",
+	                        "{'items': [v, NULL]}", "[v, NULL]::INTERVAL[2]", "map(['k'], [v])",
+	                        "union_value(span := v)"}) {
+		ExpectIntervalRefusal(plain, expression);
+	}
 	RoundTrip(plain,
 	          "SELECT [i, i + 1, NULL] AS a, {'x': i, 'y': 'w' || i::VARCHAR} AS b, MAP {'k': i} AS c, "
 	          "[[i], []] AS d, [i, i]::INTEGER[2] AS e FROM range(3000) t(i)",

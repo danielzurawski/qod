@@ -1366,7 +1366,10 @@ compares it with one node's answer, for a user under a row policy and a mask too
 stream (a relay in front of each node's exchange port, `ExchangeRelays`), freezes a worker past the
 run's time and kills one mid-stage: each ends in `engine_rerun` with the right answer, and the
 nodes' `exchange_runs` and `exchange_partitions` return to 0. `EngineDifferentialSpec` (qod-node.yml's
-Linux leg) is the differential test, a gate before `distributed` is released.
+Linux leg) is the differential test, a gate before `distributed` is released. It generates its queries over
+TPC-H and over `EventsData`, a data set unlike TPC's built by `stage_sql_diff_test --setup` (a key holding half
+the rows, NULL keys, UUID and case-sensitive VARCHAR join keys, a `NOT IN` list holding a NULL), planned over two
+layouts: files in key order with the hot key's real file bounds, and in arrival order, where no join key cuts.
 `TpchLakePlanSpec` plans recorded DuckLake TPC-H facts and catalogs without nodes, on idle pools,
 under the product's settings and the forcing ones, and pins each answer with the planner's predicted
 times (`one_node_sec`, `split_sec`, `gain`): `TpchLake`'s layout at SF1 on four nodes
@@ -1396,7 +1399,11 @@ on one node with the pool's split off (`pool/setSplit`, turned back on whatever 
 run held to `QOD_BENCH_ONE_NODE_BOUND_SEC` and killed past it, its statement then `not compared`, never
 a pass; every compared answer must equal one node's, and `QOD_BENCH_EXPECT` judges the decisions
 (`pinned`: the SF1000 pins of `QOD_BENCH_SCHEMA` on eight nodes, on a pool of eight, and no learned
-rate; `distribute`; `report`: none).
+rate; `distribute`; `report`: none). `QOD_BENCH_ONE_NODE=false` skips the one-node pass (the split
+stays on, every statement is `not compared`, no answer is checked), and with it
+`QOD_BENCH_ONE_NODE_BASELINE` names an earlier run's CSV whose one-node medians, at the run's scale
+and schema (`EngineBenchmark.baseline`, columns by name), the summary and the CSV's `baseline_one_ms`
+give instead; it is read before any query runs.
 `EngineBenchmarkFleetSpec` (`QOD_BENCH_FLEET=1`) runs the remote mode on one machine: an SF 0.1 catalog
 in both schemas on a local S3-compatible store (`weed`), dumped, restored and registered by a
 superuser, served by a fleet pool of two `qod fleet join` nodes. The SF1000 runbook on cloud machines

@@ -27,6 +27,8 @@ on:
       - 'src/test/scala/ai/starlake/quack/split/engine/RecordedCatalog*.scala'
       - 'src/test/scala/ai/starlake/quack/split/engine/DifferentialQueries.scala'
       - 'src/test/scala/ai/starlake/quack/split/engine/EngineDifferentialSpec.scala'
+      - 'src/test/scala/ai/starlake/quack/split/engine/EventsData.scala'
+      - 'src/test/scala/ai/starlake/quack/split/engine/FakeCatalog.scala'
       - 'src/test/scala/ai/starlake/quack/split/engine/TpcdsSf1000.scala'
       - 'src/test/scala/ai/starlake/quack/split/engine/TpcdsLakePlanSpec.scala'
       - 'src/test/scala/ai/starlake/quack/split/engine/TpcdsSf1000RecordingSpec.scala'
