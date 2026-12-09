@@ -8,9 +8,9 @@ import io.micrometer.core.instrument.{DistributionSummary, MeterRegistry}
   * `qod_split_fallback_total{reason}` for every statement that ran on one node, decided so or after
   * its run ended, `qod_split_gain` for a completed engine run with a baseline, and
   * `qod_split_decide_duration_ms{outcome}` (`split` or `one_node`), the milliseconds a decision
-  * past the gate spent in its facts call and planner together, none for one the gate decided
-  * (Prometheus exports its `_bucket`, `_count`, `_sum` and `_max`). The engine run's own meters are
-  * [[EngineInstruments]]'. Reasons arrive labelled by their callers
+  * past the gate spent in its facts call, key range read and planner together, none for one the
+  * gate decided (Prometheus exports its `_bucket`, `_count`, `_sum` and `_max`). The engine run's
+  * own meters are [[EngineInstruments]]'. Reasons arrive labelled by their callers
   * ([[ai.starlake.quack.split.SplitDecision.label]]), so the label sets stay bounded.
   */
 final class SplitInstruments(registry: MeterRegistry):

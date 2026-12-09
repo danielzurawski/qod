@@ -156,8 +156,8 @@ object SplitDecisions:
   * Two bounds, so the decision adds at most `QOD_SPLIT_GATE_TIMEOUT_MS` plus
   * `QOD_SPLIT_PLAN_TIMEOUT_MS` to a statement: the gate's catalog lookup and size read get
   * `QOD_SPLIT_GATE_TIMEOUT_MS` (50 ms by default, small because every lone SELECT whose sizes the
-  * cache does not hold waits for it, those that never distribute included), and the facts call and
-  * the planner together, only for a statement past the gate, get one deadline of
+  * cache does not hold waits for it, those that never distribute included), and the facts call, the
+  * key range read and the planner together, only for a statement past the gate, get one deadline of
   * `QOD_SPLIT_PLAN_TIMEOUT_MS`. Past either the statement runs on one node (`timeout`) and its
   * shape does not cool: a timeout says the host is loaded, not that the shape is slow, so the
   * shape's next statement is decided again, which costs it the bounds again. Every read that
@@ -298,9 +298,10 @@ final class SplitDecider(
         else plan(r, alias, cat, rate)
     }
 
-  /** The facts call on the coordinator, then the planner on its facts, under one deadline:
-    * `QOD_SPLIT_PLAN_TIMEOUT_MS` for both together, timed into `qod_split_decide_duration_ms`; a
-    * failure to record the time keeps the decision.
+  /** The facts call on the coordinator, then the planner on its facts with the key range read
+    * between its two steps, under one deadline: `QOD_SPLIT_PLAN_TIMEOUT_MS` for all of them
+    * together, timed into `qod_split_decide_duration_ms`; a failure to record the time keeps the
+    * decision.
     */
   private def plan(
       r: SplitRequest,

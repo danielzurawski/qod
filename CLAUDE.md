@@ -196,13 +196,13 @@ know `qod_session` and is never routed to either. Nor is a node of an earlier no
 refuses every handle of another version, the probe's included (and a protocol 14 node refuses theirs).
 The handle carries a required `task` (`NodeTask`): `""` for an ordinary statement, and `"facts"` for
 the facts call of the distributed engine ("Distributed queries" below), which qod-node answers with the
-statement's plan facts (format 4, `kPlanFactsVersion`: each filter operator's conjuncts as `terms`,
-each get's `rowFiltered`, outside the hash; `plan_facts.hpp`: the statement planned again without
-the node's policy insertion, DuckDB's optimizer restricted to `FactsOptimizerHandling`'s allowlist)
-once it was decided like any statement, one row under the column `plan_facts`; a facts call does not
-run the statement. A handle naming `"plan"`, the earlier splitter's planning call, is refused: that
-call went with its `split_*` code and the `__qod_split` catalog every node attached at start (node
-protocol 13).
+statement's plan facts (format 4, `kPlanFactsVersion`: each filter operator's
+column-against-constant conjuncts as `terms`, and each get's `rowFiltered`, which the hash leaves
+out; `plan_facts.hpp`: the statement planned again without the node's policy insertion, DuckDB's
+optimizer restricted to `FactsOptimizerHandling`'s allowlist) once it was decided like any
+statement, one row under the column `plan_facts`; a facts call does not run the statement. A handle
+naming `"plan"`, the earlier splitter's planning call, is refused: that call went with its `split_*`
+code and the `__qod_split` catalog every node attached at start (node protocol 13).
 `split.engine.PlanFacts` reads a facts answer and `split.engine.EnginePlanner` plans it into a
 `StageGraph` (format version 2: stages, the gets each reads whole or by range and the key ranges
 each read keeps, hash, broadcast, gather and range exchanges) or a reason to stay on one node,
@@ -1202,25 +1202,25 @@ that restricts a large fact get (above `QOD_SPLIT_SMALL_TABLE_BYTES`, its key a 
 integral, decimal or date column that cuts well) to a small filtered dimension (its gets within
 `QOD_ENGINE_DIMENSION_MAX_BYTES`, default 64 MiB, none row-filtered, at least one filter term),
 along a path on which a fact row whose key matches no dimension row cannot reach the answer (inner
-joins, the preserved side of outer, semi, anti and mark joins, non-rolled aggregates; see
-`KeyRanges`' scaladoc), the planner asks the least and the greatest key the dimension keeps: at most
-8 asks, one `UNION ALL` read of at most 64 KiB, every table named `AT (VERSION => N)` at the
-planner's snapshot, run by the decider on the coordinator as the system principal
-(`QuackHttpAdapter.systemRows`) within half of what is left of `QOD_SPLIT_PLAN_TIMEOUT_MS` and never
-more than half of it. The answer narrows the fact's files (`>= lo`, `<= hi` on the column's
-statistics) before the search, the cuts are found again on what remains, and every read of the fact
-in the stage graph carries `keep` (`col >= lo AND col <= hi`, `false` when the read found no key),
-which qod-node's stage writer adds to every task. A read that fails, is refused (logged: it is the
-manager's own SQL) or times out plans the statement without ranges; so does a busy catalog permit at
-the second step. A ranged plan the planner would refuse while the plan without ranges splits answers
-the plan without ranges (`finish`: a range never makes a plan worse than none). A graph of fewer
-than two stages, or whose final stage is not last, is `one_node_cheaper` (`StageGraph.tooSmall`, the
-node's own rule). One node's predicted seconds and the bytes read stay those of the whole fact,
-which favours splitting a narrowed statement; the gather guard judges the narrowed bytes
-(`EnginePlan.readBytes`). The search prices exchanges and the work after a narrowed read on DuckDB's
-estimates, which a range does not narrow, so a narrowed fact may be read whole by one task rather
-than cut (TPC-DS q17's catalog_sales). The decider's read is pinned to the run's snapshot, so a
-range holds every key the run's tasks meet. `0` turns the reads off.
+joins, the preserved side of a left or right join, the kept side of a semi, anti or mark join,
+non-rolled aggregates; see `KeyRanges`' scaladoc), the planner asks the least and the greatest key
+the dimension keeps: at most 8 asks, one `UNION ALL` read of at most 64 KiB, every table named
+`AT (VERSION => N)` at the planner's snapshot, run by the decider on the coordinator as the system
+principal (`QuackHttpAdapter.systemRows`) within half of what is left of `QOD_SPLIT_PLAN_TIMEOUT_MS`
+and never more than half of it. The answer narrows the fact's files (`>= lo`, `<= hi` on the
+column's statistics) before the search, the cuts are found again on what remains, and every read of
+the fact in the stage graph carries `keep` (`col >= lo AND col <= hi`, `false` when the read found
+no key), which qod-node's stage writer adds to every task. A read that fails, is refused (logged: it
+is the manager's own SQL) or times out plans the statement without ranges; so does a busy catalog
+permit at the second step. A ranged plan the planner would refuse while the plan without ranges
+splits answers the plan without ranges (`finish`: a range never makes a plan worse than none). A
+graph of fewer than two stages, or whose final stage is not last, is `one_node_cheaper`
+(`StageGraph.tooSmall`, the node's own rule). One node's predicted seconds and the bytes read stay
+those of the whole fact, which favours splitting a narrowed statement; the gather guard judges the
+narrowed bytes (`EnginePlan.readBytes`). The search prices exchanges and the work after a narrowed
+read on DuckDB's estimates, which a range does not narrow, so a narrowed fact may be read whole by
+one task rather than cut (TPC-DS q17's catalog_sales). The decider's read is pinned to the run's
+snapshot, so a range holds every key the run's tasks meet. `0` turns the reads off.
 
 **The run** (`split.engine.EngineRunner`, its node calls `edge.quack.QuackEngineNodes`). In order:
 the coordinator and idle nodes that exchange are claimed (`held`, which routing ignores; fewer than 2

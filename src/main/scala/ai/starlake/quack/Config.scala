@@ -1306,8 +1306,8 @@ final case class SplitConfig(
     @field @ConfigField(
       envVar = "QOD_SPLIT_PLAN_TIMEOUT_MS",
       description =
-        "Time allowed for the facts call and the planner together, 1 to 60000 ms, for a " +
-          "statement past the gate only; past it, the statement runs on one node."
+        "Time allowed for the facts call, the key range read and the planner together, 1 to " +
+          "60000 ms, for a statement past the gate only; past it, the statement runs on one node."
     )
     planTimeoutMs: Int = 500,
     @field @ConfigField(

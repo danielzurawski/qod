@@ -8,13 +8,10 @@
   version 12). A node an earlier release started refuses this manager's handles, the health probe's
   included, so it is never routed to until it restarts; on Kubernetes pull this release's node
   image, and fleet servers need this release's `qod fleet join`. Only a node of this protocol reads
-  the task a handle now carries, which is why an older one may not serve. A protocol 14 node started
-  before grouping sets were distributed (a snapshot build) answers plan facts format 2, so its
-  statements run on one node (`facts_unreadable`) until it restarts.
-- **Plan facts format 4 and stage graph format 2.** A manager and its nodes must run one release
-  for a pool to distribute: a node started before this release answers facts format 3 (its
-  statements run on one node, `facts_unreadable`) and cannot write a graph that keeps a key range.
-  Restart every node after upgrading.
+  the task a handle now carries, which is why an older one may not serve. A protocol 14 node of an
+  earlier snapshot build answers plan facts format 2 or 3 (started before grouping sets were
+  distributed, or before key ranges), so its statements run on one node (`facts_unreadable`) until
+  it restarts; this release's stage graphs are format 2, which carry the key range each read keeps.
 - **Liquibase 0062 names every stored row policy and is one way.** Each policy becomes `<role>_all`
   (the role name lowercased, cut to 50 characters; `_2`, `_3` on a clash within a table). Rolling
   back needs a restore, so back up the control-plane database first.
@@ -79,14 +76,15 @@
   node pods; the local runtime leases node ports in pairs. Linux and macOS nodes only: a pool with a
   Windows reader never distributes.
 - **Key ranges for distributed queries.** When a large fact table joins a small filtered dimension
-  (a date dimension filtered to a year or a quarter, for example), the planner first reads the
-  least and the greatest join key the dimension's filter keeps, as the system principal, at the
-  snapshot the run reads, within half of `QOD_SPLIT_PLAN_TIMEOUT_MS`. It then reads only the fact's
-  files in that range, cuts what remains evenly over the nodes and has every task keep only the
-  rows of the range, so the work no longer lands on the few tasks whose ranges hold the filtered
-  dates. `QOD_ENGINE_DIMENSION_MAX_BYTES` (`quack-on-demand.engine.dimensionMaxBytes`, default
-  64 MiB, `0` turns the reads off) bounds the dimension read. A read that fails, is refused or takes
-  too long, or a range that would keep the statement from splitting, plans the statement as before.
+  (a date dimension filtered to a year or a quarter, for example), the planner first reads the least
+  and the greatest join key the dimension's filter keeps, as the system principal, at the snapshot
+  the run reads, within half of `QOD_SPLIT_PLAN_TIMEOUT_MS`. It then reads only the fact's files in
+  that range, cuts what remains over the nodes where the plan cuts the fact and has every task keep
+  only the rows of the range, so the work no longer lands on the few tasks whose ranges hold the
+  filtered dates. `QOD_ENGINE_DIMENSION_MAX_BYTES` (`quack-on-demand.engine.dimensionMaxBytes`,
+  default 64 MiB, `0` turns the reads off) bounds the dimension read. A read that fails, is refused
+  or takes too long, or a range that would keep the statement from splitting, plans the statement as
+  before.
 - **How a statement ran, in the console.** A click on a statement in Audit > Statements or Profile >
   Recent statements opens a detail drawer: who ran it, its timings and error, its SQL as sent (a
   "show as sent" box, checked by default, lays it out on several lines when cleared; a copy button)
@@ -146,9 +144,9 @@
   holds, a split rollup whose partials do not shrink sends nearly all its rows to that one task:
   a run now ends at the first producer answer that takes a gather closing a partial aggregate past
   the most of 1 GiB, eight times the bytes it was planned at and a quarter of the bytes the
-  statement reads, logged at WARN, and the statement runs on one node (`gather_overrun`, which
-  cools its shape for `QOD_SPLIT_COOLDOWN_MIN`). A gather of a result its producer runs whole is
-  never judged.
+  distributed plan reads, logged at WARN, and the statement runs on one node (`gather_overrun`,
+  which cools its shape for `QOD_SPLIT_COOLDOWN_MIN`). A gather of a result its producer runs whole
+  is never judged.
 - Restart every node after upgrading: node protocol 14.
 
 ### Fixed
