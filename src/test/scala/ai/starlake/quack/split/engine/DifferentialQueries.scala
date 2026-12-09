@@ -217,7 +217,7 @@ object DifferentialQueries:
   )
 
   /** `count` queries from `seed`, the families in turn, every draw from one generator, then
-    * [[Always]].
+    * [[SharedCount]] queries of the family `shared` from their own ([[shared]]), then [[Always]].
     */
   def generate(seed: Long, count: Int): List[DiffQuery] =
     val rnd = new Random(seed)
@@ -225,7 +225,35 @@ object DifferentialQueries:
       val family         = Families((i - 1) % Families.size)
       val (sql, ordered) = query(family, rnd)
       DiffQuery(f"d$i%04d", sql, ordered, family)
-    } ++ Always
+    } ++ shared(seed, SharedCount) ++ Always
+
+  /** How many shared-family queries [[generate]] adds (`s0001`...). */
+  val SharedCount = 16
+
+  /** Queries whose parts read one source under other predicates and calls: two to five scalar
+    * subqueries over it, or two grouped subqueries on one key put together by a full join (a group
+    * one side's predicates empty stays absent on that side). From their own stream of the seed, so
+    * the other families do not move.
+    */
+  private def shared(seed: Long, n: Int): List[DiffQuery] =
+    val rnd = new Random(seed ^ 0x5348415245L)
+    (1 to n).toList.map { i =>
+      val s   = pick(rnd, Sources)
+      val sql =
+        if rnd.nextBoolean() then
+          val blocks = (1 to 2 + rnd.nextInt(4)).toList.map(j =>
+            s"(SELECT ${aggregate(rnd, s)} FROM ${s.from}${where(rnd, s)}) AS a$j"
+          )
+          "SELECT " + blocks.mkString(", ")
+        else
+          val key                                 = pick(rnd, s.keys)
+          def side(alias: String, j: Int): String =
+            s"(SELECT $key AS k1, ${aggregate(rnd, s)} AS a$j FROM ${s.from}${where(rnd, s)} " +
+              s"GROUP BY 1) $alias"
+          s"SELECT x.k1 AS k1, y.k1 AS k2, x.a1, y.a2 FROM ${side("x", 1)} FULL JOIN " +
+            s"${side("y", 2)} ON x.k1 IS NOT DISTINCT FROM y.k1"
+      DiffQuery(f"s$i%04d", sql, false, "shared")
+    }
 
   /** Scalar subqueries that answer several rows, so that DuckDB's guard (`CASE WHEN count > 1 THEN
     * error(...) ELSE first END` over the subquery's rows) raises its error alone and composed
@@ -443,10 +471,112 @@ object DifferentialQueries:
       "source column c0")
   )
 
-  /** Queries every run holds, whatever its seed and count: [[Raising]], [[Rollups]], [[OneNode]],
-    * then [[Reruns]].
+  /** Statements whose facts offer a share, one per case the cover and its compensations must get
+    * right: other predicates and calls per part (sh1); NULLs, through a left join every part reads
+    * whole, under predicates that keep it a left join (sh2); a part no row passes, in a scalar
+    * subquery and on one side of a grouped full join, whose groups must stay absent (sh3); a column
+    * only one part reads (sh4); grouped parts on one key with other predicates and calls (sh5); one
+    * subtree read twice (sh6, a join and an aggregate); parts joining three tables under other
+    * predicates on two of them (sh7).
     */
-  val Always: List[DiffQuery] = Raising ++ Rollups ++ OneNode.map(_._1) ++ Reruns.map(_._1)
+  val Shared: List[DiffQuery] = List(
+    DiffQuery(
+      "sh1",
+      "SELECT (SELECT count(*) FROM lineitem WHERE l_quantity < 10) AS a1, " +
+        "(SELECT sum(l_extendedprice) FROM lineitem WHERE l_quantity >= 10 AND l_quantity < 30) " +
+        "AS a2, (SELECT avg(l_discount) FROM lineitem WHERE l_shipmode = 'AIR') AS a3, " +
+        "(SELECT max(l_shipdate) FROM lineitem WHERE l_returnflag = 'R' AND l_linestatus = 'F') " +
+        "AS a4",
+      false,
+      "shared"
+    ),
+    DiffQuery(
+      "sh2",
+      "WITH ol AS NOT MATERIALIZED (SELECT o_orderkey, l_quantity, l_tax FROM orders LEFT JOIN " +
+        "lineitem ON l_orderkey = o_orderkey AND l_linenumber = 7) SELECT (SELECT count(l_tax) " +
+        "FROM ol WHERE l_quantity IS NULL OR l_quantity < 10) AS a1, (SELECT sum(l_quantity) " +
+        "FROM ol WHERE l_quantity IS NULL OR l_quantity > 40) AS a2, (SELECT count(*) FROM ol " +
+        "WHERE l_tax IS NULL) AS a3",
+      false,
+      "shared"
+    ),
+    DiffQuery(
+      "sh3",
+      "SELECT x.k1 AS k1, y.k1 AS k2, x.a1, y.a2, (SELECT count(*) FROM lineitem WHERE " +
+        "l_quantity < 0) AS a3 FROM (SELECT l_returnflag AS k1, count(*) AS a1 FROM lineitem " +
+        "WHERE l_quantity < 0 GROUP BY l_returnflag) x FULL JOIN (SELECT l_returnflag AS k1, " +
+        "sum(l_quantity) AS a2 FROM lineitem WHERE l_quantity > 45 GROUP BY l_returnflag) y " +
+        "ON x.k1 = y.k1",
+      false,
+      "shared"
+    ),
+    DiffQuery(
+      "sh4",
+      "SELECT (SELECT sum(l_tax) FROM lineitem WHERE l_shipmode = 'MAIL') AS a1, (SELECT " +
+        "count(*) FROM lineitem WHERE l_shipmode = 'SHIP') AS a2, (SELECT max(l_comment) FROM " +
+        "lineitem WHERE l_shipmode = 'RAIL') AS a3",
+      false,
+      "shared"
+    ),
+    DiffQuery(
+      "sh5",
+      "SELECT x.k1, x.a1, y.a2 FROM (SELECT l_suppkey AS k1, sum(l_extendedprice) AS a1 FROM " +
+        "lineitem WHERE l_shipdate < DATE '1995-01-01' GROUP BY l_suppkey) x JOIN (SELECT " +
+        "l_suppkey AS k1, count(*) AS a2 FROM lineitem WHERE l_shipdate >= DATE '1996-01-01' " +
+        "GROUP BY l_suppkey) y ON x.k1 = y.k1",
+      false,
+      "shared"
+    ),
+    DiffQuery(
+      "sh6",
+      "SELECT a.k1, a.a1, b.a2 FROM (SELECT l_partkey AS k1, sum(l_quantity) AS a1 FROM " +
+        "lineitem JOIN orders ON l_orderkey = o_orderkey WHERE o_orderdate >= DATE '1995-01-01' " +
+        "GROUP BY l_partkey) a JOIN (SELECT k1 % 10 AS k2, max(a1) AS a2 FROM (SELECT l_partkey " +
+        "AS k1, sum(l_quantity) AS a1 FROM lineitem JOIN orders ON l_orderkey = o_orderkey " +
+        "WHERE o_orderdate >= DATE '1995-01-01' GROUP BY l_partkey) GROUP BY 1) b ON " +
+        "a.k1 % 10 = b.k2 WHERE a.a1 * 4 > b.a2",
+      false,
+      "shared"
+    ),
+    DiffQuery(
+      "sh7",
+      "SELECT (SELECT count(*) FROM lineitem JOIN orders ON l_orderkey = o_orderkey JOIN " +
+        "customer ON o_custkey = c_custkey WHERE c_mktsegment = 'BUILDING' AND o_orderpriority " +
+        "= '1-URGENT') AS a1, (SELECT count(*) FROM lineitem JOIN orders ON l_orderkey = " +
+        "o_orderkey JOIN customer ON o_custkey = c_custkey WHERE c_mktsegment = 'MACHINERY' AND " +
+        "o_orderpriority = '2-HIGH') AS a2, (SELECT sum(l_quantity) FROM lineitem JOIN orders " +
+        "ON l_orderkey = o_orderkey JOIN customer ON o_custkey = c_custkey WHERE c_mktsegment = " +
+        "'AUTOMOBILE' AND o_orderpriority = '3-MEDIUM') AS a3",
+      false,
+      "shared"
+    )
+  )
+
+  /** Statements whose facts must offer no share, with why: a predicate that may raise where the
+    * parts' predicates differ (D4: DuckDB fails closed on arithmetic), and two tables.
+    */
+  val SharedNot: List[(DiffQuery, String)] = List(
+    DiffQuery(
+      "shn1",
+      "SELECT (SELECT count(*) FROM lineitem WHERE l_quantity < 10) AS a1, (SELECT count(*) " +
+        "FROM lineitem WHERE l_linenumber * 2 > 7) AS a2",
+      false,
+      "shared"
+    ) -> "a predicate that may raise",
+    DiffQuery(
+      "shn2",
+      "SELECT (SELECT count(*) FROM lineitem WHERE l_quantity < 10) AS a1, (SELECT count(*) " +
+        "FROM orders WHERE o_totalprice < 1000) AS a2",
+      false,
+      "shared"
+    ) -> "two tables"
+  )
+
+  /** Queries every run holds, whatever its seed and count: [[Raising]], [[Rollups]], [[OneNode]],
+    * [[Reruns]], [[Shared]], then [[SharedNot]].
+    */
+  val Always: List[DiffQuery] =
+    Raising ++ Rollups ++ OneNode.map(_._1) ++ Reruns.map(_._1) ++ Shared ++ SharedNot.map(_._1)
 
   /** The queries file `stage_sql_diff_test` reads: `<name>\t<ordered>\t<sql>` per line. */
   def tsv(queries: List[DiffQuery]): String =

@@ -21,9 +21,11 @@ import scala.sys.process.{Process, ProcessLogger}
   * fails, by its error, which both sides must give (but for [[DifferentialQueries.Reruns]], whose
   * stages must raise each its own error where the query answers). Planned as
   * [[TpchStageGraphsSpec]] plans the 22 (the estimates times 10000, the gets read as DuckLake gets
-  * of a catalog with TPC-H SF100's sizes and SF0.01's key ranges, eight nodes) under two profiles:
-  * the defaults, and `eager`, which splits whatever the planner can cut, into small partitions and
-  * with no broadcast past 4 KiB.
+  * of a catalog with TPC-H SF100's sizes and SF0.01's key ranges, eight nodes) under three
+  * profiles: the defaults, `eager`, which splits whatever the planner can cut, into small
+  * partitions and with no broadcast past 4 KiB, and `shared`, which runs every share the facts
+  * offer ([[ShareChoice.All]]), so that each cover and compensation is rendered and run whatever
+  * the cost model would choose.
   *
   * The 99 TPC-DS queries ([[TpcdsSf1000]]'s texts) run the same way over dsdgen's scale factor
   * [[TpcdsSf]], where each answers rows (27 answer none at 0.01): planned from their facts there,
@@ -54,7 +56,8 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
 
   "the generated queries" should "be the same for a seed, uniquely named, of every family" in {
     DifferentialQueries.generate(seed, count) shouldBe queries
-    queries.map(_.name).distinct.size shouldBe count + DifferentialQueries.Always.size
+    queries.map(_.name).distinct.size shouldBe
+      count + DifferentialQueries.SharedCount + DifferentialQueries.Always.size
     queries.take(count).map(_.family).toSet shouldBe DifferentialQueries.Families.toSet
     all(queries.map(_.sql)) should not include "\n"
     all(queries.map(_.sql)) should not include "\t"
@@ -109,6 +112,39 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         ) {
           differs shouldBe empty
         }
+        // Each Shared query's facts offer a share and, under share-all, its graph takes it and its
+        // answer is the query's own; each SharedNot query's facts offer none.
+        DifferentialQueries.Shared.foreach(q =>
+          withClue(q.name)(sharesOffered(dir, q.name) should be > 0)
+        )
+        DifferentialQueries.SharedNot.foreach((q, why) =>
+          withClue(s"${q.name}: $why")(sharesOffered(dir, q.name) shouldBe 0)
+        )
+        if profile == "shared" then
+          val graphs = split.map((q, g) => q.name -> g).toMap
+          DifferentialQueries.Shared.foreach(q =>
+            withClue(q.name) {
+              graphs.get(q.name).map(_.shared.nonEmpty) shouldBe Some(true)
+              lines.exists(_.startsWith(s"${q.name}: same, ")) shouldBe true
+            }
+          )
+          // The generated ones (`s0001`...), the named ones of the family left out. One whose facts
+          // offer a share can still split without it: when the plan running its shares is refused
+          // (`one_node_cheaper`: a cover reading every row can cost more than one node), the planner
+          // judges the plan with no share (EnginePlanner.finishWith), whatever the choice.
+          val named =
+            (DifferentialQueries.Shared ++ DifferentialQueries.SharedNot.map(_._1))
+              .map(_.name)
+              .toSet
+          val generated = queries.filter(q => q.family == "shared" && !named(q.name))
+          val offering  = generated.filter(q => sharesOffered(dir, q.name) > 0)
+          val ran       = generated.filter(q => graphs.get(q.name).exists(_.shared.nonEmpty))
+          val unshared  = offering.filter(q => graphs.contains(q.name)).filterNot(ran.contains)
+          info(
+            s"shared: ${ran.size} of ${generated.size} generated queries ran a share, " +
+              s"${offering.size} offer one; split without it: " +
+              (if unshared.isEmpty then "none" else unshared.map(_.name).mkString(" "))
+          )
         withClue("a query of DifferentialQueries.Reruns that does not differ so moved: ") {
           reran.map(_.stripPrefix("DIFFERS ").takeWhile(_ != ':')).sorted shouldBe reruns.sorted
         }
@@ -186,6 +222,15 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         }
         lines.last shouldBe s"stage_sql_diff: composed ${split.size}, differ 0"
         code shouldBe 0
+        // Under share-all, every query whose facts offer a share and that the planner splits runs
+        // one; `differs shouldBe empty` above covers their answers.
+        if profile == "shared" then
+          val offering = split.filter((q, _) => sharesOffered(dir, q) > 0)
+          info(
+            s"shared: ${offering.size} split queries offer a share: " +
+              (if offering.isEmpty then "none" else offering.map(_._1).mkString(" "))
+          )
+          offering.filter(_._2.shared.isEmpty).map(_._1) shouldBe empty
         // As for the generated queries, on a run of all 99: most split, every exchange kind the
         // profile allows and both halves of an aggregate.
         if tpcdsNames == TpcdsSf1000.Queries then
@@ -328,6 +373,12 @@ object EngineDifferentialSpec:
       ),
       CostModel(1000000),
       Set(ExchangeKind.Hash, ExchangeKind.Gather, ExchangeKind.Range)
+    ),
+    (
+      "shared",
+      EngineSettings.Default.copy(shareChoice = ShareChoice.All),
+      CostModel(2.5),
+      ExchangeKind.values.toSet
     )
   )
 
@@ -392,6 +443,15 @@ object EngineDifferentialSpec:
     */
   val TpchScale: Long  = 10000L
   val TpcdsScale: Long = math.round(TpcdsSf1000.Sf / TpcdsSf.toDouble)
+
+  /** How many shares the facts of `name` (`<name>.facts` in `dir`) offer. */
+  def sharesOffered(dir: Path, name: String): Int =
+    parse(Files.readString(dir.resolve(s"$name.facts")))
+      .fold(e => throw e, identity)
+      .hcursor
+      .downField("shares")
+      .values
+      .fold(0)(_.size)
 
   /** Why the node gave `name` no plan: the facts call's error (`<name>.nofacts` in `dir`) or the
     * refusal its facts answer; None when it has facts.
