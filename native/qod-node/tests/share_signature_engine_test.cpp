@@ -202,6 +202,49 @@ int main() {
 	}
 	Expect(shared_conjunct, "one conjunct over one column prints alike in two blocks");
 
+	// DuckDB 2.0's cast is the __cast function, with bind data: it prints by what decides it (the types it casts
+	// between, TRY or not, the cast set that bound it), so the same cast twice prints alike and another prints apart.
+	auto cast_same = Of(con, "SELECT (SELECT sum(CAST(g AS INTEGER)) FROM t WHERE k < 100) AS a, "
+	                         "(SELECT sum(CAST(g AS INTEGER)) FROM t WHERE k < 100) AS b");
+	Expect(cast_same.full.size() == 2 && cast_same.full[0] == cast_same.full[1],
+	       "the same cast twice: equal full signatures");
+	auto cast_wider = Of(con, "SELECT (SELECT sum(CAST(g AS INTEGER)) FROM t WHERE k < 100) AS a, "
+	                          "(SELECT sum(CAST(g AS BIGINT)) FROM t WHERE k < 100) AS b");
+	Expect(cast_wider.full.size() == 2 && cast_wider.full[0] != cast_wider.full[1],
+	       "a cast to INTEGER and one to BIGINT: other full signatures");
+	auto decimal_same = Of(con, "SELECT (SELECT sum(CAST(v AS DECIMAL(10,2))) FROM t WHERE k < 100) AS a, "
+	                            "(SELECT sum(CAST(v AS DECIMAL(10,2))) FROM t WHERE k < 100) AS b");
+	Expect(decimal_same.full.size() == 2 && decimal_same.full[0] == decimal_same.full[1],
+	       "the same DECIMAL cast twice: equal full signatures");
+	auto decimal_wider = Of(con, "SELECT (SELECT sum(CAST(v AS DECIMAL(10,2))) FROM t WHERE k < 100) AS a, "
+	                             "(SELECT sum(CAST(v AS DECIMAL(12,2))) FROM t WHERE k < 100) AS b");
+	Expect(decimal_wider.full.size() == 2 && decimal_wider.full[0] != decimal_wider.full[1],
+	       "a cast to DECIMAL(10,2) and one to DECIMAL(12,2): other full signatures");
+	auto try_same = Of(con, "SELECT (SELECT sum(TRY_CAST(g AS INTEGER)) FROM t WHERE k < 100) AS a, "
+	                        "(SELECT sum(TRY_CAST(g AS INTEGER)) FROM t WHERE k < 100) AS b");
+	Expect(try_same.full.size() == 2 && try_same.full[0] == try_same.full[1],
+	       "the same TRY_CAST twice: equal full signatures");
+	auto try_other = Of(con, "SELECT (SELECT sum(CAST(g AS INTEGER)) FROM t WHERE k < 100) AS a, "
+	                         "(SELECT sum(TRY_CAST(g AS INTEGER)) FROM t WHERE k < 100) AS b");
+	Expect(try_other.full.size() == 2 && try_other.full[0] != try_other.full[1],
+	       "CAST and TRY_CAST: other full signatures");
+	auto cast_predicate = Of(con, "SELECT (SELECT count(*) FROM t WHERE CAST(g AS INTEGER) > 0) AS a, "
+	                              "(SELECT count(*) FROM t WHERE CAST(g AS INTEGER) > 5) AS b");
+	Expect(cast_predicate.skeleton.size() == 2 && cast_predicate.skeleton[0] == cast_predicate.skeleton[1],
+	       "a cast in predicates that differ: one skeleton");
+	Expect(cast_predicate.full.size() == 2 && cast_predicate.full[0] != cast_predicate.full[1],
+	       "and other full signatures");
+	auto cast_predicate_same = Of(con, "SELECT (SELECT count(*) FROM t WHERE CAST(g AS INTEGER) > 0) AS a, "
+	                                   "(SELECT count(*) FROM t WHERE CAST(g AS INTEGER) > 0) AS b");
+	Expect(cast_predicate_same.full.size() == 2 && cast_predicate_same.full[0] == cast_predicate_same.full[1],
+	       "the same predicate with a cast twice: equal full signatures");
+	// The skeleton prints a group's expressions: one grouping by a cast is read too.
+	auto cast_group = Of(con, "SELECT * FROM (SELECT CAST(k AS INTEGER) AS c, count(*) AS n FROM t WHERE k < 10 "
+	                          "GROUP BY CAST(k AS INTEGER)) x JOIN (SELECT CAST(k AS INTEGER) AS c, sum(v) AS n "
+	                          "FROM t WHERE k > 20 GROUP BY CAST(k AS INTEGER)) y ON x.c = y.c");
+	Expect(cast_group.skeleton.size() == 2 && cast_group.skeleton[0] == cast_group.skeleton[1],
+	       "aggregates grouping by the same cast, other predicates and calls: one skeleton");
+
 	if (failures) {
 		std::cerr << failures << " failure(s)" << std::endl;
 		return 1;

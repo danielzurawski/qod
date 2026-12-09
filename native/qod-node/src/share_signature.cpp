@@ -4,8 +4,10 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/enum_util.hpp"
+#include "duckdb/function/scalar/operator_functions.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -62,6 +64,73 @@ bool AnyVolatile(const vector<unique_ptr<Expression>> &expressions) {
 		}
 	}
 	return false;
+}
+
+//! `type` as a cast reads it, or "" where this printer does not read the type fully. Two types print alike only when
+//! they are the same type: a scalar type with no parameters, a DECIMAL with its width and scale, a VARCHAR with its
+//! collation. Anything else prints "": a type with an alias or extension info (LogicalType::ToString prints an alias
+//! alone, so two such types can print alike), a nested type, an ENUM, and every type of the binder's own.
+std::string CastType(const LogicalType &type) {
+	if (type.HasAlias() || type.HasExtensionInfo()) {
+		return "";
+	}
+	auto info = type.GetTypeInfo().type;
+	auto plain = info == LogicalTypeInfoType::INVALID_TYPE_INFO || info == LogicalTypeInfoType::GENERIC_TYPE_INFO;
+	switch (type.id()) {
+	case LogicalTypeId::DECIMAL:
+		if (info != LogicalTypeInfoType::DECIMAL_TYPE_INFO) {
+			return "";
+		}
+		return "DECIMAL(" + std::to_string(DecimalType::GetWidth(type)) + "," +
+		       std::to_string(DecimalType::GetScale(type)) + ")";
+	case LogicalTypeId::VARCHAR: {
+		if (!plain && info != LogicalTypeInfoType::STRING_TYPE_INFO) {
+			return "";
+		}
+		auto collation = StringType::GetCollation(type);
+		return collation.empty() ? "VARCHAR" : "VARCHAR COLLATE " + Quoted(collation);
+	}
+	case LogicalTypeId::SQLNULL:
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::UHUGEINT:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
+	case LogicalTypeId::TIME_TZ:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
+	case LogicalTypeId::INTERVAL:
+	case LogicalTypeId::UUID:
+	case LogicalTypeId::BLOB:
+	case LogicalTypeId::BIT:
+	case LogicalTypeId::BIGNUM:
+		return plain ? EnumUtil::ToString(type.id()) : "";
+	default:
+		return "";
+	}
+}
+
+//! Whether `call` is DuckDB's own cast, the __cast function (CastFun), whose bind data is a CastFunctionData that
+//! agrees with the call's child and return types: told by its bind callback, which only CastFun's function carries.
+bool IsBuiltInCast(const BoundFunctionExpression &call) {
+	static const auto cast_bind = CastFun::GetFunction().GetBindCallback();
+	return BoundCastExpression::IsCast(call) && call.BindInfo() && call.Function().GetBindCallback() == cast_bind &&
+	       call.GetChildren().size() == 1 && BoundCastExpression::HasValidBindData(call);
 }
 
 class Printer {
@@ -170,6 +239,9 @@ public:
 		}
 		case ExpressionClass::BOUND_FUNCTION: {
 			auto &call = expr.Cast<BoundFunctionExpression>();
+			if (IsBuiltInCast(call)) {
+				return CastCall(call);
+			}
 			if (call.BindInfo()) {
 				return Unique();
 			}
@@ -207,6 +279,21 @@ public:
 
 private:
 	SignatureForm form_;
+
+	//! A cast by what decides its rows: the types it casts between, TRY or not, and whether it was bound from
+	//! DuckDB's default cast set or the context's (which extensions extend). Its CastFunctionData holds these and the
+	//! BoundCastInfo bound from them; DuckDB serializes a cast as exactly these (CastFunctionSerialize) and binds the
+	//! BoundCastInfo again from them when it reads one back. A type CastType does not read prints a unique token.
+	std::string CastCall(const BoundFunctionExpression &call) {
+		auto source = CastType(BoundCastExpression::SourceType(call));
+		auto target = CastType(call.GetReturnType());
+		if (source.empty() || target.empty()) {
+			return Unique();
+		}
+		return std::string("cast:") + (BoundCastExpression::IsTryCast(call) ? "try" : "strict") + ":" +
+		       (BoundCastExpression::IsDefaultCast(call) ? "default" : "context") + ":" + source + "->" + target +
+		       Children(call);
+	}
 
 	std::string Children(const duckdb::Expression &expr) {
 		std::string out = "(";
