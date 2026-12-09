@@ -1236,11 +1236,18 @@ on a second planning of the statement, a covering part: the shared predicates, t
 each part's calls under its own `FILTER`, and a count per part for grouped parts, whose groups no
 row of the part reaches stay absent. Each part gets a compensation that reads the cover. A group is
 offered only when everything a cover evaluates over rows a part never saw raises nothing
-(`MayRaise`). Aggregate calls are exempt, as their `FILTER` keeps the part's own rows. At most 8
-groups are offered. A part that is a materialized CTE's definition is never grouped, since it cannot
-be replaced, and a group is dropped when a later DuckDB pass narrows a compensation's columns below
-its part's width. The planner adds shares greedily while one lowers the predicted time
-(`Sharing.choose`, each round the share that lowers it most); no setting changes the choice. The
+(`MayRaise`). An aggregate call itself is exempt, as its `FILTER` keeps the part's own rows; its
+arguments, its `FILTER` and its `ORDER BY` keys are not, since DuckDB computes them over every row.
+At most 8 groups are offered. A part that is a materialized CTE's definition is never grouped, since
+it cannot be replaced, and a group is dropped when a later DuckDB pass narrows a compensation's
+columns below its part's width. A cover's references read its columns by position, so a projection
+over the cover keeps the order they had where it was built. A part's own columns can still move
+after the shares are built (a pass that swaps a join's children moves the join's columns, each
+keeping its binding), so each compensation is put in its part's final order, column by column
+through their bindings, and a group whose part's final columns are not the ones recorded before
+that pass is dropped. The planner adds shares greedily while one lowers the predicted time
+(`Sharing.choose`, each round the share that lowers it most); no setting turns sharing off or
+changes how shares are chosen. The
 one-node baseline counts the statement's own reads only, while the gather guard judges the reads the
 chosen plan runs (`EnginePlan.readBytes`). A chosen share's cover runs once, as a CTE definition in
 a stage of its own, and its compensations read its answer; the stage graph names the shares a run

@@ -9,8 +9,8 @@
   included, so it is never routed to until it restarts; on Kubernetes pull this release's node
   image, and fleet servers need this release's `qod fleet join`. Only a node of this protocol reads
   the task a handle now carries, which is why an older one may not serve. A protocol 14 node of an
-  earlier snapshot build answers plan facts format 4 (or 2 or 3: started before shared scans, before
-  grouping sets were distributed, or before key ranges), so its statements run on one node
+  earlier snapshot build answers plan facts format 2, 3 or 4 (started before grouping sets were
+  distributed, before key ranges, or before shared scans), so its statements run on one node
   (`facts_unreadable`) until it restarts; this release's plan facts are format 5 and its stage
   graphs format 3, which carry the key range each read keeps and the shares a run takes.
 - **Liquibase 0062 names every stored row policy and is one way.** Each policy becomes `<role>_all`
