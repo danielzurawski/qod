@@ -224,6 +224,8 @@ object TpchLakePlans:
     * split stages=S tasks=T`, or `... one_node <reason>`, then what the planner predicted
     * (`one_node_sec`, `split_sec`, `gain`) when it measured the tables. A statement whose text
     * `texts` holds reads the tables the router finds in it; any other, the tables of its facts.
+    * Each key range read the planner asks is answered by `ranges` from its text (by default it
+    * fails, so nothing is narrowed).
     */
   def outcomes(
       dir: Path,
@@ -231,7 +233,8 @@ object TpchLakePlans:
       use: String,
       nodeCounts: List[Int],
       statements: List[String] = names,
-      texts: Map[String, String] = Map.empty
+      texts: Map[String, String] = Map.empty,
+      ranges: String => SystemRows = _ => SystemRows.Failed
   ): List[String] =
     val catalog = new RecordedCatalog(
       RecordedCatalog.read(Files.readString(dir.resolve("catalog.json")))
@@ -242,7 +245,8 @@ object TpchLakePlans:
       (profile, split, engine) <- Profiles
     yield
       val facts          = Files.readString(dir.resolve(s"$name.facts"))
-      val (d, predicted) = decide(catalog, facts, name, use, split, engine, nodes, texts.get(name))
+      val (d, predicted) =
+        decide(catalog, facts, name, use, split, engine, nodes, texts.get(name), ranges)
       s"$name $label n$nodes $profile ${describe(d)}${predicted.fold("")(" " + _.shown)}"
 
   def describe(d: SplitDecision): String =

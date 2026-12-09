@@ -1,0 +1,759 @@
+{
+  "exchanges" : [
+    {
+      "cut" : null,
+      "from" : 0,
+      "id" : 0,
+      "keys" : [
+        {
+          "col" : 42,
+          "type" : "BIGINT"
+        }
+      ],
+      "kind" : "hash",
+      "partitions" : 8,
+      "readers" : [
+        1
+      ]
+    },
+    {
+      "cut" : null,
+      "from" : 1,
+      "id" : 1,
+      "keys" : [
+      ],
+      "kind" : "broadcast",
+      "partitions" : 1,
+      "readers" : [
+        2
+      ]
+    },
+    {
+      "cut" : null,
+      "from" : 2,
+      "id" : 2,
+      "keys" : [
+        {
+          "col" : 66,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 67,
+          "type" : "BIGINT"
+        },
+        {
+          "col" : 68,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 69,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 70,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 71,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 72,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 73,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 74,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 75,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 76,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 77,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 78,
+          "type" : "BIGINT"
+        },
+        {
+          "col" : 79,
+          "type" : "BIGINT"
+        },
+        {
+          "col" : 80,
+          "type" : "BIGINT"
+        }
+      ],
+      "kind" : "hash",
+      "partitions" : 8,
+      "readers" : [
+        3
+      ]
+    },
+    {
+      "cut" : null,
+      "from" : 3,
+      "id" : 3,
+      "keys" : [
+        {
+          "col" : 104,
+          "type" : "VARCHAR"
+        }
+      ],
+      "kind" : "hash",
+      "partitions" : 8,
+      "readers" : [
+        4
+      ]
+    },
+    {
+      "cut" : null,
+      "from" : 4,
+      "id" : 4,
+      "keys" : [
+      ],
+      "kind" : "gather",
+      "partitions" : 1,
+      "readers" : [
+        5
+      ]
+    }
+  ],
+  "final" : 5,
+  "stages" : [
+    {
+      "id" : 0,
+      "inputs" : [
+      ],
+      "ops" : [
+        {
+          "mode" : "whole",
+          "op" : 15
+        },
+        {
+          "mode" : "whole",
+          "op" : 16
+        },
+        {
+          "mode" : "whole",
+          "op" : 17
+        },
+        {
+          "mode" : "partial",
+          "op" : 18
+        }
+      ],
+      "outputs" : [
+        0
+      ],
+      "reads" : [
+        {
+          "cut" : {
+            "column" : "cs_order_number",
+            "ranges" : [
+              {
+                "hi" : "20395841",
+                "lo" : null,
+                "nulls" : true
+              },
+              {
+                "hi" : "40395814",
+                "lo" : "20395841",
+                "nulls" : false
+              },
+              {
+                "hi" : "60395804",
+                "lo" : "40395814",
+                "nulls" : false
+              },
+              {
+                "hi" : "80395994",
+                "lo" : "60395804",
+                "nulls" : false
+              },
+              {
+                "hi" : "100396399",
+                "lo" : "80395994",
+                "nulls" : false
+              },
+              {
+                "hi" : "120395689",
+                "lo" : "100396399",
+                "nulls" : false
+              },
+              {
+                "hi" : "140396177",
+                "lo" : "120395689",
+                "nulls" : false
+              },
+              {
+                "hi" : null,
+                "lo" : "140396177",
+                "nulls" : false
+              }
+            ],
+            "type" : "BIGINT"
+          },
+          "keep" : [
+          ],
+          "op" : 15
+        },
+        {
+          "cut" : {
+            "column" : "cr_order_number",
+            "ranges" : [
+              {
+                "hi" : "20395841",
+                "lo" : null,
+                "nulls" : true
+              },
+              {
+                "hi" : "40395814",
+                "lo" : "20395841",
+                "nulls" : false
+              },
+              {
+                "hi" : "60395804",
+                "lo" : "40395814",
+                "nulls" : false
+              },
+              {
+                "hi" : "80395994",
+                "lo" : "60395804",
+                "nulls" : false
+              },
+              {
+                "hi" : "100396399",
+                "lo" : "80395994",
+                "nulls" : false
+              },
+              {
+                "hi" : "120395689",
+                "lo" : "100396399",
+                "nulls" : false
+              },
+              {
+                "hi" : "140396177",
+                "lo" : "120395689",
+                "nulls" : false
+              },
+              {
+                "hi" : null,
+                "lo" : "140396177",
+                "nulls" : false
+              }
+            ],
+            "type" : "BIGINT"
+          },
+          "keep" : [
+          ],
+          "op" : 16
+        }
+      ],
+      "root" : 18,
+      "tasks" : 8
+    },
+    {
+      "id" : 1,
+      "inputs" : [
+        {
+          "exchange" : 0,
+          "op" : 18,
+          "slot" : 0
+        }
+      ],
+      "ops" : [
+        {
+          "mode" : "final",
+          "op" : 18
+        },
+        {
+          "mode" : "whole",
+          "op" : 19
+        },
+        {
+          "mode" : "whole",
+          "op" : 20
+        },
+        {
+          "mode" : "whole",
+          "op" : 21
+        },
+        {
+          "mode" : "whole",
+          "op" : 22
+        },
+        {
+          "mode" : "whole",
+          "op" : 23
+        },
+        {
+          "mode" : "whole",
+          "op" : 24
+        }
+      ],
+      "outputs" : [
+        1
+      ],
+      "reads" : [
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 22
+        }
+      ],
+      "root" : 24,
+      "tasks" : 8
+    },
+    {
+      "id" : 2,
+      "inputs" : [
+        {
+          "exchange" : 1,
+          "op" : 25,
+          "slot" : 1
+        }
+      ],
+      "ops" : [
+        {
+          "mode" : "whole",
+          "op" : 0
+        },
+        {
+          "mode" : "whole",
+          "op" : 1
+        },
+        {
+          "mode" : "whole",
+          "op" : 2
+        },
+        {
+          "mode" : "whole",
+          "op" : 3
+        },
+        {
+          "mode" : "whole",
+          "op" : 4
+        },
+        {
+          "mode" : "whole",
+          "op" : 5
+        },
+        {
+          "mode" : "whole",
+          "op" : 6
+        },
+        {
+          "mode" : "whole",
+          "op" : 7
+        },
+        {
+          "mode" : "whole",
+          "op" : 8
+        },
+        {
+          "mode" : "whole",
+          "op" : 9
+        },
+        {
+          "mode" : "whole",
+          "op" : 10
+        },
+        {
+          "mode" : "whole",
+          "op" : 11
+        },
+        {
+          "mode" : "whole",
+          "op" : 12
+        },
+        {
+          "mode" : "whole",
+          "op" : 13
+        },
+        {
+          "mode" : "whole",
+          "op" : 14
+        },
+        {
+          "mode" : "whole",
+          "op" : 25
+        },
+        {
+          "mode" : "whole",
+          "op" : 26
+        },
+        {
+          "mode" : "whole",
+          "op" : 27
+        },
+        {
+          "mode" : "whole",
+          "op" : 28
+        },
+        {
+          "mode" : "whole",
+          "op" : 29
+        },
+        {
+          "mode" : "whole",
+          "op" : 30
+        },
+        {
+          "mode" : "whole",
+          "op" : 31
+        },
+        {
+          "mode" : "whole",
+          "op" : 32
+        },
+        {
+          "mode" : "whole",
+          "op" : 33
+        },
+        {
+          "mode" : "whole",
+          "op" : 34
+        },
+        {
+          "mode" : "whole",
+          "op" : 35
+        },
+        {
+          "mode" : "whole",
+          "op" : 36
+        },
+        {
+          "mode" : "whole",
+          "op" : 37
+        },
+        {
+          "mode" : "whole",
+          "op" : 38
+        },
+        {
+          "mode" : "whole",
+          "op" : 39
+        },
+        {
+          "mode" : "whole",
+          "op" : 40
+        },
+        {
+          "mode" : "whole",
+          "op" : 41
+        },
+        {
+          "mode" : "partial",
+          "op" : 42
+        }
+      ],
+      "outputs" : [
+        2
+      ],
+      "reads" : [
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 0
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 1
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 3
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 5
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 7
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 9
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 10
+        },
+        {
+          "cut" : {
+            "column" : "ss_ticket_number",
+            "ranges" : [
+              {
+                "hi" : "30000001",
+                "lo" : null,
+                "nulls" : true
+              },
+              {
+                "hi" : "60450588",
+                "lo" : "30000001",
+                "nulls" : false
+              },
+              {
+                "hi" : "90450573",
+                "lo" : "60450588",
+                "nulls" : false
+              },
+              {
+                "hi" : "120450653",
+                "lo" : "90450573",
+                "nulls" : false
+              },
+              {
+                "hi" : "150450486",
+                "lo" : "120450653",
+                "nulls" : false
+              },
+              {
+                "hi" : "180450386",
+                "lo" : "150450486",
+                "nulls" : false
+              },
+              {
+                "hi" : "210450548",
+                "lo" : "180450386",
+                "nulls" : false
+              },
+              {
+                "hi" : null,
+                "lo" : "210450548",
+                "nulls" : false
+              }
+            ],
+            "type" : "BIGINT"
+          },
+          "keep" : [
+          ],
+          "op" : 13
+        },
+        {
+          "cut" : {
+            "column" : "sr_ticket_number",
+            "ranges" : [
+              {
+                "hi" : "30000001",
+                "lo" : null,
+                "nulls" : true
+              },
+              {
+                "hi" : "60450588",
+                "lo" : "30000001",
+                "nulls" : false
+              },
+              {
+                "hi" : "90450573",
+                "lo" : "60450588",
+                "nulls" : false
+              },
+              {
+                "hi" : "120450653",
+                "lo" : "90450573",
+                "nulls" : false
+              },
+              {
+                "hi" : "150450486",
+                "lo" : "120450653",
+                "nulls" : false
+              },
+              {
+                "hi" : "180450386",
+                "lo" : "150450486",
+                "nulls" : false
+              },
+              {
+                "hi" : "210450548",
+                "lo" : "180450386",
+                "nulls" : false
+              },
+              {
+                "hi" : null,
+                "lo" : "210450548",
+                "nulls" : false
+              }
+            ],
+            "type" : "BIGINT"
+          },
+          "keep" : [
+          ],
+          "op" : 14
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 27
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 29
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 31
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 33
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 35
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 37
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 38
+        }
+      ],
+      "root" : 42,
+      "tasks" : 8
+    },
+    {
+      "id" : 3,
+      "inputs" : [
+        {
+          "exchange" : 2,
+          "op" : 42,
+          "slot" : 0
+        }
+      ],
+      "ops" : [
+        {
+          "mode" : "final",
+          "op" : 42
+        },
+        {
+          "mode" : "whole",
+          "op" : 43
+        },
+        {
+          "mode" : "whole",
+          "op" : 44
+        }
+      ],
+      "outputs" : [
+        3
+      ],
+      "reads" : [
+      ],
+      "root" : 44,
+      "tasks" : 8
+    },
+    {
+      "id" : 4,
+      "inputs" : [
+        {
+          "exchange" : 3,
+          "op" : 45,
+          "slot" : 0
+        },
+        {
+          "exchange" : 3,
+          "op" : 47,
+          "slot" : 0
+        }
+      ],
+      "ops" : [
+        {
+          "mode" : "whole",
+          "op" : 45
+        },
+        {
+          "mode" : "whole",
+          "op" : 46
+        },
+        {
+          "mode" : "whole",
+          "op" : 47
+        },
+        {
+          "mode" : "whole",
+          "op" : 48
+        },
+        {
+          "mode" : "whole",
+          "op" : 49
+        },
+        {
+          "mode" : "whole",
+          "op" : 50
+        }
+      ],
+      "outputs" : [
+        4
+      ],
+      "reads" : [
+      ],
+      "root" : 50,
+      "tasks" : 8
+    },
+    {
+      "id" : 5,
+      "inputs" : [
+        {
+          "exchange" : 4,
+          "op" : 51,
+          "slot" : 0
+        }
+      ],
+      "ops" : [
+        {
+          "mode" : "whole",
+          "op" : 51
+        }
+      ],
+      "outputs" : [
+      ],
+      "reads" : [
+      ],
+      "root" : 51,
+      "tasks" : 1
+    }
+  ],
+  "v" : 2
+}

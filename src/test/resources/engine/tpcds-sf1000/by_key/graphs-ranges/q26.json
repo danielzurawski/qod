@@ -1,0 +1,189 @@
+{
+  "exchanges" : [
+    {
+      "cut" : null,
+      "from" : 0,
+      "id" : 0,
+      "keys" : [
+      ],
+      "kind" : "gather",
+      "partitions" : 1,
+      "readers" : [
+        1
+      ]
+    }
+  ],
+  "final" : 1,
+  "stages" : [
+    {
+      "id" : 0,
+      "inputs" : [
+      ],
+      "ops" : [
+        {
+          "mode" : "whole",
+          "op" : 0
+        },
+        {
+          "mode" : "whole",
+          "op" : 1
+        },
+        {
+          "mode" : "whole",
+          "op" : 2
+        },
+        {
+          "mode" : "whole",
+          "op" : 3
+        },
+        {
+          "mode" : "whole",
+          "op" : 4
+        },
+        {
+          "mode" : "whole",
+          "op" : 5
+        },
+        {
+          "mode" : "whole",
+          "op" : 6
+        },
+        {
+          "mode" : "whole",
+          "op" : 7
+        },
+        {
+          "mode" : "whole",
+          "op" : 8
+        },
+        {
+          "mode" : "whole",
+          "op" : 9
+        },
+        {
+          "mode" : "partial",
+          "op" : 10
+        }
+      ],
+      "outputs" : [
+        0
+      ],
+      "reads" : [
+        {
+          "cut" : {
+            "column" : "cs_order_number",
+            "ranges" : [
+              {
+                "hi" : "67375849",
+                "lo" : null,
+                "nulls" : true
+              },
+              {
+                "hi" : "71584430",
+                "lo" : "67375849",
+                "nulls" : false
+              },
+              {
+                "hi" : "75792041",
+                "lo" : "71584430",
+                "nulls" : false
+              },
+              {
+                "hi" : "79875478",
+                "lo" : "75792041",
+                "nulls" : false
+              },
+              {
+                "hi" : "83688089",
+                "lo" : "79875478",
+                "nulls" : false
+              },
+              {
+                "hi" : "87896092",
+                "lo" : "83688089",
+                "nulls" : false
+              },
+              {
+                "hi" : "91979873",
+                "lo" : "87896092",
+                "nulls" : false
+              },
+              {
+                "hi" : null,
+                "lo" : "91979873",
+                "nulls" : false
+              }
+            ],
+            "type" : "BIGINT"
+          },
+          "keep" : [
+            {
+              "column" : "cs_sold_date_sk",
+              "hi" : "2451910",
+              "lo" : "2451545",
+              "type" : "BIGINT"
+            }
+          ],
+          "op" : 0
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 1
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 3
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 6
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 8
+        }
+      ],
+      "root" : 10,
+      "tasks" : 8
+    },
+    {
+      "id" : 1,
+      "inputs" : [
+        {
+          "exchange" : 0,
+          "op" : 10,
+          "slot" : 0
+        }
+      ],
+      "ops" : [
+        {
+          "mode" : "final",
+          "op" : 10
+        },
+        {
+          "mode" : "whole",
+          "op" : 11
+        },
+        {
+          "mode" : "whole",
+          "op" : 12
+        }
+      ],
+      "outputs" : [
+      ],
+      "reads" : [
+      ],
+      "root" : 12,
+      "tasks" : 1
+    }
+  ],
+  "v" : 2
+}
