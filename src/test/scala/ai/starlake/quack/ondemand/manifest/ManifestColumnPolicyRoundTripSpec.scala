@@ -11,11 +11,11 @@ class ManifestColumnPolicyRoundTripSpec extends AnyFlatSpec with Matchers:
 
   "ManifestRoleColumnPolicy" should "round-trip a mask policy through circe" in {
     val original = ManifestRoleColumnPolicy(
-      catalog      = "*",
-      schema       = "tpch1",
-      table        = "customer",
-      column       = "c_email",
-      action       = "mask",
+      catalog = "*",
+      schema = "tpch1",
+      table = "customer",
+      column = "c_email",
+      action = "mask",
       transformSql = Some("'***'")
     )
     val json = original.asJson.noSpaces
@@ -24,11 +24,11 @@ class ManifestColumnPolicyRoundTripSpec extends AnyFlatSpec with Matchers:
 
   it should "round-trip a deny policy with transformSql=None" in {
     val original = ManifestRoleColumnPolicy(
-      catalog      = "*",
-      schema       = "tpch1",
-      table        = "customer",
-      column       = "c_ssn",
-      action       = "deny",
+      catalog = "*",
+      schema = "tpch1",
+      table = "customer",
+      column = "c_ssn",
+      action = "deny",
       transformSql = None
     )
     val json = original.asJson.noSpaces
@@ -37,18 +37,18 @@ class ManifestColumnPolicyRoundTripSpec extends AnyFlatSpec with Matchers:
 
   it should "be reachable through ManifestRole.columnPolicies" in {
     val policy = ManifestRoleColumnPolicy(
-      catalog      = "*",
-      schema       = "tpch1",
-      table        = "customer",
-      column       = "c_phone",
-      action       = "mask",
+      catalog = "*",
+      schema = "tpch1",
+      table = "customer",
+      column = "c_phone",
+      action = "mask",
       transformSql = Some("'***'")
     )
     val role = ManifestRole(
-      tenant         = "acme",
-      name           = "analyst",
-      description    = None,
-      permissions    = Nil,
+      tenant = "acme",
+      name = "analyst",
+      description = None,
+      permissions = Nil,
       columnPolicies = List(policy)
     )
     val json = role.asJson.noSpaces

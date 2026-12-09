@@ -11,23 +11,22 @@ import scala.concurrent.duration.DurationInt
 
 /** Pins the absolute-expiry semantics of the JWT-backed SessionTokenStore.
   *
-  * Before the JWT migration the store used an idle-TTL with a sliding window
-  * (each access pushed `lastAccessedAt` forward). With JWT the `exp` claim is
-  * baked into the token at mint time and never moves; an access either
-  * succeeds or fails against the same fixed deadline. That's a deliberate
-  * trade-off for going stateless -- documented in [[SessionTokenStore]].
+  * Before the JWT migration the store used an idle-TTL with a sliding window (each access pushed
+  * `lastAccessedAt` forward). With JWT the `exp` claim is baked into the token at mint time and
+  * never moves; an access either succeeds or fails against the same fixed deadline. That's a
+  * deliberate trade-off for going stateless -- documented in [[SessionTokenStore]].
   *
   * `clock` is injected so the spec ticks `now` forward deterministically.
   */
 class SessionTokenStoreExpirySpec extends AnyFlatSpec, Matchers:
 
   private val baseProfile = AuthenticatedProfile(
-    username   = "alice",
-    role       = "admin",
-    groups     = Set.empty,
-    claims     = Map.empty,
+    username = "alice",
+    role = "admin",
+    groups = Set.empty,
+    claims = Map.empty,
     authMethod = "db",
-    tenant     = None
+    tenant = None
   )
 
   private val baseScope = SessionScope(superuser = false, manageableTenants = Set("t-a"))
@@ -39,9 +38,9 @@ class SessionTokenStoreExpirySpec extends AnyFlatSpec, Matchers:
   private def fixture(maxLifetime: scala.concurrent.duration.FiniteDuration = 10.minutes) =
     val now = new AtomicReference[Instant](Instant.parse("2026-06-12T10:00:00Z"))
     val s   = new SessionTokenStore(
-      secret      = TestSecret,
+      secret = TestSecret,
       maxLifetime = maxLifetime,
-      clock       = () => now.get()
+      clock = () => now.get()
     )
     (s, now)
 
@@ -51,9 +50,9 @@ class SessionTokenStoreExpirySpec extends AnyFlatSpec, Matchers:
     val (s, now) = fixture(maxLifetime = 10.minutes)
     val token    = s.mintWithScope(baseProfile, baseScope)
 
-    s.get(token)          shouldBe defined
+    s.get(token) shouldBe defined
     now.set(now.get().plusSeconds(11 * 60)) // 11 minutes
-    s.get(token)          shouldBe None
+    s.get(token) shouldBe None
   }
 
   it should "still admit a token mid-lifetime even after several reads" in {
@@ -83,17 +82,17 @@ class SessionTokenStoreExpirySpec extends AnyFlatSpec, Matchers:
       SessionScope(superuser = true, manageableTenants = Set("t-a"))
     )
 
-    s.isAdmin(token)          shouldBe true
-    s.isSuperuser(token)      shouldBe true
+    s.isAdmin(token) shouldBe true
+    s.isSuperuser(token) shouldBe true
     s.canManage(token, "t-a") shouldBe true
-    s.scopeOf(token)          shouldBe defined
+    s.scopeOf(token) shouldBe defined
 
     now.set(now.get().plusSeconds(10 * 60)) // double the lifetime
 
-    s.isAdmin(token)          shouldBe false
-    s.isSuperuser(token)      shouldBe false
+    s.isAdmin(token) shouldBe false
+    s.isSuperuser(token) shouldBe false
     s.canManage(token, "t-a") shouldBe false
-    s.scopeOf(token)          shouldBe empty
+    s.scopeOf(token) shouldBe empty
   }
 
   // ----- revocation -----
@@ -105,8 +104,8 @@ class SessionTokenStoreExpirySpec extends AnyFlatSpec, Matchers:
 
     s.revoke(token)
 
-    s.isAdmin(token)          shouldBe false
-    s.scopeOf(token)          shouldBe empty
+    s.isAdmin(token) shouldBe false
+    s.scopeOf(token) shouldBe empty
     s.canManage(token, "t-a") shouldBe false
   }
 
@@ -132,9 +131,9 @@ class SessionTokenStoreExpirySpec extends AnyFlatSpec, Matchers:
 
     // Same lifetime, same clock, DIFFERENT secret.
     val readStore = new SessionTokenStore(
-      secret      = "other-secret-padding-padding-padding-padding=",
+      secret = "other-secret-padding-padding-padding-padding=",
       maxLifetime = 10.minutes,
-      clock       = () => Instant.parse("2026-06-12T10:00:00Z")
+      clock = () => Instant.parse("2026-06-12T10:00:00Z")
     )
     readStore.get(token) shouldBe None
   }

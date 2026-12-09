@@ -14,20 +14,19 @@ class BcryptUtilsSpec extends AnyFlatSpec with Matchers:
 
   it should "hash a plaintext password" in {
     val out = BcryptUtils.toHash("hunter2")
-    out should startWith ("$2")
+    out should startWith("$2")
     BCrypt.verifyer().verify("hunter2".toCharArray, out).verified shouldBe true
   }
 
-  it should "accept every bcrypt variant prefix" in {
+  it should "accept every bcrypt variant prefix" in
     Seq("2a", "2b", "2x", "2y").foreach { v =>
       val candidate = s"$$$v$$12$$" + "a" * 53
       BcryptUtils.isBcrypt(candidate) shouldBe true
     }
-  }
 
   it should "reject close-but-not bcrypt strings" in {
-    BcryptUtils.isBcrypt("$2z$12$" + "a" * 53)            shouldBe false
-    BcryptUtils.isBcrypt("$2a$12$short")                  shouldBe false
-    BcryptUtils.isBcrypt("plaintext")                     shouldBe false
-    BcryptUtils.isBcrypt("")                              shouldBe false
+    BcryptUtils.isBcrypt("$2z$12$" + "a" * 53) shouldBe false
+    BcryptUtils.isBcrypt("$2a$12$short") shouldBe false
+    BcryptUtils.isBcrypt("plaintext") shouldBe false
+    BcryptUtils.isBcrypt("") shouldBe false
   }

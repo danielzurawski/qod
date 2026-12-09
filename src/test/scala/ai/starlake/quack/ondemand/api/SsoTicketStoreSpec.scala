@@ -18,7 +18,7 @@ class SsoTicketStoreSpec extends AnyFlatSpec, Matchers:
 
   "mint/redeem" should "round-trip a grant exactly once" in {
     val (_, store) = fixture
-    val ticket = store.mint(grant)
+    val ticket     = store.mint(grant)
     ticket.length should be >= 22
     store.redeem(ticket) shouldBe Some(grant)
     store.redeem(ticket) shouldBe None
@@ -31,21 +31,21 @@ class SsoTicketStoreSpec extends AnyFlatSpec, Matchers:
 
   it should "reject expired tickets" in {
     val (clock, store) = fixture
-    val ticket = store.mint(grant)
+    val ticket         = store.mint(grant)
     clock.set(clock.get().plusSeconds(61))
     store.redeem(ticket) shouldBe None
   }
 
   it should "round-trip superuser=true for a superuser grant" in {
     val (_, store) = fixture
-    val su = SsoGrant("tok-root", "root", None, admin = true, superuser = true)
-    val redeemed = store.redeem(store.mint(su))
+    val su         = SsoGrant("tok-root", "root", None, admin = true, superuser = true)
+    val redeemed   = store.redeem(store.mint(su))
     redeemed shouldBe Some(su)
     redeemed.get.superuser shouldBe true
   }
 
   it should "round-trip superuser=false, admin=true for a tenant-admin grant" in {
-    val (_, store) = fixture
+    val (_, store)  = fixture
     val tenantAdmin =
       SsoGrant("tok-ta", "alice", Some("acme"), admin = true, superuser = false)
     val redeemed = store.redeem(store.mint(tenantAdmin))

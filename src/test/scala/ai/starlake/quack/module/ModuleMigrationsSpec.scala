@@ -34,9 +34,9 @@ class ModuleMigrationsSpec extends AnyFlatSpec with Matchers:
   }
 
   "ModuleMigrations.prepare" should "hand every module the control plane and config, in order" in {
-    val seen   = ListBuffer.empty[String]
-    val ds     = new org.postgresql.ds.PGSimpleDataSource()
-    val config = com.typesafe.config.ConfigFactory.parseString("a = 1")
+    val seen                          = ListBuffer.empty[String]
+    val ds                            = new org.postgresql.ds.PGSimpleDataSource()
+    val config                        = com.typesafe.config.ConfigFactory.parseString("a = 1")
     def module(n: String): TestModule =
       new TestModule:
         override def name: String = n

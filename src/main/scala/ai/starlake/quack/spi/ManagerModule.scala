@@ -23,10 +23,11 @@ final case class StaticMount(
 /** The plug-in contract for jars discovered via
   * `META-INF/services/ai.starlake.quack.spi.ManagerModule`.
   *
-  * Lifecycle: no-arg construction (ServiceLoader) -> changelogPath applied -> prepare(controlPlane, config) -> pool restore -> start(ctx) ->
-  * endpoints/publicPathPrefixes/staticMounts read once -> onEvent for the process lifetime -> stop
-  * during graceful shutdown. Boot-time failures (construction, migration, start) abort the manager
-  * boot; onEvent failures are contained by the dispatcher.
+  * Lifecycle: no-arg construction (ServiceLoader) -> changelogPath applied -> prepare(controlPlane,
+  * config) -> pool restore -> start(ctx) -> endpoints/publicPathPrefixes/staticMounts read once ->
+  * onEvent for the process lifetime -> stop during graceful shutdown. Boot-time failures
+  * (construction, migration, start) abort the manager boot; onEvent failures are contained by the
+  * dispatcher.
   */
 trait ManagerModule:
   def name: String

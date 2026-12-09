@@ -17,9 +17,9 @@ import scala.sys.process.{Process, ProcessLogger}
   * answers on `one`; so does each query a policy reaches, for a user under a row policy on
   * `lineitem` and a mask on `customer`, except q01, whose grouped averages over `lineitem` that
   * user runs on one node (`policy_average`). Then the faults, each ending in a rerun on one node
-  * with the right answer and nothing of the run left on any node: every stream between nodes cut,
-  * a worker frozen past the run's time (its directive expires), a worker killed while it runs a
-  * stage task.
+  * with the right answer and nothing of the run left on any node: every stream between nodes cut, a
+  * worker frozen past the run's time (its directive expires), a worker killed while it runs a stage
+  * task.
   *
   * Scale factor 1, or `QOD_ENGINE_TPCH_SF`. Linux only (the CI job's platform: four nodes over 1 GB
   * of data are a laptop suite's worth of time); `QOD_ENGINE_TPCH_E2E=1` runs it elsewhere. Every

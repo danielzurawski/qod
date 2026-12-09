@@ -8,14 +8,14 @@ import org.scalatest.matchers.should.Matchers
 
 /** Integration test against the `qodstate_user` table, in a database of its own that the suite
   * creates and migrates with the real changelog, so it never depends on the state of another
-  * database (a local manager's `qod` is migrated, a fresh server's is empty). Cancelled (not failed)
-  * when Postgres is unreachable (`SL_TEST_PG_*`).
+  * database (a local manager's `qod` is migrated, a fresh server's is empty). Cancelled (not
+  * failed) when Postgres is unreachable (`SL_TEST_PG_*`).
   */
 class UserStoreGrantsSpec extends AnyFlatSpec, Matchers, BeforeAndAfterAll:
 
   TestPostgres.dropStrayTestDatabases("qodusg")
 
-  private val dbName = s"qodusg_test_${System.nanoTime()}"
+  private val dbName  = s"qodusg_test_${System.nanoTime()}"
   private var created = false
 
   // Cancel (a clean per-test skip) rather than assume-at-construction, which aborts the whole

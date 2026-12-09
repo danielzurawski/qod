@@ -23,7 +23,10 @@ class SpiDefaultsSpec extends AnyFlatSpec with Matchers:
   it should "default prepare to a no-op" in {
     import cats.effect.unsafe.implicits.global
     (new MinimalModule)
-      .prepare(new org.postgresql.ds.PGSimpleDataSource(), com.typesafe.config.ConfigFactory.empty())
+      .prepare(
+        new org.postgresql.ds.PGSimpleDataSource(),
+        com.typesafe.config.ConfigFactory.empty()
+      )
       .unsafeRunSync() shouldBe ()
   }
 
@@ -51,7 +54,10 @@ class SpiDefaultsSpec extends AnyFlatSpec with Matchers:
       def wire: String                         = "spi_default"
       def extensionName: String                = "x"
       def reservedSecretPrefixes: List[String] = Nil
-      def errors(source: ai.starlake.quack.model.FederatedSource, reserved: Set[String]): List[String] =
+      def errors(
+          source: ai.starlake.quack.model.FederatedSource,
+          reserved: Set[String]
+      ): List[String] =
         List(s"old errors ${source.id}")
       def normalizedConfig(raw: String): Either[String, String] = Right(raw)
       def renderTemplate(

@@ -8,8 +8,8 @@ import org.scalatest.matchers.should.Matchers
 import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 
-/** Smoke test that boots the MockOidcServer and verifies the three endpoints
-  * respond with correctly shaped JSON. Does not validate JWT signatures.
+/** Smoke test that boots the MockOidcServer and verifies the three endpoints respond with correctly
+  * shaped JSON. Does not validate JWT signatures.
   */
 class MockOidcServerSmokeSpec extends AnyFlatSpec with Matchers:
 
@@ -18,7 +18,10 @@ class MockOidcServerSmokeSpec extends AnyFlatSpec with Matchers:
     val client = HttpClient.newHttpClient()
     try
       val resp = client.send(
-        HttpRequest.newBuilder(URI.create(s"${srv.baseUrl}/.well-known/openid-configuration")).GET().build(),
+        HttpRequest
+          .newBuilder(URI.create(s"${srv.baseUrl}/.well-known/openid-configuration"))
+          .GET()
+          .build(),
         HttpResponse.BodyHandlers.ofString()
       )
       resp.statusCode() shouldBe 200
@@ -50,7 +53,8 @@ class MockOidcServerSmokeSpec extends AnyFlatSpec with Matchers:
     try
       val body = "grant_type=password&username=testuser&password=testpw&client_id=test-client"
       val resp = client.send(
-        HttpRequest.newBuilder(URI.create(s"${srv.baseUrl}/token"))
+        HttpRequest
+          .newBuilder(URI.create(s"${srv.baseUrl}/token"))
           .POST(HttpRequest.BodyPublishers.ofString(body))
           .header("Content-Type", "application/x-www-form-urlencoded")
           .build(),
@@ -68,7 +72,8 @@ class MockOidcServerSmokeSpec extends AnyFlatSpec with Matchers:
     try
       val body = "grant_type=password&username=nobody&password=wrongpw&client_id=test-client"
       val resp = client.send(
-        HttpRequest.newBuilder(URI.create(s"${srv.baseUrl}/token"))
+        HttpRequest
+          .newBuilder(URI.create(s"${srv.baseUrl}/token"))
           .POST(HttpRequest.BodyPublishers.ofString(body))
           .header("Content-Type", "application/x-www-form-urlencoded")
           .build(),

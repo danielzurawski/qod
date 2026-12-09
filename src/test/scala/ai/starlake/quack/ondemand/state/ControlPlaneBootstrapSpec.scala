@@ -24,7 +24,8 @@ class ControlPlaneBootstrapSpec extends AnyFlatSpec with Matchers:
     ) ++ extra
 
   private def exists(name: String): Boolean =
-    val c = DriverManager.getConnection(TestPostgres.adminUrl, TestPostgres.pgUser, TestPostgres.pgPass)
+    val c =
+      DriverManager.getConnection(TestPostgres.adminUrl, TestPostgres.pgUser, TestPostgres.pgPass)
     try
       val ps = c.prepareStatement("SELECT 1 FROM pg_database WHERE datname = ?")
       try
@@ -77,7 +78,8 @@ class ControlPlaneBootstrapSpec extends AnyFlatSpec with Matchers:
     }.getOrElse(false)
     if acceptsAnyPassword then
       cancel("local Postgres accepts any password (trust auth); skipping bad-credentials case")
-    val result = ControlPlaneBootstrap.ensureDatabase(meta(name) + ("pgPassword" -> "definitely-wrong"))
+    val result =
+      ControlPlaneBootstrap.ensureDatabase(meta(name) + ("pgPassword" -> "definitely-wrong"))
     result.isLeft shouldBe true
     // An auth failure must never be classified as "database missing": nothing gets created.
     exists(name) shouldBe false

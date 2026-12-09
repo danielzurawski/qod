@@ -7,12 +7,22 @@ class RoleColumnPolicyStoreSpec extends AnyFlatSpec with Matchers:
 
   private def fresh: ControlPlaneStore = new InMemoryControlPlaneStore()
 
-  private def policy(id: String, roleId: String, col: String, action: String,
-                     transform: Option[String] = None) =
+  private def policy(
+      id: String,
+      roleId: String,
+      col: String,
+      action: String,
+      transform: Option[String] = None
+  ) =
     RoleColumnPolicy(
-      id = id, roleId = roleId,
-      catalogName = "*", schemaName = "tpch1", tableName = "customer",
-      columnName = col, action = action, transformSql = transform
+      id = id,
+      roleId = roleId,
+      catalogName = "*",
+      schemaName = "tpch1",
+      tableName = "customer",
+      columnName = col,
+      action = action,
+      transformSql = transform
     )
 
   "insertColumnPolicy" should "round-trip via listColumnPolicies(roleId)" in {
@@ -25,7 +35,7 @@ class RoleColumnPolicyStoreSpec extends AnyFlatSpec with Matchers:
   it should "be visible through listAllColumnPolicies for snapshot restore" in {
     val s = fresh
     s.insertColumnPolicy(policy("cp-1", "r-a", "c_email", "mask", Some("'***'")))
-    s.insertColumnPolicy(policy("cp-2", "r-b", "c_ssn",   "deny", None))
+    s.insertColumnPolicy(policy("cp-2", "r-b", "c_ssn", "deny", None))
     s.listAllColumnPolicies().map(_.id) should contain theSameElementsAs List("cp-1", "cp-2")
   }
 
@@ -41,7 +51,7 @@ class RoleColumnPolicyStoreSpec extends AnyFlatSpec with Matchers:
     val s = fresh
     s.insertColumnPolicy(policy("cp-1", "r-a", "c_email", "mask", Some("'***'")))
     s.getColumnPolicy("cp-1").map(_.id) shouldBe Some("cp-1")
-    s.getColumnPolicy("nope")           shouldBe None
+    s.getColumnPolicy("nope") shouldBe None
   }
 
   "updateColumnPolicy" should "replace action + transformSql, keep identity tuple" in {

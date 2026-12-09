@@ -10,7 +10,11 @@ object TestProvider extends FederatedSourceProvider:
   @volatile var lastErrorsTenant: Option[String] = None
   @volatile var lastRenderTenant: Option[String] = None
 
-  override def errors(source: FederatedSource, tenant: String, reserved: Set[String]): List[String] =
+  override def errors(
+      source: FederatedSource,
+      tenant: String,
+      reserved: Set[String]
+  ): List[String] =
     lastErrorsTenant = Some(tenant)
     errors(source, reserved)
 
@@ -22,29 +26,34 @@ object TestProvider extends FederatedSourceProvider:
     lastRenderTenant = Some(tenant)
     renderTemplate(source, reserved)
 
-  val wire: String          = "test_connector"
-  val extensionName: String = "qod_test_connector"
+  val wire: String                         = "test_connector"
+  val extensionName: String                = "qod_test_connector"
   val reservedSecretPrefixes: List[String] = List("qod_tc_")
   def errors(source: FederatedSource, reserved: Set[String]): List[String] =
     // A config with `"writable": true` lets a spec reach a writable module source (the
     // read-only guard of a held write); without it a source must be read-only.
-    val writable = source.config.flatMap(io.circe.parser.parse(_).toOption)
-      .flatMap(_.hcursor.get[Boolean]("writable").toOption).getOrElse(false)
+    val writable = source.config
+      .flatMap(io.circe.parser.parse(_).toOption)
+      .flatMap(_.hcursor.get[Boolean]("writable").toOption)
+      .getOrElse(false)
     if !source.readOnly && !writable then List("test_connector sources are read-only") else Nil
   def normalizedConfig(raw: String): Either[String, String] =
     io.circe.parser.parse(raw).left.map(_.getMessage).map(_.noSpaces)
-  /** Opts in to edits of a source holding secrets: the connection is the config's `endpoint`, and
-    * a config without one names none (the superuser rule then holds).
+
+  /** Opts in to edits of a source holding secrets: the connection is the config's `endpoint`, and a
+    * config without one names none (the superuser rule then holds).
     */
-  override def editsHeldSources: Boolean = true
+  override def editsHeldSources: Boolean                 = true
   override def connectionOf(raw: String): Option[String] =
     io.circe.parser.parse(raw).toOption.flatMap(_.hcursor.get[String]("endpoint").toOption)
+
   /** The one provider every spec installs (the registry is install-once per JVM). A config with
     * `"unquotedToken": true` makes it render the token placeholder outside a literal, which is how
     * specs reach core's refusal of such a template without a second registered provider.
     */
   def renderTemplate(source: FederatedSource, reserved: Set[String]): Either[List[String], String] =
-    val unquoted = source.config.flatMap(io.circe.parser.parse(_).toOption)
+    val unquoted = source.config
+      .flatMap(io.circe.parser.parse(_).toOption)
       .flatMap(_.hcursor.get[Boolean]("unquotedToken").toOption)
       .getOrElse(false)
     val token = if unquoted then "{{secret.TC_TOKEN}}" else "'{{secret.TC_TOKEN}}'"
@@ -58,8 +67,12 @@ class FederatedSourceProvidersSpec extends AnyFlatSpec with Matchers:
   FederatedSourceProviders.install(List(TestProvider)) shouldBe Right(())
 
   "FederatedSourceType.fromWire" should "resolve a registered plugin wire" in {
-    FederatedSourceType.fromWire("test_connector") shouldBe Some(FederatedSourceType.Plugin("test_connector"))
-    FederatedSourceType.fromWire("TEST_CONNECTOR") shouldBe Some(FederatedSourceType.Plugin("test_connector"))
+    FederatedSourceType.fromWire("test_connector") shouldBe Some(
+      FederatedSourceType.Plugin("test_connector")
+    )
+    FederatedSourceType.fromWire("TEST_CONNECTOR") shouldBe Some(
+      FederatedSourceType.Plugin("test_connector")
+    )
   }
 
   it should "refuse an unregistered wire" in {
@@ -71,7 +84,9 @@ class FederatedSourceProvidersSpec extends AnyFlatSpec with Matchers:
   }
 
   "FederatedSourceType.fromWireOrSql" should "never read a stored plugin value as sql" in {
-    FederatedSourceType.fromWireOrSql("unloaded_plugin") shouldBe FederatedSourceType.Plugin("unloaded_plugin")
+    FederatedSourceType.fromWireOrSql("unloaded_plugin") shouldBe FederatedSourceType.Plugin(
+      "unloaded_plugin"
+    )
     FederatedSourceType.fromWireOrSql(null) shouldBe FederatedSourceType.Sql
   }
 
@@ -82,22 +97,22 @@ class FederatedSourceProvidersSpec extends AnyFlatSpec with Matchers:
 
   "FederatedSourceProviders.install" should "refuse a wire that collides with a built-in type" in {
     val clash = new FederatedSourceProvider:
-      val wire                                   = "postgres"
-      val extensionName                          = "x"
-      val reservedSecretPrefixes: List[String]   = Nil
-      def errors(s: FederatedSource, r: Set[String]) = Nil
-      def normalizedConfig(raw: String)          = Right(raw)
+      val wire                                               = "postgres"
+      val extensionName                                      = "x"
+      val reservedSecretPrefixes: List[String]               = Nil
+      def errors(s: FederatedSource, r: Set[String])         = Nil
+      def normalizedConfig(raw: String)                      = Right(raw)
       def renderTemplate(s: FederatedSource, r: Set[String]) = Right("")
     FederatedSourceProviders.validate(List(clash)).isLeft shouldBe true
   }
 
   it should "refuse a wire longer than the source_type column" in {
     def named(w: String) = new FederatedSourceProvider:
-      val wire                                   = w
-      val extensionName                          = "x"
-      val reservedSecretPrefixes: List[String]   = Nil
-      def errors(s: FederatedSource, r: Set[String]) = Nil
-      def normalizedConfig(raw: String)          = Right(raw)
+      val wire                                               = w
+      val extensionName                                      = "x"
+      val reservedSecretPrefixes: List[String]               = Nil
+      def errors(s: FederatedSource, r: Set[String])         = Nil
+      def normalizedConfig(raw: String)                      = Right(raw)
       def renderTemplate(s: FederatedSource, r: Set[String]) = Right("")
     FederatedSourceProviders.validate(List(named("a" * 32))) shouldBe Right(())
     FederatedSourceProviders.validate(List(named("a" * 33))).left.toOption.get should include(

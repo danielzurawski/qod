@@ -69,7 +69,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
     )
 
   "authenticate" should "bind a validated basic credential to its pool" in:
-    val out = handshake().authenticate(None, Some(("alice", "pw")), Some("bi"), Some("acme"), false, None)
+    val out =
+      handshake().authenticate(None, Some(("alice", "pw")), Some("bi"), Some("acme"), false, None)
     out.map(b => (b.poolKey, b.user, b.grants.current(), b.profile)) shouldBe Right(
       (PoolKey("acme", "acme_db", "bi"), "alice", Right(eff), Some(profile("alice", "acme")))
     )
@@ -96,9 +97,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
   it should "audit a refusal with its reason, and nothing it could not decide (issue #202)" in:
     def reasons(failure: AuthFailure) =
       val rows  = scala.collection.mutable.ListBuffer.empty[(String, Map[String, String])]
-      val audit = new ai.starlake.quack.ondemand.telemetry.HandshakeAudit(e =>
-        rows += (e.actor -> e.detail)
-      )
+      val audit =
+        new ai.starlake.quack.ondemand.telemetry.HandshakeAudit(e => rows += (e.actor -> e.detail))
       refusing(failure, audit)
         .authenticate(None, Some(("alice", "s3cret")), Some("bi"), Some("acme"), false, Some("h"))
       rows.toList
@@ -117,7 +117,14 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
 
   it should "call a password that could not be checked unavailable, and a wrong one unauthenticated" in:
     def attempt(failure: AuthFailure) =
-      refusing(failure).authenticate(None, Some(("alice", "pw")), Some("bi"), Some("acme"), false, None)
+      refusing(failure).authenticate(
+        None,
+        Some(("alice", "pw")),
+        Some("bi"),
+        Some("acme"),
+        false,
+        None
+      )
     attempt(AuthFailure.Unavailable) shouldBe Left(
       HandshakeFailure.Unavailable(AuthFailure.Unavailable.message)
     )
@@ -133,7 +140,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
         Some(("alice", "pw")),
         Some("bi"),
         Some("Acme Corporation"),
-        false, None
+        false,
+        None
       )
     out.isLeft shouldBe true
 
@@ -157,7 +165,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
       Some(("alice", "pw")),
       Some("bi"),
       Some("acme"),
-      false, None
+      false,
+      None
     )
     out shouldBe Left(HandshakeFailure.Unauthorized("permission denied: no grant on pool"))
 
@@ -181,7 +190,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
     seen.map(_.edge) shouldBe Some("quack")
 
   it should "refuse a bearer no provider accepts" in:
-    val out = handshake().authenticate(Some("stale-peer-id"), None, Some("bi"), Some("acme"), false, None)
+    val out =
+      handshake().authenticate(Some("stale-peer-id"), None, Some("bi"), Some("acme"), false, None)
     out match
       case Left(HandshakeFailure.Unauthenticated(msg)) => msg should include("No bearer auth")
       case other => fail(s"expected Unauthenticated, got $other")
@@ -190,7 +200,14 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
     // The pre-resolution decodes the body before any provider validates the token: a malformed
     // one from an unauthenticated client must be an ordinary refusal on both doors.
     val out =
-      handshake().authenticate(Some("a.!!not-base64!!.c"), None, Some("bi"), Some("acme"), false, None)
+      handshake().authenticate(
+        Some("a.!!not-base64!!.c"),
+        None,
+        Some("bi"),
+        Some("acme"),
+        false,
+        None
+      )
     out match
       case Left(HandshakeFailure.Unauthenticated(_)) => succeed
       case other => fail(s"expected Unauthenticated, got $other")
@@ -312,7 +329,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
       Some((SecurityFixtures.BobUsername, SecurityFixtures.BobPassword)),
       Some(SecurityFixtures.PoolName),
       Some(SecurityFixtures.TenantId),
-      false, None
+      false,
+      None
     ) match
       case Left(HandshakeFailure.Unauthorized(_)) => succeed
       case other                                  => fail(s"expected the pool refused, got $other")
@@ -337,7 +355,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
         Some((SecurityFixtures.BobUsername, SecurityFixtures.BobPassword)),
         Some(SecurityFixtures.PoolName),
         Some(SecurityFixtures.TenantId),
-        false, None
+        false,
+        None
       )
     )
     eff.roles.map(_.name) should not contain "user"
@@ -359,7 +378,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
         None,
         Some(SecurityFixtures.PoolName),
         Some(SecurityFixtures.TenantId),
-        false, None
+        false,
+        None
       )
     )
     eff.roles.map(_.name) should contain("user")
@@ -374,7 +394,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
       None,
       Some(SecurityFixtures.PoolName),
       Some(SecurityFixtures.TenantId),
-      false, None
+      false,
+      None
     ) match
       case Left(HandshakeFailure.Unauthorized(_)) => succeed
       case other                                  => fail(s"expected the pool refused, got $other")
@@ -409,7 +430,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
       None,
       Some(SecurityFixtures.PoolName),
       Some(SecurityFixtures.TenantId),
-      false, None
+      false,
+      None
     ) match
       case Left(HandshakeFailure.Unauthorized(_)) => succeed
       case other                                  => fail(s"expected the pool refused, got $other")
@@ -431,7 +453,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
         None,
         Some(SecurityFixtures.PoolName),
         Some(SecurityFixtures.TenantId),
-        false, None
+        false,
+        None
       )
     )
     eff.user.username shouldBe SecurityFixtures.BobUsername
@@ -471,7 +494,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
         None,
         Some(SecurityFixtures.PoolName),
         Some(SecurityFixtures.TenantId),
-        false, None
+        false,
+        None
       ) match
         case Left(HandshakeFailure.Unauthorized(_)) => succeed
         case other => fail(s"expected the pool refused, got $other")
@@ -520,7 +544,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
       resolveTenant = raw => Option.when(Set("acme", "other")(raw))(Tenant(raw, raw)),
       authorize = req =>
         seen = req :: seen
-        Right(AuthorizedHandshake(PoolKey("acme", "acme_db", "bi"), "t-1", "p-1", eff.user, eff)),
+        Right(AuthorizedHandshake(PoolKey("acme", "acme_db", "bi"), "t-1", "p-1", eff.user, eff))
+      ,
       versions = ai.starlake.quack.edge.authz.PolicyClock.zero,
       sessionLookup = sessionStore.lookupResult,
       audit = ai.starlake.quack.ondemand.telemetry.HandshakeAudit.noop
@@ -532,7 +557,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
 
   "a management session as a bearer" should "not reach a superuser row without being a superuser's" in:
     val d = new SessionDoor
-    d.connect(sessionToken(Some("acme"), false, Set.empty), asSuperuser = true).isRight shouldBe true
+    d.connect(sessionToken(Some("acme"), false, Set.empty), asSuperuser = true)
+      .isRight shouldBe true
     d.seen.map(_.superuserAdmissible) shouldBe List(false)
 
   it should "reach a superuser row when it is a superuser's" in:

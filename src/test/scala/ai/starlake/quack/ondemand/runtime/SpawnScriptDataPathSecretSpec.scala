@@ -272,7 +272,8 @@ private trait SpawnScriptDataPathSecretCases extends Matchers with SpawnScriptTe
       def positions(kind: String, path: String, extra: (String, String)*) =
         val sql = initSql(path, (Seq("kind" -> kind, "tenantDbInitSqlTrusted" -> view) ++ extra)*)
         (sql.indexOf("qod_marker_view"), sql.indexOf("CREATE OR REPLACE SECRET"))
-      val ownKeys = "objectStoreSql" -> ObjectStoreSecret.sql(OwnKeys, "s3://lake/served/", "memory")
+      val ownKeys =
+        "objectStoreSql" -> ObjectStoreSecret.sql(OwnKeys, "s3://lake/served/", "memory")
       List(
         positions("memory", "s3://lake/served/"),
         positions("memory", "s3://lake/served/", ownKeys),

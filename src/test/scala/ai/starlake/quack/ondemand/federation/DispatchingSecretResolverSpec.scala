@@ -8,8 +8,9 @@ import org.scalatest.matchers.should.Matchers
 
 class DispatchingSecretResolverSpec extends AnyFlatSpec with Matchers {
 
-  /** Stub resolver that just records which backend was called and
-    * returns a fixed label so the test can assert the route taken. */
+  /** Stub resolver that just records which backend was called and returns a fixed label so the test
+    * can assert the route taken.
+    */
   private final class TaggingResolver(tag: String) extends SecretResolver {
     def resolve(secret: FederatedSecret): IO[String] = IO.pure(s"$tag:${secret.name}")
   }
@@ -17,11 +18,11 @@ class DispatchingSecretResolverSpec extends AnyFlatSpec with Matchers {
   private def newDispatcher(): DispatchingSecretResolver =
     new DispatchingSecretResolver(
       postgres = new TaggingResolver("pg"),
-      env      = new TaggingResolver("env"),
-      awsSm    = new TaggingResolver("aws"),
-      gcpSm    = new TaggingResolver("gcp"),
-      azureKv  = new TaggingResolver("az"),
-      vault    = new TaggingResolver("vault")
+      env = new TaggingResolver("env"),
+      awsSm = new TaggingResolver("aws"),
+      gcpSm = new TaggingResolver("gcp"),
+      azureKv = new TaggingResolver("az"),
+      vault = new TaggingResolver("vault")
     )
 
   "DispatchingSecretResolver" should "route value-backed secrets to Postgres" in {
@@ -35,12 +36,19 @@ class DispatchingSecretResolverSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "route aws-sm: externalRef to AWS Secrets Manager" in {
-    val s = FederatedSecret("id", "src", "PWD", None, Some("aws-sm:arn:aws:secretsmanager:us-east-1:1:secret:foo"))
+    val s = FederatedSecret(
+      "id",
+      "src",
+      "PWD",
+      None,
+      Some("aws-sm:arn:aws:secretsmanager:us-east-1:1:secret:foo")
+    )
     newDispatcher().resolve(s).unsafeRunSync() shouldBe "aws:PWD"
   }
 
   it should "route gcp-sm: externalRef to GCP Secret Manager" in {
-    val s = FederatedSecret("id", "src", "PWD", None, Some("gcp-sm:projects/p/secrets/x/versions/latest"))
+    val s =
+      FederatedSecret("id", "src", "PWD", None, Some("gcp-sm:projects/p/secrets/x/versions/latest"))
     newDispatcher().resolve(s).unsafeRunSync() shouldBe "gcp:PWD"
   }
 
@@ -55,7 +63,7 @@ class DispatchingSecretResolverSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "fail with a helpful message on an unknown externalRef prefix" in {
-    val s = FederatedSecret("id", "src", "PWD", None, Some("unknown:foo"))
+    val s  = FederatedSecret("id", "src", "PWD", None, Some("unknown:foo"))
     val ex = intercept[Throwable] {
       newDispatcher().resolve(s).unsafeRunSync()
     }

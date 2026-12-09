@@ -7,37 +7,37 @@ import com.github.tomakehurst.wiremock.core.WireMockConfiguration.options
 
 /** WireMock-based mock OIDC Identity Provider for the security e2e test suite.
   *
-  * Boots an ephemeral-port HTTP server that mimics the three endpoints a
-  * standards-compliant OIDC provider exposes:
+  * Boots an ephemeral-port HTTP server that mimics the three endpoints a standards-compliant OIDC
+  * provider exposes:
   *
-  *   - GET  /.well-known/openid-configuration - discovery document
-  *   - GET  /jwks                             - JWKS with the test public key
-  *   - POST /token                            - ROPC (Resource Owner Password
-  *                                             Credentials) token endpoint
+  *   - GET /.well-known/openid-configuration - discovery document
+  *   - GET /jwks - JWKS with the test public key
+  *   - POST /token - ROPC (Resource Owner Password Credentials) token endpoint
   *
-  * The token endpoint succeeds for the single seeded user and returns a signed
-  * JWT produced by [[JwtTestSigner]]. All other username/password combinations
-  * receive HTTP 400.
+  * The token endpoint succeeds for the single seeded user and returns a signed JWT produced by
+  * [[JwtTestSigner]]. All other username/password combinations receive HTTP 400.
   *
-  * Tests that need different claim shapes can reach into
-  * `server.wireMockServer.stubFor(...)` at runtime to replace the `/token` stub
-  * with any custom response.
+  * Tests that need different claim shapes can reach into `server.wireMockServer.stubFor(...)` at
+  * runtime to replace the `/token` stub with any custom response.
   */
 object MockOidcServer:
 
   /** A running mock OIDC server.
     *
-    * @param baseUrl          the HTTP base URL (e.g. "http://localhost:53521")
-    * @param issuer           the OIDC issuer - equal to baseUrl by convention
-    * @param wireMockServer   the underlying WireMockServer, exposed so callers
-    *                         can add custom stubs at runtime
-    * @param shutdown         call this in afterAll / try-finally to release the port
+    * @param baseUrl
+    *   the HTTP base URL (e.g. "http://localhost:53521")
+    * @param issuer
+    *   the OIDC issuer - equal to baseUrl by convention
+    * @param wireMockServer
+    *   the underlying WireMockServer, exposed so callers can add custom stubs at runtime
+    * @param shutdown
+    *   call this in afterAll / try-finally to release the port
     */
   final case class Server(
-      baseUrl:         String,
-      issuer:          String,
-      wireMockServer:  WireMockServer,
-      shutdown:        () => Unit
+      baseUrl: String,
+      issuer: String,
+      wireMockServer: WireMockServer,
+      shutdown: () => Unit
   )
 
   private val ClientId     = "test-client"
@@ -45,15 +45,17 @@ object MockOidcServer:
 
   /** Start a WireMock instance on an ephemeral port that serves:
     *
-    *   - GET  /.well-known/openid-configuration
-    *   - GET  /jwks
+    *   - GET /.well-known/openid-configuration
+    *   - GET /jwks
     *   - POST /token (ROPC; success only for seededUser / seededPassword)
     *
-    * @param seededUser     username accepted by the ROPC endpoint
-    * @param seededPassword password accepted by the ROPC endpoint
+    * @param seededUser
+    *   username accepted by the ROPC endpoint
+    * @param seededPassword
+    *   password accepted by the ROPC endpoint
     */
   def boot(
-      seededUser:     String = "oidcuser",
+      seededUser: String = "oidcuser",
       seededPassword: String = "oidcpw"
   ): Server =
     val wm = new WireMockServer(options().dynamicPort())
@@ -101,8 +103,8 @@ object MockOidcServer:
     // ------------------------------------------------------------------ //
     // Success stub: matches the seeded user/password
     val accessToken = JwtTestSigner.mint(
-      payload  = Map("sub" -> seededUser, "role" -> "admin", "groups" -> ""),
-      issuer   = issuer,
+      payload = Map("sub" -> seededUser, "role" -> "admin", "groups" -> ""),
+      issuer = issuer,
       audience = Some(ClientId)
     )
     val tokenSuccessBody =
@@ -138,15 +140,15 @@ object MockOidcServer:
     )
 
     Server(
-      baseUrl        = baseUrl,
-      issuer         = issuer,
+      baseUrl = baseUrl,
+      issuer = issuer,
       wireMockServer = wm,
-      shutdown       = () => wm.stop()
+      shutdown = () => wm.stop()
     )
 
-  /** URL-encode a plain string for embedding in form bodies or URL matching.
-    * Only handles the characters that commonly appear in test usernames and
-    * passwords. For a full implementation use java.net.URLEncoder.
+  /** URL-encode a plain string for embedding in form bodies or URL matching. Only handles the
+    * characters that commonly appear in test usernames and passwords. For a full implementation use
+    * java.net.URLEncoder.
     */
   private def urlEncode(s: String): String =
     java.net.URLEncoder.encode(s, "UTF-8")

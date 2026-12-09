@@ -13,19 +13,31 @@ class TypeInfoCatalogSpec extends AnyFlatSpec with Matchers:
   // server's type system.
   "TypeInfoCatalog" should "include every DuckDB type Power BI needs" in:
     byName.keySet should contain allOf (
-      "BOOLEAN", "TINYINT", "SMALLINT", "INTEGER", "BIGINT",
-      "HUGEINT", "REAL", "DOUBLE", "DECIMAL", "VARCHAR",
-      "BLOB", "DATE", "TIME", "TIMESTAMP", "UUID"
+      "BOOLEAN",
+      "TINYINT",
+      "SMALLINT",
+      "INTEGER",
+      "BIGINT",
+      "HUGEINT",
+      "REAL",
+      "DOUBLE",
+      "DECIMAL",
+      "VARCHAR",
+      "BLOB",
+      "DATE",
+      "TIME",
+      "TIMESTAMP",
+      "UUID"
     )
 
   it should "map BOOLEAN to SQL_BIT" in:
-    byName("BOOLEAN").dataType    shouldBe TypeInfoCatalog.SQL_BIT
+    byName("BOOLEAN").dataType shouldBe TypeInfoCatalog.SQL_BIT
     byName("BOOLEAN").sqlDataType shouldBe TypeInfoCatalog.SQL_BIT
 
   it should "map BIGINT to SQL_BIGINT with 19-digit precision" in:
     val r = byName("BIGINT")
-    r.dataType          shouldBe TypeInfoCatalog.SQL_BIGINT
-    r.columnSize        shouldBe Some(19)
+    r.dataType shouldBe TypeInfoCatalog.SQL_BIGINT
+    r.columnSize shouldBe Some(19)
     r.unsignedAttribute shouldBe Some(false)
 
   it should "flag UBIGINT as unsigned" in:
@@ -42,18 +54,18 @@ class TypeInfoCatalogSpec extends AnyFlatSpec with Matchers:
 
   it should "map DECIMAL to SQL_DECIMAL with precision/scale create params" in:
     val r = byName("DECIMAL")
-    r.dataType       shouldBe TypeInfoCatalog.SQL_DECIMAL
-    r.createParams   shouldBe Some(List("precision", "scale"))
+    r.dataType shouldBe TypeInfoCatalog.SQL_DECIMAL
+    r.createParams shouldBe Some(List("precision", "scale"))
     r.fixedPrecScale shouldBe true
 
   it should "map HUGEINT to SQL_DECIMAL with 38-digit precision" in:
     val r = byName("HUGEINT")
-    r.dataType   shouldBe TypeInfoCatalog.SQL_DECIMAL
+    r.dataType shouldBe TypeInfoCatalog.SQL_DECIMAL
     r.columnSize shouldBe Some(38)
 
   it should "mark VARCHAR as case-sensitive with quoted-literal prefixes" in:
     val r = byName("VARCHAR")
-    r.dataType      shouldBe TypeInfoCatalog.SQL_VARCHAR
+    r.dataType shouldBe TypeInfoCatalog.SQL_VARCHAR
     r.caseSensitive shouldBe true
     r.literalPrefix shouldBe Some("'")
     r.literalSuffix shouldBe Some("'")

@@ -39,7 +39,7 @@ object FederatedSourceType:
   def registerPluginWires(wires: Set[String]): Unit = synchronized {
     val lower = wires.map(_.toLowerCase(java.util.Locale.ROOT))
     plugins match
-      case None                     => plugins = Some(lower)
+      case None                      => plugins = Some(lower)
       case Some(set) if set == lower => ()
       case Some(_) => throw new IllegalStateException("plugin source types are already registered")
   }
@@ -57,8 +57,8 @@ object FederatedSourceType:
   def wireList: String = (builtIns.map(_.wire) ++ pluginWires.toList.sorted).mkString(", ")
 
   /** Lenient read path: an unknown or NULL `source_type` column reads as `Sql`, which is what every
-    * pre-0038 row is, EXCEPT a non-blank value naming no built-in type: that is a plugin source whose
-    * module is not loaded, read as `Plugin` so it is never rendered as operator SQL.
+    * pre-0038 row is, EXCEPT a non-blank value naming no built-in type: that is a plugin source
+    * whose module is not loaded, read as `Plugin` so it is never rendered as operator SQL.
     */
   def fromWireOrSql(s: String): FederatedSourceType =
     fromWire(s).getOrElse {

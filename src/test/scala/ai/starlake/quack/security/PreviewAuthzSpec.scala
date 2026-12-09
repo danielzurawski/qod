@@ -38,10 +38,10 @@ class PreviewAuthzSpec extends AnyFlatSpec with Matchers with SecurityHttpHelper
   private val DuckLakePoolName   = "dlbi"
 
   /** DuckLake tenant-db + pool under tenant A (acme), so preview calls against it clear the gate
-    * (no_pool) and reach the injected [[CatalogPreviewHandlers.PreviewExecutor]]
-    * stub. Nodes are intentionally NOT seeded: `firstPoolKey`'s ReadOnly/Dual preference degrades
-    * to "first candidate by name" when no node exists in the snapshot, so an authz-only spec (which
-    * never cares about routing) doesn't need a fake [[ai.starlake.quack.model.RunningNode]] too.
+    * (no_pool) and reach the injected [[CatalogPreviewHandlers.PreviewExecutor]] stub. Nodes are
+    * intentionally NOT seeded: `firstPoolKey`'s ReadOnly/Dual preference degrades to "first
+    * candidate by name" when no node exists in the snapshot, so an authz-only spec (which never
+    * cares about routing) doesn't need a fake [[ai.starlake.quack.model.RunningNode]] too.
     */
   private def addDuckLakeTenantDb(fix: SecurityFixtures.Fixture): Unit =
     val s = fix.store

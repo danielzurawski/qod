@@ -14,7 +14,14 @@ class PluginSourceRenderingSpec extends AnyFlatSpec with Matchers with OptionVal
   private val plugin = FederatedSourceType.Plugin("test_connector")
 
   private def src(readOnly: Boolean = true, config: String = """{"endpoint":"x"}""") =
-    FederatedSource("src-tc", "td-1", "tc", sourceType = plugin, config = Some(config), readOnly = readOnly)
+    FederatedSource(
+      "src-tc",
+      "td-1",
+      "tc",
+      sourceType = plugin,
+      config = Some(config),
+      readOnly = readOnly
+    )
 
   private def builder(
       sources: List[FederatedSource],
@@ -36,7 +43,8 @@ class PluginSourceRenderingSpec extends AnyFlatSpec with Matchers with OptionVal
   }
 
   "FederationBlobBuilder" should "render a plugin source with its tenant-db's tenant" in {
-    val secs = Map(src().id -> List(FederatedSecret("sec-1", src().id, "TC_TOKEN", Some("t"), None)))
+    val secs =
+      Map(src().id -> List(FederatedSecret("sec-1", src().id, "TC_TOKEN", Some("t"), None)))
     TestProvider.lastRenderTenant = None
     builder(List(src()), secs).build("td-1").unsafeRunSync()
     TestProvider.lastRenderTenant shouldBe Some("acme")
@@ -49,8 +57,9 @@ class PluginSourceRenderingSpec extends AnyFlatSpec with Matchers with OptionVal
   }
 
   it should "refuse a plugin source whose tenant-db has no tenant" in {
-    val secs = Map(src().id -> List(FederatedSecret("sec-1", src().id, "TC_TOKEN", Some("t"), None)))
-    val err  = builder(List(src()), secs, _ => IO.pure(None)).build("td-1").attempt.unsafeRunSync()
+    val secs =
+      Map(src().id -> List(FederatedSecret("sec-1", src().id, "TC_TOKEN", Some("t"), None)))
+    val err = builder(List(src()), secs, _ => IO.pure(None)).build("td-1").attempt.unsafeRunSync()
     err.left.toOption.map(_.getMessage).getOrElse("") should include("no tenant")
   }
 
@@ -75,7 +84,11 @@ class PluginSourceRenderingSpec extends AnyFlatSpec with Matchers with OptionVal
   }
 
   "FederatedSourceRules.sameConfig" should "compare normalized plugin config" in {
-    FederatedSourceRules.sameConfig(plugin, Some("""{"a":1, "b":2}"""), Some("""{"a":1,"b":2}""")) shouldBe true
+    FederatedSourceRules.sameConfig(
+      plugin,
+      Some("""{"a":1, "b":2}"""),
+      Some("""{"a":1,"b":2}""")
+    ) shouldBe true
   }
 
   it should "not throw for an unloaded provider and compare the raw text" in {
@@ -88,13 +101,18 @@ class PluginSourceRenderingSpec extends AnyFlatSpec with Matchers with OptionVal
     val s    = src()
     val secs = Map(s.id -> List(FederatedSecret("sec-1", s.id, "TC_TOKEN", Some("t0k'en"), None)))
     val blob = builder(List(s), secs).build("td-1").unsafeRunSync().value
-    blob should include("ATTACH 'tc:src-tc' AS tc (TYPE test_connector, SECRET qod_tc_tc, READ_ONLY);")
+    blob should include(
+      "ATTACH 'tc:src-tc' AS tc (TYPE test_connector, SECRET qod_tc_tc, READ_ONLY);"
+    )
     blob should include("TOKEN 't0k''en'")
   }
 
   it should "leave an orphan plugin source out and keep the tenant-db's other sources" in {
     val orphan = FederatedSource(
-      "src-orph", "td-1", "orph", sourceType = FederatedSourceType.Plugin("unloaded_plugin"),
+      "src-orph",
+      "td-1",
+      "orph",
+      sourceType = FederatedSourceType.Plugin("unloaded_plugin"),
       config = Some("{}")
     )
     val sql  = FederatedSource("src-sql", "td-1", "good", "ATTACH 'x' AS {{alias}};")
@@ -104,10 +122,11 @@ class PluginSourceRenderingSpec extends AnyFlatSpec with Matchers with OptionVal
   }
 
   it should "refuse a plugin template that puts a secret outside a literal and keep its siblings" in {
-    val bad  = src(config = """{"endpoint":"x","unquotedToken":true}""")
-    val sql  = FederatedSource("src-sql", "td-1", "good", "ATTACH 'x' AS {{alias}};")
+    val bad = src(config = """{"endpoint":"x","unquotedToken":true}""")
+    val sql = FederatedSource("src-sql", "td-1", "good", "ATTACH 'x' AS {{alias}};")
     // A plain token value: a sql template would fall back and substitute it; a plugin one never does.
-    val secs = Map(bad.id -> List(FederatedSecret("sec-1", bad.id, "TC_TOKEN", Some("plain"), None)))
+    val secs =
+      Map(bad.id -> List(FederatedSecret("sec-1", bad.id, "TC_TOKEN", Some("plain"), None)))
     val b    = builder(List(bad, sql), secs)
     val blob = b.build("td-1").unsafeRunSync().value
     blob should include("-- BEGIN federation: good")

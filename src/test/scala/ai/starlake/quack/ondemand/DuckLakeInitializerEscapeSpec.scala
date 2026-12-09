@@ -4,10 +4,9 @@ package ai.starlake.quack.ondemand
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-/** Unit-level pins for the two escape helpers that defend the ATTACH connstring
-  * against special chars in `pgPassword` (and friends). Spinning up a real
-  * Postgres + DuckDB to test end-to-end belongs in
-  * [[DuckLakeInitializerRaceSpec]]; here we just lock in the string outputs.
+/** Unit-level pins for the two escape helpers that defend the ATTACH connstring against special
+  * chars in `pgPassword` (and friends). Spinning up a real Postgres + DuckDB to test end-to-end
+  * belongs in [[DuckLakeInitializerRaceSpec]]; here we just lock in the string outputs.
   */
 class DuckLakeInitializerEscapeSpec extends AnyFlatSpec with Matchers:
 

@@ -70,9 +70,18 @@ class TenantDeleteUsersSpec extends AnyFlatSpec with Matchers:
     (sup, store, users) =>
       user(sup, users, Some("acme"), "alice")
       sup
-        .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+        .createTenantDb(
+          "acme",
+          "default",
+          TenantDbKind.InMemory,
+          Map.empty,
+          "",
+          writerTrusted = true
+        )
         .unsafeRunSync() shouldBe a[Right[?, ?]]
-      sup.createPool(PoolKey("acme", "acme_default", "bi"), RoleDistribution(0, 0, 1)).unsafeRunSync()
+      sup
+        .createPool(PoolKey("acme", "acme_default", "bi"), RoleDistribution(0, 0, 1))
+        .unsafeRunSync()
 
       sup.deleteTenant("acme").unsafeRunSync().isLeft shouldBe true
 

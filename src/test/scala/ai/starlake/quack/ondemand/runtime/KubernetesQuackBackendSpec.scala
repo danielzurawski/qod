@@ -1015,7 +1015,8 @@ class KubernetesQuackBackendSpec
     val key      = PoolKey("acme", "acme_default", "sales")
     val template = "apiVersion: v1\nkind: Pod\nspec:\n  automountServiceAccountToken: true\n"
     for (id, yaml) <- List("quack-notoken1" -> None, "quack-notoken2" -> Some(template)) do
-      val spec = NodeSpec(key, id, Role.Dual, metastore = Map.empty, s3 = Map.empty, podTemplateYaml = yaml)
+      val spec =
+        NodeSpec(key, id, Role.Dual, metastore = Map.empty, s3 = Map.empty, podTemplateYaml = yaml)
       val node = backend.start(spec).unsafeRunSync()
       val pod  = server.getClient.pods.inNamespace("default").withName(node.podName.get).get()
       withClue(s"$id: ")(pod.getSpec.getAutomountServiceAccountToken shouldBe false)

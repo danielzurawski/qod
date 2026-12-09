@@ -141,7 +141,11 @@ class DuckLakeInitializerRaceSpec extends AnyFlatSpec with Matchers:
         val runnable: Runnable = () =>
           barrier.await()
           val r = Try(
-            DuckLakeInitializer.initBlocking(metastore, encrypted = false, createMissingDatabase = true)
+            DuckLakeInitializer.initBlocking(
+              metastore,
+              encrypted = false,
+              createMissingDatabase = true
+            )
           ).toEither
           results.add(r.map(_ => ()))
           ()

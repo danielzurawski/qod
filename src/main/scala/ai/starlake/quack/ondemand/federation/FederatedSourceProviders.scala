@@ -18,18 +18,24 @@ object FederatedSourceProviders:
     val wires    = ps.map(_.wire)
     val builtIns = FederatedSourceType.builtIns.map(_.wire).toSet
     val problem  =
-      wires.find(w => WirePattern.findFirstIn(w).isEmpty)
+      wires
+        .find(w => WirePattern.findFirstIn(w).isEmpty)
         .map(bad => s"provider wire '$bad' is not lowercase [a-z0-9_]+")
         .orElse(
-          wires.find(_.length > MaxWireLength)
+          wires
+            .find(_.length > MaxWireLength)
             .map(long => s"provider wire '$long' is longer than $MaxWireLength characters")
         )
         .orElse(
-          wires.find(builtIns.contains)
+          wires
+            .find(builtIns.contains)
             .map(clash => s"provider wire '$clash' collides with a built-in source type")
         )
         .orElse(
-          wires.diff(wires.distinct).headOption.map(dup => s"two providers declare source type '$dup'")
+          wires
+            .diff(wires.distinct)
+            .headOption
+            .map(dup => s"two providers declare source type '$dup'")
         )
     problem.toLeft(())
 

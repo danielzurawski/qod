@@ -26,8 +26,8 @@ final class UnquotedSecretRefused(val alias: String, val name: String)
         "the source is left out of the node's init"
     )
 
-/** A plugin source whose provider module is not loaded on this manager. Refused for that one
-  * source (its siblings still attach); names the alias and the wire only.
+/** A plugin source whose provider module is not loaded on this manager. Refused for that one source
+  * (its siblings still attach); names the alias and the wire only.
   */
 final class SourceProviderMissing(val alias: String, val wire: String)
     extends RuntimeException(
@@ -151,7 +151,7 @@ final class FederationBlobBuilder(
     siblings <- loadEnabled(src.tenantDbId)
     ownAlias <- ownAliasOf(src.tenantDbId)
     tenant   <- tenantOf(src.tenantDbId)
-    block    <- renderOne(src, tenant, redactSecrets = false, reservedFor(siblings, src.id, ownAlias))
+    block <- renderOne(src, tenant, redactSecrets = false, reservedFor(siblings, src.id, ownAlias))
   } yield block
 
   private def assemble(tenantDbId: String, redactSecrets: Boolean): IO[Option[String]] = for {
@@ -290,29 +290,31 @@ final class FederationBlobBuilder(
                 IO.raiseError(
                   new RuntimeException(s"invalid iceberg config for source '${src.alias}': $err")
                 )
-      case FederatedSourceType.Postgres => rdbmsTemplate(src, RdbmsKind.Postgres, reservedAliases)
-      case FederatedSourceType.Mysql    => rdbmsTemplate(src, RdbmsKind.Mysql, reservedAliases)
+      case FederatedSourceType.Postgres  => rdbmsTemplate(src, RdbmsKind.Postgres, reservedAliases)
+      case FederatedSourceType.Mysql     => rdbmsTemplate(src, RdbmsKind.Mysql, reservedAliases)
       case FederatedSourceType.Plugin(w) =>
         FederatedSourceProviders.of(w) match
           case None    => IO.raiseError(new SourceProviderMissing(src.alias, w))
           case Some(p) =>
             // A plugin's rendered SQL may depend on its tenant (FederatedSourceProvider's
             // tenant-aware renderTemplate); a tenant-db that resolves to no tenant renders nothing.
-            tenant.fold(
-              IO.raiseError[Either[List[String], String]](
-                new RuntimeException(
-                  s"$w source '${src.alias}': its tenant-db '${src.tenantDbId}' has no tenant"
-                )
-              )
-            )(t => IO.pure(p.renderTemplate(src, t, reservedAliases))).flatMap {
-              case Left(errs) =>
-                IO.raiseError(
+            tenant
+              .fold(
+                IO.raiseError[Either[List[String], String]](
                   new RuntimeException(
-                    s"invalid $w config for source '${src.alias}': ${errs.mkString("; ")}"
+                    s"$w source '${src.alias}': its tenant-db '${src.tenantDbId}' has no tenant"
                   )
                 )
-              case Right(sql) => IO.pure(sql)
-            }
+              )(t => IO.pure(p.renderTemplate(src, t, reservedAliases)))
+              .flatMap {
+                case Left(errs) =>
+                  IO.raiseError(
+                    new RuntimeException(
+                      s"invalid $w config for source '${src.alias}': ${errs.mkString("; ")}"
+                    )
+                  )
+                case Right(sql) => IO.pure(sql)
+              }
 
   /** The Postgres / MySQL arm of [[bodyTemplate]], same contract as the Iceberg one: parse, run
     * `RdbmsConfig.validated` (the only way to obtain what `render` accepts), raise on anything

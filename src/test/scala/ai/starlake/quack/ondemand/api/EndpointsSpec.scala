@@ -12,11 +12,11 @@ class EndpointsSpec extends AnyFlatSpec with Matchers:
 
   "CreatePoolRequest" should "round-trip through JSON" in:
     val req = CreatePoolRequest(
-      tenant   = "acme",
+      tenant = "acme",
       tenantDb = "acme_default",
-      pool     = "sales",
-      size     = 3,
-      roleDistribution     = RoleDistribution(0, 2, 1),
+      pool = "sales",
+      size = 3,
+      roleDistribution = RoleDistribution(0, 2, 1),
       maxConcurrentPerNode = 4
     )
     val js = req.asJson.noSpaces

@@ -8,9 +8,9 @@ import java.time.Instant
 import scala.concurrent.duration.DurationInt
 
 class HibernationSpec extends AnyFlatSpec with Matchers:
-  private val poolKey           = PoolKey("t", "db", "p")
-  private val idle          = 30.minutes
-  private val now           = Instant.parse("2026-09-03T12:00:00Z")
+  private val poolKey = PoolKey("t", "db", "p")
+  private val idle    = 30.minutes
+  private val now     = Instant.parse("2026-09-03T12:00:00Z")
   private def view(
       k: PoolKey = poolKey,
       suspended: Boolean = false,
@@ -25,8 +25,8 @@ class HibernationSpec extends AnyFlatSpec with Matchers:
     first shouldBe empty
 
   it should "leave a recently active pool running" in:
-    val activity  = Map(poolKey -> now.minusSeconds(29 * 60))
-    val (out, _)  = Hibernation.candidates(now, List(view()), activity, Map.empty)
+    val activity = Map(poolKey -> now.minusSeconds(29 * 60))
+    val (out, _) = Hibernation.candidates(now, List(view()), activity, Map.empty)
     out shouldBe empty
 
   it should "respect a per-pool window shorter than another pool's" in:
@@ -46,8 +46,8 @@ class HibernationSpec extends AnyFlatSpec with Matchers:
     first2 shouldBe Map(poolKey -> now)
 
   it should "prune the first-seen entry once the pool gains an activity row" in:
-    val first        = Map(poolKey -> now.minusSeconds(3600))
-    val activity     = Map(poolKey -> now.minusSeconds(60))
+    val first         = Map(poolKey -> now.minusSeconds(3600))
+    val activity      = Map(poolKey -> now.minusSeconds(60))
     val (out, first2) = Hibernation.candidates(now, List(view()), activity, first)
     out shouldBe empty
     first2 shouldBe empty
@@ -58,7 +58,7 @@ class HibernationSpec extends AnyFlatSpec with Matchers:
       view(k = PoolKey("t", "db", "d"), disabled = true),
       view(k = PoolKey("t", "db", "z"), size = 0)
     )
-    val first        = views.map(v => v.key -> now.minusSeconds(7200)).toMap
+    val first         = views.map(v => v.key -> now.minusSeconds(7200)).toMap
     val (out, first2) = Hibernation.candidates(now, views, Map.empty, first)
     out shouldBe empty
     first2 shouldBe empty
