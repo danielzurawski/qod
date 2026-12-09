@@ -1257,6 +1257,19 @@ void PlanSharesOnce(ClientContext &context, const std::string &sql, FactsPlan &f
 	if (covers.size() != built.size()) {
 		return; // a pass rewrote the chain: no share
 	}
+	// The final plan A's CTE definitions. FindShareGroups refuses a definition where it runs, but a later pass can make
+	// a block found below a definition's root that root (LIMIT_PUSHDOWN puts a constant limit under the projection
+	// above it): a consumer that is one drops its share.
+	std::set<const LogicalOperator *> definitions;
+	std::function<void(LogicalOperator &)> find_definitions = [&](LogicalOperator &op) {
+		if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+			definitions.insert(op.children[0].get());
+		}
+		for (auto &child : op.children) {
+			find_definitions(*child);
+		}
+	};
+	find_definitions(*facts.plan);
 	for (idx_t b = 0; b < built.size(); b++) {
 		auto &one = built[b];
 		auto &group = groups[one.group];
@@ -1274,7 +1287,8 @@ void PlanSharesOnce(ClientContext &context, const std::string &sql, FactsPlan &f
 		for (idx_t i = 0; keep && i < group.blocks.size(); i++) {
 			auto *block = group.blocks[i];
 			auto *replacement = one.replacements[i];
-			keep = Reaches(*facts.plan, block) && Reaches(*plan, replacement) && block->types == replacement->types &&
+			keep = Reaches(*facts.plan, block) && !definitions.count(block) && Reaches(*plan, replacement) &&
+			       block->types == replacement->types &&
 			       block->GetColumnBindings().size() == replacement->GetColumnBindings().size();
 			share.consumers.push_back({block, replacement});
 		}

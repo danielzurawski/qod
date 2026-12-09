@@ -59,7 +59,8 @@ std::vector<ShareGroup> FindShareGroups(duckdb::ClientContext &context, duckdb::
 //! Plans `sql` again on a child binder of `facts.binder` (table indexes never collide with plan A's), finds the groups
 //! there where plan A found `groups` (the same skeletons, block counts and `identical`, in the same order: else no
 //! share at all), builds each group's cover and compensations (shared scans design, "Cover (on plan B)"), and keeps a
-//! share only when every block of plan A is still in `facts.plan` and each compensation answers its block's types.
+//! share only when every block of plan A is still in `facts.plan`, none is a materialized CTE's definition there
+//! (a pass after the finder can make it one), and each compensation answers its block's types.
 //! `gets` is PlanGets of plan A where `groups` were found. Plan B's block i of a group is plan A's block i only when
 //! it is the same block of the statement: plan B's gets are plan A's shifted by one constant, the block's gets are A's
 //! block's shifted, and their FULL signatures agree; a group that cannot be paired so gets no share.
