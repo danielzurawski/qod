@@ -495,8 +495,9 @@ object DifferentialQueries:
     * groups must stay absent (sh3: two shares, the grouped pair then the scalar pair); a column
     * only one part reads (sh4); grouped parts on one key with other predicates and calls (sh5); one
     * subtree read twice (sh6, a join and an aggregate); parts joining three tables under other
-    * predicates on two of them (sh7). Each with how many consumers each share its facts offer has,
-    * in share id order, so that no case drops out unseen.
+    * predicates on two of them (sh7); DECIMAL columns under BETWEEN with integer bounds, which
+    * DuckDB's binder casts to a wider DECIMAL, a cast that cannot fail (sh8). Each with how many
+    * consumers each share its facts offer has, in share id order, so that no case drops out unseen.
     */
   val Shared: List[(DiffQuery, List[Int])] = List(
     DiffQuery(
@@ -569,11 +570,21 @@ object DifferentialQueries:
         "'AUTOMOBILE' AND o_orderpriority = '3-MEDIUM') AS a3",
       false,
       "sharing"
+    ) -> List(3),
+    DiffQuery(
+      "sh8",
+      "SELECT (SELECT count(*) FROM lineitem WHERE l_quantity BETWEEN l_linenumber AND 20) AS a1, " +
+        "(SELECT sum(l_extendedprice) FROM lineitem WHERE l_extendedprice BETWEEN l_partkey AND " +
+        "30000) AS a2, (SELECT avg(l_discount) FROM lineitem WHERE l_quantity BETWEEN 40 AND " +
+        "l_orderkey) AS a3",
+      false,
+      "sharing"
     ) -> List(3)
   )
 
   /** Statements whose facts must offer no share, with why: a predicate that may raise where the
-    * parts' predicates differ (D4: DuckDB fails closed on arithmetic), and two tables.
+    * parts' predicates differ (D4: DuckDB fails closed on arithmetic), two tables, and a CASE whose
+    * THEN may raise, which a cover would run on another part's rows where its WHEN holds (D4).
     */
   val SharedNot: List[(DiffQuery, String)] = List(
     DiffQuery(
@@ -589,7 +600,14 @@ object DifferentialQueries:
         "FROM orders WHERE o_totalprice < 1000) AS a2",
       false,
       "sharing"
-    ) -> "two tables"
+    ) -> "two tables",
+    DiffQuery(
+      "shn3",
+      "SELECT (SELECT sum(CASE WHEN p_size > 0 THEN CAST(p_container AS INTEGER) ELSE 0 END) " +
+        "FROM part WHERE p_size < 0) AS a1, (SELECT count(*) FROM part WHERE p_size > 10) AS a2",
+      false,
+      "sharing"
+    ) -> "a THEN that can raise on another part's rows (D4)"
   )
 
   /** Queries every run holds, whatever its seed and count: [[Raising]], [[Rollups]], [[OneNode]],

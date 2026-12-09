@@ -635,6 +635,23 @@ int main() {
 		read.clear();
 		Expect(!qod::SubtreeHolds(*clean, none, read, [](const duckdb::Expression &e) { return qod::MayRaise(e); }),
 		       "a comparison and an IS NULL over columns raise nothing");
+		// A cast raises only when DuckDB bound it able to fail; a CASE node raises nothing of its own, its parts
+		// judged on their own.
+		auto may_raise = [&](const std::string &sql) {
+			auto plan = con.context->ExtractPlan(sql);
+			read.clear();
+			return qod::SubtreeHolds(*plan, none, read, [](const duckdb::Expression &e) { return qod::MayRaise(e); });
+		};
+		Expect(!may_raise("SELECT a FROM r WHERE CAST(a AS DECIMAL(18,2)) > 1.5 OR a IS NULL"),
+		       "a comparison over a widening cast raises nothing");
+		Expect(!may_raise("SELECT CAST(a AS DECIMAL(18,2)) AS d, TRY_CAST(b AS INTEGER) AS i FROM r"),
+		       "a widening cast and a TRY_CAST of built-in types raise nothing");
+		Expect(may_raise("SELECT a FROM r WHERE CAST(a AS TINYINT) > 1 OR a IS NULL"),
+		       "a comparison over a narrowing cast may raise");
+		Expect(!may_raise("SELECT CASE WHEN a > 1 THEN b ELSE 'none' END AS c FROM r"),
+		       "a CASE whose parts raise nothing raises nothing");
+		Expect(may_raise("SELECT CASE WHEN a > 1 THEN CAST(b AS INTEGER) ELSE 0 END AS c FROM r"),
+		       "a CASE whose THEN may raise may raise");
 		con.Rollback();
 	}
 

@@ -26,14 +26,21 @@ bool IsVolatileCall(const duckdb::Expression &expr);
 //! and BETWEEN as functions, of their own expression types.
 bool IsRaiseFreeTest(const duckdb::Expression &expr);
 
-//! Whether `expr` is a column reference, a constant or a test IsRaiseFreeTest names: an operand such a test reads
-//! without raising.
+//! Whether `expr` is DuckDB's own cast (CastFun, with valid bind data) bound as unable to throw: its function's error
+//! mode is CANNOT_ERROR, which every place that builds a cast sets from BoundCastCanThrow (a widening cast, a cast to
+//! VARCHAR, a TRY_CAST of built-in types, ...). A TRY_CAST DuckDB marks able to throw (one between alias types, which
+//! an extension implements) is not one. Read for casts only: other functions are CANNOT_ERROR unless they opt out.
+bool IsNonThrowingCast(const duckdb::Expression &expr);
+
+//! Whether `expr` is a column reference, a constant, a test IsRaiseFreeTest names, or an IsNonThrowingCast whose child
+//! is itself one: an operand such a test reads without raising.
 bool IsRaiseFreeOperand(const duckdb::Expression &expr);
 
 //! Whether `expr` may raise when it runs, its children aside (Holds looks at them): anything but a column reference, a
-//! constant, a TRY_CAST, which answers NULL where its cast fails, and a test IsRaiseFreeTest names whose operands are
-//! all IsRaiseFreeOperand. Fail closed: every other expression counts, whatever it calls, a cast that cannot fail
-//! included, and so does such a test over anything else, a TRY_CAST or an implicit cast included.
+//! constant, an IsNonThrowingCast, a CASE whose result type DuckDB's CASE executor fills (it runs each THEN over the
+//! rows its WHEN keeps and the ELSE over the rest, and raises nothing of its own), and a test IsRaiseFreeTest names
+//! whose operands are all IsRaiseFreeOperand. Fail closed: every other expression counts, whatever it calls, a cast
+//! DuckDB bound able to fail included, and so does such a test over anything else, such a cast included.
 bool MayRaise(const duckdb::Expression &expr);
 
 //! Whether an expression of `op` itself, a scan's pushed filters included, holds one `test` answers true for. A

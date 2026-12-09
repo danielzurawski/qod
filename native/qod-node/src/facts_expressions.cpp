@@ -1,5 +1,6 @@
 #include "facts_expressions.hpp"
 
+#include "duckdb/function/scalar/operator_functions.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -44,6 +45,19 @@ bool IsRaiseFreeTest(const Expression &expr) {
 	}
 }
 
+bool IsNonThrowingCast(const Expression &expr) {
+	if (!BoundCastExpression::IsCast(expr)) {
+		return false;
+	}
+	// DuckDB's own __cast (CastFun), told by its bind callback, which only CastFun's function carries, so that its
+	// bind data is a CastFunctionData; every place that builds one sets its error mode from BoundCastCanThrow.
+	static const auto cast_bind = CastFun::GetFunction().GetBindCallback();
+	auto &call = expr.Cast<BoundFunctionExpression>();
+	return call.BindInfo() && call.Function().GetBindCallback() == cast_bind &&
+	       BoundCastExpression::HasValidBindData(call) &&
+	       call.Function().GetErrorMode() == FunctionErrors::CANNOT_ERROR;
+}
+
 bool IsRaiseFreeOperand(const Expression &expr) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_COLUMN_REF:
@@ -51,9 +65,56 @@ bool IsRaiseFreeOperand(const Expression &expr) {
 	case ExpressionClass::BOUND_CONSTANT:
 		return true;
 	default:
-		return IsRaiseFreeTest(expr);
+		break;
+	}
+	if (IsNonThrowingCast(expr)) {
+		// Holds walks the cast's child on its own, so a child that may raise refuses the block anyway; it is asked
+		// here too, to fail closed: an operand is raise-free only when nothing in it raises.
+		return IsRaiseFreeOperand(BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>()));
+	}
+	return IsRaiseFreeTest(expr);
+}
+
+namespace {
+
+//! Whether DuckDB's CASE executor fills a result of `type` from its parts' results without raising: FillSwitch
+//! (execution/expression_executor/execute_case.cpp) throws NotImplementedException for any other physical type, and
+//! recurses into a STRUCT's children and an ARRAY's child. A LIST's child is asked too, to fail closed.
+bool CaseFills(const LogicalType &type) {
+	switch (type.InternalType()) {
+	case PhysicalType::BOOL:
+	case PhysicalType::INT8:
+	case PhysicalType::INT16:
+	case PhysicalType::INT32:
+	case PhysicalType::INT64:
+	case PhysicalType::UINT8:
+	case PhysicalType::UINT16:
+	case PhysicalType::UINT32:
+	case PhysicalType::UINT64:
+	case PhysicalType::INT128:
+	case PhysicalType::UINT128:
+	case PhysicalType::FLOAT:
+	case PhysicalType::DOUBLE:
+	case PhysicalType::INTERVAL:
+	case PhysicalType::VARCHAR:
+		return true;
+	case PhysicalType::STRUCT:
+		for (auto &child : StructType::GetChildTypes(type)) {
+			if (!CaseFills(child.second)) {
+				return false;
+			}
+		}
+		return true;
+	case PhysicalType::LIST:
+		return CaseFills(ListType::GetChildType(type));
+	case PhysicalType::ARRAY:
+		return CaseFills(ArrayType::GetChildType(type));
+	default:
+		return false;
 	}
 }
+
+} // namespace
 
 bool MayRaise(const Expression &expr) {
 	switch (expr.GetExpressionClass()) {
@@ -61,6 +122,10 @@ bool MayRaise(const Expression &expr) {
 	case ExpressionClass::BOUND_REF:
 	case ExpressionClass::BOUND_CONSTANT:
 		return false;
+	case ExpressionClass::BOUND_CASE:
+		// DuckDB runs each THEN over the rows its WHEN keeps and the ELSE over the rest (execute_case.cpp), and the
+		// node itself raises nothing but for a result type it cannot fill. Its parts are judged on their own (Holds).
+		return !CaseFills(expr.GetReturnType());
 	default:
 		break;
 	}
@@ -71,7 +136,7 @@ bool MayRaise(const Expression &expr) {
 		});
 		return !operands_raise_free;
 	}
-	return !(BoundCastExpression::IsCast(expr) && BoundCastExpression::IsTryCast(expr.Cast<BoundFunctionExpression>()));
+	return !IsNonThrowingCast(expr);
 }
 
 bool OperatorHolds(LogicalOperator &op, const ExpressionTest &test) {

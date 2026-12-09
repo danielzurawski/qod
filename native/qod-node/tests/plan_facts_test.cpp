@@ -433,16 +433,19 @@ int main() {
 	              "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM (SELECT k, CAST(name AS INTEGER) "
 	              "AS y FROM nn)) s ON t.k = s.x",
 	              "eliminable_join");
-	// A test that cannot raise itself still counts with a cast under it, an implicit one (a VARCHAR column compared
-	// with a number) and a TRY_CAST included, and a function call counts wherever it is.
+	// A test that cannot raise itself still counts with a cast DuckDB bound able to fail under it, an implicit one (a
+	// VARCHAR column compared with a number) and a narrowing one included, and a function call counts wherever it
+	// is. So does a CASE whose THEN may raise, though its WHEN holds on no row.
 	for (auto sql : {"SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE CAST(name AS INTEGER) "
 	                 "> 0) s ON t.k = s.x",
-	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE TRY_CAST(name AS "
-	                 "INTEGER) > 0) s ON t.k = s.x",
 	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE name = 3) s "
 	                 "ON t.k = s.x",
 	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE upper(name) = 'NAME 3') s "
-	                 "ON t.k = s.x"}) {
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT CAST(k AS TINYINT) AS x FROM nn) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x, CASE WHEN k > 100 THEN "
+	                 "CAST(name AS INTEGER) ELSE 0 END AS y FROM nn) s ON t.k = s.x"}) {
 		ExpectRefusal(con, sql, "eliminable_join");
 	}
 	// Admitted: the side read above the join, a side of columns only, the cast under an inner join, and a side whose
@@ -463,6 +466,19 @@ int main() {
 	                 "ON t.k = s.x",
 	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM u WHERE 3 BETWEEN k AND w) s "
 	                 "ON t.k = s.x"}) {
+		auto kept = FactsOf(con, sql);
+		Expect(RefusalOf(kept).empty(), std::string(sql) + ": refusal " + RefusalOf(kept));
+	}
+	// Admitted too: casts DuckDB bound unable to fail (a widening one, as the side's key and in a test, and a TRY_CAST
+	// of built-in types, which answers NULL where it fails), and a CASE whose parts raise nothing.
+	for (auto sql : {"SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT CAST(k AS BIGINT) AS x FROM nn) s "
+	                 "ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE CAST(k AS "
+	                 "DECIMAL(18,2)) BETWEEN 2 AND 9) s ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x FROM nn WHERE TRY_CAST(name AS "
+	                 "INTEGER) > 0) s ON t.k = s.x",
+	                 "SELECT count(*) AS c FROM t LEFT JOIN (SELECT DISTINCT k AS x, CASE WHEN k > 3 THEN name ELSE "
+	                 "'none' END AS y FROM nn) s ON t.k = s.x"}) {
 		auto kept = FactsOf(con, sql);
 		Expect(RefusalOf(kept).empty(), std::string(sql) + ": refusal " + RefusalOf(kept));
 	}

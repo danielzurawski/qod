@@ -11,6 +11,7 @@
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <utility>
@@ -451,6 +452,88 @@ int main() {
 	same_answers("SELECT x.g, x.c, y.s FROM (SELECT g, count(*) c FROM t WHERE n > 3 GROUP BY g) x FULL JOIN "
 	             "(SELECT g, sum(v) s FROM t WHERE n < 2 GROUP BY g) y ON x.g = y.g",
 	             1, "grouped calls whose residuals are NULL on some rows");
+
+	// D4 over casts: a cast raises only when DuckDB bound it able to fail (its error mode, from BoundCastCanThrow).
+	// DuckDB's BETWEEN binder casts a DECIMAL(7,2) column to DECIMAL(12,2) against integer bounds, a widening cast,
+	// so blocks whose BETWEENs differ share.
+	con.Query("CREATE TABLE d AS SELECT (i % 40)::INTEGER AS qty, ((i * 7) % 20000 / 100)::DECIMAL(7,2) AS lp, "
+	          "((i * 13) % 1500000 / 100)::DECIMAL(7,2) AS ca, ((i * 3) % 10000 / 100)::DECIMAL(7,2) AS wc "
+	          "FROM range(4000) r(i)");
+	same_answers("SELECT (SELECT count(*) FROM d WHERE lp BETWEEN 8 AND 18) a, "
+	             "(SELECT sum(lp) FROM d WHERE lp BETWEEN 90 AND 100) b",
+	             1, "a DECIMAL column under BETWEEN with integer bounds, other ranges");
+	{
+		// Three blocks of one shape, each with a quantity range and an OR of DECIMAL BETWEENs.
+		std::string sql = "SELECT * FROM ";
+		std::vector<std::vector<int>> ranges {{0, 5, 8, 459, 57}, {6, 10, 90, 2323, 31}, {11, 15, 142, 12214, 79}};
+		for (size_t i = 0; i < ranges.size(); i++) {
+			auto &r = ranges[i];
+			auto b = "b" + std::to_string(i + 1);
+			sql += std::string(i ? ", " : "") + "(SELECT avg(lp) " + b + "_lp, count(lp) " + b +
+			       "_cnt, count(DISTINCT lp) " + b + "_cntd FROM d WHERE qty BETWEEN " + std::to_string(r[0]) +
+			       " AND " + std::to_string(r[1]) + " AND (lp BETWEEN " + std::to_string(r[2]) + " AND " +
+			       std::to_string(r[2]) + " + 10 OR ca BETWEEN " + std::to_string(r[3]) + " AND " +
+			       std::to_string(r[3]) + " + 1000 OR wc BETWEEN " + std::to_string(r[4]) + " AND " +
+			       std::to_string(r[4]) + " + 20)) " + b;
+		}
+		same_answers(sql, 1, "averages, counts and distinct counts under DECIMAL BETWEENs, other ranges");
+	}
+	// A cast that may fail stays refused where predicates differ: a narrowing one (v reaches 1248.75, past
+	// DECIMAL(5,2), on the rows the other block reads), whatever the rows of its own block.
+	{
+		auto sql = std::string("SELECT (SELECT sum(CAST(v AS DECIMAL(5,2))) FROM t WHERE k < 100) a, "
+		                       "(SELECT count(*) FROM t WHERE k > 900) b");
+		Expect(GroupsOf(con, sql).empty(), "a narrowing cast where predicates differ: no group");
+		Expect(!con.Query(sql)->HasError(), "a narrowing cast where predicates differ: one node answers");
+	}
+	// So does a TRY_CAST between alias types: an extension implements it, and DuckDB marks it able to throw (a JSON
+	// key that fails a MAP's key type). A TRY_CAST of built-in types, which DuckDB binds unable to fail, groups.
+	{
+		auto loaded = con.Query("LOAD json");
+		if (loaded->HasError()) {
+			auto required = std::getenv("QOD_NODE_REQUIRE_JSON");
+			Expect(!(required && std::string(required) == "1"),
+			       "the json extension loads (QOD_NODE_REQUIRE_JSON=1): " + loaded->GetError());
+			std::cerr << "SKIP the TRY_CAST of an alias type: the json extension does not load" << std::endl;
+		} else {
+			con.Query("CREATE TABLE jt AS SELECT i::BIGINT AS k, ('{\"' || i::VARCHAR || '\": 1}')::JSON AS j "
+			          "FROM range(100) r(i)");
+			Expect(GroupsOf(con, "SELECT (SELECT count(TRY_CAST(j AS MAP(INTEGER, INTEGER))) FROM jt WHERE k < 10) a, "
+			                     "(SELECT count(*) FROM jt WHERE k > 50) b")
+			           .empty(),
+			       "a TRY_CAST of an alias type where predicates differ: no group");
+			Expect(GroupsOf(con, "SELECT (SELECT count(TRY_CAST(k AS INTEGER)) FROM jt WHERE k < 10) a, "
+			                     "(SELECT count(*) FROM jt WHERE k > 50) b") == Groups {{2, false}},
+			       "a TRY_CAST of built-in types where predicates differ: one group");
+		}
+	}
+
+	// D4 over CASE: the node runs each THEN over the rows its WHEN keeps and the ELSE over the rest, and raises
+	// nothing of its own, so a CASE whose parts raise nothing shares.
+	same_answers("SELECT (SELECT sum(CASE WHEN n > 3 THEN v ELSE 0 END) FROM t WHERE k < 600) a, "
+	             "(SELECT count(*) FROM t WHERE k > 300) b",
+	             1, "a CASE argument whose parts raise nothing, other predicates");
+	same_answers("SELECT x.g, x.s, y.c FROM (SELECT g, sum(CASE WHEN n > 3 THEN v ELSE 0 END) s FROM t WHERE k < 500 "
+	             "GROUP BY g) x FULL JOIN (SELECT g, count(*) c FROM t WHERE k > 700 GROUP BY g) y ON x.g = y.g",
+	             1, "grouped, a CASE argument whose parts raise nothing, other predicates");
+	// A THEN that may raise stays refused, though its WHEN holds on no row of its own block: a cover runs the WHEN
+	// over every block's rows, so the THEN over rows of another block where it holds.
+	Expect(GroupsOf(con, "SELECT (SELECT sum(CASE WHEN k > 0 THEN CAST(g AS INTEGER) ELSE 0 END) FROM t "
+	                     "WHERE k < 0) a, (SELECT count(*) FROM t WHERE k > 10) b")
+	           .empty(),
+	       "a THEN that may raise, its block with no row: no group");
+	con.Query("CREATE TABLE cs AS SELECT i::BIGINT AS a, (999 - i)::BIGINT AS b, 'x' || i::VARCHAR AS s "
+	          "FROM range(1000) r(i)");
+	{
+		auto sql = std::string("SELECT (SELECT sum(CASE WHEN a > b THEN CAST(s AS INTEGER) ELSE 0 END) FROM cs "
+		                       "WHERE a < b) x, (SELECT count(*) FROM cs WHERE a > b) y");
+		Expect(GroupsOf(con, sql).empty(), "a THEN that may raise where its block's WHEN never holds: no group");
+		Expect(!con.Query(sql)->HasError(),
+		       "a THEN that may raise where its block's WHEN never holds: one node answers");
+	}
+	same_answers("SELECT (SELECT sum(CASE WHEN a > b THEN a ELSE 0 END) FROM cs WHERE a < b) x, "
+	             "(SELECT count(*) FROM cs WHERE a > b) y",
+	             1, "the same blocks with a THEN that raises nothing");
 
 	// A predicate over two columns is also pushed into the get as a multi-column filter, which only prunes row groups
 	// whose zone maps exclude it (the predicate stays in the filter above). One block's must not prune the cover: with
