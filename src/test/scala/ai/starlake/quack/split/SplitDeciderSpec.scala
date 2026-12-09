@@ -64,7 +64,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
   private val Accepted =
     Files.readString(TpchStageGraphsSpec.FactsDir.resolve("q01.facts"))
   private val Facts        = TpchStageGraphsSpec.facts("q01")
-  private val Plan         = EnginePlan(ScheduleSpec.golden("q01"), 1.0, Map.empty)
+  private val Plan         = EnginePlan(ScheduleSpec.golden("q01"), 1.0, Map.empty, 3L << 30)
   private val RefusedFacts = s"""{"v":${PlanFacts.Version},"refusal":"caller_time_travel"}"""
 
   // One ask on an int64 key: KeyRangeSql.read reads its answer's bounds as that type's keys.
@@ -973,6 +973,25 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     h.decide().map(_.reason) shouldBe Some("would_split")
     (System.nanoTime() - start).nanos should be < 1900.millis
     h.keyRangeArgs.get._4 should be <= 1000.millis
+    h.finishedWith.asScala.toList shouldBe List(Map.empty)
+  }
+
+  it should "give the read half of what the facts call left of the planning bound, when that is less" in {
+    // The bound is min(planTimeoutMs / 2, (deadline - now) / 2), the deadline the facts call's
+    // start plus planTimeoutMs. A facts call of 800 ms within 2 s leaves at most 1.2 s: the read
+    // gets at most 600 ms, not half the bound (1 s), so a read of 900 ms is cut, the plan made in
+    // time without its range.
+    val h = new Harness(
+      cfg = SplitConfig(planTimeoutMs = 2000),
+      answer = IO.sleep(800.millis).as(PlanningAnswer.Answered(Accepted)),
+      measured = true,
+      rangeSql = Some(RangeSql),
+      keyRows = IO.sleep(900.millis).as(Answered10To20)
+    )
+    h.decide().map(_.reason) shouldBe Some("would_split")
+    val bound = h.keyRangeArgs.get._4
+    bound should be > Duration.Zero
+    bound should be <= 600.millis
     h.finishedWith.asScala.toList shouldBe List(Map.empty)
   }
 

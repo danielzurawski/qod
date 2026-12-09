@@ -152,6 +152,10 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       shapeShown: Boolean = true,
       plannedBytes: Map[Int, Double] = Map.empty,
       bytesRead: Option[Long] = Some(4L << 30),
+      /** The bytes the plan reads ([[EnginePlan.readBytes]]); None: the decision's `bytesRead`, as
+        * a plan no key range narrowed reads.
+        */
+      readBytes: Option[Long] = None,
       graph: StageGraph = Graph,
       facts: PlanFacts = Facts
   ):
@@ -209,7 +213,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
             Decision.copy(bytesRead = bytesRead),
             EnginePlanned(
               facts,
-              EnginePlan(graph, 1.0, plannedBytes),
+              EnginePlan(graph, 1.0, plannedBytes, readBytes.orElse(bytesRead).getOrElse(0L)),
               snapshot,
               plannedNodes.getOrElse(nodeCount)
             ),
@@ -499,6 +503,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       task: (String, NodePrincipal, String) => IO[TaskAnswer] = (_, p, _) => IO.pure(sentAll(p)),
       plannedBytes: Map[Int, Double] = Map.empty,
       bytesRead: Option[Long] = Some(4L << 30),
+      readBytes: Option[Long] = None,
       engine: EngineConfig = EngineConfig()
   ): Harness =
     new Harness(
@@ -506,6 +511,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       task = task,
       plannedBytes = plannedBytes,
       bytesRead = bytesRead,
+      readBytes = readBytes,
       engine = engine,
       graph = Partials,
       facts = PartialsFacts
@@ -579,6 +585,43 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       bytesRead = Some(128L << 30)
     )
     h.run() shouldBe a[SplitRunResult.Answered[?]]
+  }
+
+  it should "judge a gather by the bytes its plan reads, which a key range narrowed, not the whole facts" in {
+    // The decision measured 128 GiB, the whole facts; the plan, narrowed by a key range, reads 16
+    // GiB: e1's limit is a quarter of the 16 GiB, 4 GiB, not of the 128 GiB (32 GiB). Stage 1's
+    // first task sends e1 5 GiB, its others never answer. A short run timeout ends a run the guard
+    // misses with run_timeout, which fails the match.
+    val appender = new ListAppender[ILoggingEvent]
+    val logger   = LoggerFactory.getLogger(classOf[EngineRunner]).asInstanceOf[LogbackLogger]
+    val level    = logger.getLevel
+    appender.start()
+    logger.addAppender(appender)
+    logger.setLevel(ch.qos.logback.classic.Level.WARN)
+    try
+      val h = partials(
+        task = (_, p, sql) =>
+          if sql.startsWith("S0") then IO.pure(sentAll(p))
+          else if sql == "S1T0" then IO.pure(sending(p, 5L << 30))
+          else IO.never,
+        plannedBytes = Map(0 -> 1.0e6, 1 -> 1.0e6),
+        bytesRead = Some(128L << 30),
+        readBytes = Some(16L << 30),
+        engine = EngineConfig(runTimeoutSec = 2)
+      )
+      h.run() match
+        case SplitRunResult.Rerun(EngineReasons.GatherOverrun, _) => ()
+        case other => fail(s"not a gather overrun: $other")
+      h.cooled shouldBe true
+      appender.list.asScala.toList
+        .filter(_.getLevel == ch.qos.logback.classic.Level.WARN)
+        .map(_.getFormattedMessage) shouldBe List(
+        s"engine run $RunId: gather 1 received ${5L << 30} bytes, past its limit of ${4L << 30}" +
+          " bytes; the statement reruns on one node"
+      )
+    finally
+      logger.detachAppender(appender)
+      logger.setLevel(level)
   }
 
   it should "never judge a gather the plan holds no figure for" in {

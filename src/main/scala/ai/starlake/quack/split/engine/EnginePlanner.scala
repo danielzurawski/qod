@@ -2,22 +2,30 @@ package ai.starlake.quack.split.engine
 
 import ai.starlake.quack.split.{ShapeStats, SplitCatalogReads}
 
-/** A distributed plan: its stage graph, the seconds the cost model predicts for it, and the bytes
-  * it priced each exchange at by exchange id ([[Assembly.plannedBytes]]; none for an exchange a CTE
+/** A distributed plan: its stage graph, the seconds the cost model predicts for it, the bytes it
+  * priced each exchange at by exchange id ([[Assembly.plannedBytes]]; none for an exchange a CTE
   * definition feeds), which the run holds every gather closing a partial aggregate to
-  * ([[GatherGuard]]).
+  * ([[GatherGuard]]), and `readBytes`, the bytes of files the plan reads: those of the leaves its
+  * search ran over, after pruning and after its key ranges (with no range, the leaves as measured,
+  * so [[EnginePlanning.bytesRead]]), which the guard judges those gathers' share against.
   */
-final case class EnginePlan(graph: StageGraph, predictedSec: Double, plannedBytes: Map[Int, Double])
+final case class EnginePlan(
+    graph: StageGraph,
+    predictedSec: Double,
+    plannedBytes: Map[Int, Double],
+    readBytes: Long
+)
 
 /** The planner's answer: the predicted seconds on one node (None when the statement's tables could
-  * not be measured), the bytes its gets read after pruning (None likewise), and the plan, or why
-  * there is none: a refusal code of the facts, `facts_unreadable` (an answer that could not be
-  * read, or facts that break the format's invariants), `plan_too_deep` (operators or column lineage
-  * deeper than [[PlanFacts.MaxDepth]]), `facts_too_large` (text past [[PlanFacts.MaxTextBytes]], or
-  * a join past [[PlanFacts.MaxJoinConditions]] conditions), `nodes_busy`, `unknown_size`,
-  * `multi_catalog`, `delim_join`, `no_plan`, `too_many_stages`, `invalid_graph` (a graph breaking
-  * the format's rules or not running the facts whole) or `one_node_cheaper`. Each is a refusal: the
-  * statement stays on one node.
+  * not be measured), the bytes its gets read after pruning and before any key range, the whole
+  * facts one node reads (None likewise), and the plan, or why there is none: a refusal code of the
+  * facts, `facts_unreadable` (an answer that could not be read, or facts that break the format's
+  * invariants), `plan_too_deep` (operators or column lineage deeper than [[PlanFacts.MaxDepth]]),
+  * `facts_too_large` (text past [[PlanFacts.MaxTextBytes]], or a join past
+  * [[PlanFacts.MaxJoinConditions]] conditions), `nodes_busy`, `unknown_size`, `multi_catalog`,
+  * `delim_join`, `no_plan`, `too_many_stages`, `invalid_graph` (a graph breaking the format's rules
+  * or not running the facts whole) or `one_node_cheaper`. Each is a refusal: the statement stays on
+  * one node.
   */
 final case class EnginePlanning(
     oneNodeSec: Option[Double],
@@ -144,7 +152,8 @@ object EnginePlanner:
   /** The second step: the facts' leaves narrowed to the key ranges `ranges` answers (by the ask's
     * position in `prepared.asks`, as [[KeyRangeSql.read]] answers), searched and judged, every read
     * of a fact keeping its ranges; one node's seconds and the bytes read are the unnarrowed leaves'
-    * (one node reads the whole facts). With no range it searches the leaves as measured and no read
+    * (one node reads the whole facts), the plan's [[EnginePlan.readBytes]] the narrowed leaves'
+    * (what the distributed run reads). With no range it searches the leaves as measured and no read
     * keeps anything. A failure of the catalog while narrowing is not an answer: it throws out of
     * [[Leaves.narrowed]], for the caller to map.
     */
@@ -165,7 +174,8 @@ object EnginePlanner:
         predicted,
         oneNode,
         p.settings,
-        Assembly.plannedBytes(best.plan, ctes, keeps)
+        Assembly.plannedBytes(best.plan, ctes, keeps),
+        leaves.bytesRead
       )
     }
     EnginePlanning(Some(oneNode), outcome, Some(p.leaves.bytesRead))
@@ -194,13 +204,14 @@ object EnginePlanner:
       predictedSec: Double,
       oneNodeSec: Double,
       settings: EngineSettings,
-      plannedBytes: Map[Int, Double]
+      plannedBytes: Map[Int, Double],
+      readBytes: Long
   ): Either[String, EnginePlan] =
     if graph.stages.size > settings.maxStages then Left("too_many_stages")
     else if StageGraph.check(graph).isDefined || runsWhole(facts, graph).isDefined then
       Left("invalid_graph")
     else if predictedSec >= oneNodeSec then Left("one_node_cheaper")
-    else Right(EnginePlan(graph, predictedSec, plannedBytes))
+    else Right(EnginePlan(graph, predictedSec, plannedBytes, readBytes))
 
   /** Whether `graph` runs the facts whole, as the first gap: every operator the statement reaches
     * runs in exactly one stage whole, or partial in one stage and final in a later one; nothing

@@ -23,14 +23,17 @@ object GatherGuard:
     */
   val FloorBytes: Long = 1L << 30
 
-  /** The share of the statement's bytes read (its files' bytes after pruning) any gather may hold:
-    * past it, the one task reading the gather holds a large share of the statement's whole input. A
-    * gather of narrow keys that do not shrink (TPC-DS q97) stays well under it and keeps its gain.
+  /** The share of the bytes the distributed plan reads (its files' bytes after pruning and after
+    * its key ranges, [[EnginePlan.readBytes]]) any gather may hold: past it, the one task reading
+    * the gather holds a large share of the run's whole input. A gather of narrow keys that do not
+    * shrink (TPC-DS q97) stays well under it and keeps its gain. Not the statement's unnarrowed
+    * bytes ([[EnginePlanning.bytesRead]]): a key range keeping a quarter of a fact or less would
+    * put that share past everything the run reads, and the guard would never end it.
     */
   val ReadShare: Double = 0.25
 
   /** The most bytes (as DuckDB holds them) a gather planned at `planned` bytes may receive, in a
-    * statement that reads `bytesRead` bytes of files.
+    * plan that reads `bytesRead` bytes of files (after pruning and after its key ranges).
     */
   def limit(planned: Double, bytesRead: Long): Double =
     math.max(FloorBytes.toDouble, math.max(planned * Slack, bytesRead * ReadShare))
@@ -43,7 +46,8 @@ object GatherGuard:
     * exchange ([[RunState.exchangeBytes]]). Only a gather whose producing stage's root runs in
     * [[OpMode.Partial]] is judged: never one whose producer's root runs whole, nor one `planned`
     * holds no figure for (one a CTE definition feeds), nor any gather when the bytes read are
-    * unknown, nor a hash, range or broadcast exchange.
+    * unknown, nor a hash, range or broadcast exchange. `bytesRead` is what the plan reads, after
+    * its key ranges ([[EnginePlan.readBytes]]).
     */
   def overrun(
       graph: StageGraph,

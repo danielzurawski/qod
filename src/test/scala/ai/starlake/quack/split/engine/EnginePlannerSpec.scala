@@ -1185,10 +1185,9 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       )
       .outcome
       .fold(r => fail(r), _.graph)
-    EnginePlanner.judge(facts, g, 1.0, 100.0, EngineSettings.Default, Map(0 -> 1.0)) shouldBe Right(
-      EnginePlan(g, 1.0, Map(0 -> 1.0))
-    )
-    EnginePlanner.judge(facts, g, 100.0, 1.0, EngineSettings.Default, Map.empty) shouldBe Left(
+    EnginePlanner.judge(facts, g, 1.0, 100.0, EngineSettings.Default, Map(0 -> 1.0), 5L) shouldBe
+      Right(EnginePlan(g, 1.0, Map(0 -> 1.0), 5L))
+    EnginePlanner.judge(facts, g, 100.0, 1.0, EngineSettings.Default, Map.empty, 5L) shouldBe Left(
       "one_node_cheaper"
     )
     val (stage, dropped) = g.stages.flatMap { s =>
@@ -1203,7 +1202,15 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       g.stages.updated(stage.id, stage.copy(ops = stage.ops.filterNot(_ == dropped)))
     )
     StageGraph.check(lost) shouldBe None
-    EnginePlanner.judge(facts, lost, 1.0, 100.0, EngineSettings.Default, Map.empty) shouldBe Left(
+    EnginePlanner.judge(
+      facts,
+      lost,
+      1.0,
+      100.0,
+      EngineSettings.Default,
+      Map.empty,
+      5L
+    ) shouldBe Left(
       "invalid_graph"
     )
 
@@ -1363,6 +1370,24 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     // The narrowed fact's four files spread over at most four tasks, none of them empty by its range.
     reads.flatMap(_.cut).foreach(_.ranges.size should be <= 4)
     EnginePlanner.narrowedLeaves(prepared, Map(0 -> range)).byOp(0).kept.size shouldBe 4
+
+  it should "answer the bytes its plan reads: the narrowed leaves' with a range, the measured ones' with none" in:
+    val answer   = Right(FactsAnswer.Described(KeyRangeFixture.joined()))
+    val settings = KeyRangeFixture.Settings
+    val prepared =
+      EnginePlanner.prepare(answer, KeyRangeFixture.Catalog, "memory", 7L, 8, settings, Cost) match
+        case EngineStep.Measured(p, _) => p
+        case other                     => fail(s"not measured: $other")
+    val range =
+      KeyRange.Within(Bound(BigDecimal(1001), "1001"), Bound(BigDecimal(1365), "1365"))
+    val ranged   = EnginePlanner.finish(prepared, Map(0 -> range))
+    val narrowed = EnginePlanner.narrowedLeaves(prepared, Map(0 -> range)).bytesRead
+    val read     = ranged.outcome.fold(r => fail(s"refused: $r"), _.readBytes)
+    read shouldBe narrowed
+    read should be < ranged.bytesRead.get
+    ranged.bytesRead shouldBe Some(prepared.leaves.bytesRead)
+    val whole = EnginePlanner.finish(prepared, Map.empty)
+    whole.outcome.fold(r => fail(s"refused: $r"), _.readBytes) shouldBe whole.bytesRead.get
 
   it should "keep a fact whose range holds no key to no row" in:
     val answer   = Right(FactsAnswer.Described(KeyRangeFixture.joined()))
