@@ -16,13 +16,20 @@ namespace qod {
 
 enum class SignatureForm { SKELETON, FULL };
 
+//! Whether `op` is an operator of an SPJ region: a get, a filter, a projection, a cross product or an inner comparison
+//! join. The one definition of the region, read by BlockSignature's skeleton and the shared scans' blocks.
+bool IsSpj(const duckdb::LogicalOperator &op);
+
 //! The canonical text of the subtree at `op`. Table indexes are renumbered in the order a post-order walk registers
 //! them (children first, left to right, then the operator's own), so two subtrees with the same shape over the same
 //! tables print the same text whatever indexes their binders gave them.
 //! A get's column prints as the table's own column (`#<table>.p<column>`), so scans of one table reading other
-//! columns print alike. SKELETON leaves out the columns a get reads, every get's table filters, the expressions of
-//! every filter operator (its position stays) and every aggregate call (its groups stay). FULL prints all of it, a
-//! get's columns as a set. Names (catalog, schema, table, function) print double-quoted, their quotes doubled. DuckDB's
+//! columns print alike. SKELETON reads `op` as a block: `op` itself and the SPJ region under it (the operators IsSpj
+//! answers true for, reached from `op` through such operators). In them it leaves out the columns a get reads, every
+//! get's table filters, the expressions of every filter operator (its position stays) and every aggregate call (its
+//! groups stay). A subtree hanging below the region (a child of one of them that IsSpj answers false for, with all
+//! under it) is an opaque leaf, compared whole: SKELETON prints it as FULL does. FULL prints all of it, a get's
+//! columns as a set. Names (catalog, schema, table, function) print double-quoted, their quotes doubled. DuckDB's
 //! own cast (the __cast function) prints by the types it casts between, TRY or not, and the cast set that bound it,
 //! when both types are a scalar type with no parameters, a DECIMAL or a VARCHAR (its collation printed). A part the
 //! printer does not read fully (a function with any other bind data, a cast from or to another type, a volatile

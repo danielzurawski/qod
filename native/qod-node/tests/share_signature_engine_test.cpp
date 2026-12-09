@@ -73,6 +73,23 @@ Signatures Of(duckdb::Connection &con, const std::string &sql) {
 	con.Rollback();
 	return out;
 }
+
+//! The skeleton and full signatures of `sql`'s ungrouped aggregates (the outer ones of the cases below), in post-order.
+Signatures Ungrouped(duckdb::Connection &con, const std::string &sql) {
+	con.BeginTransaction();
+	auto facts = qod::PlanForFacts(*con.context, sql);
+	Signatures out;
+	if (facts.refusal.empty()) {
+		for (auto *aggregate : Aggregates(*facts.plan)) {
+			if (aggregate->Cast<duckdb::LogicalAggregate>().groups.empty()) {
+				out.skeleton.push_back(qod::BlockSignature(*aggregate, qod::SignatureForm::SKELETON));
+				out.full.push_back(qod::BlockSignature(*aggregate, qod::SignatureForm::FULL));
+			}
+		}
+	}
+	con.Rollback();
+	return out;
+}
 } // namespace
 
 int main() {
@@ -244,6 +261,25 @@ int main() {
 	                          "FROM t WHERE k > 20 GROUP BY CAST(k AS INTEGER)) y ON x.c = y.c");
 	Expect(cast_group.skeleton.size() == 2 && cast_group.skeleton[0] == cast_group.skeleton[1],
 	       "aggregates grouping by the same cast, other predicates and calls: one skeleton");
+
+	// A subtree below a block's SPJ region (an operator IsSpj answers false for, and all under it) is an opaque leaf:
+	// the skeleton prints it in full, so blocks whose opaque leaves differ have other skeletons.
+	auto opaque_other = Ungrouped(con, "SELECT (SELECT count(*) FROM (SELECT g, sum(k) s FROM t WHERE k < 10 GROUP BY g) "
+	                                   "WHERE s > 0) a, (SELECT count(*) FROM (SELECT g, sum(k) s FROM t WHERE k > 500 "
+	                                   "GROUP BY g) WHERE s > 0) b");
+	Expect(opaque_other.skeleton.size() == 2 && opaque_other.skeleton[0] != opaque_other.skeleton[1],
+	       "opaque leaves with other predicates: other skeletons");
+	auto opaque_same = Ungrouped(con, "SELECT (SELECT count(*) FROM (SELECT g, sum(k) s FROM t WHERE k < 10 GROUP BY g) "
+	                                  "WHERE s > 0) a, (SELECT count(*) FROM (SELECT g, sum(k) s FROM t WHERE k < 10 "
+	                                  "GROUP BY g) WHERE s > 5) b");
+	Expect(opaque_same.skeleton.size() == 2 && opaque_same.skeleton[0] == opaque_same.skeleton[1],
+	       "identical opaque leaves under other region predicates: one skeleton");
+	Expect(opaque_same.full.size() == 2 && opaque_same.full[0] != opaque_same.full[1], "and other full signatures");
+	auto opaque_join = Ungrouped(con, "SELECT (SELECT count(*) FROM u JOIN (SELECT k, sum(v) s FROM t WHERE k < 10 "
+	                                  "GROUP BY k) x ON u.k = x.k) a, (SELECT count(*) FROM u JOIN (SELECT k, sum(v) s "
+	                                  "FROM t WHERE k > 50 GROUP BY k) x ON u.k = x.k) b");
+	Expect(opaque_join.skeleton.size() == 2 && opaque_join.skeleton[0] != opaque_join.skeleton[1],
+	       "a join to opaque leaves with other predicates: other skeletons");
 
 	if (failures) {
 		std::cerr << failures << " failure(s)" << std::endl;

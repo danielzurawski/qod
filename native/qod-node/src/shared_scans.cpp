@@ -3,9 +3,8 @@
 #include "facts_expressions.hpp"
 #include "share_signature.hpp"
 
-#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
-#include "duckdb/planner/operator/logical_comparison_join.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -17,21 +16,6 @@ namespace qod {
 using namespace duckdb;
 
 namespace {
-
-//! An operator of an SPJ region: a get, a filter, a projection, a cross product or an inner comparison join.
-bool IsSpj(const LogicalOperator &op) {
-	switch (op.type) {
-	case LogicalOperatorType::LOGICAL_GET:
-	case LogicalOperatorType::LOGICAL_FILTER:
-	case LogicalOperatorType::LOGICAL_PROJECTION:
-	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
-		return true;
-	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		return op.Cast<LogicalComparisonJoin>().join_type == JoinType::INNER;
-	default:
-		return false;
-	}
-}
 
 //! An aggregate of one grouping set at most and no GROUPING call.
 bool IsPlainAggregate(const LogicalOperator &op) {
@@ -65,8 +49,8 @@ bool HoldsForbidden(LogicalOperator &op) {
 //! D4 at one region operator: whether what it runs over every row of a cover raises nothing. An aggregate's calls run
 //! over the rows their FILTER keeps, which are exactly the consumer's own rows, so a call itself (a sum that overflows,
 //! say) raises in the cover exactly when it raises in the consumer. What runs over every row is checked: the groups,
-//! each call's arguments (DuckDB computes them in a projection below the aggregate, for every row) and each call's
-//! FILTER. Any other operator: every expression it holds, a get's table filters included.
+//! each call's arguments (DuckDB computes them in a projection below the aggregate, for every row), its FILTER and its
+//! ORDER BY keys. Any other operator: every expression it holds, a get's table filters included.
 bool RaiseFreeAt(LogicalOperator &op) {
 	ExpressionTest may_raise = [](const Expression &e) { return MayRaise(e); };
 	if (op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
@@ -79,13 +63,13 @@ bool RaiseFreeAt(LogicalOperator &op) {
 		}
 	}
 	for (auto &expr : aggregate.expressions) {
-		auto &call = expr->Cast<BoundAggregateExpression>();
-		for (auto &child : call.GetChildren()) {
-			if (Holds(*child, may_raise)) {
-				return false;
-			}
-		}
-		if (call.GetFilter() && Holds(*call.GetFilter(), may_raise)) {
+		// Every expression of the call but the call itself: its arguments, its FILTER and its ORDER BY keys, which
+		// DuckDB also computes below the aggregate, over every row (BindSortedAggregate).
+		bool raises = false;
+		ExpressionIterator::EnumerateChildren(*expr, [&](const Expression &child) {
+			raises = raises || Holds(child, may_raise);
+		});
+		if (raises) {
 			return false;
 		}
 	}

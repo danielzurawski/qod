@@ -133,6 +133,24 @@ bool IsBuiltInCast(const BoundFunctionExpression &call) {
 	       call.GetChildren().size() == 1 && BoundCastExpression::HasValidBindData(call);
 }
 
+} // namespace
+
+bool IsSpj(const LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_GET:
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+		return true;
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		return op.Cast<LogicalComparisonJoin>().join_type == JoinType::INNER;
+	default:
+		return false;
+	}
+}
+
+namespace {
+
 class Printer {
 public:
 	explicit Printer(SignatureForm form) : form_(form) {
@@ -143,8 +161,16 @@ public:
 	std::map<idx_t, LogicalGet *> gets;
 
 	std::string Operator(LogicalOperator &op) {
+		// In SKELETON, `op` is in the block's region; a child IsSpj answers false for hangs below the region, an opaque
+		// leaf printed whole, as FULL prints it, its tables registered in the same walk order.
 		std::string children;
 		for (auto &child : op.children) {
+			if (form_ == SignatureForm::SKELETON && !IsSpj(*child)) {
+				form_ = SignatureForm::FULL;
+				children += Operator(*child) + ";";
+				form_ = SignatureForm::SKELETON;
+				continue;
+			}
 			children += Operator(*child) + ";";
 		}
 		for (auto index : op.GetTableIndex()) {
