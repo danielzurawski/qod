@@ -68,8 +68,9 @@
   (`QOD_SPLIT_MIN_SECONDS`, `QOD_SPLIT_MIN_GAIN`, learned rates). Every task runs as the caller,
   under the caller's grants and column and row policies, and reads the same DuckLake snapshot; a
   run that fails before its answer's first byte reruns the statement on one node. Off by default,
-  per pool: `qod pool set-split --split`, `POST /api/pool/setSplit`, MCP `set_pool_split`, or
-  `split` on `pool/create`; `QOD_SPLIT_ENABLED=false` turns it off on every pool. Settings in the
+  per pool: `qod pool set-split --split`, `POST /api/pool/setSplit`, MCP `set_pool_split`, the
+  "Distributed queries" box on the console's pool page and pool create form, or `split` on
+  `pool/create`; `QOD_SPLIT_ENABLED=false` turns it off on every pool. Settings in the
   `split` (`QOD_SPLIT_*`) and `engine` (`QOD_ENGINE_*`) blocks, metrics `qod_split_*` and
   `qod_engine_*`. Nodes exchange rows on their node port plus one: on a fleet, open it between the
   servers (a worker container publishes both ports); the chart's NetworkPolicies open it between
