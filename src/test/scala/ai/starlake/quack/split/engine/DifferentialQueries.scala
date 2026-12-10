@@ -270,7 +270,10 @@ object DifferentialQueries:
     * with `=` or `IS NOT DISTINCT FROM`, then use the join's keys: merged (COALESCE or a CASE form)
     * and partitioned or grouped on, counted by the sides that hold the row, or one side's key
     * partitioned on. Windows order by the merged keys with their default frame, which gives peers
-    * one value, so every answer is deterministic. From their own stream of the seed, so the other
+    * one value, so every answer is deterministic. The two window shapes are read by one row
+    * ([[fingerprinted]]: their row count, a fingerprint of every row and the sum of each window
+    * column), so the rows gathered at the end are few and a window can run where the full join
+    * placed its rows, every row still checked. From their own stream of the seed, so the other
     * families do not move. One of `sources` must have a decimal column.
     */
   private def fullJoins(seed: Long, n: Int, sources: List[Source]): List[DiffQuery] =
@@ -295,8 +298,13 @@ object DifferentialQueries:
       val sql    = rnd.nextInt(4) match
         case 0 =>
           val order = if keys.size > 1 then " ORDER BY m2" else ""
-          s"SELECT *, max(xv) OVER (PARTITION BY m1$order) AS mx, " +
-            s"sum(yv) OVER (PARTITION BY m1$order) AS sy FROM $inner"
+          val cols  = keys.indices.toList.map(j => s"m${j + 1}") ++ List("xv", "yv", "mx", "sy")
+          fingerprinted(
+            s"SELECT *, max(xv) OVER (PARTITION BY m1$order) AS mx, " +
+              s"sum(yv) OVER (PARTITION BY m1$order) AS sy FROM $inner",
+            cols,
+            List("mx", "sy")
+          )
         case 1 =>
           "SELECT sum(CASE WHEN x.k1 IS NOT NULL AND y.k1 IS NULL THEN 1 ELSE 0 END) AS a1, " +
             "sum(CASE WHEN x.k1 IS NULL AND y.k1 IS NOT NULL THEN 1 ELSE 0 END) AS a2, " +
@@ -306,10 +314,24 @@ object DifferentialQueries:
           val ms = keys.indices.map(j => s"m${j + 1}").mkString(", ")
           s"SELECT $ms, count(*) AS a1, sum(xv) AS a2, sum(yv) AS a3 FROM $inner GROUP BY $ms"
         case _ =>
-          "SELECT x.k1 AS k1, y.k1 AS k2, x.v AS xv, count(*) OVER (PARTITION BY x.k1) AS n, " +
-            s"sum(y.v) OVER (PARTITION BY y.k1) AS sy FROM $from"
+          fingerprinted(
+            "SELECT x.k1 AS k1, y.k1 AS k2, x.v AS xv, count(*) OVER (PARTITION BY x.k1) AS n, " +
+              s"sum(y.v) OVER (PARTITION BY y.k1) AS sy FROM $from",
+            List("k1", "k2", "xv", "n", "sy"),
+            List("n", "sy")
+          )
       DiffQuery(f"f$i%04d", sql, false, "fulljoin")
     }
+
+  /** `sql` read by one row: its row count, the sum of each of `sums` (its columns), and a
+    * fingerprint of its rows, `fp`, the sum of each row's hash over `cols` (every column `sql`
+    * answers, in order). The sum is the same whatever the rows' order and counts each row as often
+    * as it comes, so a row wrong in any column, lost or doubled changes the answer.
+    */
+  private def fingerprinted(sql: String, cols: List[String], sums: List[String]): String =
+    val summed = sums.zipWithIndex.map((c, i) => s"sum($c) AS b${i + 2}")
+    ("count(*) AS b1" :: summed ++ List(s"sum(hash(${cols.mkString(", ")})) AS fp"))
+      .mkString("SELECT ", ", ", s" FROM ($sql) w")
 
   /** Queries whose parts read one of TPC-H's sources under other predicates and calls: three shapes
     * in turn, then [[JoinedCount]] of a fourth. Two to five scalar subqueries over it; two to four
@@ -776,70 +798,134 @@ object DifferentialQueries:
     * the CASE IS NOT NULL form on two keys (fj1); COALESCE with the right side first (fj2); the
     * CASE IS NULL form under a GROUP BY (fj3); keys that are NULL in some groups of both sides,
     * compared with `=` (each side's NULL group unmatched, both merged to NULL, fj4) and with IS NOT
-    * DISTINCT FROM (matched, fj5). Each statement is read by an aggregate of one row over every
-    * column it answers, as q51's top-n reads its window: the rows gathered at the end are then few,
-    * so the window over the merged column (fj3: its GROUP BY) runs where the full join placed its
-    * rows. Were its rows the answer, the plan would gather its input rather than its output (no
-    * more rows, one column fewer), so it would run in one task and no answer would check the merged
-    * placement.
+    * DISTINCT FROM (matched, fj5). Each statement is read by an aggregate of one row, as q51's
+    * top-n reads its window: its row count, sums of its columns and a fingerprint of its rows
+    * (`fp`, the sum of each row's hash over every column it answers, so a row wrong in any column,
+    * lost or doubled changes the answer). The rows gathered at the end are then few, so the window
+    * over the merged column (fj3: its GROUP BY) runs where the full join placed its rows. Were its
+    * rows the answer, the plan would gather its input rather than its output (no more rows, one
+    * column fewer), so it would run in one task and no answer would check the merged placement; the
+    * statements as written are answer checks too ([[MergedAsWritten]]).
     */
   val Merged: List[DiffQuery] = List(
     DiffQuery(
       "fj1",
-      "SELECT count(*) AS b1, count(m1) AS b2, count(m2) AS b3, sum(xc) AS b4, sum(yc) AS b5 " +
-        "FROM (SELECT * FROM (SELECT CASE WHEN x.k1 IS NOT NULL THEN x.k1 ELSE y.k1 END AS m1, " +
-        "CASE WHEN x.k2 IS NOT NULL THEN x.k2 ELSE y.k2 END AS m2, x.c AS xc, y.c AS yc FROM " +
-        "(SELECT l_partkey AS k1, l_shipdate AS k2, sum(sum(l_quantity)) OVER (PARTITION BY " +
-        "l_partkey ORDER BY l_shipdate) AS c FROM lineitem WHERE l_shipmode = 'MAIL' GROUP BY 1, " +
-        "2) x FULL JOIN (SELECT l_partkey AS k1, l_shipdate AS k2, sum(sum(l_quantity)) OVER " +
-        "(PARTITION BY l_partkey ORDER BY l_shipdate) AS c FROM lineitem WHERE l_shipmode = " +
-        "'SHIP' GROUP BY 1, 2) y ON x.k1 = y.k1 AND x.k2 = y.k2) j QUALIFY max(xc) OVER " +
-        "(PARTITION BY m1 ORDER BY m2) > coalesce(yc, 0)) w",
+      "SELECT count(*) AS b1, count(m1) AS b2, count(m2) AS b3, sum(xc) AS b4, sum(yc) AS b5, " +
+        "sum(hash(m1, m2, xc, yc)) AS fp FROM (SELECT * FROM (SELECT CASE WHEN x.k1 IS NOT NULL " +
+        "THEN x.k1 ELSE y.k1 END AS m1, CASE WHEN x.k2 IS NOT NULL THEN x.k2 ELSE y.k2 END AS " +
+        "m2, x.c AS xc, y.c AS yc FROM (SELECT l_partkey AS k1, l_shipdate AS k2, " +
+        "sum(sum(l_quantity)) OVER (PARTITION BY l_partkey ORDER BY l_shipdate) AS c FROM " +
+        "lineitem WHERE l_shipmode = 'MAIL' GROUP BY 1, 2) x FULL JOIN (SELECT l_partkey AS k1, " +
+        "l_shipdate AS k2, sum(sum(l_quantity)) OVER (PARTITION BY l_partkey ORDER BY " +
+        "l_shipdate) AS c FROM lineitem WHERE l_shipmode = 'SHIP' GROUP BY 1, 2) y ON x.k1 = " +
+        "y.k1 AND x.k2 = y.k2) j QUALIFY max(xc) OVER (PARTITION BY m1 ORDER BY m2) > " +
+        "coalesce(yc, 0)) w",
       false,
       "fulljoin"
     ),
     DiffQuery(
       "fj2",
-      "SELECT count(*) AS b1, count(m) AS b2, sum(xs) AS b3, sum(yn) AS b4, sum(t) AS b5 FROM " +
-        "(SELECT m, xs, yn, sum(xs) OVER (PARTITION BY m) AS t FROM (SELECT COALESCE(y.k1, x.k1) " +
-        "AS m, x.s AS xs, y.n AS yn FROM (SELECT o_custkey AS k1, sum(o_totalprice) AS s FROM " +
-        "orders WHERE o_orderpriority = '1-URGENT' GROUP BY 1) x FULL JOIN (SELECT o_custkey AS " +
-        "k1, count(*) AS n FROM orders WHERE o_orderstatus = 'F' GROUP BY 1) y ON x.k1 = y.k1) " +
-        "j) w",
+      "SELECT count(*) AS b1, count(m) AS b2, sum(xs) AS b3, sum(yn) AS b4, sum(t) AS b5, " +
+        "sum(hash(m, xs, yn, t)) AS fp FROM (SELECT m, xs, yn, sum(xs) OVER (PARTITION BY m) AS " +
+        "t FROM (SELECT COALESCE(y.k1, x.k1) AS m, x.s AS xs, y.n AS yn FROM (SELECT o_custkey " +
+        "AS k1, sum(o_totalprice) AS s FROM orders WHERE o_orderpriority = '1-URGENT' GROUP BY " +
+        "1) x FULL JOIN (SELECT o_custkey AS k1, count(*) AS n FROM orders WHERE o_orderstatus = " +
+        "'F' GROUP BY 1) y ON x.k1 = y.k1) j) w",
       false,
       "fulljoin"
     ),
     DiffQuery(
       "fj3",
-      "SELECT count(*) AS b1, count(m) AS b2, sum(a1) AS b3, sum(a2) AS b4 FROM (SELECT m, " +
-        "count(*) AS a1, sum(xs) AS a2 FROM (SELECT CASE WHEN x.k1 IS NULL THEN y.k1 ELSE x.k1 " +
-        "END AS m, x.s AS xs FROM (SELECT l_suppkey AS k1, sum(l_extendedprice) AS s FROM " +
-        "lineitem WHERE l_returnflag = 'R' GROUP BY 1) x FULL JOIN (SELECT l_suppkey AS k1, " +
-        "sum(l_tax) AS s FROM lineitem WHERE l_quantity < 10 GROUP BY 1) y ON x.k1 = y.k1) j " +
-        "GROUP BY m) w",
+      "SELECT count(*) AS b1, count(m) AS b2, sum(a1) AS b3, sum(a2) AS b4, sum(hash(m, a1, a2)) " +
+        "AS fp FROM (SELECT m, count(*) AS a1, sum(xs) AS a2 FROM (SELECT CASE WHEN x.k1 IS NULL " +
+        "THEN y.k1 ELSE x.k1 END AS m, x.s AS xs FROM (SELECT l_suppkey AS k1, " +
+        "sum(l_extendedprice) AS s FROM lineitem WHERE l_returnflag = 'R' GROUP BY 1) x FULL " +
+        "JOIN (SELECT l_suppkey AS k1, sum(l_tax) AS s FROM lineitem WHERE l_quantity < 10 GROUP " +
+        "BY 1) y ON x.k1 = y.k1) j GROUP BY m) w",
       false,
       "fulljoin"
     ),
     DiffQuery(
       "fj4",
-      "SELECT count(*) AS b1, count(m) AS b2, sum(xc) AS b3, sum(yc) AS b4, sum(t) AS b5 FROM " +
-        "(SELECT m, xc, yc, sum(xc) OVER (PARTITION BY m) AS t FROM (SELECT COALESCE(x.k1, y.k1) " +
-        "AS m, x.c AS xc, y.c AS yc FROM (SELECT CAST(CASE WHEN o_orderkey % 5 = 0 THEN NULL " +
-        "ELSE o_orderkey % 100 END AS BIGINT) AS k1, count(*) AS c FROM orders GROUP BY 1) x " +
-        "FULL JOIN (SELECT CAST(CASE WHEN l_orderkey % 7 = 0 THEN NULL ELSE l_orderkey % 100 END " +
-        "AS BIGINT) AS k1, count(*) AS c FROM lineitem GROUP BY 1) y ON x.k1 = y.k1) j) w",
+      "SELECT count(*) AS b1, count(m) AS b2, sum(xc) AS b3, sum(yc) AS b4, sum(t) AS b5, " +
+        "sum(hash(m, xc, yc, t)) AS fp FROM (SELECT m, xc, yc, sum(xc) OVER (PARTITION BY m) AS " +
+        "t FROM (SELECT COALESCE(x.k1, y.k1) AS m, x.c AS xc, y.c AS yc FROM (SELECT CAST(CASE " +
+        "WHEN o_orderkey % 5 = 0 THEN NULL ELSE o_orderkey % 100 END AS BIGINT) AS k1, count(*) " +
+        "AS c FROM orders GROUP BY 1) x FULL JOIN (SELECT CAST(CASE WHEN l_orderkey % 7 = 0 THEN " +
+        "NULL ELSE l_orderkey % 100 END AS BIGINT) AS k1, count(*) AS c FROM lineitem GROUP BY " +
+        "1) y ON x.k1 = y.k1) j) w",
       false,
       "fulljoin"
     ),
     DiffQuery(
       "fj5",
-      "SELECT count(*) AS b1, count(m) AS b2, sum(xc) AS b3, sum(yc) AS b4, sum(t) AS b5 FROM " +
-        "(SELECT m, xc, yc, sum(xc) OVER (PARTITION BY m) AS t FROM (SELECT COALESCE(x.k1, y.k1) " +
-        "AS m, x.c AS xc, y.c AS yc FROM (SELECT CAST(CASE WHEN o_orderkey % 5 = 0 THEN NULL " +
-        "ELSE o_orderkey % 100 END AS BIGINT) AS k1, count(*) AS c FROM orders GROUP BY 1) x " +
-        "FULL JOIN (SELECT CAST(CASE WHEN l_orderkey % 7 = 0 THEN NULL ELSE l_orderkey % 100 END " +
-        "AS BIGINT) AS k1, count(*) AS c FROM lineitem GROUP BY 1) y ON x.k1 IS NOT DISTINCT " +
-        "FROM y.k1) j) w",
+      "SELECT count(*) AS b1, count(m) AS b2, sum(xc) AS b3, sum(yc) AS b4, sum(t) AS b5, " +
+        "sum(hash(m, xc, yc, t)) AS fp FROM (SELECT m, xc, yc, sum(xc) OVER (PARTITION BY m) AS " +
+        "t FROM (SELECT COALESCE(x.k1, y.k1) AS m, x.c AS xc, y.c AS yc FROM (SELECT CAST(CASE " +
+        "WHEN o_orderkey % 5 = 0 THEN NULL ELSE o_orderkey % 100 END AS BIGINT) AS k1, count(*) " +
+        "AS c FROM orders GROUP BY 1) x FULL JOIN (SELECT CAST(CASE WHEN l_orderkey % 7 = 0 THEN " +
+        "NULL ELSE l_orderkey % 100 END AS BIGINT) AS k1, count(*) AS c FROM lineitem GROUP BY " +
+        "1) y ON x.k1 IS NOT DISTINCT FROM y.k1) j) w",
+      false,
+      "fulljoin"
+    )
+  )
+
+  /** [[Merged]]'s statements as written, each answering its own rows: answer checks only, their
+    * facts and plans not asserted. Their windows' (fj3w: GROUP BY's) output is the answer, so the
+    * cost gathers it, or their input, into one task.
+    */
+  val MergedAsWritten: List[DiffQuery] = List(
+    DiffQuery(
+      "fj1w",
+      "SELECT * FROM (SELECT CASE WHEN x.k1 IS NOT NULL THEN x.k1 ELSE y.k1 END AS m1, CASE WHEN " +
+        "x.k2 IS NOT NULL THEN x.k2 ELSE y.k2 END AS m2, x.c AS xc, y.c AS yc FROM (SELECT " +
+        "l_partkey AS k1, l_shipdate AS k2, sum(sum(l_quantity)) OVER (PARTITION BY l_partkey " +
+        "ORDER BY l_shipdate) AS c FROM lineitem WHERE l_shipmode = 'MAIL' GROUP BY 1, 2) x FULL " +
+        "JOIN (SELECT l_partkey AS k1, l_shipdate AS k2, sum(sum(l_quantity)) OVER (PARTITION BY " +
+        "l_partkey ORDER BY l_shipdate) AS c FROM lineitem WHERE l_shipmode = 'SHIP' GROUP BY 1, " +
+        "2) y ON x.k1 = y.k1 AND x.k2 = y.k2) j QUALIFY max(xc) OVER (PARTITION BY m1 ORDER BY " +
+        "m2) > coalesce(yc, 0)",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fj2w",
+      "SELECT m, xs, yn, sum(xs) OVER (PARTITION BY m) AS t FROM (SELECT COALESCE(y.k1, x.k1) AS " +
+        "m, x.s AS xs, y.n AS yn FROM (SELECT o_custkey AS k1, sum(o_totalprice) AS s FROM " +
+        "orders WHERE o_orderpriority = '1-URGENT' GROUP BY 1) x FULL JOIN (SELECT o_custkey AS " +
+        "k1, count(*) AS n FROM orders WHERE o_orderstatus = 'F' GROUP BY 1) y ON x.k1 = y.k1) j",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fj3w",
+      "SELECT m, count(*) AS a1, sum(xs) AS a2 FROM (SELECT CASE WHEN x.k1 IS NULL THEN y.k1 " +
+        "ELSE x.k1 END AS m, x.s AS xs FROM (SELECT l_suppkey AS k1, sum(l_extendedprice) AS s " +
+        "FROM lineitem WHERE l_returnflag = 'R' GROUP BY 1) x FULL JOIN (SELECT l_suppkey AS k1, " +
+        "sum(l_tax) AS s FROM lineitem WHERE l_quantity < 10 GROUP BY 1) y ON x.k1 = y.k1) j " +
+        "GROUP BY m",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fj4w",
+      "SELECT m, xc, yc, sum(xc) OVER (PARTITION BY m) AS t FROM (SELECT COALESCE(x.k1, y.k1) AS " +
+        "m, x.c AS xc, y.c AS yc FROM (SELECT CAST(CASE WHEN o_orderkey % 5 = 0 THEN NULL ELSE " +
+        "o_orderkey % 100 END AS BIGINT) AS k1, count(*) AS c FROM orders GROUP BY 1) x FULL " +
+        "JOIN (SELECT CAST(CASE WHEN l_orderkey % 7 = 0 THEN NULL ELSE l_orderkey % 100 END AS " +
+        "BIGINT) AS k1, count(*) AS c FROM lineitem GROUP BY 1) y ON x.k1 = y.k1) j",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fj5w",
+      "SELECT m, xc, yc, sum(xc) OVER (PARTITION BY m) AS t FROM (SELECT COALESCE(x.k1, y.k1) AS " +
+        "m, x.c AS xc, y.c AS yc FROM (SELECT CAST(CASE WHEN o_orderkey % 5 = 0 THEN NULL ELSE " +
+        "o_orderkey % 100 END AS BIGINT) AS k1, count(*) AS c FROM orders GROUP BY 1) x FULL " +
+        "JOIN (SELECT CAST(CASE WHEN l_orderkey % 7 = 0 THEN NULL ELSE l_orderkey % 100 END AS " +
+        "BIGINT) AS k1, count(*) AS c FROM lineitem GROUP BY 1) y ON x.k1 IS NOT DISTINCT FROM " +
+        "y.k1) j",
       false,
       "fulljoin"
     )
@@ -892,8 +978,9 @@ object DifferentialQueries:
     * (fp12, a NOT EXISTS) and a mark join (fp13, an EXISTS read as a value) on two pairs, grouped
     * on one pair's column; a DISTINCT over three columns under a GROUP BY two of them (fp14); fp6's
     * window (fp15) and fp4's distinct (fp16) read by an aggregate of one row. fp7, fp9, fp15 and
-    * fp16 end in such an aggregate, over every column, as [[Merged]]'s statements do and for the
-    * same reason: their window or distinct then runs where its input is placed, not in one task.
+    * fp16 end in such an aggregate, with a fingerprint of the rows it reads, as [[Merged]]'s
+    * statements do and for the same reason: their window or distinct then runs where its input is
+    * placed, not in one task.
     */
   val Partitionings: List[DiffQuery] = List(
     DiffQuery(
@@ -951,13 +1038,13 @@ object DifferentialQueries:
     DiffQuery(
       "fp7",
       "SELECT count(*) AS b1, count(m) AS b2, sum(xs) AS b3, sum(ys) AS b4, sum(zc) AS b5, " +
-        "sum(t) AS b6 FROM (SELECT m, xs, ys, zc, sum(xs) OVER (PARTITION BY m) AS t FROM " +
-        "(SELECT COALESCE(x.k1, y.k1) AS m, x.s AS xs, y.s AS ys FROM (SELECT l_partkey AS k1, " +
-        "sum(l_quantity) AS s FROM lineitem WHERE l_shipmode = 'AIR' AND l_quantity < 10 GROUP " +
-        "BY 1) x FULL JOIN (SELECT l_partkey AS k1, sum(l_tax) AS s FROM lineitem WHERE " +
-        "l_shipmode = 'RAIL' AND l_quantity > 40 GROUP BY 1) y ON x.k1 = y.k1) j JOIN (SELECT " +
-        "ps_partkey AS k1, ps_suppkey % 2 AS k2, count(*) AS zc FROM partsupp WHERE ps_availqty " +
-        "< 5000 GROUP BY 1, 2) z ON j.m = z.k1) w",
+        "sum(t) AS b6, sum(hash(m, xs, ys, zc, t)) AS fp FROM (SELECT m, xs, ys, zc, sum(xs) " +
+        "OVER (PARTITION BY m) AS t FROM (SELECT COALESCE(x.k1, y.k1) AS m, x.s AS xs, y.s AS ys " +
+        "FROM (SELECT l_partkey AS k1, sum(l_quantity) AS s FROM lineitem WHERE l_shipmode = " +
+        "'AIR' AND l_quantity < 10 GROUP BY 1) x FULL JOIN (SELECT l_partkey AS k1, sum(l_tax) " +
+        "AS s FROM lineitem WHERE l_shipmode = 'RAIL' AND l_quantity > 40 GROUP BY 1) y ON x.k1 " +
+        "= y.k1) j JOIN (SELECT ps_partkey AS k1, ps_suppkey % 2 AS k2, count(*) AS zc FROM " +
+        "partsupp WHERE ps_availqty < 5000 GROUP BY 1, 2) z ON j.m = z.k1) w",
       false,
       "fulljoin"
     ),
@@ -971,9 +1058,9 @@ object DifferentialQueries:
     ),
     DiffQuery(
       "fp9",
-      "SELECT count(*) AS b1, sum(m) AS b2, sum(t) AS b3 FROM (SELECT k1, k2, m, sum(m) OVER " +
-        "(PARTITION BY k1) AS t FROM (SELECT l_suppkey AS k1, l_shipmode AS k2, " +
-        "median(l_quantity) AS m FROM lineitem GROUP BY 1, 2) q) w",
+      "SELECT count(*) AS b1, sum(m) AS b2, sum(t) AS b3, sum(hash(k1, k2, m, t)) AS fp FROM " +
+        "(SELECT k1, k2, m, sum(m) OVER (PARTITION BY k1) AS t FROM (SELECT l_suppkey AS k1, " +
+        "l_shipmode AS k2, median(l_quantity) AS m FROM lineitem GROUP BY 1, 2) q) w",
       false,
       "fulljoin"
     ),
@@ -1018,28 +1105,30 @@ object DifferentialQueries:
     ),
     DiffQuery(
       "fp15",
-      "SELECT count(*) AS b1, sum(a1) AS b2, sum(a2) AS b3 FROM (SELECT l_orderkey, " +
-        "l_linenumber, sum(l_quantity) OVER (PARTITION BY l_orderkey, l_suppkey) AS a1, count(*) " +
-        "OVER (PARTITION BY l_orderkey) AS a2 FROM lineitem WHERE l_shipmode = 'MAIL') w",
+      "SELECT count(*) AS b1, sum(a1) AS b2, sum(a2) AS b3, sum(hash(l_orderkey, l_linenumber, " +
+        "a1, a2)) AS fp FROM (SELECT l_orderkey, l_linenumber, sum(l_quantity) OVER (PARTITION " +
+        "BY l_orderkey, l_suppkey) AS a1, count(*) OVER (PARTITION BY l_orderkey) AS a2 FROM " +
+        "lineitem WHERE l_shipmode = 'MAIL') w",
       false,
       "fulljoin"
     ),
     DiffQuery(
       "fp16",
-      "SELECT count(*) AS b1, count(k1) AS b2, count(k3) AS b3 FROM (SELECT DISTINCT k1, k3 FROM " +
-        "(SELECT l_returnflag AS k1, l_linestatus AS k2, l_shipmode AS k3, sum(l_quantity) AS s " +
-        "FROM lineitem GROUP BY 1, 2, 3) q WHERE s > 1000) w",
+      "SELECT count(*) AS b1, count(k1) AS b2, count(k3) AS b3, sum(hash(k1, k3)) AS fp FROM " +
+        "(SELECT DISTINCT k1, k3 FROM (SELECT l_returnflag AS k1, l_linestatus AS k2, l_shipmode " +
+        "AS k3, sum(l_quantity) AS s FROM lineitem GROUP BY 1, 2, 3) q WHERE s > 1000) w",
       false,
       "fulljoin"
     )
   )
 
   /** Queries every run holds, whatever its seed and count: [[Raising]], [[Rollups]], [[OneNode]],
-    * [[Reruns]], [[Shared]], [[SharedNot]], [[Merged]], [[MergedNot]], then [[Partitionings]].
+    * [[Reruns]], [[Shared]], [[SharedNot]], [[Merged]], [[MergedAsWritten]], [[MergedNot]], then
+    * [[Partitionings]].
     */
   val Always: List[DiffQuery] =
     Raising ++ Rollups ++ OneNode.map(_._1) ++ Reruns.map(_._1) ++ Shared.map(_._1) ++
-      SharedNot.map(_._1) ++ Merged ++ MergedNot.map(_._1) ++ Partitionings
+      SharedNot.map(_._1) ++ Merged ++ MergedAsWritten ++ MergedNot.map(_._1) ++ Partitionings
 
   /** TPC-H's tables, as dbgen generates them. */
   lazy val Tpch: Schema = Schema(
