@@ -196,9 +196,11 @@ know `qod_session` and is never routed to either. Nor is a node of an earlier no
 refuses every handle of another version, the probe's included (and a protocol 14 node refuses theirs).
 The handle carries a required `task` (`NodeTask`): `""` for an ordinary statement, and `"facts"` for
 the facts call of the distributed engine ("Distributed queries" below), which qod-node answers with the
-statement's plan facts (format 5, `kPlanFactsVersion`: each filter operator's
+statement's plan facts (format 6, `kPlanFactsVersion`: each filter operator's
 column-against-constant conjuncts as `terms`, each get's `rowFiltered`, which the hash leaves out,
-and `shares`, the candidate shared scans ("Shared scans" below), described after the root;
+`merge` on a projection's column that is the first non-NULL of two columns of its own type
+(`COALESCE(a, b)` or its two `CASE` forms; "Windows and full joins split by key" below), and
+`shares`, the candidate shared scans ("Shared scans" below), described after the root;
 `plan_facts.hpp`: the statement planned again without the node's policy insertion, DuckDB's
 optimizer restricted to `FactsOptimizerHandling`'s allowlist) once it was decided like any
 statement, one row under the column `plan_facts`; a facts call does not run the statement. A handle
@@ -1188,9 +1190,14 @@ from history: every decision then reads the configured rate and 256 MiB/s. Group
 does not know (owner ruling): DuckDB counts a key's distinct values only on its own tables, so over a
 DuckLake table it estimates a GROUP BY at half its input rows (an expression) or all of them (a
 column), and over any table when the key is an aggregate's result. An estimate of at least half the
-input, the half rounded down, reads as unknown (`CostModel.groupsUnknown`): each task's partial is
-then priced at no more than its rows and `CostModel.AssumedGroups` (100,000), and the exchange and
-the final stage from that; a lower estimate is used as it is. No setting changes it. The risk: a
+input, the half rounded down, reads as unknown (`CostModel.groupsUnknown`): the partials are then
+priced at their expected rows (`CostModel.partialRows`, the least expected cost of Chu, Halpern and
+Seshadri, PODS 1999): the assumed bound, each task's partial at no more than its rows and
+`CostModel.AssumedGroups` (100,000), plus `CostModel.UnknownGroupsWeight` (1%) of the gap up to the
+most the input allows (DuckDB's estimate of the groups per task, at most the input's rows), and the
+exchange, the final stage and the gather guard's planned bytes from that, so a plan that gathers the
+partials into one task pays for the chance that the groups do not shrink; a lower estimate is used
+as it is. No setting changes either constant. The risk: a
 GROUP BY on a nearly unique key, an id over a large table, is distributed and shuffles every row,
 which may take longer than one node would. A split grouping-sets aggregate is priced as a GROUP BY at
 its finest grouping and its final's work over the sets is not, so a rollup over a nearly unique key
@@ -1256,6 +1263,36 @@ ranges, before the key ranges' own fallback and before one node (`EnginePlanning
 shared `invalid_graph` is still logged at ERROR). The writer refuses a share the facts do not offer
 (`bad stage graph: shared`). Sharing never crosses a statement, so never a principal, a snapshot or
 a policy set. Each task applies the node's policies when it binds, the cover's scans included.
+
+**Windows and full joins split by key** (`split.engine.Placement`, `Search`). A full join whose two
+inputs are hashed alike on its plain equality pairs places its rows by each pair merged
+(`HashKey.merges`): a matched row's two values are equal, and a row one side alone holds sits where
+that side's value hashes, so every row sits where the first non-NULL of the pair hashes. A
+projection column merging that pair (its facts' `merge`, in either order) carries the placement, so
+a window, an aggregate or a distinct on it runs where the join ran. A merge alone covers nothing,
+and a range placement under a full join is opaque; a `COALESCE` left inside an aggregate's key
+expression is an expression key and plans as before. `PlanFacts.check` refuses a `merge` naming
+other than two distinct columns before it, of its type, that its projection's child outputs
+(`facts_unreadable`). An aggregate, a window, a distinct or an equality join also hashes on each
+nonempty strict subset of its keys that another operator's keys come from (`Search.lineage`: back
+through `from`, a compensation's copies, a merged column's two columns and the plain pairs of inner
+joins), at most `Search.MaxSubsets` (8) per operator, the larger first, each in its keys' order
+(Selinger et al.'s interesting orders, as partitionings; Zhou, Larson and Chaiken, ICDE 2010). An
+aggregate offers its input hashed on such a subset and run whole, and its partials hashed on it into
+the final: the writer (`CheckPartialAggregate`) accepts a partial aggregate hashed on a nonempty
+subsequence of its groups, in their order, each as its group's type, as each group's partials still
+meet in one task, where the final regroups them by every group. Grouping-sets aggregates still
+gather their partials. A window whose calls partition differently hashes on the column keys every
+call shares, and gathers when they share none. With the groups unknown, an aggregate's partials are
+priced at their expected rows ("The cost model" above: the assumed bound plus 1%
+(`CostModel.UnknownGroupsWeight`) of the gap up to the most the input allows), so a plan that
+gathers them into one task pays for the chance that they do not shrink. The stage graph stays
+format 3: a writer of an earlier build refuses a partial hashed on some of its groups
+(`bad stage graph`), an error and never a wrong answer. The planner trace is a test tool:
+`QOD_PLAN_TRACE=q51,q97 sbt "testOnly *TpcdsPlanTraceSpec"` writes `target/plan-trace/<query>.txt`
+for each TPC-DS query it names (the alternatives each search priced, then the planner's answer),
+planned from the recorded SF1000 facts as `TpcdsKeyRangesSpec` plans them; with no
+`QOD_PLAN_TRACE` it cancels.
 
 **The run** (`split.engine.EngineRunner`, its node calls `edge.quack.QuackEngineNodes`). In order:
 the coordinator and idle nodes that exchange are claimed (`held`, which routing ignores; fewer than 2
