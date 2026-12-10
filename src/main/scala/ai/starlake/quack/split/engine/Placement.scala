@@ -104,12 +104,12 @@ object Placement:
     * placed by the plain pairs hashed as its type whose sides the two inputs' keys hold, merged,
     * never by either side's column. Correct because a matched row's two values are equal, and a row
     * one side alone holds has NULL on the other and sits where that side's value hashes (Volcano
-    * and Cascades: the property a full join delivers). A key no such pair holds, a range, or any
-    * other placement, is opaque.
+    * and Cascades: the property a full join delivers). Over inputs not co-located, a key no such
+    * pair holds, a range or any other placement, the output is opaque.
     */
   def fullJoined(left: Placement, right: Placement, pairs: List[KeyPair]): Placement =
     (left, right) match
-      case (Hash(lk), Hash(rk)) if lk.nonEmpty && lk.size == rk.size =>
+      case (Hash(lk), Hash(rk)) if colocated(left, right, pairs) =>
         val keys = lk.zip(rk).map { (l, r) =>
           val merges = pairs.collect {
             case p if p.plain && p.hashType == l.typeName && l.cols(p.left) && r.cols(p.right) =>

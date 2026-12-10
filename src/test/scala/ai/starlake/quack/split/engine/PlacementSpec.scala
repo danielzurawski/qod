@@ -109,6 +109,22 @@ class PlacementSpec extends AnyFlatSpec with Matchers:
     ) shouldBe
       Opaque
 
+  it should "be opaque over inputs that are not co-located, whatever pair their keys hold" in:
+    val pair = KeyPair(1, None, 7, None, "BIGINT")
+    // The right key holds the pair's column, hashed as another type: its rows sit elsewhere.
+    fullJoined(
+      Hash(List(HashKey(Set(1), "BIGINT"))),
+      Hash(List(HashKey(Set(7), "VARCHAR"))),
+      List(pair)
+    ) shouldBe Opaque
+    // Key lists of different sizes, or empty.
+    fullJoined(
+      Hash(List(HashKey(Set(1), "BIGINT"))),
+      Hash(List(HashKey(Set(7), "BIGINT"), HashKey(Set(8), "BIGINT"))),
+      List(pair)
+    ) shouldBe Opaque
+    fullJoined(Hash(Nil), Hash(Nil), List(pair)) shouldBe Opaque
+
   "KeyPair.plain" should "hold only when neither side is cast" in:
     KeyPair(1, None, 7, None, "BIGINT").plain shouldBe true
     KeyPair(1, Some("BIGINT"), 7, None, "BIGINT").plain shouldBe false
