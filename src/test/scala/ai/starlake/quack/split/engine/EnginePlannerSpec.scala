@@ -914,6 +914,103 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     )
     stage.ops should contain allOf (StageOp(l.op, OpMode.Final), StageOp(r.op, OpMode.Final))
 
+  /** A sum over big grouped on (g, x), 500,000 known groups, read by the operator `above` builds
+    * over it: the facts (that operator projected) and the sum.
+    */
+  def underSum(above: (FactsBuilder, Node) => Node): (PlanFacts, Node) =
+    val b   = new FactsBuilder
+    val big = b.get("big", BigCols, BigRows)
+    val sum = b.aggregate(
+      big,
+      List(big.cols(1), big.cols(3)),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows / 400
+    )
+    val top = above(b, sum)
+    (b.build(b.projection(top, top.cols)), sum)
+
+  it should "offer no subset for a rollup or a join that only broadcasts or gathers" in:
+    // Neither partitions on g (D3): a rollup's partials always gather, and a null-aware join only
+    // broadcasts or gathers. The same operators partitioning on g prompt the sum's subset (g).
+    def grouped(sets: Option[List[List[Int]]])(b: FactsBuilder, sum: Node): Node =
+      b.aggregate(
+        sum,
+        List(sum.cols(0)),
+        List(("sum", Some(sum.cols(2)), false)),
+        1000,
+        sets = sets
+      )
+    def marked(nullAware: Boolean)(b: FactsBuilder, sum: Node): Node =
+      val big3 = b.get("big3", Big3Cols, BigRows)
+      b.join(
+        "mark",
+        sum,
+        big3,
+        List(sum.cols(0) -> big3.cols(1)),
+        BigRows / 400,
+        nullAware = nullAware
+      )
+    List[(String, (FactsBuilder, Node) => Node, Boolean)](
+      ("an aggregate on g", grouped(None), true),
+      ("a rollup on g", grouped(Some(List(List(0), Nil))), false),
+      ("a mark join on g", marked(nullAware = false), true),
+      ("a null-aware mark join on g", marked(nullAware = true), false)
+    ).foreach { (what, above, offered) =>
+      val (facts, sum) = underSum(above)
+      withClue(s"$what: ")(hashedKeyCounts(facts, sum.op).contains(1) shouldBe offered)
+    }
+
+  it should "offer a window whose calls differ the keys they share, never their union" in:
+    // The count groups on (g, x, v) (big is cut on k, which no group is); the window's calls
+    // partition on (g, x) and (g, v), whose union is every group, or on (g) and (g, x), whose union
+    // (g, x) is a strict subset. Either way the window hashes on g alone: the partials hashed on g
+    // into the final, which the window partitions in place. The union is no key it partitions on.
+    List(
+      (cols: List[Int]) => List(List(cols(0), cols(1)), List(cols(0), cols(2))),
+      (cols: List[Int]) => List(List(cols(0)), List(cols(0), cols(1)))
+    ).zipWithIndex.foreach { (partitions, i) =>
+      val b     = new FactsBuilder
+      val big   = b.get("big", BigCols, BigRows)
+      val keys  = List(big.cols(1), big.cols(3), big.cols(2))
+      val count = b.aggregate(big, keys, List(("count_star", None, false)), BigRows / 400)
+      val win   = b.window(count, partitions(count.cols))
+      val facts = b.build(summed(b, win, count.cols(3)))
+      val g     = graph(facts)
+      val stage = holding(g, win.op)
+      withClue(s"calls $i: ") {
+        stage.ops should contain(StageOp(count.op, OpMode.Final))
+        keyed(g, stage) shouldBe List(ExchangeKind.Hash -> List(count.cols(0)))
+        if i == 1 then hashedKeyCounts(facts, count.op) should not contain 2
+      }
+    }
+
+  it should "offer no subset of a join's pairs for an operator keyed on a cast pair's cast side" in:
+    // big4.i = big.g, i cast to BIGINT, and big4.w = big.v. Rows hashed on the cast pair sit by
+    // i's BIGINT cast, which keeps no group of the INTEGER i together (covers): an aggregate on i
+    // prompts no subset of the pairs, one on g, the pair's uncast side, does.
+    List(true, false).foreach { onCast =>
+      val b     = new FactsBuilder
+      val big4  = b.get("big4", Big4Cols, BigRows)
+      val big   = b.get("big", BigCols, BigRows)
+      val plain = Condition(
+        "=",
+        Some(FactKey.Col(big4.cols(1), None)),
+        Some(FactKey.Col(big.cols(2), None)),
+        Some("DECIMAL(15,2)"),
+        Nil
+      )
+      val on     = List(castPair(big4.cols(0), big.cols(1), intLeft = true), plain)
+      val joined = b.joinOn("inner", big4, big, on, BigRows)
+      val key    = if onCast then big4.cols(0) else big.cols(1)
+      val median =
+        b.aggregate(joined, List(key), List(("median", Some(big.cols(2)), false)), 1000)
+      val facts = b.build(b.projection(median, median.cols))
+      withClue(s"keyed on the cast side: $onCast: ") {
+        hashedKeyCounts(facts, joined.op) should contain(2)
+        hashedKeyCounts(facts, joined.op).contains(1) shouldBe !onCast
+      }
+    }
+
   it should "hash a DISTINCT ON on its keys and a DISTINCT on all its columns" in:
     val b     = new FactsBuilder
     val big   = b.get("big", BigCols, BigRows)
@@ -2009,6 +2106,12 @@ object EnginePlannerSpec:
       case EngineStep.Measured(p, _) => p
       case other                     => fail(s"not measured: $other")
     EnginePlanner.searchOver(prepared, prepared.leaves).fold(r => fail(r), _.chosen)
+
+  /** The number of keys of each hash placement the search kept for operator `op`. */
+  def hashedKeyCounts(facts: PlanFacts, op: Int): List[Int] =
+    searched(facts).search.alternativesOf(op).map(_.dist).collect {
+      case Dist.Spread(_, Placement.Hash(keys)) => keys.size
+    }
 
   /** The stage running operator `op` whole. */
   def holding(g: StageGraph, op: Int): Stage =

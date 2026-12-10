@@ -415,8 +415,8 @@ final class Search(
           )
     }
 
-  /** The key columns `o` partitions on: an equality join's columns, a group's input column, a
-    * window partition's and a distinct's columns.
+  /** The key columns `o` names: an equality join's columns, a group's input column, a window
+    * partition's and a distinct's columns (what a CTE reference offers hashes on, [[keyColumns]]).
     */
   private def directKeys(o: FactOp): Set[Int] =
     o.body match
@@ -473,13 +473,30 @@ final class Search(
   private lazy val keyColumns: Set[Int] =
     lineage(facts.operators.toList.flatMap(directKeys).toSet, partners = false)
 
-  /** Each operator that partitions, with the columns its keys come from ([[lineage]] across inner
-    * join pairs too): an operator below that hashes on just those of its keys leaves its rows where
-    * this one needs them (Selinger et al.'s interesting orders, as partitionings).
+  /** The key columns `o` partitions on as the search plans it: an equality join's pairs, none when
+    * it only broadcasts or gathers (a null-aware join, or one of no known type); a plain
+    * aggregate's group columns, none for a grouping-sets aggregate (its partials always gather);
+    * the column keys a window hashes on ([[windowKeys]]); a distinct's columns.
+    */
+  private def partitionKeys(o: FactOp): Set[Int] =
+    o.body match
+      case OpBody.Join(joinType, conditions, _, nullAware) =>
+        if nullAware || !KnownJoins(joinType) then Set.empty
+        else pairsOf(conditions).flatMap(p => List(p.left, p.right)).toSet
+      case agg: OpBody.Aggregate =>
+        if agg.rolled then Set.empty else agg.groups.flatMap(g => colsOfKey(g.key)).toSet
+      case OpBody.Window(windows)    => windowKeys(windows).flatMap(colsOfKey).toSet
+      case OpBody.Distinct(_, on, _) => on.flatMap(colsOfKey).toSet
+      case _                         => Set.empty
+
+  /** Each operator that partitions, with the columns its keys come from ([[partitionKeys]], then
+    * [[lineage]] across inner join pairs too): an operator below that hashes on just those of its
+    * keys leaves its rows where this one needs them (Selinger et al.'s interesting orders, as
+    * partitionings).
     */
   private lazy val wanted: List[(Int, Set[Int])] =
     facts.operators.toList.flatMap { o =>
-      val keys = directKeys(o)
+      val keys = partitionKeys(o)
       Option.when(keys.nonEmpty)(o.id -> lineage(keys, partners = true))
     }
 
@@ -627,9 +644,9 @@ final class Search(
   /** A join (design, "Operators"): co-located inputs, one input in every task when the join never
     * emits that input's unmatched rows, both hashed on the pairs (or one hashed to match the other,
     * or moved into the other's cut ranges), or both in one task. Both are also hashed on each
-    * subset of its pairs another operator partitions on ([[subsets]]). `pairs` is empty for a join
-    * with no equality, a cross product and a null-aware mark join, which then only broadcasts or
-    * gathers.
+    * subset of its pairs another operator partitions on ([[subsets]]), a cast pair by its uncast
+    * side. `pairs` is empty for a join with no equality, a cross product and a null-aware mark
+    * join, which then only broadcasts or gathers.
     */
   private def join(op: FactOp, joinType: String, pairs: List[KeyPair]): List[Alt] =
     val l        = facts.op(op.children(0))
@@ -692,9 +709,14 @@ final class Search(
       ) match
         case (Some(a), Some(b)) => combine(a, b).toList
         case _                  => Nil
+    // The sides of a pair whose own type is its hash type, the uncast ones (a cast targets that
+    // type): a hash on a cast pair keeps rows of one value together for those sides only (covers).
+    def uncast(k: KeyPair): List[Int] =
+      (if k.leftCast.isEmpty then List(k.left) else Nil) ++
+        (if k.rightCast.isEmpty then List(k.right) else Nil)
     val hashedBoth =
       if pairs.isEmpty then Nil
-      else (pairs :: subsets(op.id, pairs, (k: KeyPair) => List(k.left, k.right))).flatMap(hashedOn)
+      else (pairs :: subsets(op.id, pairs, uncast)).flatMap(hashedOn)
     val oneSided =
       if pairs.isEmpty then Nil
       else
@@ -888,14 +910,19 @@ final class Search(
     * every call partitions on, when they share any; else gathered.
     */
   private def window(op: FactOp, windows: List[WindowCall]): List[Alt] =
+    partitioned(op, windowKeys(windows))
+
+  /** The keys a window hashes on: its calls' partition keys when every call has the same; else the
+    * column keys every call partitions on, none when they share none (it then gathers).
+    */
+  private def windowKeys(windows: List[WindowCall]): List[FactKey] =
     windows.map(_.partitions).distinct match
-      case List(keys) if keys.nonEmpty => partitioned(op, keys)
+      case List(keys) if keys.nonEmpty => keys
       case lists                       =>
-        val shared = lists.headOption.toList.flatMap(_.filter {
+        lists.headOption.toList.flatMap(_.filter {
           case k: FactKey.Col => lists.forall(_.contains(k))
           case _              => false
         })
-        partitioned(op, shared)
 
   private def distinct(op: FactOp, on: List[FactKey]): List[Alt] = partitioned(op, on)
 
