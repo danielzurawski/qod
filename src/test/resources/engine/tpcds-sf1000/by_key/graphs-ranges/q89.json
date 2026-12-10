@@ -5,15 +5,43 @@
       "from" : 0,
       "id" : 0,
       "keys" : [
+        {
+          "col" : 13,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 15,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 16,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 17,
+          "type" : "VARCHAR"
+        }
+      ],
+      "kind" : "hash",
+      "partitions" : 8,
+      "readers" : [
+        1
+      ]
+    },
+    {
+      "cut" : null,
+      "from" : 1,
+      "id" : 1,
+      "keys" : [
       ],
       "kind" : "gather",
       "partitions" : 1,
       "readers" : [
-        1
+        2
       ]
     }
   ],
-  "final" : 1,
+  "final" : 2,
   "shared" : [
   ],
   "stages" : [
@@ -45,6 +73,18 @@
         {
           "mode" : "whole",
           "op" : 5
+        },
+        {
+          "mode" : "whole",
+          "op" : 6
+        },
+        {
+          "mode" : "whole",
+          "op" : 7
+        },
+        {
+          "mode" : "partial",
+          "op" : 8
         }
       ],
       "outputs" : [
@@ -113,9 +153,15 @@
           "keep" : [
           ],
           "op" : 3
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 6
         }
       ],
-      "root" : 5,
+      "root" : 8,
       "tasks" : 8
     },
     {
@@ -123,21 +169,13 @@
       "inputs" : [
         {
           "exchange" : 0,
-          "op" : 7,
+          "op" : 8,
           "slot" : 0
         }
       ],
       "ops" : [
         {
-          "mode" : "whole",
-          "op" : 6
-        },
-        {
-          "mode" : "whole",
-          "op" : 7
-        },
-        {
-          "mode" : "whole",
+          "mode" : "final",
           "op" : 8
         },
         {
@@ -157,7 +195,30 @@
           "op" : 12
         },
         {
-          "mode" : "whole",
+          "mode" : "partial",
+          "op" : 13
+        }
+      ],
+      "outputs" : [
+        1
+      ],
+      "reads" : [
+      ],
+      "root" : 13,
+      "tasks" : 8
+    },
+    {
+      "id" : 2,
+      "inputs" : [
+        {
+          "exchange" : 1,
+          "op" : 13,
+          "slot" : 0
+        }
+      ],
+      "ops" : [
+        {
+          "mode" : "final",
           "op" : 13
         },
         {
@@ -168,12 +229,6 @@
       "outputs" : [
       ],
       "reads" : [
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 6
-        }
       ],
       "root" : 14,
       "tasks" : 1

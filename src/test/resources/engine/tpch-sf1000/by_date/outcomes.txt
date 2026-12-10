@@ -110,7 +110,7 @@ q18 sf1000 by_date n4 default split stages=7 tasks=37 one_node_sec=1263.2 split_
 q18 sf1000 by_date n4 forced split stages=7 tasks=49 one_node_sec=505295153.2 split_sec=165926045.9 gain=3.05
 q19 sf1000 by_date n4 default split stages=3 tasks=9 one_node_sec=555.2 split_sec=143.4 gain=3.87
 q19 sf1000 by_date n4 forced split stages=3 tasks=9 one_node_sec=222097703.0 split_sec=59038081.4 gain=3.76
-q20 sf1000 by_date n4 default split stages=7 tasks=39 one_node_sec=200.6 split_sec=113.6 gain=1.77
+q20 sf1000 by_date n4 default split stages=7 tasks=39 one_node_sec=200.6 split_sec=111.8 gain=1.79
 q20 sf1000 by_date n4 forced split stages=7 tasks=34 one_node_sec=80224675.8 split_sec=44242391.4 gain=1.81
 q21 sf1000 by_date n4 default split stages=7 tasks=37 one_node_sec=1776.9 split_sec=671.9 gain=2.64
 q21 sf1000 by_date n4 forced split stages=9 tasks=69 one_node_sec=710764210.9 split_sec=213643870.8 gain=3.33

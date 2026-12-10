@@ -415,26 +415,88 @@ final class Search(
           )
     }
 
-  /** Columns some operator partitions on (an equality join's, a group's, a window partition's, a
-    * distinct's), and every column one of them comes from: a consumer's output column comes from
-    * the column of its compensation's child it copies.
+  /** The key columns `o` partitions on: an equality join's columns, a group's input column, a
+    * window partition's and a distinct's columns.
+    */
+  private def directKeys(o: FactOp): Set[Int] =
+    o.body match
+      case OpBody.Join(_, conditions, _, _) =>
+        conditions
+          .filter(_.equality)
+          .flatMap(c => c.left.toList.flatMap(colsOfKey) ++ c.right.toList.flatMap(colsOfKey))
+          .toSet
+      case OpBody.Aggregate(groups, _, _, _) => groups.flatMap(g => colsOfKey(g.key)).toSet
+      case OpBody.Window(windows)    => windows.flatMap(_.partitions.flatMap(colsOfKey)).toSet
+      case OpBody.Distinct(_, on, _) => on.flatMap(colsOfKey).toSet
+      case _                         => Set.empty
+
+  /** A key's column, when it is one (an expression key names none). */
+  private def colsOfKey(k: FactKey): List[Int] =
+    k match
+      case FactKey.Col(c, _) => List(c)
+      case _                 => Nil
+
+  /** Each column of a plain equality pair of an inner join, with the other sides of its pairs. */
+  private lazy val pairPartners: Map[Int, List[Int]] =
+    facts.operators.toList
+      .flatMap { o =>
+        o.body match
+          case OpBody.Join("inner", conditions, _, false) =>
+            pairsOf(conditions)
+              .filter(_.plain)
+              .flatMap(p => List(p.left -> p.right, p.right -> p.left))
+          case _ => Nil
+      }
+      .groupMap(_._1)(_._2)
+
+  /** `cols` and every column they come from: back through `from`, a compensation's copies and a
+    * merged column's two columns, and, with `partners`, across each plain equality pair of an inner
+    * join to its other side. An explicit stack and a visited set: no recursion follows the
+    * lineage's depth, and no column is walked twice (a merge has two parents).
+    */
+  private def lineage(cols: Set[Int], partners: Boolean): Set[Int] =
+    val seen    = mutable.Set[Int]()
+    var pending = cols.toList
+    while pending.nonEmpty do
+      val c = pending.head
+      pending = pending.tail
+      if seen.add(c) then
+        val column = facts.column(c)
+        pending = column.from.toList ++ shareFrom.getOrElse(c, Nil) ++ column.merge ++
+          (if partners then pairPartners.getOrElse(c, Nil) else Nil) ++ pending
+    seen.toSet
+
+  /** Columns some operator partitions on, and every column one of them comes from ([[lineage]]): a
+    * consumer's output column comes from the column of its compensation's child it copies, a merged
+    * column from its two columns.
     */
   private lazy val keyColumns: Set[Int] =
-    def col(k: FactKey): Option[Int] = k match
-      case FactKey.Col(c, _) => Some(c)
-      case _                 => None
-    val direct = facts.operators.toList.flatMap { o =>
-      o.body match
-        case OpBody.Join(_, conditions, _, _) =>
-          conditions.filter(_.equality).flatMap(c => c.left.flatMap(col) ++ c.right.flatMap(col))
-        case OpBody.Aggregate(groups, _, _, _) => groups.flatMap(g => col(g.key))
-        case OpBody.Window(windows)            => windows.flatMap(_.partitions.flatMap(col))
-        case OpBody.Distinct(_, on, _)         => on.flatMap(col)
-        case _                                 => Nil
-    }.toSet
-    def ancestors(c: Int): List[Int] =
-      c :: (facts.column(c).from.toList ++ shareFrom.getOrElse(c, Nil)).flatMap(ancestors)
-    direct.flatMap(ancestors)
+    lineage(facts.operators.toList.flatMap(directKeys).toSet, partners = false)
+
+  /** Each operator that partitions, with the columns its keys come from ([[lineage]] across inner
+    * join pairs too): an operator below that hashes on just those of its keys leaves its rows where
+    * this one needs them (Selinger et al.'s interesting orders, as partitionings).
+    */
+  private lazy val wanted: List[(Int, Set[Int])] =
+    facts.operators.toList.flatMap { o =>
+      val keys = directKeys(o)
+      Option.when(keys.nonEmpty)(o.id -> lineage(keys, partners = true))
+    }
+
+  /** The nonempty strict subsets of operator `id`'s `keys`, each in `keys`'s order, holding the
+    * keys whose columns (`colsOf`) another operator's keys come from ([[wanted]]): at most
+    * [[MaxSubsets]], the larger first, then by their first positions. Each is one alternative more,
+    * priced as any (Zhou, Larson and Chaiken, ICDE 2010: a partitioning on some of an operator's
+    * keys meets its need).
+    */
+  private def subsets[A](id: Int, keys: List[A], colsOf: A => List[Int]): List[List[A]] =
+    import scala.math.Ordering.Implicits.seqOrdering
+    wanted
+      .collect { case (other, from) if other != id => keys.filter(k => colsOf(k).exists(from)) }
+      .filter(s => s.nonEmpty && s.size < keys.size)
+      .distinct
+      .sortBy(s => (-s.size, s.map(keys.indexOf)))
+      .take(MaxSubsets)
 
   // ---- operators ----
 
@@ -564,8 +626,9 @@ final class Search(
 
   /** A join (design, "Operators"): co-located inputs, one input in every task when the join never
     * emits that input's unmatched rows, both hashed on the pairs (or one hashed to match the other,
-    * or moved into the other's cut ranges), or both in one task. `pairs` is empty for a join with
-    * no equality, a cross product and a null-aware mark join, which then only broadcasts or
+    * or moved into the other's cut ranges), or both in one task. Both are also hashed on each
+    * subset of its pairs another operator partitions on ([[subsets]]). `pairs` is empty for a join
+    * with no equality, a cross product and a null-aware mark join, which then only broadcasts or
     * gathers.
     */
   private def join(op: FactOp, joinType: String, pairs: List[KeyPair]): List[Alt] =
@@ -617,19 +680,20 @@ final class Search(
         case (Dist.Single | Dist.Replicated, Dist.Single | Dist.Replicated) =>
           Some(both(a, b, Dist.Single))
         case _ => None
-    val la         = table(l.id)
-    val ra         = table(r.id)
-    val direct     = for a <- la; b <- ra; c <- combine(a, b) yield c
-    val p          = partitions(bytes(l) + bytes(r))
+    val la                                     = table(l.id)
+    val ra                                     = table(r.id)
+    val direct                                 = for a <- la; b <- ra; c <- combine(a, b) yield c
+    val p                                      = partitions(bytes(l) + bytes(r))
+    def hashedOn(ps: List[KeyPair]): List[Alt] =
+      (
+        hashed(l, ps.map(k => ExchangeKey(k.left, k.hashType)), p),
+        hashed(r, ps.map(k => ExchangeKey(k.right, k.hashType)), p)
+      ) match
+        case (Some(a), Some(b)) => combine(a, b).toList
+        case _                  => Nil
     val hashedBoth =
       if pairs.isEmpty then Nil
-      else
-        (
-          hashed(l, pairs.map(k => ExchangeKey(k.left, k.hashType)), p),
-          hashed(r, pairs.map(k => ExchangeKey(k.right, k.hashType)), p)
-        ) match
-          case (Some(a), Some(b)) => combine(a, b).toList
-          case _                  => Nil
+      else (pairs :: subsets(op.id, pairs, (k: KeyPair) => List(k.left, k.right))).flatMap(hashedOn)
     val oneSided =
       if pairs.isEmpty then Nil
       else
@@ -692,7 +756,8 @@ final class Search(
   /** An aggregate: whole where its input already keeps each group in one task; partial per task,
     * then hashed on the groups or gathered, then final, when every call decomposes; the input
     * hashed on the group keys; a lone `count(DISTINCT x)` with no group hashed on x, its counts
-    * summed on the gather; else gathered.
+    * summed on the gather; else gathered. The partials and the input are also hashed on each subset
+    * of its groups another operator partitions on ([[subsets]]).
     */
   private def grouped(op: FactOp, groups: List[GroupKey], calls: List[AggregateCall]): List[Alt] =
     val c          = facts.op(op.children.head)
@@ -701,8 +766,8 @@ final class Search(
       case GroupKey(_, FactKey.Col(col, None)) if Placement.hashable(typeOf(col)) => col
     }.toSet
     val edges      = groups.collect { case GroupKey(out, FactKey.Col(col, None)) => col -> out }
-    val inputKeys  = keysOf(groups.map(_.key))
     val decomposes = calls.forall(a => decomposable(a) && !a.distinct && !a.orderBy)
+    val fewer      = subsets(op.id, groups, (g: GroupKey) => List(g.column))
     def within(p: Placement): Boolean = covers(p, plainInput)
     val fromInput                     = table(c.id).flatMap { a =>
       a.dist match
@@ -712,16 +777,18 @@ final class Search(
             whole(op, a, Dist.Spread(t, Placement.carry(p, op.output.toSet, edges)))
           )
           kept.toList ++
-            (if decomposes && kept.isEmpty then split(op, c, groups, a, t, hashedToo = true)
+            (if decomposes && kept.isEmpty then split(op, c, groups, a, t, hashedToo = true, fewer)
              else Nil)
     }
-    val rehashed = inputKeys.filter(_ => groups.nonEmpty).toList.flatMap { keys =>
-      hashed(c, keys, partitions(bytes(c))).map { a =>
-        val placement =
-          Placement.Hash(groups.zip(keys).map((g, k) => HashKey(Set(g.column), k.typeName)))
-        whole(op, a, Dist.Spread(tasksOf(a.dist), placement))
+    def rehashedOn(gs: List[GroupKey]): Option[Alt] =
+      keysOf(gs.map(_.key)).flatMap { keys =>
+        hashed(c, keys, partitions(bytes(c))).map { a =>
+          val placement =
+            Placement.Hash(gs.zip(keys).map((g, k) => HashKey(Set(g.column), k.typeName)))
+          whole(op, a, Dist.Spread(tasksOf(a.dist), placement))
+        }
       }
-    }
+    val rehashed      = if groups.isEmpty then Nil else (groups :: fewer).flatMap(rehashedOn)
     val countDistinct = (groups, calls) match
       case (Nil, List(AggregateCall(_, "count", true, false, false, List(FactKey.Col(x, cast))))) =>
         keysOf(List(FactKey.Col(x, cast))).toList.flatMap { keys =>
@@ -736,7 +803,9 @@ final class Search(
     fromInput ++ rehashed ++ countDistinct ++ single(c).map(whole(op, _, Dist.Single)).toList
 
   /** `op` split over `a`'s `tasks` tasks: partial results gathered into one final task and, when
-    * `hashedToo` and every group hashes, partial results hashed on the groups into final tasks.
+    * `hashedToo` and every group hashes, partial results hashed on the groups into final tasks,
+    * and, with `hashedToo`, on each of `fewer`, subsets of the groups an operator above partitions
+    * on, in the groups' order.
     */
   private def split(
       op: FactOp,
@@ -744,22 +813,25 @@ final class Search(
       groups: List[GroupKey],
       a: Alt,
       tasks: Int,
-      hashedToo: Boolean
+      hashedToo: Boolean,
+      fewer: List[List[GroupKey]] = Nil
   ): List[Alt] =
-    val outputKeys           = groups.map(g => ExchangeKey(g.column, typeOf(g.column)))
     val partialBytes         = CostModel.partialRows(rows(op), rows(c), tasks) * width(op.output)
     val partial              = a.copy(plan = PNode.Op(op.id, OpMode.Partial, List(a.plan)))
     def finalOf(m: Alt): Alt = m.copy(plan = PNode.Op(op.id, OpMode.Final, List(m.plan)))
     val gathered             = finalOf(move(partial, partialBytes, ExchangeKind.Gather, Nil, 1))
-    val hashedOut            =
-      Option.when(
-        hashedToo && groups.nonEmpty && outputKeys.forall(k => Placement.hashable(k.typeName))
-      )(
-        finalOf(
-          move(partial, partialBytes, ExchangeKind.Hash, outputKeys, partitions(partialBytes))
-        )
-      )
-    gathered :: hashedOut.toList
+    def outputKeys(gs: List[GroupKey]): List[ExchangeKey] =
+      gs.map(g => ExchangeKey(g.column, typeOf(g.column)))
+    val hashedOut =
+      if !hashedToo || groups.isEmpty then Nil
+      else
+        (groups :: fewer)
+          .map(outputKeys)
+          .filter(_.forall(k => Placement.hashable(k.typeName)))
+          .map(keys =>
+            finalOf(move(partial, partialBytes, ExchangeKind.Hash, keys, partitions(partialBytes)))
+          )
+    gathered :: hashedOut
 
   /** The keys as exchange keys (each column cast to the key's type), when every key is a column
     * hashed as a type with no collation.
@@ -788,7 +860,8 @@ final class Search(
 
   /** An operator that needs every row sharing the values of `keys` in one task (a window's
     * partitions, a distinct's targets): whole where its input keeps them so, its input hashed on
-    * them, else gathered.
+    * them, else gathered. Its input is also hashed on each subset of its keys another operator
+    * partitions on ([[subsets]]).
     */
   private def partitioned(op: FactOp, keys: List[FactKey]): List[Alt] =
     val c     = facts.op(op.children.head)
@@ -804,16 +877,24 @@ final class Search(
           Some(whole(op, a, carried(op, a.dist, edges)))
         case _ => None
     }
-    val rehashed = keysOf(keys).toList.flatMap { ks =>
-      hashed(c, ks, partitions(bytes(c))).map(a => whole(op, a, carried(op, a.dist, edges)))
-    }
+    val rehashed =
+      (keys :: subsets(op.id, keys, colsOfKey)).flatMap(ks => keysOf(ks).toList).flatMap { ks =>
+        hashed(c, ks, partitions(bytes(c))).map(a => whole(op, a, carried(op, a.dist, edges)))
+      }
     fromInput ++ rehashed ++ single(c).map(whole(op, _, Dist.Single)).toList
 
-  /** A window: hashed on its partition keys when every window has the same, else gathered. */
+  /** A window: hashed on its partition keys when every call has the same; else on the column keys
+    * every call partitions on, when they share any; else gathered.
+    */
   private def window(op: FactOp, windows: List[WindowCall]): List[Alt] =
     windows.map(_.partitions).distinct match
       case List(keys) if keys.nonEmpty => partitioned(op, keys)
-      case _                           => partitioned(op, Nil)
+      case lists                       =>
+        val shared = lists.headOption.toList.flatMap(_.filter {
+          case k: FactKey.Col => lists.forall(_.contains(k))
+          case _              => false
+        })
+        partitioned(op, shared)
 
   private def distinct(op: FactOp, on: List[FactKey]): List[Alt] = partitioned(op, on)
 
@@ -923,6 +1004,9 @@ object Search:
 
   /** Alternatives kept per operator: the best in one task, in every task, and this many spread. */
   val MaxAlts = 16
+
+  /** The most subsets of its keys an operator also hashes on ([[Search.subsets]]). */
+  val MaxSubsets = 8
 
   /** The join types whose matches need equal keys, so rows can be partitioned on them; any other
     * (`other`) joins only in one task or over inputs every task holds.
