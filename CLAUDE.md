@@ -1271,28 +1271,36 @@ that side's value hashes, so every row sits where the first non-NULL of the pair
 projection column merging that pair (its facts' `merge`, in either order) carries the placement, so
 a window, an aggregate or a distinct on it runs where the join ran. A merge alone covers nothing,
 and a range placement under a full join is opaque; a `COALESCE` left inside an aggregate's key
-expression is an expression key and plans as before. `PlanFacts.check` refuses a `merge` naming
-other than two distinct columns before it, of its type, that its projection's child outputs
-(`facts_unreadable`). An aggregate, a window, a distinct or an equality join also hashes on each
-nonempty strict subset of its keys that another operator's keys come from (`Search.lineage`: back
-through `from`, a compensation's copies, a merged column's two columns and the plain pairs of inner
-joins), at most `Search.MaxSubsets` (8) per operator, the larger first, each in its keys' order
-(Selinger et al.'s interesting orders, as partitionings; Zhou, Larson and Chaiken, ICDE 2010). An
-aggregate offers its input hashed on such a subset and run whole, and its partials hashed on it into
-the final: the writer (`CheckPartialAggregate`) accepts a partial aggregate hashed on a nonempty
-subsequence of its groups, in their order, each as its group's type, as each group's partials still
-meet in one task, where the final regroups them by every group. Grouping-sets aggregates still
-gather their partials. A window whose calls partition differently hashes on the column keys every
-call shares, and gathers when they share none. With the groups unknown, an aggregate's partials are
-priced at their expected rows ("The cost model" above: the assumed bound plus 1%
-(`CostModel.UnknownGroupsWeight`) of the gap up to the most the input allows), so a plan that
-gathers them into one task pays for the chance that they do not shrink. The stage graph stays
-format 3: a writer of an earlier build refuses a partial hashed on some of its groups
+expression is an expression key and plans as any expression key does. `PlanFacts.check` refuses a
+`merge` naming other than two distinct columns before it, of its type, that its projection's child
+outputs (`facts_unreadable`). An aggregate, a window, a distinct or an equality join also hashes on
+each nonempty strict subset of its keys that another operator's partition keys come from, at most
+`Search.MaxSubsets` (8) per operator, the larger first, each in its keys' order (Selinger et al.'s
+interesting orders, as partitionings; Zhou, Larson and Chaiken, ICDE 2010). The operators that
+prompt subsets are those that partition (`Search.partitionKeys`): an equality join on its pairs,
+unless it only broadcasts or gathers (null-aware, or of no known type); a plain aggregate on its
+groups, never a grouping-sets one; a window on its keys, or on the column keys all its calls share
+when they partition differently; a distinct on its columns. An operator's keys come from every
+column `Search.lineage` finds back through `from`, a compensation's copies, a merged column's two
+columns and the plain pairs of inner joins, and a join's cast pair counts by its uncast side only,
+the side a hash on the pair keeps together. A hash on a subset costs what the hash on all the keys
+costs, so on equal cost the plan with fewer subset exchanges wins (`PNode.subsetMoves`), then the
+distribution as before: a coarser partitioning, whose skew the cost model does not price, is chosen
+only where it costs less. An aggregate offers its input hashed on such a subset and run whole, and
+its partials hashed on it into the final: the writer (`CheckPartialAggregate`) accepts a partial
+aggregate hashed on a nonempty subsequence of its groups, in their order, each as its group's type,
+as each group's partials still meet in one task, where the final regroups them by every group.
+Grouping-sets aggregates still gather their partials. A window whose calls partition differently
+hashes on the column keys every call shares, and gathers when they share none. With the groups
+unknown, an aggregate's partials are priced at their expected rows ("The cost model" above: the
+assumed bound plus 1% (`CostModel.UnknownGroupsWeight`) of the gap up to the most the input allows),
+so a plan that gathers them into one task pays for the chance that they do not shrink. The stage
+graph stays format 3: a writer of an earlier build refuses a partial hashed on some of its groups
 (`bad stage graph`), an error and never a wrong answer. The planner trace is a test tool:
 `QOD_PLAN_TRACE=q51,q97 sbt "testOnly *TpcdsPlanTraceSpec"` writes `target/plan-trace/<query>.txt`
 for each TPC-DS query it names (the alternatives each search priced, then the planner's answer),
-planned from the recorded SF1000 facts as `TpcdsKeyRangesSpec` plans them; with no
-`QOD_PLAN_TRACE` it cancels.
+planned from the recorded SF1000 facts as `TpcdsKeyRangesSpec` plans them; with no `QOD_PLAN_TRACE`
+it cancels.
 
 **The run** (`split.engine.EngineRunner`, its node calls `edge.quack.QuackEngineNodes`). In order:
 the coordinator and idle nodes that exchange are claimed (`held`, which routing ignores; fewer than 2

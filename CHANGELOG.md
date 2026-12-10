@@ -14,8 +14,8 @@
   statements run on one node (`facts_unreadable`) until it restarts; this release's plan facts are
   format 6 and its stage graphs format 3, which carry the key range each read keeps and the shares
   a run takes. Until every node restarts, a node of an earlier build that writes a run's stages
-  may refuse a graph of this release (`bad stage graph`, logged at ERROR); the statement then runs
-  on one node, so the answer is never wrong.
+  may refuse a graph of this release (the manager logs `bad_stage_graph` at ERROR); the statement
+  then runs on one node, so the answer is never wrong.
 - **Liquibase 0062 names every stored row policy and is one way.** Each policy becomes `<role>_all`
   (the role name lowercased, cut to 50 characters; `_2`, `_3` on a clash within a table). Rolling
   back needs a restore, so back up the control-plane database first.
@@ -93,11 +93,12 @@
 - **Distributed queries read a table once for parts of one statement that read it under other
   predicates, other calls or other columns (shared scans).** The planner decides by cost which
   parts to share. A shared part runs once, in a stage of its own, and every part reads its answer.
-- **Windows and full outer joins split by key.** Distributed queries run a window or an aggregate
-  over a full outer join's merged keys where the join ran, hash a join, an aggregate or a window on
-  just the keys an operator above partitions on, hash a window whose calls partition differently on
-  the keys they share, and price the partial results of an aggregate whose group count DuckDB does
-  not know at their expected size, so such partials gather into one task only when that is cheaper.
+- **Window functions and full outer joins split by key.** Distributed queries run a window or an
+  aggregate over a full outer join's merged keys where the join ran, hash a join, an aggregate or a
+  window on just the keys an operator above partitions on, hash a window whose calls partition
+  differently on the keys they share, and price the partial results of an aggregate whose group
+  count DuckDB does not know at their expected size, so such partials gather into one task only
+  when that is cheaper.
 - **How a statement ran, in the console.** A click on a statement in Audit > Statements or Profile >
   Recent statements opens a detail drawer: who ran it, its timings and error, its SQL as sent (a
   "show as sent" box, checked by default, lays it out on several lines when cleared; a copy button)
