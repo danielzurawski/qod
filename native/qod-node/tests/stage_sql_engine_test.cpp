@@ -1643,8 +1643,8 @@ int main() {
 	        with([](const Planned &p, StageSpec &, StageSpec &last, ExchangeSpec &) { last.ops.push_back(p.Get("t")); }),
 	        "bad stage graph: an operator that is neither whole in one stage nor a partial and a later final");
 
-	// A partial aggregate is hashed on exactly its groups, in their order, as their own types; a partial top-n or
-	// limit is gathered.
+	// A partial aggregate is hashed on its groups or some of them, in their order, as their own types; a partial top-n
+	// or limit is gathered.
 	auto group_hash = [](const std::function<std::vector<std::pair<int64_t, std::string>>(const Planned &)> &keys) {
 		return [keys](const Planned &p) {
 			auto aggregate = p.Of("aggregate")[0];
@@ -1665,6 +1665,16 @@ int main() {
 		         return {{output[0], "VARCHAR"}, {output[1], "BIGINT"}};
 	         }),
 	         true);
+	Composes(node, "an aggregate of two groups split around a hash exchange on its first group", grouped_sql,
+	         group_hash([](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         return {{p.Op(p.Of("aggregate")[0]).output[0], "VARCHAR"}};
+	         }),
+	         true);
+	Composes(node, "an aggregate of two groups split around a hash exchange on its second group", grouped_sql,
+	         group_hash([](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         return {{p.Op(p.Of("aggregate")[0]).output[1], "BIGINT"}};
+	         }),
+	         true);
 	std::vector<std::pair<std::string, std::function<std::vector<std::pair<int64_t, std::string>>(const Planned &)>>>
 	    other_keys {
 	        {"a column of its input",
@@ -1681,9 +1691,14 @@ int main() {
 		         auto &output = p.Op(p.Of("aggregate")[0]).output;
 		         return {{output[0], "VARCHAR"}, {output[1], "VARCHAR"}};
 	         }},
-	        {"one of its groups",
+	        {"one of its groups twice",
 	         [](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
-		         return {{p.Op(p.Of("aggregate")[0]).output[0], "VARCHAR"}};
+		         auto &output = p.Op(p.Of("aggregate")[0]).output;
+		         return {{output[0], "VARCHAR"}, {output[0], "VARCHAR"}};
+	         }},
+	        {"one of its groups typed otherwise",
+	         [](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         return {{p.Op(p.Of("aggregate")[0]).output[1], "VARCHAR"}};
 	         }},
 	    };
 	for (auto &c : other_keys) {

@@ -1035,7 +1035,7 @@ private:
 	//! Where an aggregate's partial results go, as the planner sends them (Search.aggregate): a count of distinct
 	//! values over rows hashed on exactly its value (as keysOf casts it) into one stage, its counts gathered; a
 	//! grouping-sets aggregate's gathered only (Search.rolledUp: a coarser set needs every task's rows); any other
-	//! partial gathered, or hashed on exactly its groups in their order, typed as outputKeys types them.
+	//! partial gathered, or hashed on its groups or some of them, in their order, typed as outputKeys types them.
 	void CheckPartialAggregate(LogicalAggregate &aggregate) {
 		auto &exchange = PartialExchange();
 		if (Rolled(aggregate) && exchange.kind != ExchangeKind::GATHER) {
@@ -1071,13 +1071,22 @@ private:
 		if (exchange.kind != ExchangeKind::HASH) {
 			return;
 		}
-		auto same = exchange.keys.size() == aggregate.groups.size();
-		for (idx_t i = 0; same && i < aggregate.groups.size(); i++) {
-			auto &key = exchange.keys[i];
-			same = key.col == ColumnId(ColumnBinding(aggregate.group_index, ProjectionIndex(i))) &&
-			       key.type == aggregate.types[i].ToString();
+		// Hashed on its groups or on some of them, in their order, each as its own type: the final regroups by every
+		// group, and rows equal on every group are equal on any of them, so each group's partials meet in one task
+		// (Search.split hashes them on the groups an operator above partitions on).
+		auto matched = !exchange.keys.empty() && exchange.keys.size() <= aggregate.groups.size();
+		idx_t next = 0;
+		for (idx_t k = 0; matched && k < exchange.keys.size(); k++) {
+			auto &key = exchange.keys[k];
+			auto found = false;
+			while (!found && next < aggregate.groups.size()) {
+				found = key.col == ColumnId(ColumnBinding(aggregate.group_index, ProjectionIndex(next))) &&
+				        key.type == aggregate.types[next].ToString();
+				next++;
+			}
+			matched = found;
 		}
-		if (!same) {
+		if (!matched) {
 			BadGraph("a partial aggregate hashed on other than its groups");
 		}
 	}
