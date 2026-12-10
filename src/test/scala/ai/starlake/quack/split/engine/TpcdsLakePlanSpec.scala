@@ -107,6 +107,54 @@ class TpcdsLakePlanSpec extends AnyFlatSpec with Matchers:
       }
     }
 
+  it should "spread q51's and q97's full joins and q89's window over the pool, and still split q17" in
+    TpcdsSf1000.Schemas.foreach { s =>
+      val dir     = TpcdsSf1000.Dir.resolve(s)
+      val catalog =
+        new RecordedCatalog(RecordedCatalog.read(Files.readString(dir.resolve("catalog.json"))))
+      val (_, split, engine)                          = Profiles.find(_._1 == "default").get
+      def planned(q: String): (PlanFacts, StageGraph) =
+        val text   = Files.readString(dir.resolve(s"$q.facts"))
+        val (d, _) = decide(
+          catalog,
+          text,
+          q,
+          s"USE lake.$s",
+          split,
+          engine,
+          BenchmarkNodes,
+          TpcdsSf1000.Texts.get(q)
+        )
+        val facts = PlanFacts.read(text) match
+          case Right(FactsAnswer.Described(f)) => f
+          case other                           => fail(s"$s $q: $other")
+        val g = d.plan
+          .filter(_ => d.decision == SplitDecision.Split)
+          .map(_.plan.graph)
+          .getOrElse(fail(s"$s $q one node: ${d.reason}"))
+        facts -> g
+      def spread(g: StageGraph, op: Int): Boolean =
+        g.stages.exists(st => st.tasks > 1 && st.ops.contains(StageOp(op, OpMode.Whole)))
+      def ops(facts: PlanFacts)(p: OpBody => Boolean): List[Int] =
+        facts.operators.toList.filter(o => p(o.body)).map(_.id)
+      withClue(s"$s: ") {
+        List("q51", "q97").foreach { q =>
+          val (facts, g) = planned(q)
+          val fullJoins  = ops(facts) {
+            case OpBody.Join("full", _, _, _) => true
+            case _                            => false
+          }
+          withClue(q)(fullJoins should not be empty)
+          fullJoins.foreach(j => withClue(s"$q join $j: ")(spread(g, j) shouldBe true))
+        }
+        val (q89, g89) = planned("q89")
+        val windows    = ops(q89)(_.isInstanceOf[OpBody.Window])
+        withClue("q89")(windows should not be empty)
+        windows.foreach(w => withClue(s"q89 window $w: ")(spread(g89, w) shouldBe true))
+        planned("q17")
+      }
+    }
+
   it should "keep on one node at scale factor 1000 by default the queries the node does not describe" in
     TpcdsSf1000.Schemas.foreach { s =>
       val label   = s"sf1000 $s n$BenchmarkNodes"
