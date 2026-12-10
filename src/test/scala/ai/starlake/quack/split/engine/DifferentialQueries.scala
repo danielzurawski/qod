@@ -236,16 +236,21 @@ object DifferentialQueries:
 
   /** `count` queries from `seed` over `schema` (TPC-H's by default), the families in turn, every
     * draw from one generator, then the schema's `shared` family for `seed` (for TPC-H,
-    * [[SharedCount]] queries from their own stream, [[shared]]), then the schema's queries every
-    * run holds ([[Always]] for TPC-H).
+    * [[SharedCount]] queries from their own stream, [[shared]]), then the `fulljoin` family for
+    * `seed` when one of the schema's sources has a decimal column ([[FullJoinCount]] queries from
+    * their own stream, [[fullJoins]]), then the schema's queries every run holds ([[Always]] for
+    * TPC-H).
     */
   def generate(seed: Long, count: Int, schema: Schema = Tpch): List[DiffQuery] =
-    val rnd = new Random(seed)
+    val rnd      = new Random(seed)
+    val fulljoin =
+      if schema.sources.exists(_.decs.nonEmpty) then fullJoins(seed, FullJoinCount, schema.sources)
+      else Nil
     (1 to count).toList.map { i =>
       val family         = Families((i - 1) % Families.size)
       val (sql, ordered) = query(family, rnd, schema)
       DiffQuery(f"d$i%04d", sql, ordered, family)
-    } ++ schema.shared(seed) ++ schema.always
+    } ++ schema.shared(seed) ++ fulljoin ++ schema.always
 
   /** How many shared-family queries [[generate]] adds over TPC-H ([[Tpch]], `s0001`...):
     * [[JoinedCount]] of them, the last, of the joined shape.
@@ -256,6 +261,55 @@ object DifferentialQueries:
     * After the others, so that those draw from the stream as they did before the shape.
     */
   val JoinedCount = 4
+
+  /** How many full-join-family queries [[generate]] adds (`f0001`...). */
+  val FullJoinCount = 16
+
+  /** Queries that put together by a full outer join two grouped subqueries over one source under
+    * their own predicates (so each side has groups the other lacks), on one or two keys compared
+    * with `=` or `IS NOT DISTINCT FROM`, then use the join's keys: merged (COALESCE or a CASE form)
+    * and partitioned or grouped on, counted by the sides that hold the row, or one side's key
+    * partitioned on. Windows order by the merged keys with their default frame, which gives peers
+    * one value, so every answer is deterministic. From their own stream of the seed, so the other
+    * families do not move. One of `sources` must have a decimal column.
+    */
+  private def fullJoins(seed: Long, n: Int, sources: List[Source]): List[DiffQuery] =
+    val rnd = new Random(seed ^ 0x46554c4cL)
+    (1 to n).toList.map { i =>
+      val s                           = pick(rnd, sources.filter(_.decs.nonEmpty))
+      val keys                        = some(rnd, s.keys, 1 + rnd.nextInt(2))
+      val eq                          = if rnd.nextBoolean() then "=" else "IS NOT DISTINCT FROM"
+      def side(alias: String): String =
+        val groups = keys.indices.map(j => (j + 1).toString).mkString(", ")
+        s"(SELECT ${keyed(keys).mkString(", ")}, sum(${pick(rnd, s.decs)}) AS v FROM ${s.from}" +
+          s"${where(rnd, s)} GROUP BY $groups) $alias"
+      val on   = keys.indices.map(j => s"x.k${j + 1} $eq y.k${j + 1}").mkString(" AND ")
+      val from = s"${side("x")} FULL JOIN ${side("y")} ON $on"
+      def merge(j: Int): String =
+        rnd.nextInt(3) match
+          case 0 => s"COALESCE(x.k$j, y.k$j)"
+          case 1 => s"CASE WHEN x.k$j IS NOT NULL THEN x.k$j ELSE y.k$j END"
+          case _ => s"CASE WHEN y.k$j IS NULL THEN x.k$j ELSE y.k$j END"
+      val merged = keys.indices.map(j => s"${merge(j + 1)} AS m${j + 1}").mkString(", ")
+      val inner  = s"(SELECT $merged, x.v AS xv, y.v AS yv FROM $from) j"
+      val sql    = rnd.nextInt(4) match
+        case 0 =>
+          val order = if keys.size > 1 then " ORDER BY m2" else ""
+          s"SELECT *, max(xv) OVER (PARTITION BY m1$order) AS mx, " +
+            s"sum(yv) OVER (PARTITION BY m1$order) AS sy FROM $inner"
+        case 1 =>
+          "SELECT sum(CASE WHEN x.k1 IS NOT NULL AND y.k1 IS NULL THEN 1 ELSE 0 END) AS a1, " +
+            "sum(CASE WHEN x.k1 IS NULL AND y.k1 IS NOT NULL THEN 1 ELSE 0 END) AS a2, " +
+            "sum(CASE WHEN x.k1 IS NOT NULL AND y.k1 IS NOT NULL THEN 1 ELSE 0 END) AS a3, " +
+            s"count(*) AS a4 FROM $from"
+        case 2 =>
+          val ms = keys.indices.map(j => s"m${j + 1}").mkString(", ")
+          s"SELECT $ms, count(*) AS a1, sum(xv) AS a2, sum(yv) AS a3 FROM $inner GROUP BY $ms"
+        case _ =>
+          "SELECT x.k1 AS k1, y.k1 AS k2, x.v AS xv, count(*) OVER (PARTITION BY x.k1) AS n, " +
+            s"sum(y.v) OVER (PARTITION BY y.k1) AS sy FROM $from"
+      DiffQuery(f"f$i%04d", sql, false, "fulljoin")
+    }
 
   /** Queries whose parts read one of TPC-H's sources under other predicates and calls: three shapes
     * in turn, then [[JoinedCount]] of a fourth. Two to five scalar subqueries over it; two to four
@@ -716,12 +770,276 @@ object DifferentialQueries:
     ) -> "a THEN that can raise on another part's rows (D4)"
   )
 
+  /** Statements whose facts hold a merged column, one per form and key case, each side's key of one
+    * type (one table, or one cast) so its pair is plain, each window partitioned on a column a
+    * subquery merges (a window partition written as an expression is an opaque key): q51's shape,
+    * the CASE IS NOT NULL form on two keys (fj1); COALESCE with the right side first (fj2); the
+    * CASE IS NULL form under a GROUP BY (fj3); keys that are NULL in some groups of both sides,
+    * compared with `=` (each side's NULL group unmatched, both merged to NULL, fj4) and with IS NOT
+    * DISTINCT FROM (matched, fj5). Each statement is read by an aggregate of one row over every
+    * column it answers, as q51's top-n reads its window: the rows gathered at the end are then few,
+    * so the window over the merged column (fj3: its GROUP BY) runs where the full join placed its
+    * rows. Were its rows the answer, the plan would gather its input rather than its output (no
+    * more rows, one column fewer), so it would run in one task and no answer would check the merged
+    * placement.
+    */
+  val Merged: List[DiffQuery] = List(
+    DiffQuery(
+      "fj1",
+      "SELECT count(*) AS b1, count(m1) AS b2, count(m2) AS b3, sum(xc) AS b4, sum(yc) AS b5 " +
+        "FROM (SELECT * FROM (SELECT CASE WHEN x.k1 IS NOT NULL THEN x.k1 ELSE y.k1 END AS m1, " +
+        "CASE WHEN x.k2 IS NOT NULL THEN x.k2 ELSE y.k2 END AS m2, x.c AS xc, y.c AS yc FROM " +
+        "(SELECT l_partkey AS k1, l_shipdate AS k2, sum(sum(l_quantity)) OVER (PARTITION BY " +
+        "l_partkey ORDER BY l_shipdate) AS c FROM lineitem WHERE l_shipmode = 'MAIL' GROUP BY 1, " +
+        "2) x FULL JOIN (SELECT l_partkey AS k1, l_shipdate AS k2, sum(sum(l_quantity)) OVER " +
+        "(PARTITION BY l_partkey ORDER BY l_shipdate) AS c FROM lineitem WHERE l_shipmode = " +
+        "'SHIP' GROUP BY 1, 2) y ON x.k1 = y.k1 AND x.k2 = y.k2) j QUALIFY max(xc) OVER " +
+        "(PARTITION BY m1 ORDER BY m2) > coalesce(yc, 0)) w",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fj2",
+      "SELECT count(*) AS b1, count(m) AS b2, sum(xs) AS b3, sum(yn) AS b4, sum(t) AS b5 FROM " +
+        "(SELECT m, xs, yn, sum(xs) OVER (PARTITION BY m) AS t FROM (SELECT COALESCE(y.k1, x.k1) " +
+        "AS m, x.s AS xs, y.n AS yn FROM (SELECT o_custkey AS k1, sum(o_totalprice) AS s FROM " +
+        "orders WHERE o_orderpriority = '1-URGENT' GROUP BY 1) x FULL JOIN (SELECT o_custkey AS " +
+        "k1, count(*) AS n FROM orders WHERE o_orderstatus = 'F' GROUP BY 1) y ON x.k1 = y.k1) " +
+        "j) w",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fj3",
+      "SELECT count(*) AS b1, count(m) AS b2, sum(a1) AS b3, sum(a2) AS b4 FROM (SELECT m, " +
+        "count(*) AS a1, sum(xs) AS a2 FROM (SELECT CASE WHEN x.k1 IS NULL THEN y.k1 ELSE x.k1 " +
+        "END AS m, x.s AS xs FROM (SELECT l_suppkey AS k1, sum(l_extendedprice) AS s FROM " +
+        "lineitem WHERE l_returnflag = 'R' GROUP BY 1) x FULL JOIN (SELECT l_suppkey AS k1, " +
+        "sum(l_tax) AS s FROM lineitem WHERE l_quantity < 10 GROUP BY 1) y ON x.k1 = y.k1) j " +
+        "GROUP BY m) w",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fj4",
+      "SELECT count(*) AS b1, count(m) AS b2, sum(xc) AS b3, sum(yc) AS b4, sum(t) AS b5 FROM " +
+        "(SELECT m, xc, yc, sum(xc) OVER (PARTITION BY m) AS t FROM (SELECT COALESCE(x.k1, y.k1) " +
+        "AS m, x.c AS xc, y.c AS yc FROM (SELECT CAST(CASE WHEN o_orderkey % 5 = 0 THEN NULL " +
+        "ELSE o_orderkey % 100 END AS BIGINT) AS k1, count(*) AS c FROM orders GROUP BY 1) x " +
+        "FULL JOIN (SELECT CAST(CASE WHEN l_orderkey % 7 = 0 THEN NULL ELSE l_orderkey % 100 END " +
+        "AS BIGINT) AS k1, count(*) AS c FROM lineitem GROUP BY 1) y ON x.k1 = y.k1) j) w",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fj5",
+      "SELECT count(*) AS b1, count(m) AS b2, sum(xc) AS b3, sum(yc) AS b4, sum(t) AS b5 FROM " +
+        "(SELECT m, xc, yc, sum(xc) OVER (PARTITION BY m) AS t FROM (SELECT COALESCE(x.k1, y.k1) " +
+        "AS m, x.c AS xc, y.c AS yc FROM (SELECT CAST(CASE WHEN o_orderkey % 5 = 0 THEN NULL " +
+        "ELSE o_orderkey % 100 END AS BIGINT) AS k1, count(*) AS c FROM orders GROUP BY 1) x " +
+        "FULL JOIN (SELECT CAST(CASE WHEN l_orderkey % 7 = 0 THEN NULL ELSE l_orderkey % 100 END " +
+        "AS BIGINT) AS k1, count(*) AS c FROM lineitem GROUP BY 1) y ON x.k1 IS NOT DISTINCT " +
+        "FROM y.k1) j) w",
+      false,
+      "fulljoin"
+    )
+  )
+
+  /** Statements whose facts must hold no merged column, with why: a pair of other types (a cast on
+    * one side, fjn1), a COALESCE of three (fjn2), a CASE that answers the other side (fjn3). Each
+    * partitions a window on that column, which must not be placed as a merge.
+    */
+  val MergedNot: List[(DiffQuery, String)] = List(
+    DiffQuery(
+      "fjn1",
+      "SELECT COALESCE(x.k1, y.k1) AS m, x.c, y.c, count(*) OVER (PARTITION BY COALESCE(x.k1, " +
+        "y.k1)) AS n FROM (SELECT CAST(l_linenumber AS INTEGER) AS k1, count(*) AS c FROM " +
+        "lineitem GROUP BY 1) x FULL JOIN (SELECT CAST(o_orderkey % 9 AS BIGINT) AS k1, count(*) " +
+        "AS c FROM orders GROUP BY 1) y ON x.k1 = y.k1",
+      false,
+      "fulljoin"
+    ) -> "a pair of other types",
+    DiffQuery(
+      "fjn2",
+      "SELECT COALESCE(x.k1, y.k1, -1) AS m, count(*) OVER (PARTITION BY COALESCE(x.k1, y.k1, " +
+        "-1)) AS n FROM (SELECT l_suppkey AS k1 FROM lineitem WHERE l_quantity < 5 GROUP BY 1) x " +
+        "FULL JOIN (SELECT ps_suppkey AS k1 FROM partsupp WHERE ps_availqty < 50 GROUP BY 1) y " +
+        "ON x.k1 = y.k1",
+      false,
+      "fulljoin"
+    ) -> "a COALESCE of three",
+    DiffQuery(
+      "fjn3",
+      "SELECT CASE WHEN x.k1 IS NOT NULL THEN y.k1 ELSE x.k1 END AS m, count(*) OVER (PARTITION " +
+        "BY CASE WHEN x.k1 IS NOT NULL THEN y.k1 ELSE x.k1 END) AS n FROM (SELECT l_suppkey AS " +
+        "k1 FROM lineitem WHERE l_quantity < 5 GROUP BY 1) x FULL JOIN (SELECT ps_suppkey AS k1 " +
+        "FROM partsupp WHERE ps_availqty < 50 GROUP BY 1) y ON x.k1 = y.k1",
+      false,
+      "fulljoin"
+    ) -> "a CASE that answers the other side"
+  )
+
+  /** Statements for the subsets and the windows' shared keys: q97's shape on two keys (fp1); full
+    * joins nested on a merged key (fp2); a window on some of an aggregate's groups (fp3, q89's
+    * shape); a distinct on some of them (fp4); an inner join on two pairs grouped on one (fp5); a
+    * window whose two calls share one key (fp6); a full join's merged key met by an inner join on
+    * it, under a window partitioned on it (fp7); a window whose calls partition on two keys, on one
+    * of them and on none, so that it shares no key and gathers (fp8); a median (which does not
+    * decompose) grouped on two keys under a window partitioned on one of them, so the aggregate
+    * runs whole over its input hashed on that key (fp9); an inner join on a plain pair and a cast
+    * pair (an INTEGER column against a BIGINT one, the cast kept in the join's condition), grouped
+    * on the plain pair's column (fp10) and on the cast pair's INTEGER column (fp11); an anti join
+    * (fp12, a NOT EXISTS) and a mark join (fp13, an EXISTS read as a value) on two pairs, grouped
+    * on one pair's column; a DISTINCT over three columns under a GROUP BY two of them (fp14); fp6's
+    * window (fp15) and fp4's distinct (fp16) read by an aggregate of one row. fp7, fp9, fp15 and
+    * fp16 end in such an aggregate, over every column, as [[Merged]]'s statements do and for the
+    * same reason: their window or distinct then runs where its input is placed, not in one task.
+    */
+  val Partitionings: List[DiffQuery] = List(
+    DiffQuery(
+      "fp1",
+      "SELECT sum(CASE WHEN x.k1 IS NOT NULL AND y.k1 IS NULL THEN 1 ELSE 0 END) AS a1, sum(CASE " +
+        "WHEN x.k1 IS NULL AND y.k1 IS NOT NULL THEN 1 ELSE 0 END) AS a2, sum(CASE WHEN x.k1 IS " +
+        "NOT NULL AND y.k1 IS NOT NULL THEN 1 ELSE 0 END) AS a3 FROM (SELECT o_custkey AS k1, " +
+        "o_orderdate AS k2 FROM orders WHERE o_orderstatus = 'F' GROUP BY 1, 2) x FULL JOIN " +
+        "(SELECT o_custkey AS k1, o_orderdate AS k2 FROM orders WHERE o_orderpriority = " +
+        "'1-URGENT' GROUP BY 1, 2) y ON x.k1 = y.k1 AND x.k2 = y.k2",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fp2",
+      "SELECT COALESCE(COALESCE(x.k1, y.k1), z.k1) AS m, x.c AS xc, y.c AS yc, z.c AS zc, " +
+        "sum(z.c) OVER (PARTITION BY COALESCE(COALESCE(x.k1, y.k1), z.k1)) AS t FROM (SELECT " +
+        "l_suppkey AS k1, count(*) AS c FROM lineitem WHERE l_shipmode = 'AIR' GROUP BY 1) x " +
+        "FULL JOIN (SELECT l_suppkey AS k1, count(*) AS c FROM lineitem WHERE l_shipmode = " +
+        "'RAIL' GROUP BY 1) y ON x.k1 = y.k1 FULL JOIN (SELECT ps_suppkey AS k1, count(*) AS c " +
+        "FROM partsupp WHERE ps_availqty < 200 GROUP BY 1) z ON COALESCE(x.k1, y.k1) = z.k1",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fp3",
+      "SELECT * FROM (SELECT l_returnflag AS k1, l_linestatus AS k2, l_shipmode AS k3, " +
+        "sum(l_quantity) AS s, sum(sum(l_quantity)) OVER (PARTITION BY l_returnflag, l_shipmode) " +
+        "AS t FROM lineitem GROUP BY 1, 2, 3) q WHERE s * 3 > t",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fp4",
+      "SELECT DISTINCT k1, k3 FROM (SELECT l_returnflag AS k1, l_linestatus AS k2, l_shipmode AS " +
+        "k3, sum(l_quantity) AS s FROM lineitem GROUP BY 1, 2, 3) q WHERE s > 1000",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fp5",
+      "SELECT l_partkey AS k1, count(*) AS a1, sum(ps_supplycost) AS a2 FROM lineitem JOIN " +
+        "partsupp ON l_partkey = ps_partkey AND l_suppkey = ps_suppkey GROUP BY l_partkey",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fp6",
+      "SELECT l_orderkey, l_linenumber, sum(l_quantity) OVER (PARTITION BY l_orderkey, " +
+        "l_suppkey) AS a1, count(*) OVER (PARTITION BY l_orderkey) AS a2 FROM lineitem WHERE " +
+        "l_shipmode = 'MAIL'",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fp7",
+      "SELECT count(*) AS b1, count(m) AS b2, sum(xs) AS b3, sum(ys) AS b4, sum(zc) AS b5, " +
+        "sum(t) AS b6 FROM (SELECT m, xs, ys, zc, sum(xs) OVER (PARTITION BY m) AS t FROM " +
+        "(SELECT COALESCE(x.k1, y.k1) AS m, x.s AS xs, y.s AS ys FROM (SELECT l_partkey AS k1, " +
+        "sum(l_quantity) AS s FROM lineitem WHERE l_shipmode = 'AIR' AND l_quantity < 10 GROUP " +
+        "BY 1) x FULL JOIN (SELECT l_partkey AS k1, sum(l_tax) AS s FROM lineitem WHERE " +
+        "l_shipmode = 'RAIL' AND l_quantity > 40 GROUP BY 1) y ON x.k1 = y.k1) j JOIN (SELECT " +
+        "ps_partkey AS k1, ps_suppkey % 2 AS k2, count(*) AS zc FROM partsupp WHERE ps_availqty " +
+        "< 5000 GROUP BY 1, 2) z ON j.m = z.k1) w",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fp8",
+      "SELECT l_orderkey, l_linenumber, sum(l_quantity) OVER (PARTITION BY l_orderkey, " +
+        "l_suppkey) AS a1, count(*) OVER (PARTITION BY l_orderkey) AS a2, max(l_extendedprice) " +
+        "OVER () AS a3 FROM lineitem WHERE l_shipmode = 'RAIL'",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fp9",
+      "SELECT count(*) AS b1, sum(m) AS b2, sum(t) AS b3 FROM (SELECT k1, k2, m, sum(m) OVER " +
+        "(PARTITION BY k1) AS t FROM (SELECT l_suppkey AS k1, l_shipmode AS k2, " +
+        "median(l_quantity) AS m FROM lineitem GROUP BY 1, 2) q) w",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fp10",
+      "SELECT l_suppkey AS k1, count(*) AS a1, sum(l_quantity) AS a2 FROM lineitem JOIN (SELECT " +
+        "CAST(ps_partkey AS INTEGER) AS pk, ps_suppkey FROM partsupp WHERE ps_availqty < 5000) p " +
+        "ON l_partkey = pk AND l_suppkey = ps_suppkey GROUP BY l_suppkey",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fp11",
+      "SELECT pk AS k1, count(*) AS a1, sum(l_quantity) AS a2 FROM lineitem JOIN (SELECT " +
+        "CAST(ps_partkey AS INTEGER) AS pk, ps_suppkey FROM partsupp WHERE ps_availqty < 5000) p " +
+        "ON l_partkey = pk AND l_suppkey = ps_suppkey GROUP BY pk",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fp12",
+      "SELECT l_suppkey AS k1, count(*) AS a1, sum(l_quantity) AS a2 FROM lineitem WHERE NOT " +
+        "EXISTS (SELECT 1 FROM partsupp WHERE ps_partkey = l_partkey AND ps_suppkey = l_suppkey " +
+        "AND ps_availqty < 1000) GROUP BY l_suppkey",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fp13",
+      "SELECT k1, count(*) AS a1, sum(CASE WHEN e THEN 1 ELSE 0 END) AS a2 FROM (SELECT " +
+        "l_partkey AS k1, EXISTS (SELECT 1 FROM partsupp WHERE ps_partkey = l_partkey AND " +
+        "ps_suppkey = l_suppkey AND ps_availqty < 1000) AS e FROM lineitem) t GROUP BY k1",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fp14",
+      "SELECT k1, k2, count(*) AS a1 FROM (SELECT DISTINCT l_suppkey AS k1, l_shipmode AS k2, " +
+        "l_returnflag AS k3 FROM lineitem WHERE l_quantity < 30) d GROUP BY k1, k2",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fp15",
+      "SELECT count(*) AS b1, sum(a1) AS b2, sum(a2) AS b3 FROM (SELECT l_orderkey, " +
+        "l_linenumber, sum(l_quantity) OVER (PARTITION BY l_orderkey, l_suppkey) AS a1, count(*) " +
+        "OVER (PARTITION BY l_orderkey) AS a2 FROM lineitem WHERE l_shipmode = 'MAIL') w",
+      false,
+      "fulljoin"
+    ),
+    DiffQuery(
+      "fp16",
+      "SELECT count(*) AS b1, count(k1) AS b2, count(k3) AS b3 FROM (SELECT DISTINCT k1, k3 FROM " +
+        "(SELECT l_returnflag AS k1, l_linestatus AS k2, l_shipmode AS k3, sum(l_quantity) AS s " +
+        "FROM lineitem GROUP BY 1, 2, 3) q WHERE s > 1000) w",
+      false,
+      "fulljoin"
+    )
+  )
+
   /** Queries every run holds, whatever its seed and count: [[Raising]], [[Rollups]], [[OneNode]],
-    * [[Reruns]], [[Shared]], then [[SharedNot]].
+    * [[Reruns]], [[Shared]], [[SharedNot]], [[Merged]], [[MergedNot]], then [[Partitionings]].
     */
   val Always: List[DiffQuery] =
     Raising ++ Rollups ++ OneNode.map(_._1) ++ Reruns.map(_._1) ++ Shared.map(_._1) ++
-      SharedNot.map(_._1)
+      SharedNot.map(_._1) ++ Merged ++ MergedNot.map(_._1) ++ Partitionings
 
   /** TPC-H's tables, as dbgen generates them. */
   lazy val Tpch: Schema = Schema(
