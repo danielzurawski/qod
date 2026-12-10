@@ -1705,6 +1705,32 @@ int main() {
 		Refused(node, "a partial aggregate hashed on " + c.first, grouped_sql, group_hash(c.second),
 		        "QoD: bad stage graph: a partial aggregate hashed on other than its groups");
 	}
+	// Of three groups, the first and the third, skipping the middle one, as Search sends the groups an operator above
+	// partitions on: accepted. More keys than groups, or those two out of order: refused.
+	auto three_sql = "SELECT g, n, k % 3 AS m, count(*) AS c, sum(v) AS s FROM t GROUP BY g, n, k % 3 ORDER BY g, n, m";
+	Composes(node, "an aggregate of three groups split around a hash exchange on its first and third groups", three_sql,
+	         group_hash([](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         auto &output = p.Op(p.Of("aggregate")[0]).output;
+		         return {{output[0], "VARCHAR"}, {output[2], "BIGINT"}};
+	         }),
+	         true);
+	std::vector<std::pair<std::string, std::function<std::vector<std::pair<int64_t, std::string>>(const Planned &)>>>
+	    three_other_keys {
+	        {"more keys than its groups",
+	         [](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         auto &output = p.Op(p.Of("aggregate")[0]).output;
+		         return {{output[0], "VARCHAR"}, {output[1], "BIGINT"}, {output[2], "BIGINT"}, {output[0], "VARCHAR"}};
+	         }},
+	        {"its first and third groups out of order",
+	         [](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         auto &output = p.Op(p.Of("aggregate")[0]).output;
+		         return {{output[2], "BIGINT"}, {output[0], "VARCHAR"}};
+	         }},
+	    };
+	for (auto &c : three_other_keys) {
+		Refused(node, "a partial aggregate of three groups hashed on " + c.first, three_sql, group_hash(c.second),
+		        "QoD: bad stage graph: a partial aggregate hashed on other than its groups");
+	}
 	for (auto &c : std::vector<std::vector<std::string>> {
 	         {"a top-n", "SELECT k, v FROM t ORDER BY v DESC, k LIMIT 7 OFFSET 2", "top_n"},
 	         {"a limit", "SELECT count(*) AS c FROM (SELECT k FROM t LIMIT 5 OFFSET 3) s", "limit"}}) {

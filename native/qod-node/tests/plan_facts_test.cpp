@@ -295,6 +295,14 @@ int main() {
 			auto facts = FactsOf(con, "SELECT " + select + " AS m, x.s, y.c" + joined);
 			Expect(merges_of(facts).empty(), select + ": no merge");
 		}
+		// One column twice, in each form, merges nothing: a merge names two distinct columns, and the manager refuses
+		// the whole statement's facts over any other (facts_unreadable), so the column is left unmarked.
+		for (auto &select : std::vector<std::string> {"COALESCE(x.k, x.k)",
+		                                              "CASE WHEN x.k IS NOT NULL THEN x.k ELSE x.k END",
+		                                              "CASE WHEN x.k IS NULL THEN x.k ELSE x.k END"}) {
+			auto facts = FactsOf(con, "SELECT " + select + " AS m, x.s, y.c" + joined);
+			Expect(merges_of(facts).empty(), select + ": one column twice, no merge");
+		}
 		// A merged column comes after the two it names.
 		auto facts = FactsOf(con, "SELECT COALESCE(x.k, y.k) AS m, x.s, y.c" + joined);
 		auto &columns = facts.object.at("columns").array;
