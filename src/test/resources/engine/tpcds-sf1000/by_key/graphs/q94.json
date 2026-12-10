@@ -24,6 +24,10 @@
         {
           "col" : 15,
           "type" : "BIGINT"
+        },
+        {
+          "col" : 14,
+          "type" : "BIGINT"
         }
       ],
       "kind" : "hash",
