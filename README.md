@@ -303,6 +303,7 @@ Each table lists what Quack on Demand adds on top of a bare DuckDB process plus 
 | Feature | Description | Added value |
 |---|---|---|
 | Pluggable authenticators | Postgres / any JDBC backend (BCrypt passwords), external JWT (HS256 / RS256 / PEM), or OIDC (Keycloak with ROPC, Google, Azure AD, AWS Cognito) | DuckDB has no users. QoD ties every connection to an identity from your IdP |
+| [AWS IAM for Flight SQL](examples/python/IAM.md) | Opt-in authentication for AWS assumed roles mapped to existing tenant users | Workloads and CLI users can open sessions with temporary AWS credentials |
 | OIDC SSO for the admin console | Browser SSO, JWT session in an HttpOnly cookie | Admin access follows corporate identity |
 | Personal access tokens | Self-scoped, tenant-inferred tokens with restrictions such as read-only, one database, or branch-only | Least-privilege credentials for agents and CI |
 | SCIM 2.0 provisioning | Users and groups pushed by Okta / Entra, authenticated with a tenant-admin personal access token | Joiner-mover-leaver lifecycle drives RBAC membership automatically |

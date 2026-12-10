@@ -1814,6 +1814,32 @@ final case class SmtpConfig(
     starttls: Boolean = true
 )
 
+final case class FlightIamMapping(tenant: String, roleArn: String, username: String):
+  require(tenant.nonEmpty && username.nonEmpty, "IAM mapping requires a tenant ID and username")
+  require(
+    roleArn.matches("arn:aws(?:-cn|-us-gov)?:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@-]{1,64}"),
+    "IAM mapping requires a pathless IAM role ARN"
+  )
+
+final case class FlightIamConfig(
+    region: String,
+    audience: String,
+    mappings: List[FlightIamMapping]
+):
+  require(
+    region.matches("(?:[a-z]{2}|us-gov)-[a-z]+-[0-9]+") &&
+      !region.startsWith("us-iso"),
+    "IAM authentication requires a supported regional STS endpoint"
+  )
+  require(
+    audience.matches("[A-Za-z0-9._:-]{1,255}"),
+    "IAM authentication requires a deployment-specific audience"
+  )
+  require(
+    mappings.nonEmpty && mappings.map(m => (m.tenant, m.roleArn)).distinct.size == mappings.size,
+    "IAM authentication requires unique mappings for each tenant ID and role ARN"
+  )
+
 final case class FlightConfig(
     @field @ConfigField(envVar = "PROXY_HOST", description = "FlightSQL edge bind address.")
     host: String,
@@ -1881,8 +1907,10 @@ final case class FlightConfig(
           "is closed at once. The edge takes no more than fit a tenth of the heap. Connections that " +
           "have shown one do not count and have no limit."
     )
-    maxUnauthenticatedConnections: Int = 1024
+    maxUnauthenticatedConnections: Int = 1024,
+    iam: Option[FlightIamConfig] = None
 ):
+  require(iam.isEmpty || tlsEnabled, "FlightSQL IAM authentication requires TLS")
   require(
     maxInboundMessageBytes > 0 && maxHeaderBytes > 0 && maxAnonymousCalls > 0 &&
       maxUnauthenticatedConnections > 0,

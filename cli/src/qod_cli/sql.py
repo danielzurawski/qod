@@ -10,7 +10,9 @@ import csv
 import io
 import json
 import sys
+from pathlib import Path
 
+from .aws_iam import aws_iam_authorization
 from .config import Settings
 
 PAT_PREFIX = "qod_pat_"
@@ -48,20 +50,34 @@ class SqlClient:
         scheme = "grpc+tls" if settings.edge_tls else "grpc"
         uri = f"{scheme}://{settings.edge_host}:{settings.edge_port}"
         hdr = DatabaseOptions.RPC_CALL_HEADER_PREFIX.value
-        user, password = credentials(settings)
         db_kwargs = {
-            "username": user,
-            "password": password,
             hdr + "tenant": settings.tenant,
             hdr + "pool": settings.pool,
         }
-        if settings.superuser:
-            db_kwargs[hdr + "superuser"] = "true"
+        if settings.aws_iam:
+            if not settings.edge_tls:
+                raise ValueError("AWS IAM requires Flight SQL over TLS")
+            if settings.superuser:
+                raise ValueError("AWS IAM requires a tenant session")
+            if not settings.tenant or not settings.pool:
+                raise ValueError("Set the tenant and pool for AWS IAM authentication")
+            db_kwargs[DatabaseOptions.AUTHORIZATION_HEADER.value] = aws_iam_authorization(
+                region=settings.aws_iam_region,
+                audience=settings.aws_iam_audience or settings.edge_host,
+            )
+        else:
+            db_kwargs["username"], db_kwargs["password"] = credentials(settings)
+            if settings.superuser:
+                db_kwargs[hdr + "superuser"] = "true"
         if getattr(settings, "branch", ""):
             # Branch targeting (Epic 1): authorization runs against the parent pool above; the
             # session is bound to the branch's own pool.
             db_kwargs[hdr + "branch"] = settings.branch
-        if settings.edge_tls and not settings.edge_tls_verify:
+        if settings.edge_tls and settings.edge_tls_ca_file:
+            db_kwargs[DatabaseOptions.TLS_ROOT_CERTS.value] = Path(
+                settings.edge_tls_ca_file
+            ).read_text(encoding="utf-8")
+        elif settings.edge_tls and not settings.aws_iam and not settings.edge_tls_verify:
             db_kwargs[DatabaseOptions.TLS_SKIP_VERIFY.value] = "true"
         conn = flight_sql.connect(uri=uri, db_kwargs=db_kwargs, autocommit=True)
         return cls(conn)

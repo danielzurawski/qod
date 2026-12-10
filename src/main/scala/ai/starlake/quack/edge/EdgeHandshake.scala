@@ -5,6 +5,7 @@ import ai.starlake.quack.edge.auth.{
   AuthScope,
   AuthenticatedProfile,
   AuthenticationService,
+  IamFlightAuthenticator,
   IdentityNaming
 }
 import ai.starlake.quack.model.{PoolKey, Tenant}
@@ -97,7 +98,8 @@ final class EdgeHandshake(
       * passes `PatAuthenticator.resolve`; the Quack front door passes nothing, so it keeps refusing
       * personal access tokens.
       */
-    patOf: String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal] = _ => None
+    patOf: String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal] = _ => None,
+    iamAuth: Option[IamFlightAuthenticator] = None
 ) extends LazyLogging:
 
   /** `client` is the address the connection came from (its host, no port), for the audit row of a
@@ -298,8 +300,30 @@ final class EdgeHandshake(
     // tenant-scoped authority. With no provider at all every connection is refused, superusers
     // included: nothing could check a credential. A booted manager never gets there, since
     // BootPreflight.checkEdgeAuthAvailable refuses an empty chain at boot.
+    val iamProof = bearer.filter(_.startsWith(IamFlightAuthenticator.Prefix))
     val validation: Either[Refused, (Option[AuthenticatedProfile], Boolean)] =
-      if !authService.hasProviders then
+      if iamProof.isDefined then
+        val iamIdentity = for
+          proof    <- iamProof
+          provider <- iamAuth
+          tenant   <- resolvedTenant if !superuser
+          _        <- poolHdr.filter(_.nonEmpty)
+        yield provider.authenticate(tenant.id, proof)
+        iamIdentity
+          .getOrElse(Left(AuthFailure.InvalidCredentials(IamFlightAuthenticator.Refused)))
+          .map(profile => (Some(profile), false))
+          .left
+          .map {
+            case AuthFailure.Unavailable =>
+              Refused(
+                HandshakeFailure.Unavailable("AWS STS verification unavailable; retry"),
+                "",
+                asNamed
+              )
+            case refused =>
+              unauthenticated(refused.message, HandshakeAudit.InvalidCredentials)
+          }
+      else if !authService.hasProviders then
         Left(unauthenticated(EdgeHandshake.NoAuthenticator, HandshakeAudit.NoAuthenticator))
       else
         (bearer, basicPair) match
@@ -365,7 +389,8 @@ final class EdgeHandshake(
             Left(unauthenticated("no credentials presented", HandshakeAudit.NoCredentials))
 
     // The bearer as a management session, when it is one this manager signed.
-    lazy val session    = bearer.map(sessionLookup)
+    lazy val session =
+      bearer.filterNot(_.startsWith(IamFlightAuthenticator.Prefix)).map(sessionLookup)
     lazy val ownSession = session.collect { case SessionTokenStore.LookupResult.Ok(s) => s }
 
     // The identity itself is refused, before any row is looked up or any JWT role or group is
