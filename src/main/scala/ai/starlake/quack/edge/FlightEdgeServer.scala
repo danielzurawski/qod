@@ -68,8 +68,11 @@ final class FlightEdgeServer(
     lookupBranch: (String, String, String) => Either[String, PoolKey] = (_, _, b) =>
       Left(s"branch '$b' not found (branching unavailable)"),
     /** Resolves a personal access token (`PatAuthenticator.resolve` in production). */
-    patOf: String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal] = _ => None
+    patOf: String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal] = _ => None,
+    iamAuth: Option[ai.starlake.quack.edge.auth.IamFlightAuthenticator] = None
 ) extends LazyLogging:
+
+  require(iamAuth.isEmpty || cfg.tlsEnabled, "FlightSQL IAM authentication requires TLS")
 
   private val allocator            = new RootAllocator()
   private var server: FlightServer = null.asInstanceOf[FlightServer]
@@ -85,7 +88,8 @@ final class FlightEdgeServer(
       sessionLookup,
       audit,
       edge = "flightsql",
-      patOf = patOf
+      patOf = patOf,
+      iamAuth = iamAuth
     )
 
   /** Sweeps expired [[ConnectionContext]] entries so a departed client's session state (the context
@@ -205,10 +209,8 @@ final class FlightEdgeServer(
     server.start()
     val port = server.getPort
     namingPort = port
-    // A booted manager always has a provider (BootPreflight.checkEdgeAuthAvailable); with none the
-    // handshake refuses every client.
     val authMode =
-      if authService.hasProviders then "providers configured"
+      if authService.hasProviders || iamAuth.nonEmpty then "providers configured"
       else "none configured, every connection refused"
     logger.info(
       s"FlightSQL edge listening on ${cfg.host}:$port (TLS=${cfg.tlsEnabled}, auth: $authMode)"

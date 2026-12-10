@@ -3,7 +3,7 @@ package ai.starlake.quack
 import java.util.Locale
 import ai.starlake.quack.edge._
 import ai.starlake.quack.edge.adapter._
-import ai.starlake.quack.edge.auth.AuthenticationService
+import ai.starlake.quack.edge.auth.{AuthenticationService, IamFlightAuthenticator}
 import ai.starlake.quack.edge.config.{
   AuthenticationConfig,
   AwsAuthConfig,
@@ -120,6 +120,8 @@ object Main extends IOApp with LazyLogging:
   given ProductHint[McpConfig]                 = ProductHint[McpConfig](camelMapping)
   given ProductHint[PatConfig]                 = ProductHint[PatConfig](camelMapping)
   given ProductHint[ManagerConfig]             = ProductHint[ManagerConfig](camelMapping)
+  given ProductHint[FlightIamMapping]          = ProductHint[FlightIamMapping](camelMapping)
+  given ProductHint[FlightIamConfig]           = ProductHint[FlightIamConfig](camelMapping)
   given ProductHint[FlightConfig]              = ProductHint[FlightConfig](camelMapping)
   given ProductHint[QuackNativeConfig]         = ProductHint[QuackNativeConfig](camelMapping)
   given ProductHint[RestEdgeConfig]            = ProductHint[RestEdgeConfig](camelMapping)
@@ -162,6 +164,8 @@ object Main extends IOApp with LazyLogging:
   given ConfigReader[McpConfig]                = deriveReader[McpConfig]
   given ConfigReader[PatConfig]                = deriveReader[PatConfig]
   given ConfigReader[ManagerConfig]            = deriveReader[ManagerConfig]
+  given ConfigReader[FlightIamMapping]         = deriveReader[FlightIamMapping]
+  given ConfigReader[FlightIamConfig]          = deriveReader[FlightIamConfig]
   given ConfigReader[FlightConfig]             = deriveReader[FlightConfig]
   given ConfigReader[QuackNativeConfig]        = deriveReader[QuackNativeConfig]
   given ConfigReader[RestEdgeConfig]           = deriveReader[RestEdgeConfig]
@@ -1917,7 +1921,8 @@ object Main extends IOApp with LazyLogging:
             handshakeAudit,
             // Branch targeting (Epic 1): the `branch` connection header.
             lookupBranch = (tenant, parentDb, branch) => branchLookup(tenant, parentDb, branch),
-            patOf = patAuthenticator.resolve
+            patOf = patAuthenticator.resolve,
+            iamAuth = edgeCfg.iam.map(IamFlightAuthenticator.apply)
           )
           srv.start()
           srv
