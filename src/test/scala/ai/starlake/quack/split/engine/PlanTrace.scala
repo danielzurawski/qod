@@ -20,7 +20,11 @@ object PlanTrace:
   def placement(p: Placement): String =
     p match
       case Placement.Hash(keys) =>
-        keys.map(k => s"{${cols(k.cols)}}:${k.typeName}").mkString("hash[", " ", "]")
+        keys
+          .map(k =>
+            s"{${cols(k.cols)}${k.merges.toList.sorted.map((a, b) => s" #$a|#$b").mkString}}:${k.typeName}"
+          )
+          .mkString("hash[", " ", "]")
       case Placement.Range(family, cs) => s"range$family{${cols(cs)}}"
       case Placement.Opaque            => "opaque"
 

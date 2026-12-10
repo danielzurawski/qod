@@ -587,6 +587,28 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       withClue(s"on the left: $onLeft")(groupedInPlace(g, joined, sum) shouldBe false)
     }
 
+  /** big FULL JOIN big3 on big.g = big3.k, then a projection of big.v and either the first non-NULL
+    * of the two keys (facts v6 `merge`) or big.g alone, then a window partitioned on that last
+    * column: the graph, the join and the window.
+    */
+  def mergedWindow(merging: Boolean): (StageGraph, Node, Node) =
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val big3   = b.get("big3", Big3Cols, BigRows)
+    val joined = b.join("full", big, big3, List(big.cols(1) -> big3.cols(1)), BigRows)
+    val keyed  =
+      if merging then b.merged(joined, big.cols(1), big3.cols(1), List(big.cols(2)))
+      else b.projection(joined, List(big.cols(2), big.cols(1)))
+    val win = b.window(keyed, List(List(keyed.cols(1))))
+    (graph(b.build(summed(b, win, keyed.cols(0)))), joined, win)
+
+  it should "partition a window on a full join's merged keys where the join ran, never on one side's key" in:
+    val (merged, mergedJoin, mergedWin) = mergedWindow(merging = true)
+    holding(merged, mergedJoin.op).tasks should be > 1
+    holding(merged, mergedWin.op) shouldBe holding(merged, mergedJoin.op)
+    val (side, sideJoin, sideWin) = mergedWindow(merging = false)
+    holding(side, sideWin.op) should not be holding(side, sideJoin.op)
+
   /** big `joinType` JOIN big3 on big.g and big.x each compared with `op` to big3.k, big on the left
     * (on the right when `bigLeft` is false), then big.v summed grouped on big's columns at
     * `groups`: the graph, the join and the aggregate. Only big's columns (and a mark) leave the

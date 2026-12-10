@@ -36,6 +36,19 @@ class PlacementSpec extends AnyFlatSpec with Matchers:
     carry(Hash(List(HashKey(Set(1), "BIGINT"))), Set(2), Nil) shouldBe Opaque
     carry(Range(0, Set(1)), Set(2), Nil) shouldBe Opaque
 
+  it should "name a merged key by the column merging its pair, in either order" in:
+    val merged = Hash(List(HashKey(Set.empty, "BIGINT", Set((1, 7)))))
+    carry(merged, Set(9), Nil, List(9 -> (7, 1))) shouldBe Hash(List(HashKey(Set(9), "BIGINT")))
+    carry(merged, Set(9), Nil, List(9 -> (1, 7))) shouldBe Hash(List(HashKey(Set(9), "BIGINT")))
+
+  it should "keep a merge both of whose columns the output keeps, and lose a key left with neither column nor merge" in:
+    val merged = Hash(List(HashKey(Set.empty, "BIGINT", Set((1, 7)))))
+    carry(merged, Set(1, 7, 8), Nil) shouldBe merged
+    carry(merged, Set(3, 4), List(1 -> 3, 7 -> 4)) shouldBe
+      Hash(List(HashKey(Set.empty, "BIGINT", Set((3, 4)))))
+    carry(merged, Set(1), Nil) shouldBe Opaque
+    carry(merged, Set(9), Nil, List(9 -> (1, 8))) shouldBe Opaque
+
   "Placement.joined" should "add the other side of a plain pair, not of a cast one" in:
     val plain = KeyPair(1, None, 7, None, "BIGINT")
     val cast  = KeyPair(2, Some("BIGINT"), 8, None, "BIGINT")
@@ -69,6 +82,32 @@ class PlacementSpec extends AnyFlatSpec with Matchers:
       Hash(List(HashKey(Set(1, 7), "DOUBLE")))
     // A range holds raw values, which a plain pair shares whatever its type.
     joined(Range(0, Set(1)), doubles) shouldBe Range(0, Set(1, 7))
+
+  "Placement.fullJoined" should "place a full join's output by its pairs merged, never by either side's column" in:
+    val pair = KeyPair(1, None, 7, None, "BIGINT")
+    fullJoined(
+      Hash(List(HashKey(Set(1), "BIGINT"))),
+      Hash(List(HashKey(Set(7), "BIGINT"))),
+      List(pair)
+    ) shouldBe Hash(List(HashKey(Set.empty, "BIGINT", Set((1, 7)))))
+    fullJoined(
+      Hash(List(HashKey(Set(7), "BIGINT"))),
+      Hash(List(HashKey(Set(1), "BIGINT"))),
+      List(KeyPair(7, None, 1, None, "BIGINT"))
+    ) shouldBe Hash(List(HashKey(Set.empty, "BIGINT", Set((1, 7)))))
+
+  it should "be opaque over a cast pair, a pair hashed as another type, keys no pair joins, or ranges" in:
+    val left  = Hash(List(HashKey(Set(1), "BIGINT")))
+    val right = Hash(List(HashKey(Set(7), "BIGINT")))
+    fullJoined(left, right, List(KeyPair(1, Some("BIGINT"), 7, None, "BIGINT"))) shouldBe Opaque
+    fullJoined(left, right, List(KeyPair(1, None, 7, None, "VARCHAR"))) shouldBe Opaque
+    fullJoined(left, right, List(KeyPair(2, None, 7, None, "BIGINT"))) shouldBe Opaque
+    fullJoined(
+      Range(0, Set(1)),
+      Range(0, Set(7)),
+      List(KeyPair(1, None, 7, None, "BIGINT"))
+    ) shouldBe
+      Opaque
 
   "KeyPair.plain" should "hold only when neither side is cast" in:
     KeyPair(1, None, 7, None, "BIGINT").plain shouldBe true
@@ -183,6 +222,16 @@ class PlacementSpec extends AnyFlatSpec with Matchers:
     ) shouldBe
       false
     colocated(Opaque, Opaque, List(KeyPair(1, None, 7, None, "BIGINT"))) shouldBe false
+
+  it should "never meet rows on a merged key alone" in:
+    val merged = Hash(List(HashKey(Set.empty, "BIGINT", Set((1, 7)))))
+    colocated(
+      merged,
+      Hash(List(HashKey(Set(9), "BIGINT"))),
+      List(KeyPair(1, None, 9, None, "BIGINT"))
+    ) shouldBe
+      false
+    matchingPairs(merged, List(KeyPair(1, None, 9, None, "BIGINT")), leftSide = true) shouldBe None
 
   "Placement.matchingPairs" should "find the pairs a hash placement's keys are one side of" in:
     val pairs = List(KeyPair(1, None, 7, None, "BIGINT"), KeyPair(2, None, 8, None, "BIGINT"))

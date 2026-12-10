@@ -490,8 +490,17 @@ final class Search(
 
   private def carried(op: FactOp, d: Dist, edges: Iterable[(Int, Int)]): Dist =
     d match
-      case Dist.Spread(t, p) => Dist.Spread(t, Placement.carry(p, op.output.toSet, edges))
-      case other             => other
+      case Dist.Spread(t, p) =>
+        Dist.Spread(t, Placement.carry(p, op.output.toSet, edges, mergedOf(op)))
+      case other => other
+
+  /** `op`'s output columns that merge two columns (facts v6 `merge`), each with its pair. */
+  private def mergedOf(op: FactOp): List[(Int, (Int, Int))] =
+    op.output.flatMap { o =>
+      facts.column(o).merge match
+        case List(a, b) => Some(o -> (a, b))
+        case _          => None
+    }
 
   /** The columns `op` copies, each paired with its output column: a compensation root's from its
     * share's consumer, any other operator's from its columns' lineage.
@@ -569,7 +578,10 @@ final class Search(
         case "inner" =>
           val merged = (left, right) match
             case (Some(Placement.Hash(lk)), Some(Placement.Hash(rk))) =>
-              Placement.Hash(lk.zip(rk).map((a, b) => a.copy(cols = a.cols ++ b.cols)))
+              Placement.Hash(
+                lk.zip(rk)
+                  .map((a, b) => a.copy(cols = a.cols ++ b.cols, merges = a.merges ++ b.merges))
+              )
             case (Some(Placement.Range(f, lc)), Some(Placement.Range(_, rc))) =>
               Placement.Range(f, lc ++ rc)
             case (Some(p), None) => p
@@ -578,7 +590,11 @@ final class Search(
           Placement.joined(merged, pairs)
         case "left" | "semi" | "anti" | "mark" | "single" => left.getOrElse(Placement.Opaque)
         case "right" | "right_semi" | "right_anti"        => right.getOrElse(Placement.Opaque)
-        case _                                            => Placement.Opaque
+        case "full"                                       =>
+          (left, right) match
+            case (Some(lp), Some(rp)) => Placement.fullJoined(lp, rp, pairs)
+            case _                    => Placement.Opaque
+        case _ => Placement.Opaque
       Placement.carry(kept, op.output.toSet, Nil)
     def both(a: Alt, b: Alt, dist: Dist): Alt =
       Alt(
