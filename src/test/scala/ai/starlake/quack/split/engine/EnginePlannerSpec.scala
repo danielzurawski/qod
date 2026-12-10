@@ -886,59 +886,6 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     stage.tasks should be > 1
     keyed(g, stage) shouldBe List(ExchangeKind.Hash -> List(big.cols(1)))
 
-  it should "hash an aggregate's partials on all its groups when the join above that could use fewer reads its other side whole" in:
-    // The join on g makes g alone an interesting partitioning of the sum's groups, but it reads
-    // small whole in every task: partials hashed on g alone cost what partials hashed on (g, x)
-    // cost and buy nothing, so the full key set wins the tie (D6: a coarser partitioning, more
-    // skewed, only where an operator uses it).
-    val b   = new FactsBuilder
-    val big = b.get("big", BigCols, BigRows)
-    val sum = b.aggregate(
-      big,
-      List(big.cols(1), big.cols(3)),
-      List(("sum", Some(big.cols(2)), false)),
-      BigRows / 400
-    )
-    val small  = b.get("small", SmallCols, SmallRows)
-    val joined = b.join("inner", sum, small, List(sum.cols(0) -> small.cols(0)), BigRows / 400)
-    val facts  = b.build(summed(b, joined, sum.cols(2)))
-    val g      = graph(facts)
-    val stage  = holding(g, joined.op)
-    stage.ops should contain(StageOp(sum.op, OpMode.Final))
-    wholeInEveryTask(g, stage, small.op) shouldBe true
-    keyed(g, stage).filter(_._1 == ExchangeKind.Hash) shouldBe List(
-      ExchangeKind.Hash -> List(sum.cols(0), sum.cols(1))
-    )
-    // The tie: the finals over partials hashed on g alone and on (g, x) cost the same.
-    hashedFinals(searched(facts).search, sum.op) should have size 2
-    hashedFinals(searched(facts).search, sum.op).values.toSet should have size 1
-
-  it should "concatenate under a UNION ALL the inputs whose aggregates hash on all their groups, at equal cost" in:
-    // Each input as above: the union keeps each input where it is and has no keys, so neither the
-    // union nor the join uses g alone; among inputs of equal cost, the one hashed on more keys.
-    val b                     = new FactsBuilder
-    def input(): (Node, Node) =
-      val big = b.get("big", BigCols, BigRows)
-      val sum = b.aggregate(
-        big,
-        List(big.cols(1), big.cols(3)),
-        List(("sum", Some(big.cols(2)), false)),
-        BigRows / 400
-      )
-      val small = b.get("small", SmallCols, SmallRows)
-      sum -> b.join("inner", sum, small, List(sum.cols(0) -> small.cols(0)), BigRows / 400)
-    val (l, left)  = input()
-    val (r, right) = input()
-    val all        = b.setOperation("union", all = true, List(left, right), BigRows / 200)
-    val g          = graph(b.build(summed(b, all, all.cols(2))))
-    val stage      = holding(g, all.op)
-    stage.tasks should be > 1
-    stage.ops should contain allOf (StageOp(l.op, OpMode.Final), StageOp(r.op, OpMode.Final))
-    keyed(g, stage).filter(_._1 == ExchangeKind.Hash) shouldBe List(
-      ExchangeKind.Hash -> List(l.cols(0), l.cols(1)),
-      ExchangeKind.Hash -> List(r.cols(0), r.cols(1))
-    )
-
   it should "finish two aggregates, their windows, their full join and its merged-key window in one spread stage" in:
     // TPC-DS q51's shape. Each side's partials are expected at 2,792,000 rows (Task 2) and hashed
     // on g alone, the key its window and the merged window above partition on; the full join meets
@@ -2062,18 +2009,6 @@ object EnginePlannerSpec:
       case EngineStep.Measured(p, _) => p
       case other                     => fail(s"not measured: $other")
     EnginePlanner.searchOver(prepared, prepared.leaves).fold(r => fail(r), _.chosen)
-
-  /** The predicted seconds of each final of aggregate `op` over hashed partials the search kept, by
-    * the number of keys they are hashed on.
-    */
-  def hashedFinals(search: Search, op: Int): Map[Int, Double] =
-    search
-      .alternativesOf(op)
-      .collect {
-        case a @ Alt(Dist.Spread(_, Placement.Hash(keys)), _, _, _, PNode.Op(_, OpMode.Final, _)) =>
-          keys.size -> search.total(a)
-      }
-      .toMap
 
   /** The stage running operator `op` whole. */
   def holding(g: StageGraph, op: Int): Stage =

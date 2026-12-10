@@ -223,31 +223,18 @@ final class Search(
 
   // ---- pruning ----
 
-  /** The order alternatives are kept and chosen in: the cheaper first; at equal cost, the one
-    * hashed on more keys, then by distribution. A hash on some of an operator's keys costs what a
-    * hash on all of them costs ([[subsets]]) and is more skewed, which the cost model does not
-    * price: so it is chosen only where an operator above makes it cheaper.
-    */
-  private def rank(a: Alt): (Double, Int, String) =
-    (total(a), -hashKeyCount(a.dist), a.dist.toString)
-
-  private def hashKeyCount(d: Dist): Int =
-    d match
-      case Dist.Spread(_, Placement.Hash(keys)) => keys.size
-      case _                                    => 0
-
   private def prune(alts: List[Alt]): List[Alt] =
     val best = alts
       .groupBy(_.dist)
       .values
       .map(_.minBy(total))
       .toList
-      .sortBy(rank)
+      .sortBy(a => (total(a), a.dist.toString))
     val (kept, spread) = best.partition(a => a.dist == Dist.Single || a.dist == Dist.Replicated)
     kept ++ spread.take(MaxAlts - kept.size)
 
   private def cheapest(alts: Iterable[Alt]): Option[Alt] =
-    alts.toList.sortBy(rank).headOption
+    alts.toList.sortBy(a => (total(a), a.dist.toString)).headOption
 
   // ---- exchanges ----
 
