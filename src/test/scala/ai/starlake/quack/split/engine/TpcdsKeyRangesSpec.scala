@@ -178,9 +178,11 @@ class TpcdsKeyRangesSpec extends AnyFlatSpec with Matchers:
     // range, and fails. The median is the upper middle of an even count, `sorted(size / 2)`: the
     // fifth smallest of eight ranges. A read the planner keeps whole (q17's narrowed catalog_sales
     // in one task, q72's narrowed inventory in every task) has no ranges and is pinned by its
-    // graph. Reads of each of the three tables must be judged, and how many: 36 today, 31 of
-    // catalog_sales, 3 of catalog_returns (q77, q81, q91) and 2 of inventory (q22, q39), so a
-    // re-pin that loses a table's keeps or cuts fails here instead of passing it vacuously.
+    // graph. Reads of each of the three tables must be judged, and how many: 35 today, 31 of
+    // catalog_sales, 3 of catalog_returns (q77, q81, q91) and 1 of inventory (q39), so a re-pin
+    // that loses a table's keeps or cuts fails here instead of passing it vacuously. q22's
+    // narrowed plan runs in one task once its rollup's partials are priced at their expected rows
+    // ([[CostModel.partialRows]]), so it is refused and q22 reads inventory with no range.
     val cut = for
       q <- TpcdsSf1000.Queries
       d = graphs(q)
@@ -203,7 +205,7 @@ class TpcdsKeyRangesSpec extends AnyFlatSpec with Matchers:
     val byTable = cut.groupMapReduce(_._2)(_ => 1)(_ + _).toList.sorted
     withClue(s"reads judged by table: ${byTable.map((t, n) => s"$t $n").mkString(", ")}: ") {
       cut.map(_._2).toSet shouldBe FactTables
-      cut.size shouldBe 36
+      cut.size shouldBe 35
     }
     cut.foreach { (q, table, p, leaf, leafCut) =>
       val bytes  = leafCut.rangeBytes

@@ -355,9 +355,10 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     )
     g.exchanges.map(_.kind) shouldBe List(ExchangeKind.Gather)
 
-  it should "carry the bytes it priced each exchange at: a split rollup's gather at its assumed groups" in:
+  it should "carry the bytes it priced each exchange at: a split rollup's gather at its expected rows" in:
     // q67's shape: DuckDB's estimate of the groups is the whole input (unknown), so each task's
-    // partial is priced at AssumedGroups rows; the run holds the gather to that figure.
+    // partial is priced at its expected rows ([[CostModel.partialRows]]); the run holds the gather
+    // to that figure.
     val b      = new FactsBuilder
     val big    = b.get("big", BigCols, BigRows)
     val rolled = b.aggregate(
@@ -491,17 +492,21 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     CostModel.groupsUnknown(8000, 8000) shouldBe true
     CostModel.groupsUnknown(5, 30001) shouldBe false
 
-  it should "price unknown groups at most CostModel.AssumedGroups per task, known ones as estimated" in:
-    // Four tasks over 2,000,000 rows: 500,000 each.
-    CostModel.partialRows(1000000, 2000000, 4) shouldBe 4 * CostModel.AssumedGroups
+  it should "price unknown groups at their expected rows: the assumed bound, and 1% of what the input allows past it" in:
+    CostModel.UnknownGroupsWeight shouldBe 0.01
+    // Unknown (1,000,000 of 2,000,000) over four tasks: 400,000 assumed, at most 2,000,000, so
+    // 400,000 + 0.01 * 1,600,000.
+    CostModel.partialRows(1000000, 2000000, 4) shouldBe (416000.0 +- 1e-6)
+    // Known: as estimated, at most the input.
     CostModel.partialRows(999999, 2000000, 4) shouldBe 2000000
     CostModel.partialRows(50, 2000000, 4) shouldBe 200
-    // Fewer rows per task than the assumed groups: each task sends its own rows.
+    // Fewer rows per task than the assumed groups: each task sends its own rows, the most too.
     CostModel.partialRows(40000, 80000, 4) shouldBe 80000
 
   it should "gather the final of an aggregate whose groups DuckDB does not know" in:
-    // Unknown, the 8 partials are priced at 100,000 rows each, which one task finishes; known at
-    // just under half the input, they are priced at all of it, hashed over 8 tasks.
+    // Unknown, the 8 partials are priced at their expected rows (100,000 each and 1% of the rest of
+    // the input), which one task finishes; known at just under half the input, they are priced at
+    // all of it, hashed over 8 tasks.
     def modes(estimate: Long): List[(OpMode, Int)] =
       val b   = new FactsBuilder
       val big = b.get("big", BigCols, BigRows)
@@ -514,6 +519,23 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     modes(BigRows / 2) shouldBe List((OpMode.Partial, 8), (OpMode.Final, 1))
     modes(BigRows) shouldBe List((OpMode.Partial, 8), (OpMode.Final, 1))
     modes(BigRows / 2 - 1) shouldBe List((OpMode.Partial, 8), (OpMode.Final, 8))
+
+  it should "hash into a full join on their groups the partials of two aggregates whose groups DuckDB does not know" in:
+    // Each side's partials are expected at 2,792,000 rows of 16 bytes (800,000 assumed over 8
+    // tasks, plus 1% of the 199,200,000 more the input allows): 89 MB together, past the 47 MB at
+    // which one stage more (0.25 s) costs less than gathering 7/8 of the bytes into one task (4 s
+    // per GiB to send, 2.5 s per GiB to read). Priced at the bound alone (25.6 MB) they gathered.
+    val b      = new FactsBuilder
+    val left   = b.get("big", BigCols, BigRows)
+    val right  = b.get("big", BigCols, BigRows)
+    val l      = b.aggregate(left, List(left.cols(1), left.cols(3)), Nil, BigRows)
+    val r      = b.aggregate(right, List(right.cols(1), right.cols(3)), Nil, BigRows)
+    val joined =
+      b.join("full", l, r, List(l.cols(0) -> r.cols(0), l.cols(1) -> r.cols(1)), BigRows)
+    val g = graph(b.build(summed(b, joined, l.cols(0))))
+    holding(g, joined.op).tasks should be > 1
+    runs(g, l.op).map(_._2) shouldBe List(OpMode.Partial, OpMode.Final)
+    runs(g, r.op).map(_._2) shouldBe List(OpMode.Partial, OpMode.Final)
 
   it should "report the bytes its gets read after pruning beside the one-node time" in:
     val b   = new FactsBuilder
