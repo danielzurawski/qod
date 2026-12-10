@@ -76,13 +76,13 @@ object Assembly:
           case PNode.Read(get, cut) =>
             ops += StageOp(get, OpMode.Whole)
             reads += StageRead(get, cut.map(_.spec), keeps.getOrElse(get, Nil))
-          case PNode.Move(kind, keys, partitions, belowTasks, below, bytes, cut) =>
+          case PNode.Move(kind, keys, partitions, belowTasks, below, bytes, cut, _) =>
             val (op, slot) = parent.getOrElse(sys.error("an exchange with no operator above it"))
             val from       = stage(below, belowTasks)
             val ex         = exchange(kind, from, keys, partitions, cut)
             planned(ex) = bytes
             inputs += StageInput(ex, op, slot)
-          case PNode.CteRead(ref, cteId, kind, keys, partitions) =>
+          case PNode.CteRead(ref, cteId, kind, keys, partitions, _) =>
             val d    = ctes(cteId)
             val from = cteStages.getOrElseUpdate(cteId, stage(d.alt.plan, d.tasks))
             val ex   = cteExchange.getOrElseUpdate(
@@ -119,10 +119,10 @@ object Assembly:
 
     private def rootOf(plan: PNode): Int =
       plan match
-        case PNode.Op(op, _, _)             => op
-        case PNode.Read(get, _)             => get
-        case PNode.CteRead(ref, _, _, _, _) => ref
-        case _: PNode.Move                  => sys.error("a stage whose root is an exchange")
+        case PNode.Op(op, _, _)                => op
+        case PNode.Read(get, _)                => get
+        case PNode.CteRead(ref, _, _, _, _, _) => ref
+        case _: PNode.Move                     => sys.error("a stage whose root is an exchange")
 
     def result(): StageGraph =
       // A broadcast every reader of which runs one task is a gather.

@@ -34,6 +34,9 @@ object PlanTrace:
       case Dist.Replicated   => "replicated"
       case Dist.Spread(t, p) => s"spread($t, ${placement(p)})"
 
+  /** An exchange hashed on a strict subset of its operator's keys ([[PNode.Move]]) is marked. */
+  private def subset(flagged: Boolean): String = if flagged then " subset" else ""
+
   private def keys(ks: List[ExchangeKey]): String =
     ks.map(k => s"#${k.col}:${k.typeName}").mkString(",")
 
@@ -41,8 +44,9 @@ object PlanTrace:
     plan match
       case PNode.Op(op, mode, _) => s"${mode.wire} op $op"
       case PNode.Read(get, cut)  => s"read op $get${cut.fold("")(c => s" cut ${c.tasks}")}"
-      case m: PNode.Move         => s"${m.kind.wire}(${keys(m.keys)}) p=${m.partitions}"
-      case r: PNode.CteRead      => s"cte_read op ${r.ref} ${r.kind.wire}(${keys(r.keys)})"
+      case m: PNode.Move => s"${m.kind.wire}(${keys(m.keys)}) p=${m.partitions}${subset(m.subset)}"
+      case r: PNode.CteRead =>
+        s"cte_read op ${r.ref} ${r.kind.wire}(${keys(r.keys)})${subset(r.subset)}"
 
   private def tree(plan: PNode, depth: Int): List[String] =
     val pad = "  " * depth
@@ -52,10 +56,14 @@ object PlanTrace:
       case PNode.Read(get, cut) =>
         List(s"${pad}read op $get${cut.fold("")(c => s" cut tasks=${c.tasks}")}")
       case m: PNode.Move =>
-        s"$pad${m.kind.wire} keys=${keys(m.keys)} partitions=${m.partitions} " +
-          s"from_tasks=${m.tasks} gib=${gib(m.bytes)}" :: tree(m.below, depth + 1)
+        val line = s"$pad${m.kind.wire} keys=${keys(m.keys)} partitions=${m.partitions} " +
+          s"from_tasks=${m.tasks} gib=${gib(m.bytes)}${subset(m.subset)}"
+        line :: tree(m.below, depth + 1)
       case r: PNode.CteRead =>
-        List(s"${pad}cte_read op ${r.ref} cte ${r.cteId} ${r.kind.wire} keys=${keys(r.keys)}")
+        List(
+          s"${pad}cte_read op ${r.ref} cte ${r.cteId} ${r.kind.wire} keys=${keys(r.keys)}" +
+            subset(r.subset)
+        )
 
   /** The trace of `shared`'s search over `facts`. */
   def render(facts: PlanFacts, shared: Shared): String =

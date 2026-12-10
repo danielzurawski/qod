@@ -886,6 +886,113 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     stage.tasks should be > 1
     keyed(g, stage) shouldBe List(ExchangeKind.Hash -> List(big.cols(1)))
 
+  /** A sum over big grouped on (g, x), 500,000 known groups, then `over` it (or nothing), then an
+    * inner join on g with small, which every task reads whole: the join makes g alone a subset of
+    * the sum's groups that the join does not use. The sum, small and the join.
+    */
+  def joinedToSmall(b: FactsBuilder, over: (FactsBuilder, Node) => Node): (Node, Node, Node) =
+    val big = b.get("big", BigCols, BigRows)
+    val sum = b.aggregate(
+      big,
+      List(big.cols(1), big.cols(3)),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows / 400
+    )
+    val above = over(b, sum)
+    val small = b.get("small", SmallCols, SmallRows)
+    (sum, small, b.join("inner", above, small, List(above.cols(0) -> small.cols(0)), BigRows / 400))
+
+  it should "hash an aggregate's partials on all its groups when a subset of them ties" in:
+    // Partials hashed on g alone cost what partials hashed on (g, x) cost and buy nothing, the
+    // join reading small whole: the plan with fewer subset exchanges wins the tie (skew is not
+    // priced, so a coarser partitioning only where it costs less).
+    val b                    = new FactsBuilder
+    val (sum, small, joined) = joinedToSmall(b, (_, sum) => sum)
+    val facts                = b.build(summed(b, joined, sum.cols(2)))
+    val g                    = graph(facts)
+    val stage                = holding(g, joined.op)
+    stage.ops should contain(StageOp(sum.op, OpMode.Final))
+    wholeInEveryTask(g, stage, small.op) shouldBe true
+    keyed(g, stage).filter(_._1 == ExchangeKind.Hash) shouldBe List(
+      ExchangeKind.Hash -> List(sum.cols(0), sum.cols(1))
+    )
+    // The tie: the finals over partials hashed on g alone and on (g, x) cost the same.
+    val search = searched(facts).search
+    hashedFinals(search, sum.op) should have size 2
+    hashedFinals(search, sum.op).values.toSet should have size 1
+    searched(facts).best.plan.subsetMoves shouldBe 0
+
+  it should "hash partials on all their groups at equal cost when a projection drops one" in:
+    // Dropping x leaves the full-key path's placement opaque and the subset path's hashed on g:
+    // no comparison of placements can tell them apart, the count of subset exchanges does.
+    val b                = new FactsBuilder
+    val (sum, _, joined) =
+      joinedToSmall(b, (b, sum) => b.projection(sum, List(sum.cols(0), sum.cols(2))))
+    val g     = graph(b.build(summed(b, joined, joined.cols(1))))
+    val stage = holding(g, joined.op)
+    stage.ops should contain(StageOp(sum.op, OpMode.Final))
+    keyed(g, stage).filter(_._1 == ExchangeKind.Hash) shouldBe List(
+      ExchangeKind.Hash -> List(sum.cols(0), sum.cols(1))
+    )
+
+  it should "concatenate under a UNION ALL inputs whose partials hash on all their groups" in:
+    // Each input as above: the union keeps each input where it is and has no keys, so neither the
+    // union nor the join uses g alone.
+    val b             = new FactsBuilder
+    val (l, _, left)  = joinedToSmall(b, (_, sum) => sum)
+    val (r, _, right) = joinedToSmall(b, (_, sum) => sum)
+    val all           = b.setOperation("union", all = true, List(left, right), BigRows / 200)
+    val g             = graph(b.build(summed(b, all, all.cols(2))))
+    val stage         = holding(g, all.op)
+    stage.tasks should be > 1
+    stage.ops should contain allOf (StageOp(l.op, OpMode.Final), StageOp(r.op, OpMode.Final))
+    keyed(g, stage).filter(_._1 == ExchangeKind.Hash) shouldBe List(
+      ExchangeKind.Hash -> List(l.cols(0), l.cols(1)),
+      ExchangeKind.Hash -> List(r.cols(0), r.cols(1))
+    )
+
+  it should "hash partials on a subset of their groups that costs less, though one" in:
+    // The window partitions on g: partials hashed on g alone tie with those hashed on (g, x) at the
+    // sum, and the window then runs in place over the former, one stage fewer. The subset
+    // exchange counts only on equal cost.
+    val b   = new FactsBuilder
+    val big = b.get("big", BigCols, BigRows)
+    val sum = b.aggregate(
+      big,
+      List(big.cols(1), big.cols(3)),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows / 400
+    )
+    val win   = b.window(sum, List(List(sum.cols(0))))
+    val facts = b.build(summed(b, win, sum.cols(2)))
+    val g     = graph(facts)
+    val stage = holding(g, win.op)
+    stage.ops should contain(StageOp(sum.op, OpMode.Final))
+    keyed(g, stage) shouldBe List(ExchangeKind.Hash -> List(sum.cols(0)))
+    val chosen = searched(facts)
+    hashedFinals(chosen.search, sum.op).values.toSet should have size 1
+    chosen.best.plan.subsetMoves shouldBe 1
+
+  it should "read a CTE through the hash its reference offers on one column when that ties" in:
+    // An aggregate on (g, x) over a CTE reference: the reference read hashed on g or on x (its own
+    // offers, a column some operator partitions on) with the aggregate in place, or hashed on both
+    // by the aggregate, cost the same (a CTE read costs the same whatever its keys). No subset is
+    // involved, so the tie is broken as it always was: by placement, the one column first.
+    val b          = new FactsBuilder
+    val big        = b.get("big", BigCols, BigRows)
+    val definition = b.projection(big, List(big.cols(0), big.cols(1), big.cols(3)))
+    val ref        = b.cteRef(0, definition)
+    val count      =
+      b.aggregate(ref, List(ref.cols(1), ref.cols(2)), List(("count_star", None, false)), BigRows)
+    val cte     = b.materializedCte(0, definition, count)
+    val facts   = b.build(summed(b, cte, count.cols(2)))
+    val g       = graph(facts)
+    val defined = g.stages.filter(_.ops.exists(_.op == definition.op)).map(_.id)
+    val fed     = g.exchanges.filter(e => defined.contains(e.from))
+    fed.map(e => e.kind -> e.keys.map(_.col)) shouldBe
+      List(ExchangeKind.Hash -> List(definition.cols(1)))
+    searched(facts).best.plan.subsetMoves shouldBe 0
+
   it should "finish two aggregates, their windows, their full join and its merged-key window in one spread stage" in:
     // TPC-DS q51's shape. Each side's partials are expected at 2,792,000 rows (Task 2) and hashed
     // on g alone, the key its window and the merged window above partition on; the full join meets
@@ -2106,6 +2213,18 @@ object EnginePlannerSpec:
       case EngineStep.Measured(p, _) => p
       case other                     => fail(s"not measured: $other")
     EnginePlanner.searchOver(prepared, prepared.leaves).fold(r => fail(r), _.chosen)
+
+  /** The predicted seconds of each final of aggregate `op` over hashed partials the search kept, by
+    * the number of keys they are hashed on.
+    */
+  def hashedFinals(search: Search, op: Int): Map[Int, Double] =
+    search
+      .alternativesOf(op)
+      .collect {
+        case a @ Alt(Dist.Spread(_, Placement.Hash(keys)), _, _, _, PNode.Op(_, OpMode.Final, _)) =>
+          keys.size -> search.total(a)
+      }
+      .toMap
 
   /** The number of keys of each hash placement the search kept for operator `op`. */
   def hashedKeyCounts(facts: PlanFacts, op: Int): List[Int] =

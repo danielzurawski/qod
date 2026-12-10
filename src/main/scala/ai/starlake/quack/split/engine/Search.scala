@@ -6,7 +6,8 @@ import scala.collection.mutable
 
 /** How a subtree is built: operators of the open stage, a get it reads, an exchange closing the
   * stage below it (run in `tasks` tasks) that the cost model priced at `bytes`, or a CTE reference
-  * reading its definition's exchange.
+  * reading its definition's exchange. An exchange is a `subset`'s when it hashes on a strict subset
+  * of its operator's keys, offered because another operator partitions on them ([[Search]]).
   */
 enum PNode:
   case Op(op: Int, mode: OpMode, children: List[PNode])
@@ -18,9 +19,28 @@ enum PNode:
       tasks: Int,
       below: PNode,
       bytes: Double,
-      cut: Option[ExchangeCut] = None
+      cut: Option[ExchangeCut] = None,
+      subset: Boolean = false
   )
-  case CteRead(ref: Int, cteId: Int, kind: ExchangeKind, keys: List[ExchangeKey], partitions: Int)
+  case CteRead(
+      ref: Int,
+      cteId: Int,
+      kind: ExchangeKind,
+      keys: List[ExchangeKey],
+      partitions: Int,
+      subset: Boolean = false
+  )
+
+  /** How many of this plan's exchanges are a subset's: on equal cost, the search keeps the plan
+    * with fewer (skew is not priced, so a coarser partitioning only where it costs less). Counted
+    * once per node, below first, as the search builds plans from its children's.
+    */
+  lazy val subsetMoves: Int =
+    this match
+      case Op(_, _, children) => children.map(_.subsetMoves).sum
+      case _: Read            => 0
+      case m: Move            => m.below.subsetMoves + (if m.subset then 1 else 0)
+      case r: CteRead         => if r.subset then 1 else 0
 
 /** One way to build a subtree: where its rows are, the seconds of the stages it closed, the bytes
   * the busiest node of its open stage reads from inputs aligned with the stage's tasks (`work`),
@@ -178,7 +198,7 @@ final class Search(
             case a if a.dist == Dist.Single     => a
             case a if a.dist == Dist.Replicated => asSingle(a)
           }
-          .sortBy(total)
+          .sortBy(rank)
           .headOption
           .toRight("no_plan")
           .map(best => (best, ctes.toMap))
@@ -223,18 +243,26 @@ final class Search(
 
   // ---- pruning ----
 
+  /** The order the search ranks alternatives in: the cheapest first; on equal cost, the plan with
+    * fewer exchanges hashed on a strict subset of their operator's keys ([[PNode.subsetMoves]]: a
+    * hash on fewer keys costs what one on all of them costs, but may be more skewed), then by
+    * distribution.
+    */
+  private def rank(a: Alt): (Double, Int, String) =
+    (total(a), a.plan.subsetMoves, a.dist.toString)
+
   private def prune(alts: List[Alt]): List[Alt] =
     val best = alts
       .groupBy(_.dist)
       .values
-      .map(_.minBy(total))
+      .map(_.minBy(rank))
       .toList
-      .sortBy(a => (total(a), a.dist.toString))
+      .sortBy(rank)
     val (kept, spread) = best.partition(a => a.dist == Dist.Single || a.dist == Dist.Replicated)
     kept ++ spread.take(MaxAlts - kept.size)
 
   private def cheapest(alts: Iterable[Alt]): Option[Alt] =
-    alts.toList.sortBy(a => (total(a), a.dist.toString)).headOption
+    alts.toList.sortBy(rank).headOption
 
   // ---- exchanges ----
 
@@ -242,7 +270,8 @@ final class Search(
     a.copy(dist = Dist.Single, work = a.work + a.replicated, replicated = 0)
 
   /** `a` closed into an exchange of `b` bytes of the given kind. A partitioned move places its rows
-    * by `placement` (by default a hash of `keys`); a range move sends by `cut`.
+    * by `placement` (by default a hash of `keys`); a range move sends by `cut`. `subset`: a hash on
+    * a strict subset of its operator's keys ([[PNode.Move]]).
     */
   private def move(
       a: Alt,
@@ -251,14 +280,16 @@ final class Search(
       keys: List[ExchangeKey],
       p: Int,
       cut: Option[ExchangeCut] = None,
-      placement: Option[Placement] = None
+      placement: Option[Placement] = None,
+      subset: Boolean = false
   ): Alt =
     require(
       kind != ExchangeKind.Range || (cut.isDefined && placement.isDefined),
       "a range move needs its cut and placement"
     )
     val tasks = tasksOf(a.dist)
-    val plan  = PNode.Move(kind, keys, if kind.partitioned then p else 1, tasks, a.plan, b, cut)
+    val plan  =
+      PNode.Move(kind, keys, if kind.partitioned then p else 1, tasks, a.plan, b, cut, subset)
     kind match
       case ExchangeKind.Gather =>
         Alt(Dist.Single, total(a) + transferSec(b), b, 0, plan)
@@ -303,14 +334,21 @@ final class Search(
       else cheapest(table(c.id).map(a => move(a, bytes(c), ExchangeKind.Broadcast, Nil, 1)))
     already.toList ++ broadcast.toList
 
-  /** `c`'s rows hashed on `keys` into `p` partitions: already, or through a hash exchange. */
-  private def hashed(c: FactOp, keys: List[ExchangeKey], p: Int): Option[Alt] =
-    if isCteRef(c) then cteRead(c, ExchangeKind.Hash, keys, p)
+  /** `c`'s rows hashed on `keys` into `p` partitions: already, or through a hash exchange, a
+    * `subset`'s when `keys` are a strict subset of the reading operator's ([[PNode.Move]]).
+    */
+  private def hashed(
+      c: FactOp,
+      keys: List[ExchangeKey],
+      p: Int,
+      subset: Boolean = false
+  ): Option[Alt] =
+    if isCteRef(c) then cteRead(c, ExchangeKind.Hash, keys, p, subset)
     else
       cheapest(table(c.id).map { a =>
         a.dist match
           case Dist.Spread(t, Placement.Hash(ks)) if t == p && sameKeys(ks, keys) => a
-          case _ => move(a, bytes(c), ExchangeKind.Hash, keys, p)
+          case _ => move(a, bytes(c), ExchangeKind.Hash, keys, p, subset = subset)
       })
 
   /** `c`'s rows hashed on `keys` into `p` partitions through an exchange of their own, right below
@@ -383,12 +421,14 @@ final class Search(
   /** A CTE reference reading its definition through an exchange: `keys` name the reference's
     * columns, the exchange the definition's at the same positions. None when a key is not one of
     * the reference's columns (facts naming another column there): no such exchange exists.
+    * `subset`: a hash on a strict subset of the reading operator's keys ([[PNode.CteRead]]).
     */
   private def cteRead(
       ref: FactOp,
       kind: ExchangeKind,
       keys: List[ExchangeKey],
-      p: Int
+      p: Int,
+      subset: Boolean = false
   ): Option[Alt] =
     val cteId = ref.body.asInstanceOf[OpBody.CteRef].cteId
     cteDef(cteId)
@@ -398,7 +438,7 @@ final class Search(
       keys.flatMap(k => position.get(k.col).map(i => k.copy(col = definition.output(i))))
     Option.when(defKeys.size == keys.size) {
       val plan =
-        PNode.CteRead(ref.id, cteId, kind, defKeys, if kind.partitioned then p else 1)
+        PNode.CteRead(ref.id, cteId, kind, defKeys, if kind.partitioned then p else 1, subset)
       val b = bytes(ref)
       kind match
         case ExchangeKind.Gather    => Alt(Dist.Single, transferSec(b), b, 0, plan)
@@ -702,10 +742,10 @@ final class Search(
     val direct = for a <- la; b <- ra; c <- combine(a, b) yield c
     val p      = partitions(bytes(l) + bytes(r))
 
-    def hashedOn(ps: List[KeyPair]): List[Alt] =
+    def hashedOn(ps: List[KeyPair], subset: Boolean): List[Alt] =
       (
-        hashed(l, ps.map(k => ExchangeKey(k.left, k.hashType)), p),
-        hashed(r, ps.map(k => ExchangeKey(k.right, k.hashType)), p)
+        hashed(l, ps.map(k => ExchangeKey(k.left, k.hashType)), p, subset),
+        hashed(r, ps.map(k => ExchangeKey(k.right, k.hashType)), p, subset)
       ) match
         case (Some(a), Some(b)) => combine(a, b).toList
         case _                  => Nil
@@ -716,7 +756,9 @@ final class Search(
         (if k.rightCast.isEmpty then List(k.right) else Nil)
     val hashedBoth =
       if pairs.isEmpty then Nil
-      else (pairs :: subsets(op.id, pairs, uncast)).flatMap(hashedOn)
+      else
+        hashedOn(pairs, subset = false) ++
+          subsets(op.id, pairs, uncast).flatMap(hashedOn(_, subset = true))
     val oneSided =
       if pairs.isEmpty then Nil
       else
@@ -803,15 +845,17 @@ final class Search(
             (if decomposes && kept.isEmpty then split(op, c, groups, a, t, hashedToo = true, fewer)
              else Nil)
     }
-    def rehashedOn(gs: List[GroupKey]): Option[Alt] =
+    def rehashedOn(gs: List[GroupKey], subset: Boolean): Option[Alt] =
       keysOf(gs.map(_.key)).flatMap { keys =>
-        hashed(c, keys, partitions(bytes(c))).map { a =>
+        hashed(c, keys, partitions(bytes(c)), subset).map { a =>
           val placement =
             Placement.Hash(gs.zip(keys).map((g, k) => HashKey(Set(g.column), k.typeName)))
           whole(op, a, Dist.Spread(tasksOf(a.dist), placement))
         }
       }
-    val rehashed      = if groups.isEmpty then Nil else (groups :: fewer).flatMap(rehashedOn)
+    val rehashed =
+      if groups.isEmpty then Nil
+      else rehashedOn(groups, subset = false).toList ++ fewer.flatMap(rehashedOn(_, subset = true))
     val countDistinct = (groups, calls) match
       case (Nil, List(AggregateCall(_, "count", true, false, false, List(FactKey.Col(x, cast))))) =>
         keysOf(List(FactKey.Col(x, cast))).toList.flatMap { keys =>
@@ -848,12 +892,13 @@ final class Search(
     val hashedOut =
       if !hashedToo || groups.isEmpty then Nil
       else
-        (groups :: fewer)
-          .map(outputKeys)
-          .filter(_.forall(k => Placement.hashable(k.typeName)))
-          .map(keys =>
-            finalOf(move(partial, partialBytes, ExchangeKind.Hash, keys, partitions(partialBytes)))
-          )
+        ((groups -> false) :: fewer.map(_ -> true))
+          .map((gs, subset) => outputKeys(gs) -> subset)
+          .filter(_._1.forall(k => Placement.hashable(k.typeName)))
+          .map { (keys, subset) =>
+            val p = partitions(partialBytes)
+            finalOf(move(partial, partialBytes, ExchangeKind.Hash, keys, p, subset = subset))
+          }
     gathered :: hashedOut
 
   /** The keys as exchange keys (each column cast to the key's type), when every key is a column
@@ -901,9 +946,12 @@ final class Search(
         case _ => None
     }
     val rehashed =
-      (keys :: subsets(op.id, keys, colsOfKey)).flatMap(ks => keysOf(ks).toList).flatMap { ks =>
-        hashed(c, ks, partitions(bytes(c))).map(a => whole(op, a, carried(op, a.dist, edges)))
-      }
+      ((keys -> false) :: subsets(op.id, keys, colsOfKey).map(_ -> true))
+        .flatMap((ks, subset) => keysOf(ks).map(_ -> subset))
+        .flatMap { (ks, subset) =>
+          hashed(c, ks, partitions(bytes(c)), subset)
+            .map(a => whole(op, a, carried(op, a.dist, edges)))
+        }
     fromInput ++ rehashed ++ single(c).map(whole(op, _, Dist.Single)).toList
 
   /** A window: hashed on its partition keys when every call has the same; else on the column keys
