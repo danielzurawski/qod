@@ -160,7 +160,7 @@ int main() {
 
 	// ---- the envelope
 	auto constant = FactsOf(con, "SELECT 42 AS answer");
-	Expect(constant.object.at("v").integer == qod::kPlanFactsVersion && qod::kPlanFactsVersion == 5, "version 5");
+	Expect(constant.object.at("v").integer == qod::kPlanFactsVersion && qod::kPlanFactsVersion == 6, "version 6");
 	Expect(constant.object.count("shares") && Text(constant.object.at("shares")) == "[]",
 	       "shares is always present, empty when nothing is shared");
 	Expect(RefusalOf(constant).empty(), "no refusal");
@@ -233,6 +233,80 @@ int main() {
 	}
 	Expect(null_aware, "NOT IN keeps a null-aware mark join");
 	Expect(Ops(FactsOf(con, "SELECT * FROM t, u"), "cross_product").size() == 1, "a cross product");
+
+	// ---- a full join's merged keys (format 6 "merge")
+	{
+		const std::string joined = " FROM (SELECT k, sum(v) AS s FROM t GROUP BY k) x FULL JOIN (SELECT k, count(*) AS c "
+		                           "FROM u GROUP BY k) y ON x.k = y.k";
+		// The full join's two key columns, as its one condition names them.
+		auto keys_of = [](const qod::JsonValue &facts) {
+			std::set<int64_t> keys;
+			auto joins = Ops(facts, "comparison_join");
+			if (joins.size() == 1) {
+				auto &condition = joins[0]->object.at("conditions").array.at(0);
+				keys.insert(condition.object.at("left").object.at("col").integer);
+				keys.insert(condition.object.at("right").object.at("col").integer);
+			}
+			return keys;
+		};
+		// Every column's "merge", in column order.
+		auto merges_of = [](const qod::JsonValue &facts) {
+			std::vector<std::vector<int64_t>> merges;
+			for (auto &column : facts.object.at("columns").array) {
+				auto found = column.object.find("merge");
+				if (found != column.object.end()) {
+					std::vector<int64_t> ids;
+					for (auto &id : found->second.array) {
+						ids.push_back(id.integer);
+					}
+					merges.push_back(ids);
+				}
+			}
+			return merges;
+		};
+		// Each form, x's key first then y's: one merge naming the join's two keys.
+		std::map<std::string, std::vector<int64_t>> first;
+		for (auto &select : std::vector<std::string> {
+		         "COALESCE(x.k, y.k)", "COALESCE(y.k, x.k)", "CASE WHEN x.k IS NOT NULL THEN x.k ELSE y.k END",
+		         "CASE WHEN y.k IS NOT NULL THEN y.k ELSE x.k END", "CASE WHEN y.k IS NULL THEN x.k ELSE y.k END"}) {
+			auto facts = FactsOf(con, "SELECT " + select + " AS m, x.s, y.c" + joined);
+			auto merges = merges_of(facts);
+			auto keys = keys_of(facts);
+			Expect(keys.size() == 2 && merges.size() == 1 && merges[0].size() == 2 &&
+			           std::set<int64_t>(merges[0].begin(), merges[0].end()) == keys,
+			       select + ": one merge of the full join's two keys");
+			if (merges.size() == 1) {
+				first[select] = merges[0];
+			}
+		}
+		// The column taken first is named first: x's in the forms that take x first, y's otherwise.
+		auto x_first = first["COALESCE(x.k, y.k)"];
+		auto y_first = first["COALESCE(y.k, x.k)"];
+		Expect(first["CASE WHEN x.k IS NOT NULL THEN x.k ELSE y.k END"] == x_first, "IS NOT NULL takes its column first");
+		Expect(y_first == std::vector<int64_t>(x_first.rbegin(), x_first.rend()), "COALESCE(y, x) names y's key first");
+		Expect(first["CASE WHEN y.k IS NOT NULL THEN y.k ELSE x.k END"] == y_first, "IS NOT NULL on y takes y first");
+		// CASE WHEN y IS NULL THEN x ELSE y END answers y unless y is NULL: y first, its ELSE.
+		Expect(first["CASE WHEN y.k IS NULL THEN x.k ELSE y.k END"] == y_first, "IS NULL takes its ELSE first");
+		// Anything else merges nothing.
+		for (auto &select : std::vector<std::string> {
+		         "COALESCE(x.k, y.k, 0)", "CASE WHEN x.k IS NOT NULL THEN y.k ELSE x.k END",
+		         "CASE WHEN x.k > 3 THEN x.k ELSE y.k END", "COALESCE(x.k::BIGINT, y.k::BIGINT)",
+		         "COALESCE(x.k, x.k + 1)", "CASE WHEN x.k IS NOT NULL THEN x.k WHEN y.k > 0 THEN y.k ELSE 0 END"}) {
+			auto facts = FactsOf(con, "SELECT " + select + " AS m, x.s, y.c" + joined);
+			Expect(merges_of(facts).empty(), select + ": no merge");
+		}
+		// A merged column comes after the two it names.
+		auto facts = FactsOf(con, "SELECT COALESCE(x.k, y.k) AS m, x.s, y.c" + joined);
+		auto &columns = facts.object.at("columns").array;
+		for (size_t i = 0; i < columns.size(); i++) {
+			auto found = columns[i].object.find("merge");
+			if (found != columns[i].object.end()) {
+				for (auto &id : found->second.array) {
+					Expect(id.integer < static_cast<int64_t>(i), "a merge names columns before its own");
+				}
+			}
+		}
+	}
 
 	// ---- window, order, top-n, limit, distinct, set operations, CTEs, empty result
 	auto windowed = FactsOf(con, "SELECT k, sum(v) OVER (PARTITION BY g ORDER BY k) AS s FROM t");

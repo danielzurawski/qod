@@ -20,8 +20,9 @@ namespace qod {
 
 //! v5 adds `shares`: the shared-scan candidates of a second planning of the statement (FactsPlan::shares), each a
 //! cover and its consumers' compensations, described after the statement's root (plan A, as v4 describes it), each
-//! compensation's top answering its consumer's column ids.
-constexpr int64_t kPlanFactsVersion = 5;
+//! compensation's top answering its consumer's column ids. v6 adds a column's `"merge": [a, b]`, on a projection's
+//! column that is the first non-NULL of columns a and b (COALESCE or its CASE forms), a first.
+constexpr int64_t kPlanFactsVersion = 6;
 
 //! The one column a facts call answers under.
 constexpr const char *kPlanFactsColumn = "plan_facts";
@@ -41,7 +42,7 @@ struct FactsIds {
 	std::vector<size_t> shares;
 };
 
-//! The facts of `facts` as plan facts v5; `column_policies` are the caller's (masked columns) and `row_policies` the
+//! The facts of `facts` as plan facts v6; `column_policies` are the caller's (masked columns) and `row_policies` the
 //! caller's row policies (a get's "rowFiltered", which the hash leaves out). When `ids` is given and the facts are not
 //! refused, it receives what their ids name in `facts.plan` and, past the root, in `facts.shared_plan`.
 JsonValue DescribePlanFacts(duckdb::ClientContext &context, FactsPlan &facts,
