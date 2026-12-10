@@ -1,5 +1,5 @@
 q01 sf1 n4 default one_node not_worth_it
-q01 sf1 n4 forced split stages=2 tasks=5 one_node_sec=191997.9 split_sec=131529.1 gain=1.46
+q01 sf1 n4 forced split stages=2 tasks=5 one_node_sec=191997.9 split_sec=132960.1 gain=1.44
 q02 sf1 n4 default one_node not_worth_it
 q02 sf1 n4 forced split stages=7 tasks=34 one_node_sec=86575.4 split_sec=33915.3 gain=2.55
 q03 sf1 n4 default one_node not_worth_it
@@ -57,18 +57,18 @@ rows sf1 n4 forced split stages=2 tasks=5 one_node_sec=191997.9 split_sec=60003.
 join_small sf1 n4 default one_node not_worth_it
 join_small sf1 n4 forced split stages=3 tasks=9 one_node_sec=11509.1 split_sec=4315.5 gain=2.67
 join_large sf1 n4 default one_node not_worth_it
-join_large sf1 n4 forced split stages=2 tasks=5 one_node_sec=244324.3 split_sec=94241.0 gain=2.59
+join_large sf1 n4 forced split stages=2 tasks=5 one_node_sec=244324.3 split_sec=94732.8 gain=2.58
 left_join sf1 n4 default one_node not_worth_it
 left_join sf1 n4 forced split stages=4 tasks=25 one_node_sec=63833.1 split_sec=31926.3 gain=2.00
 semi_join sf1 n4 default one_node not_worth_it
 semi_join sf1 n4 forced split stages=3 tasks=9 one_node_sec=197929.8 split_sec=73404.9 gain=2.70
 modulo_groups sf1 n4 default one_node not_worth_it
-modulo_groups sf1 n4 forced split stages=2 tasks=5 one_node_sec=191997.9 split_sec=71924.3 gain=2.67
+modulo_groups sf1 n4 forced split stages=2 tasks=5 one_node_sec=191997.9 split_sec=73593.6 gain=2.61
 text_groups sf1 n4 default one_node not_worth_it
-text_groups sf1 n4 forced split stages=2 tasks=5 one_node_sec=191997.9 split_sec=71924.3 gain=2.67
+text_groups sf1 n4 forced split stages=2 tasks=5 one_node_sec=191997.9 split_sec=73593.6 gain=2.61
 month_groups sf1 n4 default one_node not_worth_it
-month_groups sf1 n4 forced split stages=2 tasks=5 one_node_sec=191997.9 split_sec=71924.3 gain=2.67
+month_groups sf1 n4 forced split stages=2 tasks=5 one_node_sec=191997.9 split_sec=73593.6 gain=2.61
 unique_groups sf1 n4 default one_node not_worth_it
 unique_groups sf1 n4 forced one_node one_node_cheaper one_node_sec=191997.9 split_sec=191998.2 gain=1.00
 unique_text sf1 n4 default one_node not_worth_it
-unique_text sf1 n4 forced split stages=2 tasks=5 one_node_sec=191997.9 split_sec=71924.3 gain=2.67
+unique_text sf1 n4 forced split stages=2 tasks=5 one_node_sec=191997.9 split_sec=73593.6 gain=2.61

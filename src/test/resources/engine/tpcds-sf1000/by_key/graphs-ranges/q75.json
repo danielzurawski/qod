@@ -84,14 +84,6 @@
         {
           "col" : 73,
           "type" : "BIGINT"
-        },
-        {
-          "col" : 74,
-          "type" : "BIGINT"
-        },
-        {
-          "col" : 75,
-          "type" : "DECIMAL(8,2)"
         }
       ],
       "kind" : "hash",
@@ -106,28 +98,12 @@
       "id" : 2,
       "keys" : [
         {
-          "col" : 76,
-          "type" : "BIGINT"
-        },
-        {
-          "col" : 77,
-          "type" : "BIGINT"
-        },
-        {
-          "col" : 78,
-          "type" : "BIGINT"
-        },
-        {
-          "col" : 79,
-          "type" : "BIGINT"
-        },
-        {
-          "col" : 80,
+          "col" : 84,
           "type" : "BIGINT"
         }
       ],
       "kind" : "hash",
-      "partitions" : 8,
+      "partitions" : 25,
       "readers" : [
         3
       ]
@@ -137,31 +113,15 @@
       "from" : 3,
       "id" : 3,
       "keys" : [
-        {
-          "col" : 84,
-          "type" : "BIGINT"
-        }
-      ],
-      "kind" : "hash",
-      "partitions" : 25,
-      "readers" : [
-        4
-      ]
-    },
-    {
-      "cut" : null,
-      "from" : 4,
-      "id" : 4,
-      "keys" : [
       ],
       "kind" : "gather",
       "partitions" : 1,
       "readers" : [
-        5
+        4
       ]
     }
   ],
-  "final" : 5,
+  "final" : 4,
   "shared" : [
   ],
   "stages" : [
@@ -661,30 +621,7 @@
           "op" : 25
         },
         {
-          "mode" : "partial",
-          "op" : 26
-        }
-      ],
-      "outputs" : [
-        2
-      ],
-      "reads" : [
-      ],
-      "root" : 26,
-      "tasks" : 20
-    },
-    {
-      "id" : 3,
-      "inputs" : [
-        {
-          "exchange" : 2,
-          "op" : 26,
-          "slot" : 0
-        }
-      ],
-      "ops" : [
-        {
-          "mode" : "final",
+          "mode" : "whole",
           "op" : 26
         },
         {
@@ -693,23 +630,23 @@
         }
       ],
       "outputs" : [
-        3
+        2
       ],
       "reads" : [
       ],
       "root" : 27,
-      "tasks" : 8
+      "tasks" : 20
     },
     {
-      "id" : 4,
+      "id" : 3,
       "inputs" : [
         {
-          "exchange" : 3,
+          "exchange" : 2,
           "op" : 28,
           "slot" : 0
         },
         {
-          "exchange" : 3,
+          "exchange" : 2,
           "op" : 30,
           "slot" : 0
         }
@@ -745,7 +682,7 @@
         }
       ],
       "outputs" : [
-        4
+        3
       ],
       "reads" : [
       ],
@@ -753,10 +690,10 @@
       "tasks" : 25
     },
     {
-      "id" : 5,
+      "id" : 4,
       "inputs" : [
         {
-          "exchange" : 4,
+          "exchange" : 3,
           "op" : 34,
           "slot" : 0
         }

@@ -355,9 +355,10 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     )
     g.exchanges.map(_.kind) shouldBe List(ExchangeKind.Gather)
 
-  it should "carry the bytes it priced each exchange at: a split rollup's gather at its assumed groups" in:
+  it should "carry the bytes it priced each exchange at: a split rollup's gather at its expected rows" in:
     // q67's shape: DuckDB's estimate of the groups is the whole input (unknown), so each task's
-    // partial is priced at AssumedGroups rows; the run holds the gather to that figure.
+    // partial is priced at its expected rows ([[CostModel.partialRows]]); the run holds the gather
+    // to that figure.
     val b      = new FactsBuilder
     val big    = b.get("big", BigCols, BigRows)
     val rolled = b.aggregate(
@@ -491,17 +492,21 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     CostModel.groupsUnknown(8000, 8000) shouldBe true
     CostModel.groupsUnknown(5, 30001) shouldBe false
 
-  it should "price unknown groups at most CostModel.AssumedGroups per task, known ones as estimated" in:
-    // Four tasks over 2,000,000 rows: 500,000 each.
-    CostModel.partialRows(1000000, 2000000, 4) shouldBe 4 * CostModel.AssumedGroups
+  it should "price unknown groups at their expected rows: the assumed bound, and 1% of what the input allows past it" in:
+    CostModel.UnknownGroupsWeight shouldBe 0.01
+    // Unknown (1,000,000 of 2,000,000) over four tasks: 400,000 assumed, at most 2,000,000, so
+    // 400,000 + 0.01 * 1,600,000.
+    CostModel.partialRows(1000000, 2000000, 4) shouldBe (416000.0 +- 1e-6)
+    // Known: as estimated, at most the input.
     CostModel.partialRows(999999, 2000000, 4) shouldBe 2000000
     CostModel.partialRows(50, 2000000, 4) shouldBe 200
-    // Fewer rows per task than the assumed groups: each task sends its own rows.
+    // Fewer rows per task than the assumed groups: each task sends its own rows, the most too.
     CostModel.partialRows(40000, 80000, 4) shouldBe 80000
 
   it should "gather the final of an aggregate whose groups DuckDB does not know" in:
-    // Unknown, the 8 partials are priced at 100,000 rows each, which one task finishes; known at
-    // just under half the input, they are priced at all of it, hashed over 8 tasks.
+    // Unknown, the 8 partials are priced at their expected rows (100,000 each and 1% of the rest of
+    // the input), which one task finishes; known at just under half the input, they are priced at
+    // all of it, hashed over 8 tasks.
     def modes(estimate: Long): List[(OpMode, Int)] =
       val b   = new FactsBuilder
       val big = b.get("big", BigCols, BigRows)
@@ -514,6 +519,23 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     modes(BigRows / 2) shouldBe List((OpMode.Partial, 8), (OpMode.Final, 1))
     modes(BigRows) shouldBe List((OpMode.Partial, 8), (OpMode.Final, 1))
     modes(BigRows / 2 - 1) shouldBe List((OpMode.Partial, 8), (OpMode.Final, 8))
+
+  it should "hash into a full join on their groups the partials of two aggregates whose groups DuckDB does not know" in:
+    // Each side's partials are expected at 2,792,000 rows of 16 bytes (800,000 assumed over 8
+    // tasks, plus 1% of the 199,200,000 more the input allows): 89 MB together, past the 47 MB at
+    // which one stage more (0.25 s) costs less than gathering 7/8 of the bytes into one task (4 s
+    // per GiB to send, 2.5 s per GiB to read). Priced at the bound alone (25.6 MB) they gathered.
+    val b      = new FactsBuilder
+    val left   = b.get("big", BigCols, BigRows)
+    val right  = b.get("big", BigCols, BigRows)
+    val l      = b.aggregate(left, List(left.cols(1), left.cols(3)), Nil, BigRows)
+    val r      = b.aggregate(right, List(right.cols(1), right.cols(3)), Nil, BigRows)
+    val joined =
+      b.join("full", l, r, List(l.cols(0) -> r.cols(0), l.cols(1) -> r.cols(1)), BigRows)
+    val g = graph(b.build(summed(b, joined, l.cols(0))))
+    holding(g, joined.op).tasks should be > 1
+    runs(g, l.op).map(_._2) shouldBe List(OpMode.Partial, OpMode.Final)
+    runs(g, r.op).map(_._2) shouldBe List(OpMode.Partial, OpMode.Final)
 
   it should "report the bytes its gets read after pruning beside the one-node time" in:
     val b   = new FactsBuilder
@@ -565,6 +587,28 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       withClue(s"on the left: $onLeft")(groupedInPlace(g, joined, sum) shouldBe false)
     }
 
+  /** big FULL JOIN big3 on big.g = big3.k, then a projection of big.v and either the first non-NULL
+    * of the two keys (facts v6 `merge`) or big.g alone, then a window partitioned on that last
+    * column: the graph, the join and the window.
+    */
+  def mergedWindow(merging: Boolean): (StageGraph, Node, Node) =
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val big3   = b.get("big3", Big3Cols, BigRows)
+    val joined = b.join("full", big, big3, List(big.cols(1) -> big3.cols(1)), BigRows)
+    val keyed  =
+      if merging then b.merged(joined, big.cols(1), big3.cols(1), List(big.cols(2)))
+      else b.projection(joined, List(big.cols(2), big.cols(1)))
+    val win = b.window(keyed, List(List(keyed.cols(1))))
+    (graph(b.build(summed(b, win, keyed.cols(0)))), joined, win)
+
+  it should "partition a window on a full join's merged keys where the join ran, never on one side's key" in:
+    val (merged, mergedJoin, mergedWin) = mergedWindow(merging = true)
+    holding(merged, mergedJoin.op).tasks should be > 1
+    holding(merged, mergedWin.op) shouldBe holding(merged, mergedJoin.op)
+    val (side, sideJoin, sideWin) = mergedWindow(merging = false)
+    holding(side, sideWin.op) should not be holding(side, sideJoin.op)
+
   /** big `joinType` JOIN big3 on big.g and big.x each compared with `op` to big3.k, big on the left
     * (on the right when `bigLeft` is false), then big.v summed grouped on big's columns at
     * `groups`: the graph, the join and the aggregate. Only big's columns (and a mark) leave the
@@ -576,6 +620,16 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       bigLeft: Boolean,
       groups: List[Int]
   ): (StageGraph, Node, Node) =
+    val (facts, _, _, joined, sum) = sharedOtherKeyFacts(joinType, op, bigLeft, groups)
+    (graph(facts), joined, sum)
+
+  /** [[sharedOtherKey]]'s facts, big, big3, the join and the aggregate. */
+  def sharedOtherKeyFacts(
+      joinType: String,
+      op: String,
+      bigLeft: Boolean,
+      groups: List[Int]
+  ): (PlanFacts, Node, Node, Node, Node) =
     val b      = new FactsBuilder
     val big    = b.get("big", BigCols, BigRows)
     val big3   = b.get("big3", Big3Cols, BigRows)
@@ -589,20 +643,44 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       List(("sum", Some(big.cols(2)), false)),
       BigRows / 10
     )
-    (graph(b.build(b.projection(sum, sum.cols))), joined, sum)
+    (b.build(b.projection(sum, sum.cols)), big, big3, joined, sum)
 
   it should "never group an anti, mark or right anti join on a key widened by the other side" in:
     List(("anti", "=", true), ("mark", "not_distinct", true), ("right_anti", "=", false)).foreach {
       (joinType, op, bigLeft) =>
         withClue(joinType) {
-          // A row of big the join keeps unmatched need not hold g = x: x alone does not keep its
-          // group in one task.
-          val (g, joined, sum) = sharedOtherKey(joinType, op, bigLeft, List(3))
-          keyed(g, holding(g, joined.op)).map(_._1) shouldBe List(
-            ExchangeKind.Hash,
-            ExchangeKind.Hash
+          // Hashed on x = k alone, the pair the aggregate groups on (interesting partitionings),
+          // the join leaves each x in one task, and the sum runs where the join ran.
+          val (facts, big, big3, joined, sum) =
+            sharedOtherKeyFacts(joinType, op, bigLeft, List(3))
+          val g = graph(facts)
+          keyed(g, holding(g, joined.op)).toSet shouldBe Set(
+            ExchangeKind.Hash -> List(big.cols(3)),
+            ExchangeKind.Hash -> List(big3.cols(1))
           )
-          groupedInPlace(g, joined, sum) shouldBe false
+          groupedInPlace(g, joined, sum) shouldBe true
+          // A row of big the join keeps unmatched need not hold g = x: hashed on (g, x), x alone
+          // does not keep its group in one task, so no alternative runs the sum whole over it,
+          // though the search kept the join hashed on both pairs.
+          val search                               = searched(facts).search
+          def onBoth(inputs: List[PNode]): Boolean =
+            inputs.count {
+              case m: PNode.Move => m.kind == ExchangeKind.Hash && m.keys.size == 2
+              case _             => false
+            } == 2
+          search.alternativesOf(joined.op).map(_.plan).exists {
+            case PNode.Op(j, OpMode.Whole, inputs) => j == joined.op && onBoth(inputs)
+            case _                                 => false
+          } shouldBe true
+          val overBoth = search.alternativesOf(sum.op).map(_.plan).collect {
+            case PNode.Op(_, OpMode.Whole, List(PNode.Op(j, _, inputs)))
+                if j == joined.op && inputs.exists {
+                  case m: PNode.Move => m.keys.size == 2
+                  case _             => false
+                } =>
+              inputs
+          }
+          overBoth shouldBe Nil
           // Control: grouped on both of big's keys, the rows stay where the join left them.
           val (both, bothJoin, bothSum) = sharedOtherKey(joinType, op, bigLeft, List(1, 3))
           groupedInPlace(both, bothJoin, bothSum) shouldBe true
@@ -708,13 +786,23 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
 
   // ---- operators that need their rows in one task, or keyed ----
 
+  /** A window over big filtered to 20,000,000 rows, its calls partitioned on `partitions` of big's
+    * columns, summed: the graph, the window and big.
+    */
+  def windowed(partitions: List[Int] => List[List[Int]]): (StageGraph, Node, Node) =
+    val b    = new FactsBuilder
+    val big  = b.get("big", BigCols, BigRows)
+    val some = b.filter(big, 20000000L)
+    val win  = b.window(some, partitions(big.cols))
+    (graph(b.build(summed(b, win, big.cols(2)))), win, big)
+
+  it should "gather a window one of whose calls has no partition, where one partitioned call alone spreads" in:
+    val (alone, aloneWin, _) = windowed(cols => List(List(cols(1))))
+    holding(alone, aloneWin.op).tasks should be > 1
+    val (whole, wholeWin, _) = windowed(cols => List(List(cols(1)), Nil))
+    holding(whole, wholeWin.op).tasks shouldBe 1
+
   it should "gather a window whose calls partition on different keys, hash one that shares them" in:
-    def windowed(partitions: List[Int] => List[List[Int]]): (StageGraph, Node, Node) =
-      val b    = new FactsBuilder
-      val big  = b.get("big", BigCols, BigRows)
-      val some = b.filter(big, 20000000L)
-      val win  = b.window(some, partitions(big.cols))
-      (graph(b.build(summed(b, win, big.cols(2)))), win, big)
     val (two, twoWin, _) = windowed(cols => List(List(cols(1)), List(cols(3))))
     holding(two, twoWin.op).tasks shouldBe 1
     val (one, oneWin, big) = windowed(cols => List(List(cols(1)), List(cols(1))))
@@ -736,25 +824,299 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       BigRows
     )
 
-  it should "rehash an input hashed on two keys for an aggregate grouped on one of them" in:
+  it should "hash a join on the one pair an aggregate above groups on, and group in place" in:
+    // Hashing both sides on g alone costs what hashing on (g, x) costs, and the median then needs
+    // no exchange of the join's 12.8 GB (interesting partitionings).
     val b             = new FactsBuilder
     val (big, joined) = joinedOnTwo(b)
     val median        =
       b.aggregate(joined, List(big.cols(1)), List(("median", Some(big.cols(2)), false)), 1000)
     val g = graph(b.build(b.projection(median, median.cols)))
-    keyed(g, holding(g, joined.op)).map(_._2.size) shouldBe List(2, 2)
-    val stage = holding(g, median.op)
-    stage should not be holding(g, joined.op)
-    keyed(g, stage) shouldBe List(ExchangeKind.Hash -> List(big.cols(1)))
+    keyed(g, holding(g, joined.op)).map(_._2.size) shouldBe List(1, 1)
+    holding(g, median.op) shouldBe holding(g, joined.op)
 
-  it should "rehash an input hashed on two keys for a window partitioned on one of them" in:
+  it should "hash a join on the one pair a window above partitions on, and partition in place" in:
     val b             = new FactsBuilder
     val (big, joined) = joinedOnTwo(b)
     val win           = b.window(joined, List(List(big.cols(1))))
     val g             = graph(b.build(summed(b, win, big.cols(2))))
-    val stage         = holding(g, win.op)
-    stage should not be holding(g, joined.op)
+    keyed(g, holding(g, joined.op)).map(_._2.size) shouldBe List(1, 1)
+    holding(g, win.op) shouldBe holding(g, joined.op)
+
+  it should "hash an aggregate's partials on the keys a window above partitions on" in:
+    // 500,000 known groups over 8 tasks: 4,000,000 partial rows (128 MB), hashed on g alone into
+    // the final, which the window then partitions in place: one stage fewer than hashing them on
+    // (g, x) and the final's rows again on g.
+    val b   = new FactsBuilder
+    val big = b.get("big", BigCols, BigRows)
+    val sum = b.aggregate(
+      big,
+      List(big.cols(1), big.cols(3)),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows / 400
+    )
+    val win   = b.window(sum, List(List(sum.cols(0))))
+    val g     = graph(b.build(summed(b, win, sum.cols(2))))
+    val stage = holding(g, win.op)
+    stage.ops should contain(StageOp(sum.op, OpMode.Final))
+    keyed(g, stage) shouldBe List(ExchangeKind.Hash -> List(sum.cols(0)))
+
+  it should "hash an aggregate that does not split on the keys a window above partitions on" in:
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val median = b.aggregate(
+      big,
+      List(big.cols(1), big.cols(3)),
+      List(("median", Some(big.cols(2)), false)),
+      1000
+    )
+    val win   = b.window(median, List(List(median.cols(0))))
+    val g     = graph(b.build(summed(b, win, median.cols(2))))
+    val stage = holding(g, win.op)
+    stage shouldBe holding(g, median.op)
     keyed(g, stage) shouldBe List(ExchangeKind.Hash -> List(big.cols(1)))
+
+  it should "hash a window whose calls partition on different keys on the keys they share" in:
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, BigRows)
+    val some  = b.filter(big, 20000000L)
+    val win   = b.window(some, List(List(big.cols(1), big.cols(3)), List(big.cols(1))))
+    val g     = graph(b.build(summed(b, win, big.cols(2))))
+    val stage = holding(g, win.op)
+    stage.tasks should be > 1
+    keyed(g, stage) shouldBe List(ExchangeKind.Hash -> List(big.cols(1)))
+
+  /** A sum over big grouped on (g, x), 500,000 known groups, then `over` it (or nothing), then an
+    * inner join on g with small, which every task reads whole: the join makes g alone a subset of
+    * the sum's groups that the join does not use. The sum, small and the join.
+    */
+  def joinedToSmall(b: FactsBuilder, over: (FactsBuilder, Node) => Node): (Node, Node, Node) =
+    val big = b.get("big", BigCols, BigRows)
+    val sum = b.aggregate(
+      big,
+      List(big.cols(1), big.cols(3)),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows / 400
+    )
+    val above = over(b, sum)
+    val small = b.get("small", SmallCols, SmallRows)
+    (sum, small, b.join("inner", above, small, List(above.cols(0) -> small.cols(0)), BigRows / 400))
+
+  it should "hash an aggregate's partials on all its groups when a subset of them ties" in:
+    // Partials hashed on g alone cost what partials hashed on (g, x) cost and buy nothing, the
+    // join reading small whole: the plan with fewer subset exchanges wins the tie (skew is not
+    // priced, so a coarser partitioning only where it costs less).
+    val b                    = new FactsBuilder
+    val (sum, small, joined) = joinedToSmall(b, (_, sum) => sum)
+    val facts                = b.build(summed(b, joined, sum.cols(2)))
+    val g                    = graph(facts)
+    val stage                = holding(g, joined.op)
+    stage.ops should contain(StageOp(sum.op, OpMode.Final))
+    wholeInEveryTask(g, stage, small.op) shouldBe true
+    keyed(g, stage).filter(_._1 == ExchangeKind.Hash) shouldBe List(
+      ExchangeKind.Hash -> List(sum.cols(0), sum.cols(1))
+    )
+    // The tie: the finals over partials hashed on g alone and on (g, x) cost the same.
+    val search = searched(facts).search
+    hashedFinals(search, sum.op) should have size 2
+    hashedFinals(search, sum.op).values.toSet should have size 1
+    searched(facts).best.plan.subsetMoves shouldBe 0
+
+  it should "hash partials on all their groups at equal cost when a projection drops one" in:
+    // Dropping x leaves the full-key path's placement opaque and the subset path's hashed on g:
+    // no comparison of placements can tell them apart, the count of subset exchanges does.
+    val b                = new FactsBuilder
+    val (sum, _, joined) =
+      joinedToSmall(b, (b, sum) => b.projection(sum, List(sum.cols(0), sum.cols(2))))
+    val g     = graph(b.build(summed(b, joined, joined.cols(1))))
+    val stage = holding(g, joined.op)
+    stage.ops should contain(StageOp(sum.op, OpMode.Final))
+    keyed(g, stage).filter(_._1 == ExchangeKind.Hash) shouldBe List(
+      ExchangeKind.Hash -> List(sum.cols(0), sum.cols(1))
+    )
+
+  it should "concatenate under a UNION ALL inputs whose partials hash on all their groups" in:
+    // Each input as above: the union keeps each input where it is and has no keys, so neither the
+    // union nor the join uses g alone.
+    val b             = new FactsBuilder
+    val (l, _, left)  = joinedToSmall(b, (_, sum) => sum)
+    val (r, _, right) = joinedToSmall(b, (_, sum) => sum)
+    val all           = b.setOperation("union", all = true, List(left, right), BigRows / 200)
+    val g             = graph(b.build(summed(b, all, all.cols(2))))
+    val stage         = holding(g, all.op)
+    stage.tasks should be > 1
+    stage.ops should contain allOf (StageOp(l.op, OpMode.Final), StageOp(r.op, OpMode.Final))
+    keyed(g, stage).filter(_._1 == ExchangeKind.Hash) shouldBe List(
+      ExchangeKind.Hash -> List(l.cols(0), l.cols(1)),
+      ExchangeKind.Hash -> List(r.cols(0), r.cols(1))
+    )
+
+  it should "hash partials on a subset of their groups that costs less, though one" in:
+    // The window partitions on g: partials hashed on g alone tie with those hashed on (g, x) at the
+    // sum, and the window then runs in place over the former, one stage fewer. The subset
+    // exchange counts only on equal cost.
+    val b   = new FactsBuilder
+    val big = b.get("big", BigCols, BigRows)
+    val sum = b.aggregate(
+      big,
+      List(big.cols(1), big.cols(3)),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows / 400
+    )
+    val win   = b.window(sum, List(List(sum.cols(0))))
+    val facts = b.build(summed(b, win, sum.cols(2)))
+    val g     = graph(facts)
+    val stage = holding(g, win.op)
+    stage.ops should contain(StageOp(sum.op, OpMode.Final))
+    keyed(g, stage) shouldBe List(ExchangeKind.Hash -> List(sum.cols(0)))
+    val chosen = searched(facts)
+    hashedFinals(chosen.search, sum.op).values.toSet should have size 1
+    chosen.best.plan.subsetMoves shouldBe 1
+
+  it should "read a CTE through the hash its reference offers on one column when that ties" in:
+    // An aggregate on (g, x) over a CTE reference: the reference read hashed on g or on x (its own
+    // offers, a column some operator partitions on) with the aggregate in place, or hashed on both
+    // by the aggregate, cost the same (a CTE read costs the same whatever its keys). No subset is
+    // involved, so the tie is broken as it always was: by placement, the one column first.
+    val b          = new FactsBuilder
+    val big        = b.get("big", BigCols, BigRows)
+    val definition = b.projection(big, List(big.cols(0), big.cols(1), big.cols(3)))
+    val ref        = b.cteRef(0, definition)
+    val count      =
+      b.aggregate(ref, List(ref.cols(1), ref.cols(2)), List(("count_star", None, false)), BigRows)
+    val cte     = b.materializedCte(0, definition, count)
+    val facts   = b.build(summed(b, cte, count.cols(2)))
+    val g       = graph(facts)
+    val defined = g.stages.filter(_.ops.exists(_.op == definition.op)).map(_.id)
+    val fed     = g.exchanges.filter(e => defined.contains(e.from))
+    fed.map(e => e.kind -> e.keys.map(_.col)) shouldBe
+      List(ExchangeKind.Hash -> List(definition.cols(1)))
+    searched(facts).best.plan.subsetMoves shouldBe 0
+
+  it should "finish two aggregates, their windows, their full join and its merged-key window in one spread stage" in:
+    // TPC-DS q51's shape. Each side's partials are expected at 2,792,000 rows (Task 2) and hashed
+    // on g alone, the key its window and the merged window above partition on; the full join meets
+    // them where they are and places its output on the merged g (Task 7).
+    val b                    = new FactsBuilder
+    def side(): (Node, Node) =
+      val big = b.get("big", BigCols, BigRows)
+      val sum = b.aggregate(
+        big,
+        List(big.cols(1), big.cols(3)),
+        List(("sum", Some(big.cols(2)), false)),
+        BigRows
+      )
+      sum -> b.window(sum, List(List(sum.cols(0))))
+    val (l, lWin) = side()
+    val (r, rWin) = side()
+    val joined    =
+      b.join("full", lWin, rWin, List(l.cols(0) -> r.cols(0), l.cols(1) -> r.cols(1)), BigRows)
+    val keyed = b.merged(joined, l.cols(0), r.cols(0), List(l.cols(2), r.cols(2)))
+    val top   = b.window(keyed, List(List(keyed.cols(2))))
+    val g     = graph(b.build(summed(b, top, keyed.cols(0))))
+    val stage = holding(g, top.op)
+    stage.tasks should be > 1
+    List(lWin, rWin, joined, keyed).foreach(n =>
+      withClue(s"op ${n.op}: ")(holding(g, n.op) shouldBe stage)
+    )
+    stage.ops should contain allOf (StageOp(l.op, OpMode.Final), StageOp(r.op, OpMode.Final))
+
+  /** A sum over big grouped on (g, x), 500,000 known groups, read by the operator `above` builds
+    * over it: the facts (that operator projected) and the sum.
+    */
+  def underSum(above: (FactsBuilder, Node) => Node): (PlanFacts, Node) =
+    val b   = new FactsBuilder
+    val big = b.get("big", BigCols, BigRows)
+    val sum = b.aggregate(
+      big,
+      List(big.cols(1), big.cols(3)),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows / 400
+    )
+    val top = above(b, sum)
+    (b.build(b.projection(top, top.cols)), sum)
+
+  it should "offer no subset for a rollup or a join that only broadcasts or gathers" in:
+    // Neither partitions on g (D3): a rollup's partials always gather, and a null-aware join only
+    // broadcasts or gathers. The same operators partitioning on g prompt the sum's subset (g).
+    def grouped(sets: Option[List[List[Int]]])(b: FactsBuilder, sum: Node): Node =
+      b.aggregate(
+        sum,
+        List(sum.cols(0)),
+        List(("sum", Some(sum.cols(2)), false)),
+        1000,
+        sets = sets
+      )
+    def marked(nullAware: Boolean)(b: FactsBuilder, sum: Node): Node =
+      val big3 = b.get("big3", Big3Cols, BigRows)
+      b.join(
+        "mark",
+        sum,
+        big3,
+        List(sum.cols(0) -> big3.cols(1)),
+        BigRows / 400,
+        nullAware = nullAware
+      )
+    List[(String, (FactsBuilder, Node) => Node, Boolean)](
+      ("an aggregate on g", grouped(None), true),
+      ("a rollup on g", grouped(Some(List(List(0), Nil))), false),
+      ("a mark join on g", marked(nullAware = false), true),
+      ("a null-aware mark join on g", marked(nullAware = true), false)
+    ).foreach { (what, above, offered) =>
+      val (facts, sum) = underSum(above)
+      withClue(s"$what: ")(hashedKeyCounts(facts, sum.op).contains(1) shouldBe offered)
+    }
+
+  it should "offer a window whose calls differ the keys they share, never their union" in:
+    // The count groups on (g, x, v) (big is cut on k, which no group is); the window's calls
+    // partition on (g, x) and (g, v), whose union is every group, or on (g) and (g, x), whose union
+    // (g, x) is a strict subset. Either way the window hashes on g alone: the partials hashed on g
+    // into the final, which the window partitions in place. The union is no key it partitions on.
+    List(
+      (cols: List[Int]) => List(List(cols(0), cols(1)), List(cols(0), cols(2))),
+      (cols: List[Int]) => List(List(cols(0)), List(cols(0), cols(1)))
+    ).zipWithIndex.foreach { (partitions, i) =>
+      val b     = new FactsBuilder
+      val big   = b.get("big", BigCols, BigRows)
+      val keys  = List(big.cols(1), big.cols(3), big.cols(2))
+      val count = b.aggregate(big, keys, List(("count_star", None, false)), BigRows / 400)
+      val win   = b.window(count, partitions(count.cols))
+      val facts = b.build(summed(b, win, count.cols(3)))
+      val g     = graph(facts)
+      val stage = holding(g, win.op)
+      withClue(s"calls $i: ") {
+        stage.ops should contain(StageOp(count.op, OpMode.Final))
+        keyed(g, stage) shouldBe List(ExchangeKind.Hash -> List(count.cols(0)))
+        if i == 1 then hashedKeyCounts(facts, count.op) should not contain 2
+      }
+    }
+
+  it should "offer no subset of a join's pairs for an operator keyed on a cast pair's cast side" in:
+    // big4.i = big.g, i cast to BIGINT, and big4.w = big.v. Rows hashed on the cast pair sit by
+    // i's BIGINT cast, which keeps no group of the INTEGER i together (covers): an aggregate on i
+    // prompts no subset of the pairs, one on g, the pair's uncast side, does.
+    List(true, false).foreach { onCast =>
+      val b     = new FactsBuilder
+      val big4  = b.get("big4", Big4Cols, BigRows)
+      val big   = b.get("big", BigCols, BigRows)
+      val plain = Condition(
+        "=",
+        Some(FactKey.Col(big4.cols(1), None)),
+        Some(FactKey.Col(big.cols(2), None)),
+        Some("DECIMAL(15,2)"),
+        Nil
+      )
+      val on     = List(castPair(big4.cols(0), big.cols(1), intLeft = true), plain)
+      val joined = b.joinOn("inner", big4, big, on, BigRows)
+      val key    = if onCast then big4.cols(0) else big.cols(1)
+      val median =
+        b.aggregate(joined, List(key), List(("median", Some(big.cols(2)), false)), 1000)
+      val facts = b.build(b.projection(median, median.cols))
+      withClue(s"keyed on the cast side: $onCast: ") {
+        hashedKeyCounts(facts, joined.op) should contain(2)
+        hashedKeyCounts(facts, joined.op).contains(1) shouldBe !onCast
+      }
+    }
 
   it should "hash a DISTINCT ON on its keys and a DISTINCT on all its columns" in:
     val b     = new FactsBuilder
@@ -1625,6 +1987,34 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     // The exchanges' planned bytes are keyed by the graph's own exchange ids.
     plan.plannedBytes.keySet shouldBe plan.graph.exchanges.map(_.id).toSet
 
+  // ---- the planner trace (tests only) ----
+
+  "PlanTrace" should "list every operator's alternatives and the chosen plan, naming no table" in:
+    val b        = new FactsBuilder
+    val big      = b.get("big", BigCols, BigRows)
+    val big3     = b.get("big3", Big3Cols, BigRows)
+    val joined   = b.join("full", big, big3, List(big.cols(1) -> big3.cols(1)), BigRows)
+    val facts    = b.build(summed(b, joined, big.cols(2)))
+    val prepared = EnginePlanner.prepare(
+      Right(FactsAnswer.Described(facts)),
+      Catalog,
+      "memory",
+      1L,
+      8,
+      EngineSettings.Default,
+      Cost
+    ) match
+      case EngineStep.Measured(p, _) => p
+      case other                     => fail(s"not measured: $other")
+    val shared =
+      EnginePlanner.searchOver(prepared, prepared.leaves).fold(r => fail(r), _.chosen)
+    val text = PlanTrace.render(facts, shared)
+    facts.operators.foreach(o => text should include(s"op ${o.id} "))
+    text should include("chosen ")
+    text should include("hash ")
+    text should not include "big"
+    shared.seconds shouldBe plan(facts).outcome.fold(r => fail(r), _.predictedSec)
+
 object EnginePlannerSpec:
   import org.scalatest.Assertions.fail
 
@@ -1806,6 +2196,41 @@ object EnginePlannerSpec:
         StageGraph.check(p.graph).foreach(problem => fail(problem))
         p.graph
       case Left(reason) => fail(s"not planned: $reason")
+
+  /** The search the planner chooses for `facts` over its leaves (no key range), with its kept
+    * alternatives.
+    */
+  def searched(facts: PlanFacts): Shared =
+    val prepared = EnginePlanner.prepare(
+      Right(FactsAnswer.Described(facts)),
+      Catalog,
+      "memory",
+      1L,
+      8,
+      EngineSettings.Default,
+      Cost
+    ) match
+      case EngineStep.Measured(p, _) => p
+      case other                     => fail(s"not measured: $other")
+    EnginePlanner.searchOver(prepared, prepared.leaves).fold(r => fail(r), _.chosen)
+
+  /** The predicted seconds of each final of aggregate `op` over hashed partials the search kept, by
+    * the number of keys they are hashed on.
+    */
+  def hashedFinals(search: Search, op: Int): Map[Int, Double] =
+    search
+      .alternativesOf(op)
+      .collect {
+        case a @ Alt(Dist.Spread(_, Placement.Hash(keys)), _, _, _, PNode.Op(_, OpMode.Final, _)) =>
+          keys.size -> search.total(a)
+      }
+      .toMap
+
+  /** The number of keys of each hash placement the search kept for operator `op`. */
+  def hashedKeyCounts(facts: PlanFacts, op: Int): List[Int] =
+    searched(facts).search.alternativesOf(op).map(_.dist).collect {
+      case Dist.Spread(_, Placement.Hash(keys)) => keys.size
+    }
 
   /** The stage running operator `op` whole. */
   def holding(g: StageGraph, op: Int): Stage =

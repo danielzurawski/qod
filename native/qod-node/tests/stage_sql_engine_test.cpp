@@ -1643,8 +1643,8 @@ int main() {
 	        with([](const Planned &p, StageSpec &, StageSpec &last, ExchangeSpec &) { last.ops.push_back(p.Get("t")); }),
 	        "bad stage graph: an operator that is neither whole in one stage nor a partial and a later final");
 
-	// A partial aggregate is hashed on exactly its groups, in their order, as their own types; a partial top-n or
-	// limit is gathered.
+	// A partial aggregate is hashed on its groups or some of them, in their order, as their own types; a partial top-n
+	// or limit is gathered.
 	auto group_hash = [](const std::function<std::vector<std::pair<int64_t, std::string>>(const Planned &)> &keys) {
 		return [keys](const Planned &p) {
 			auto aggregate = p.Of("aggregate")[0];
@@ -1665,6 +1665,16 @@ int main() {
 		         return {{output[0], "VARCHAR"}, {output[1], "BIGINT"}};
 	         }),
 	         true);
+	Composes(node, "an aggregate of two groups split around a hash exchange on its first group", grouped_sql,
+	         group_hash([](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         return {{p.Op(p.Of("aggregate")[0]).output[0], "VARCHAR"}};
+	         }),
+	         true);
+	Composes(node, "an aggregate of two groups split around a hash exchange on its second group", grouped_sql,
+	         group_hash([](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         return {{p.Op(p.Of("aggregate")[0]).output[1], "BIGINT"}};
+	         }),
+	         true);
 	std::vector<std::pair<std::string, std::function<std::vector<std::pair<int64_t, std::string>>(const Planned &)>>>
 	    other_keys {
 	        {"a column of its input",
@@ -1681,13 +1691,44 @@ int main() {
 		         auto &output = p.Op(p.Of("aggregate")[0]).output;
 		         return {{output[0], "VARCHAR"}, {output[1], "VARCHAR"}};
 	         }},
-	        {"one of its groups",
+	        {"one of its groups twice",
 	         [](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
-		         return {{p.Op(p.Of("aggregate")[0]).output[0], "VARCHAR"}};
+		         auto &output = p.Op(p.Of("aggregate")[0]).output;
+		         return {{output[0], "VARCHAR"}, {output[0], "VARCHAR"}};
+	         }},
+	        {"one of its groups typed otherwise",
+	         [](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         return {{p.Op(p.Of("aggregate")[0]).output[1], "VARCHAR"}};
 	         }},
 	    };
 	for (auto &c : other_keys) {
 		Refused(node, "a partial aggregate hashed on " + c.first, grouped_sql, group_hash(c.second),
+		        "QoD: bad stage graph: a partial aggregate hashed on other than its groups");
+	}
+	// Of three groups, the first and the third, skipping the middle one, as Search sends the groups an operator above
+	// partitions on: accepted. More keys than groups, or those two out of order: refused.
+	auto three_sql = "SELECT g, n, k % 3 AS m, count(*) AS c, sum(v) AS s FROM t GROUP BY g, n, k % 3 ORDER BY g, n, m";
+	Composes(node, "an aggregate of three groups split around a hash exchange on its first and third groups", three_sql,
+	         group_hash([](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         auto &output = p.Op(p.Of("aggregate")[0]).output;
+		         return {{output[0], "VARCHAR"}, {output[2], "BIGINT"}};
+	         }),
+	         true);
+	std::vector<std::pair<std::string, std::function<std::vector<std::pair<int64_t, std::string>>(const Planned &)>>>
+	    three_other_keys {
+	        {"more keys than its groups",
+	         [](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         auto &output = p.Op(p.Of("aggregate")[0]).output;
+		         return {{output[0], "VARCHAR"}, {output[1], "BIGINT"}, {output[2], "BIGINT"}, {output[0], "VARCHAR"}};
+	         }},
+	        {"its first and third groups out of order",
+	         [](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         auto &output = p.Op(p.Of("aggregate")[0]).output;
+		         return {{output[2], "BIGINT"}, {output[0], "VARCHAR"}};
+	         }},
+	    };
+	for (auto &c : three_other_keys) {
+		Refused(node, "a partial aggregate of three groups hashed on " + c.first, three_sql, group_hash(c.second),
 		        "QoD: bad stage graph: a partial aggregate hashed on other than its groups");
 	}
 	for (auto &c : std::vector<std::vector<std::string>> {

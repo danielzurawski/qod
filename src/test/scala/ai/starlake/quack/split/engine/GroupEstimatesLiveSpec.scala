@@ -32,11 +32,11 @@ import scala.concurrent.duration.*
   * the facts qod-node answers for each statement over a DuckLake catalog and the catalog's files,
   * scaled to sizes no test writes, planned on three nodes at the default settings and 2.5 s/GiB.
   * DuckLake keeps no count of a key's distinct values, so DuckDB estimates a group on an expression
-  * at half its input and on a text column at all of it; the planner then assumes at most
-  * [[CostModel.AssumedGroups]] groups ([[CostModel.groupsUnknown]]). An INTEGER column DuckDB
-  * counts from its range (`g`, 5 groups) is the control. Each statement's answer at each scale is
-  * pinned. Needs a qod-node build, the test Postgres and the `ducklake`, `postgres` and `tpch`
-  * extensions.
+  * at half its input and on a text column at all of it; the planner then reads them as unknown
+  * ([[CostModel.groupsUnknown]]) and prices the partials at their expected rows
+  * ([[CostModel.partialRows]]). An INTEGER column DuckDB counts from its range (`g`, 5 groups) is
+  * the control. Each statement's answer at each scale is pinned. Needs a qod-node build, the test
+  * Postgres and the `ducklake`, `postgres` and `tpch` extensions.
   */
 class GroupEstimatesLiveSpec extends AnyFlatSpec with Matchers:
   import GroupEstimatesLiveSpec.*
@@ -144,7 +144,9 @@ object GroupEstimatesLiveSpec:
       "GROUP BY cat (8000 rows)",
       "SELECT cat, sum(amount), count(*) FROM events GROUP BY cat",
       unknown = true,
-      List(Cheaper, Cheaper, Cheaper, Cheaper, Split, Split)
+      // x10000 now runs on one node: an unknown aggregate's partials are priced at their expected
+      // rows ([[CostModel.partialRows]]), 1,097,000 of its 80,000,000 over three tasks.
+      List(Cheaper, Cheaper, Cheaper, Cheaper, Cheaper, Split)
     ),
     Shape(
       "GROUP BY label",

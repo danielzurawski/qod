@@ -2,9 +2,12 @@ package ai.starlake.quack.split.engine
 
 /** One hashed key of a hash placement: every column `c` of `cols` gives the row's partition, as
   * `hash(CAST(c AS typeName))` (after a join on a cast pair, the columns may hold values equal only
-  * once cast).
+  * once cast). Each pair of `merges` (the lower id first) gives it merged: the first non-NULL of
+  * the two, by which a full join on that pair places its rows (a row one side alone holds is placed
+  * by that side's value, the other being NULL). A merge names no column a parent can partition on;
+  * a projection's column merging the pair does ([[Placement.carry]]).
   */
-final case class HashKey(cols: Set[Int], typeName: String)
+final case class HashKey(cols: Set[Int], typeName: String, merges: Set[(Int, Int)] = Set.empty)
 
 /** What decides which task holds a row of a spread subtree. */
 enum Placement:
@@ -46,17 +49,36 @@ object Placement:
   def hashable(typeName: String): Boolean =
     !typeName.toUpperCase(java.util.Locale.ROOT).contains("COLLATE")
 
+  /** A pair of columns, the lower id first: a merge is the same whichever side comes first. */
+  def mergeOf(a: Int, b: Int): (Int, Int) = if a <= b then (a, b) else (b, a)
+
   /** `p` with its columns restricted to `output`, after adding each `(from, to)` pair whose `from`
-    * holds the value (a projection's or an aggregate's bare column references). A key left with no
-    * column, or a range with none, makes the placement opaque.
+    * holds the value (a projection's or an aggregate's bare column references), and each column of
+    * `merged` (an output column with the two columns it merges) to a key whose merges hold that
+    * pair. A merge stays while both its columns, or their copies, are in the output. A key left
+    * with no column and no merge, or a range with no column, makes the placement opaque.
     */
-  def carry(p: Placement, output: Set[Int], edges: Iterable[(Int, Int)]): Placement =
+  def carry(
+      p: Placement,
+      output: Set[Int],
+      edges: Iterable[(Int, Int)],
+      merged: Iterable[(Int, (Int, Int))] = Nil
+  ): Placement =
     def through(cols: Set[Int]): Set[Int] =
       (cols ++ edges.collect { case (from, to) if cols(from) => to }).filter(output)
+    def copies(col: Int): Set[Int] =
+      (edges.collect { case (from, to) if from == col => to }.toSet + col).filter(output)
     p match
       case Hash(keys) =>
-        val carried = keys.map(k => k.copy(cols = through(k.cols)))
-        if carried.exists(_.cols.isEmpty) then Opaque else Hash(carried)
+        val carried = keys.map { k =>
+          val merging = merged.collect {
+            case (out, (a, b)) if output(out) && k.merges(mergeOf(a, b)) => out
+          }
+          val merges =
+            k.merges.flatMap((a, b) => for x <- copies(a); y <- copies(b) yield mergeOf(x, y))
+          k.copy(cols = through(k.cols) ++ merging, merges = merges)
+        }
+        if carried.exists(k => k.cols.isEmpty && k.merges.isEmpty) then Opaque else Hash(carried)
       case Range(family, cols) =>
         val carried = through(cols)
         if carried.isEmpty then Opaque else Range(family, carried)
@@ -77,6 +99,26 @@ object Placement:
         Hash(keys.map(k => k.copy(cols = widen(k.cols, _.hashType == k.typeName))))
       case Range(family, cols) => Range(family, widen(cols, _ => true))
       case Opaque              => Opaque
+
+  /** A full join's output, its inputs co-located on hash placements ([[colocated]]): each key
+    * placed by the plain pairs hashed as its type whose sides the two inputs' keys hold, merged,
+    * never by either side's column. Correct because a matched row's two values are equal, and a row
+    * one side alone holds has NULL on the other and sits where that side's value hashes (Volcano
+    * and Cascades: the property a full join delivers). Over inputs not co-located, a key no such
+    * pair holds, a range or any other placement, the output is opaque.
+    */
+  def fullJoined(left: Placement, right: Placement, pairs: List[KeyPair]): Placement =
+    (left, right) match
+      case (Hash(lk), Hash(rk)) if colocated(left, right, pairs) =>
+        val keys = lk.zip(rk).map { (l, r) =>
+          val merges = pairs.collect {
+            case p if p.plain && p.hashType == l.typeName && l.cols(p.left) && r.cols(p.right) =>
+              mergeOf(p.left, p.right)
+          }
+          HashKey(Set.empty, l.typeName, merges.toSet)
+        }
+        if keys.exists(_.merges.isEmpty) then Opaque else Hash(keys)
+      case _ => Opaque
 
   /** Whether rows of `left` and `right` meet in the same task for a join on `pairs`: two hash
     * placements whose i-th keys are both sides of one pair hashed alike, or two range placements of

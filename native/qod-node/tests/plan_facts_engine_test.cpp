@@ -298,7 +298,7 @@ int main() {
 		auto sql = std::string(
 		    "SELECT (SELECT count(*) FROM t WHERE k < 100) AS a, (SELECT sum(v) FROM t WHERE k >= 300) AS b");
 		auto facts = FactsOf(alice, Spec("u-alice", ""), sql, "two similar aggregates");
-		Expect(facts.Get("v", qod::JsonValue::Kind::INTEGER).integer == 5, "facts v5");
+		Expect(facts.Get("v", qod::JsonValue::Kind::INTEGER).integer == 6, "facts v6");
 		auto &shares = facts.Get("shares", qod::JsonValue::Kind::ARRAY).array;
 		Expect(shares.size() == 1, "one share");
 		auto root = facts.Get("root", qod::JsonValue::Kind::INTEGER).integer;

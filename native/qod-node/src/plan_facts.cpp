@@ -9,6 +9,7 @@
 #include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -497,6 +498,68 @@ private:
 		}
 	}
 
+	//! The two columns `expr` takes the first non-NULL of, the first one first, when it is exactly that: COALESCE(a,
+	//! b), CASE WHEN a IS NOT NULL THEN a ELSE b END or CASE WHEN a IS NULL THEN b ELSE a END, over two distinct bare
+	//! column references of the expression's own type. Anything else answers nothing.
+	static std::optional<std::pair<const Expression *, const Expression *>> FirstNonNull(const Expression &expr) {
+		auto bare = [&](const Expression &e) {
+			return e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+			       e.GetReturnType() == expr.GetReturnType();
+		};
+		auto same = [](const Expression &a, const Expression &b) {
+			return a.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+			       b.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+			       a.Cast<BoundColumnRefExpression>().Binding() == b.Cast<BoundColumnRefExpression>().Binding();
+		};
+		std::optional<std::pair<const Expression *, const Expression *>> found;
+		if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+			auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+			if (children.size() == 2 && bare(*children[0]) && bare(*children[1])) {
+				found = std::make_pair(children[0].get(), children[1].get());
+			}
+		} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+			auto &cased = expr.Cast<BoundCaseExpression>();
+			if (cased.CaseChecks().size() == 1) {
+				auto &when = *cased.CaseChecks()[0].when_expr;
+				auto &then = *cased.CaseChecks()[0].then_expr;
+				auto &otherwise = cased.Else();
+				auto test = when.GetExpressionType();
+				if ((test == ExpressionType::OPERATOR_IS_NOT_NULL || test == ExpressionType::OPERATOR_IS_NULL) &&
+				    bare(then) && bare(otherwise)) {
+					auto &tested = when.Cast<BoundOperatorExpression>().GetChildren();
+					if (tested.size() == 1 && test == ExpressionType::OPERATOR_IS_NOT_NULL && same(*tested[0], then)) {
+						found = std::make_pair(&then, &otherwise);
+					} else if (tested.size() == 1 && test == ExpressionType::OPERATOR_IS_NULL &&
+					           same(*tested[0], otherwise)) {
+						// CASE WHEN a IS NULL THEN b ELSE a END: a unless a is NULL, so a first.
+						found = std::make_pair(&otherwise, &then);
+					}
+				}
+			}
+		}
+		if (found && same(*found->first, *found->second)) {
+			return std::nullopt;
+		}
+		return found;
+	}
+
+	//! A projection's column that is the first non-NULL of two columns (FirstNonNull) names them, the first one first,
+	//! as "merge": a full join's two key columns merged, which the planner places as the join placed its rows. An
+	//! aliased binding is its consumer's own column and is left as plan A describes it.
+	void Merge(const ColumnBinding &binding, const Expression &expr) {
+		if (aliases_.count(std::make_pair(binding.table_index.index, binding.column_index.GetIndex()))) {
+			return;
+		}
+		auto pair = FirstNonNull(expr);
+		if (!pair) {
+			return;
+		}
+		auto first = IdOfRef(*pair->first);
+		auto second = IdOfRef(*pair->second);
+		auto out = IdOf(binding, expr.GetReturnType());
+		columns[static_cast<size_t>(out)]["merge"] = JsonArray({JsonInt(first), JsonInt(second)});
+	}
+
 	JsonValue ColumnsRead(const Expression &expr) {
 		std::set<int64_t> ids;
 		std::function<void(const Expression &)> walk = [&](const Expression &e) {
@@ -606,6 +669,7 @@ private:
 			auto bindings = op.GetColumnBindings();
 			for (idx_t i = 0; i < op.expressions.size() && i < bindings.size(); i++) {
 				PassThrough(bindings[i], *op.expressions[i]);
+				Merge(bindings[i], *op.expressions[i]);
 			}
 			break;
 		}

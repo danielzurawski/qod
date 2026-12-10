@@ -5,9 +5,13 @@
       "from" : 0,
       "id" : 0,
       "keys" : [
+        {
+          "col" : 5,
+          "type" : "BIGINT"
+        }
       ],
-      "kind" : "gather",
-      "partitions" : 1,
+      "kind" : "hash",
+      "partitions" : 8,
       "readers" : [
         2
       ]
@@ -17,15 +21,31 @@
       "from" : 1,
       "id" : 1,
       "keys" : [
+        {
+          "col" : 20,
+          "type" : "BIGINT"
+        }
+      ],
+      "kind" : "hash",
+      "partitions" : 8,
+      "readers" : [
+        2
+      ]
+    },
+    {
+      "cut" : null,
+      "from" : 2,
+      "id" : 2,
+      "keys" : [
       ],
       "kind" : "gather",
       "partitions" : 1,
       "readers" : [
-        2
+        3
       ]
     }
   ],
-  "final" : 2,
+  "final" : 3,
   "shared" : [
   ],
   "stages" : [
@@ -275,7 +295,30 @@
           "op" : 19
         },
         {
-          "mode" : "whole",
+          "mode" : "partial",
+          "op" : 20
+        }
+      ],
+      "outputs" : [
+        2
+      ],
+      "reads" : [
+      ],
+      "root" : 20,
+      "tasks" : 8
+    },
+    {
+      "id" : 3,
+      "inputs" : [
+        {
+          "exchange" : 2,
+          "op" : 20,
+          "slot" : 0
+        }
+      ],
+      "ops" : [
+        {
+          "mode" : "final",
           "op" : 20
         }
       ],

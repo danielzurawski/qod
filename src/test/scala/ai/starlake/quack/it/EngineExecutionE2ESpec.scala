@@ -1050,8 +1050,10 @@ object EngineExecutionE2ESpec:
   final case class Case(name: String, sql: String, ordered: Boolean)
 
   /** Plan E's group-by shapes over `bulk`, 200,000 rows per task on three nodes: DuckDB has no
-    * count of their groups (an expression, a text column), so the planner assumes each task's
-    * partial sends at most `CostModel.AssumedGroups` (100,000) rows, and the engine splits them.
+    * count of their groups (an expression, a text column), so the planner prices each task's
+    * partial at its expected rows (`CostModel.partialRows`): `CostModel.AssumedGroups` (100,000)
+    * and `CostModel.UnknownGroupsWeight` (1%) of the 100,000 more it reads, and the engine splits
+    * them.
     */
   val LargeGroups: List[Case] = List(
     Case(

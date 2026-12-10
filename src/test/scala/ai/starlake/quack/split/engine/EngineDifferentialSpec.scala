@@ -41,6 +41,12 @@ import scala.sys.process.{Process, ProcessLogger}
   * under each profile; the `shared` family draws none there, and under `shared` the share rules
   * hold for whatever the events' facts offer, [[EventsData.Shared]]'s pinned shares among them.
   *
+  * The `fulljoin` family ([[DifferentialQueries.FullJoinCount]] queries, over TPC-H and over the
+  * events alike) full-joins grouped subqueries and partitions or groups on their merged keys; over
+  * TPC-H, [[DifferentialQueries.Merged]]'s facts must hold a merged column, and under `eager` each
+  * one's window over it must run where its full join runs, in a stage of more than one task;
+  * [[DifferentialQueries.MergedNot]]'s facts must hold none.
+  *
   * `QOD_DIFF_SEED` (default 1) and `QOD_DIFF_COUNT` (default 160) pick the generated queries, over
   * TPC-H and over the events alike (every run also holds [[DifferentialQueries.Always]], and
   * [[EventsData.Always]] over the events), `QOD_DIFF_TPCDS` (comma-separated names, default all 99)
@@ -74,7 +80,8 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
   "the generated queries" should "be the same for a seed, uniquely named, of every family" in {
     DifferentialQueries.generate(seed, count) shouldBe queries
     queries.map(_.name).distinct.size shouldBe
-      count + DifferentialQueries.SharedCount + DifferentialQueries.Always.size
+      count + DifferentialQueries.SharedCount + DifferentialQueries.FullJoinCount +
+      DifferentialQueries.Always.size
     queries.take(count).map(_.family).toSet shouldBe DifferentialQueries.Families.toSet
     all(queries.map(_.sql)) should not include "\n"
     all(queries.map(_.sql)) should not include "\t"
@@ -137,6 +144,75 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         ) {
           differs shouldBe empty
         }
+        // Each Merged query's facts hold a merged column, each MergedNot query's none.
+        def mergesOf(name: String): Int =
+          parse(Files.readString(dir.resolve(s"$name.facts")))
+            .fold(e => throw e, identity)
+            .hcursor
+            .downField("columns")
+            .values
+            .fold(0)(_.count(_.hcursor.downField("merge").succeeded))
+        DifferentialQueries.Merged.foreach(q => withClue(q.name)(mergesOf(q.name) should be > 0))
+        DifferentialQueries.MergedNot.foreach((q, why) =>
+          withClue(s"${q.name}: $why")(mergesOf(q.name) shouldBe 0)
+        )
+        // Under the eager profile every Merged query splits, and the operator over its merged
+        // column runs in a stage of more than one task that also runs its full join: its last
+        // window, or the aggregate grouping on the merged column whole (fj3, whose GROUP BY reads
+        // it and which has no window). It is kept where the join placed its rows, which is the
+        // path the answers then check (rehashed on the merged column, it would be spread too, in a
+        // stage of its own). Each query must hold such an operator, so the check is never vacuous.
+        if profile == "eager" then
+          val graphs = split.map((q, g) => q.name -> g).toMap
+          DifferentialQueries.Merged.foreach { q =>
+            val facts = PlanFacts.read(Files.readString(dir.resolve(s"${q.name}.facts"))) match
+              case Right(FactsAnswer.Described(f)) => f
+              case other                           => fail(s"${q.name}: $other")
+            val g               = graphs.getOrElse(q.name, fail(s"${q.name} not split under eager"))
+            def full(o: FactOp) = o.body match
+              case OpBody.Join("full", _, _, _) => true
+              case _                            => false
+            val fullJoins               = facts.operators.filter(full).map(_.id).toSet
+            def merged(c: Int): Boolean =
+              facts.column(c).merge.nonEmpty || facts.column(c).from.exists(merged)
+            def groupsOnMerge(o: FactOp) = o.body match
+              case OpBody.Aggregate(groups, _, _, _) =>
+                groups.exists(_.key match
+                  case FactKey.Col(c, None) => merged(c)
+                  case _                    => false)
+              case _ => false
+            val grouped = GroupedOnMerge(q.name)
+            val what    = if grouped then "aggregate" else "window"
+            val over    =
+              if grouped then facts.operators.filter(groupsOnMerge).lastOption
+              else facts.operators.filter(_.body.isInstanceOf[OpBody.Window]).lastOption
+            withClue(s"${q.name}: no $what over the merged column: ")(over should not be empty)
+            over.foreach { o =>
+              // A window runs whole; so must the aggregate, never split into partial and final.
+              val stages           = g.stages.filter(_.ops.contains(StageOp(o.id, OpMode.Whole)))
+              def joined(s: Stage) = s.ops.exists(o => fullJoins(o.op))
+              def told(s: Stage)   =
+                val join = if joined(s) then ", its full join" else ""
+                s"stage ${s.id} (${s.tasks} tasks$join)"
+              info(s"eager: ${q.name} $what ${o.id} in " + stages.map(told).mkString(", "))
+              withClue(s"${q.name} $what ${o.id}: ")(
+                stages.exists(s => s.tasks > 1 && joined(s)) shouldBe true
+              )
+            }
+          }
+        // How many of the fulljoin family split: the generated queries, and the named ones.
+        val named              = DifferentialQueries.Always.map(_.name).toSet
+        val (fixed, generated) =
+          queries.filter(_.family == "fulljoin").map(_.name).partition(named)
+        def splitOf(names: List[String]) = split.count((q, _) => names.contains(q.name))
+        val whole                        = planned.collect {
+          case (q, Planned(Left(r), _, _)) if fixed.contains(q.name) => s"${q.name} $r"
+        }
+        info(
+          s"$profile: ${splitOf(generated)} of ${generated.size} generated fulljoin queries " +
+            s"split, ${splitOf(fixed)} of ${fixed.size} named; named not split: " +
+            (if whole.isEmpty then "none" else whole.mkString(", "))
+        )
         // Under share-all, each Shared query's graph runs every share its facts offer and its
         // answer is the query's own; the generated shared family keeps the share rule
         // ([[sharesRun]]), and no query loses to its shares a split the default choice keeps.
@@ -343,7 +419,8 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
 
   they should "be the same for a seed, uniquely named, of every family" in {
     DifferentialQueries.generate(seed, count, EventsData.Queries) shouldBe eventsQueries
-    eventsQueries.map(_.name).distinct.size shouldBe count + EventsData.Always.size
+    eventsQueries.map(_.name).distinct.size shouldBe
+      count + DifferentialQueries.FullJoinCount + EventsData.Always.size
     eventsQueries.take(count).map(_.family).toSet shouldBe DifferentialQueries.Families.toSet
     all(eventsQueries.map(_.sql)) should not include "\n"
   }
@@ -569,6 +646,12 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
       case Right((tsv, dir)) => test(tsv, dir)
 
 object EngineDifferentialSpec:
+
+  /** The [[DifferentialQueries.Merged]] queries whose operator over the merged column is an
+    * aggregate grouping on it (their GROUP BY reads it, and they have no window); every other one's
+    * is its last window.
+    */
+  val GroupedOnMerge: Set[String] = Set("fj3")
 
   /** The planner's settings and cost model per profile, and the exchange kinds its graphs hold. */
   val Profiles: List[(String, EngineSettings, CostModel, Set[ExchangeKind])] = List(
