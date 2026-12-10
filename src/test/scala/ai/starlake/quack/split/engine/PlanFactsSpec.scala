@@ -256,6 +256,59 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
       doc(scan, List(col(0, "INTEGER"), col(1, "INTEGER", "from" -> i(0)), col(2, "INTEGER")))
     ).column(1).from shouldBe Some(0)
 
+  it should "read a projection column merging two of its child's columns, and refuse any other merge (format 6)" in:
+    // A dummy scan of columns 0 and 1 (INTEGER) and 2 (BIGINT), then a projection of column 3.
+    def merging(
+        merge: List[Int],
+        tpe: String = "INTEGER",
+        childOutputs: List[Int] = List(0, 1, 2)
+    ): Json =
+      doc(
+        List(op(0, "dummy_scan", Nil, childOutputs), op(1, "projection", List(0), List(3))),
+        List(
+          col(0, "INTEGER"),
+          col(1, "INTEGER"),
+          col(2, "BIGINT"),
+          col(3, tpe, "merge" -> Json.arr(merge.map(i)*))
+        )
+      )
+    described(merging(List(0, 1))).column(3).merge shouldBe List(0, 1)
+    described(merging(List(1, 0))).column(3).merge shouldBe List(1, 0)
+    described(doc(List(op(0, "dummy_scan", Nil, List(0))), Ints)).column(0).merge shouldBe Nil
+    val refused =
+      "column 3 merges other than two columns its projection's child outputs, before it and of its type"
+    PlanFacts.read(merging(List(0, 2))) shouldBe Left(refused)
+    PlanFacts.read(merging(List(0, 1), tpe = "BIGINT")) shouldBe Left(refused)
+    PlanFacts.read(merging(List(0, 0))) shouldBe Left(refused)
+    PlanFacts.read(merging(List(0))) shouldBe Left(refused)
+    PlanFacts.read(merging(List(0, 1), childOutputs = List(0, 2))) shouldBe Left(refused)
+    // On a column no projection outputs.
+    PlanFacts.read(
+      doc(
+        List(op(0, "dummy_scan", Nil, List(0, 1, 2))),
+        List(
+          col(0, "INTEGER"),
+          col(1, "INTEGER"),
+          col(2, "INTEGER", "merge" -> Json.arr(i(0), i(1)))
+        )
+      )
+    ) shouldBe Left(
+      "column 2 merges other than two columns its projection's child outputs, before it and of its type"
+    )
+    // Naming a column after it.
+    PlanFacts.read(
+      doc(
+        List(op(0, "dummy_scan", Nil, List(0, 2)), op(1, "projection", List(0), List(1))),
+        List(
+          col(0, "INTEGER"),
+          col(1, "INTEGER", "merge" -> Json.arr(i(0), i(2))),
+          col(2, "INTEGER")
+        )
+      )
+    ) shouldBe Left(
+      "column 1 merges other than two columns its projection's child outputs, before it and of its type"
+    )
+
   it should "refuse a CTE reference numbered before its CTE's definition" in:
     def cte(defined: Int, ref: Int): Json =
       doc(

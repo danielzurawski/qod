@@ -5,7 +5,9 @@ import io.circe.{Decoder, DecodingFailure, HCursor, Json}
 /** A get column a column comes from: the get's operator id and the table column's name. */
 final case class ColumnSource(op: Int, column: String)
 
-/** One column of the plan (plan facts v2, "columns"). */
+/** One column of the plan (plan facts v2, "columns"). `merge` (v6): on a projection's column that
+  * is the first non-NULL of two columns, those two, the first taken first.
+  */
 final case class FactColumn(
     id: Int,
     typeName: String,
@@ -13,7 +15,8 @@ final case class FactColumn(
     virtual: Boolean,
     partial: Boolean,
     from: Option[Int],
-    source: Option[ColumnSource]
+    source: Option[ColumnSource],
+    merge: List[Int] = Nil
 )
 
 /** A key: one column, possibly cast (hashed and partitioned on the cast value), or any other
@@ -198,7 +201,7 @@ enum FactsAnswer:
 object PlanFacts:
 
   /** The plan facts version this manager reads (qod-node's kPlanFactsVersion). */
-  val Version = 5
+  val Version = 6
 
   /** How deep the facts' JSON may nest. The deepest member of the format (a window's order key that
     * is an expression: document, operators, operator, windows, window, orders, order, key, cols) is
@@ -367,7 +370,17 @@ object PlanFacts:
       partial <- c.get[Option[Boolean]]("partial")
       from    <- c.get[Option[Int]]("from")
       source  <- c.get[Option[ColumnSource]]("source")
-    yield FactColumn(id, t, name, virtual.contains(true), partial.contains(true), from, source)
+      merge   <- c.get[Option[List[Int]]]("merge")
+    yield FactColumn(
+      id,
+      t,
+      name,
+      virtual.contains(true),
+      partial.contains(true),
+      from,
+      source,
+      merge.getOrElse(Nil)
+    )
   }
 
   given Decoder[FactKey] = Decoder.instance { c =>
@@ -564,17 +577,18 @@ object PlanFacts:
     * exactly one, the root last of the statement (the last operator when no share is offered; else
     * every operator after it in a share's cover or compensation, and none up to it), every column
     * named exists, a column coming from a column before it (so lineage never loops), a get column's
-    * source a get, the schema as long as the result, every CTE reference naming a CTE (a
-    * materialized CTE or a share) whose definition has as many output columns and comes before the
-    * reference, each CTE id defined once, a join condition's left key reading its left child's
-    * output and its right key its right child's (an expression condition either), a key's type the
-    * condition's hash type (a cast's target, else its column's), every input of a set operation as
-    * wide as its output, an aggregate's grouping sets and `GROUPING()` calls naming positions in
-    * its groups, each call's column among its output, a filter's terms naming columns of its
-    * child's output. The shares ([[shareProblem]]): numbered in order, each cover after the root,
-    * each consumer in the statement and no consumer inside another, each replacement after its
-    * cover, answering its consumer's columns and copying only columns of its child. Then the plan's
-    * depth: past [[MaxDepth]], [[TooDeep]].
+    * source a get, a merged column (v6) merging two distinct columns before it, of its type, that
+    * the child of a projection outputting it outputs, the schema as long as the result, every CTE
+    * reference naming a CTE (a materialized CTE or a share) whose definition has as many output
+    * columns and comes before the reference, each CTE id defined once, a join condition's left key
+    * reading its left child's output and its right key its right child's (an expression condition
+    * either), a key's type the condition's hash type (a cast's target, else its column's), every
+    * input of a set operation as wide as its output, an aggregate's grouping sets and `GROUPING()`
+    * calls naming positions in its groups, each call's column among its output, a filter's terms
+    * naming columns of its child's output. The shares ([[shareProblem]]): numbered in order, each
+    * cover after the root, each consumer in the statement and no consumer inside another, each
+    * replacement after its cover, answering its consumer's columns and copying only columns of its
+    * child. Then the plan's depth: past [[MaxDepth]], [[TooDeep]].
     */
   def check(f: PlanFacts): Option[String] =
     val ops            = f.operators
@@ -638,6 +652,7 @@ object PlanFacts:
           case c if c.source.exists(s => s.op < 0 || s.op >= ops.size || !isGet(ops(s.op))) =>
             s"column ${c.id} has a source that is not a get"
         },
+      () => mergeProblem(f),
       () =>
         Option.when(f.result.size != f.schema.size || !f.result.forall(colOk))(
           "the result does not match the schema"
@@ -683,6 +698,37 @@ object PlanFacts:
       () => Option.when(tooDeep(f))(TooDeep)
     )
     checks.iterator.map(_()).collectFirst { case Some(p) => p }
+
+  /** The first merged column (v6) [[mergeOk]] refuses, as its refusal. Each column a projection
+    * outputs is mapped once to the output of each such projection's child, so a wide projection of
+    * merged columns is checked in one pass, not one scan of its output per column. Read once every
+    * child comes before its parent and every column an operator outputs exists.
+    */
+  private def mergeProblem(f: PlanFacts): Option[String] =
+    lazy val inputs: Map[Int, Seq[Set[Int]]] =
+      f.operators
+        .flatMap {
+          case FactOp(_, List(child), _, output, OpBody.Projection) =>
+            val in = f.operators(child).output.toSet
+            output.map(_ -> in)
+          case _ => Nil
+        }
+        .groupMap(_._1)(_._2)
+    f.columns.collectFirst {
+      case c if c.merge.nonEmpty && !mergeOk(f, c, inputs) =>
+        s"column ${c.id} merges other than two columns its projection's child outputs, " +
+          "before it and of its type"
+    }
+
+  /** Whether `c`'s merge names two distinct columns before it, of its type, both output by the
+    * child of a projection that outputs `c` (`inputs`: per column, the output of each such child).
+    */
+  private def mergeOk(f: PlanFacts, c: FactColumn, inputs: Map[Int, Seq[Set[Int]]]): Boolean =
+    def typed(m: Int) = m >= 0 && m < c.id && f.columns(m).typeName == c.typeName
+    c.merge match
+      case List(a, b) =>
+        a != b && typed(a) && typed(b) && inputs.getOrElse(c.id, Nil).exists(in => in(a) && in(b))
+      case _ => false
 
   /** What breaks the shares, as the first one broken: an id out of order, a CTE id another CTE or
     * share defines, a cover in the statement or past the last operator, a consumer inside another

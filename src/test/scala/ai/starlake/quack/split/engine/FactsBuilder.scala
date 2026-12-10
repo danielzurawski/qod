@@ -221,6 +221,16 @@ final class FactsBuilder:
     val out = columns.map(c => column(typeOf(c), from = Some(c), source = cols(c).source))
     add(List(child), ops(child.op).estimate, out, OpBody.Projection)
 
+  /** A projection copying `columns` of its input, then one column of `first`'s type merging `first`
+    * and `second` (facts v6 `merge`: the first non-NULL of the two, as COALESCE gives a full join's
+    * two keys): its last column.
+    */
+  def merged(child: Node, first: Int, second: Int, columns: List[Int]): Node =
+    val out = columns.map(c => column(typeOf(c), from = Some(c), source = cols(c).source))
+    val id  = column(typeOf(first))
+    cols(id) = cols(id).copy(merge = List(first, second))
+    add(List(child), ops(child.op).estimate, out :+ id, OpBody.Projection)
+
   /** A set operation (`union`, `except`, `intersect`) over `children`, whose outputs have the same
     * types; it makes new columns.
     */
