@@ -36,6 +36,10 @@ ENV_VARS = {
     "edge_port": "QOD_PORT",
     "edge_tls": "QOD_TLS",
     "edge_tls_verify": "QOD_TLS_VERIFY",
+    "edge_tls_ca_file": "QOD_TLS_CA_FILE",
+    "aws_iam": "QOD_AWS_IAM",
+    "aws_iam_region": "QOD_AWS_IAM_REGION",
+    "aws_iam_audience": "QOD_AWS_IAM_AUDIENCE",
     "tenant": "QOD_TENANT",
     "pool": "QOD_POOL",
     "branch": "QOD_BRANCH",
@@ -60,6 +64,10 @@ class Settings:
     edge_port: int = 31338
     edge_tls: bool = True
     edge_tls_verify: bool = False
+    edge_tls_ca_file: str = ""
+    aws_iam: bool = False
+    aws_iam_region: str = ""
+    aws_iam_audience: str = ""
     tenant: str = ""
     pool: str = ""
     # Branch targeting for `qod sql` (Epic 1): sent as the FlightSQL `branch` header when set.

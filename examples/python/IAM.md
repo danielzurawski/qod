@@ -40,21 +40,42 @@ quack-flightsql.iam {
 
 ## Connect from a client
 
-The [Python example](iam_client.py) uses the AWS SDK credential chain and the
-ADBC Flight SQL driver's authorization header option. If you use an Identity Center profile, run
-`aws sso login --profile <profile>` first and select the profile with `AWS_PROFILE`. Workload
-credentials are discovered by the SDK when the workload environment provides them.
+Install the AWS IAM extra with `pip install 'qod[aws-iam]'`. For AWS SSO, sign in with
+`aws sso login --profile <profile>` and select that AWS profile. The same command uses available
+workload credentials when running on AWS.
 
 ```sh
-uv run --with boto3 --with adbc-driver-flightsql --with pyarrow \
-  examples/python/iam_client.py \
-  --uri grpc+tls://warehouse.example.com:31338 --region us-east-1 \
-  --audience warehouse.example.com --tenant acme --pool analytics
+AWS_PROFILE=engineering QOD_HOST=warehouse.example.com \
+  qod sql --aws-iam --tenant acme --pool analytics 'SELECT 1'
 ```
 
-Add `--ca-file` for a privately issued certificate. Pass the server's returned
-`authorization` bearer on subsequent RPCs, as ADBC does. Generate a fresh proof when opening
-a new session or recovering from an expired session.
+The client gets credentials and the region from the AWS SDK and uses the Flight hostname as the
+audience. Set `QOD_AWS_IAM_REGION` or `QOD_AWS_IAM_AUDIENCE` for a deployment that uses different
+values. AWS IAM mode verifies the Flight server certificate. Set `QOD_TLS_CA_FILE` for a private CA.
+
+Save the connection once in `~/.qod/config.toml` to make the auth mode, target, and TLS trust
+part of the connection profile.
+
+```toml
+[profiles.warehouse]
+aws_iam = true
+edge_host = "warehouse.example.com"
+tenant = "acme"
+pool = "analytics"
+```
+
+```sh
+qod --profile warehouse sql 'SELECT 1'
+```
+
+The [Python example](iam_client.py) reads the same profile and uses the same connection helper.
+
+```sh
+uv run --project cli --extra aws-iam examples/python/iam_client.py --profile warehouse
+```
+
+The driver uses QoD's session bearer for subsequent RPCs. Opening another connection signs a
+fresh proof.
 
 ### Wire format
 

@@ -167,6 +167,8 @@ def _mode(ctx: typer.Context, csv_flag: bool) -> str:
 
 def _connect(ctx: typer.Context) -> SqlClient:
     settings = ctx.obj.settings
+    if settings.aws_iam:
+        return SqlClient.connect(settings)
     pat = settings.token.startswith("qod_pat_") and not settings.sql_password
     if not pat and not settings.sql_user:
         raise typer.BadParameter("no SQL user configured; run qod login or set QOD_USER")
@@ -189,6 +191,9 @@ def sql(
     tenant: str = typer.Option(None, "--tenant", help="Override the profile tenant."),
     pool: str = typer.Option(None, "--pool", help="Override the profile pool."),
     superuser: bool = typer.Option(None, "--superuser/--no-superuser"),
+    aws_iam: bool = typer.Option(
+        None, "--aws-iam/--no-aws-iam", help="Authenticate using the AWS SDK credential chain."
+    ),
     branch: str = typer.Option(
         None,
         "--branch",
@@ -205,6 +210,8 @@ def sql(
         settings.branch = branch
     if superuser is not None:
         settings.superuser = superuser
+    if aws_iam is not None:
+        settings.aws_iam = aws_iam
     mode = _mode(ctx, csv_flag)
     if file is not None and statement is not None:
         raise typer.BadParameter("pass either an inline statement or --file, not both")

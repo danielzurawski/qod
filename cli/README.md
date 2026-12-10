@@ -424,7 +424,12 @@ invalid arguments, the Typer/Click default).
 with no statement argument opens an interactive REPL (statements end with
 `;`, `\q` or Ctrl-D exits, errors from one statement do not exit the REPL).
 
-Credentials for the FlightSQL edge are resolved in this order:
+Use `qod sql --aws-iam` or set `aws_iam = true` in the active profile to use AWS
+credentials. Install the `qod[aws-iam]` extra first. The client uses the AWS SDK credential chain
+and verifies the edge certificate. See [AWS IAM for Flight SQL](../examples/python/IAM.md) for the
+profile settings and private CA support.
+
+For password connections, credentials are resolved in this order:
 
 1. `QOD_PASSWORD` environment variable
 2. `sql_password` in the active profile (opt-in; not written by `qod login`)
