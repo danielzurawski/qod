@@ -156,10 +156,12 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         DifferentialQueries.MergedNot.foreach((q, why) =>
           withClue(s"${q.name}: $why")(mergesOf(q.name) shouldBe 0)
         )
-        // Under the eager profile every Merged query splits, and its last window (the one over the
-        // merged column) runs in a stage of more than one task that also runs its full join: the
-        // window kept where the join placed its rows, which is the path the answers then check (a
-        // window rehashed on the merged column would be spread too, in a stage of its own).
+        // Under the eager profile every Merged query splits, and the operator over its merged
+        // column runs in a stage of more than one task that also runs its full join: its last
+        // window, or the aggregate grouping on the merged column whole (fj3, whose GROUP BY reads
+        // it and which has no window). It is kept where the join placed its rows, which is the
+        // path the answers then check (rehashed on the merged column, it would be spread too, in a
+        // stage of its own). Each query must hold such an operator, so the check is never vacuous.
         if profile == "eager" then
           val graphs = split.map((q, g) => q.name -> g).toMap
           DifferentialQueries.Merged.foreach { q =>
@@ -170,15 +172,30 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
             def full(o: FactOp) = o.body match
               case OpBody.Join("full", _, _, _) => true
               case _                            => false
-            val fullJoins = facts.operators.filter(full).map(_.id).toSet
-            facts.operators.filter(_.body.isInstanceOf[OpBody.Window]).lastOption.foreach { w =>
-              val stages           = g.stages.filter(_.ops.exists(_.op == w.id))
+            val fullJoins               = facts.operators.filter(full).map(_.id).toSet
+            def merged(c: Int): Boolean =
+              facts.column(c).merge.nonEmpty || facts.column(c).from.exists(merged)
+            def groupsOnMerge(o: FactOp) = o.body match
+              case OpBody.Aggregate(groups, _, _, _) =>
+                groups.exists(_.key match
+                  case FactKey.Col(c, None) => merged(c)
+                  case _                    => false)
+              case _ => false
+            val grouped = GroupedOnMerge(q.name)
+            val what    = if grouped then "aggregate" else "window"
+            val over    =
+              if grouped then facts.operators.filter(groupsOnMerge).lastOption
+              else facts.operators.filter(_.body.isInstanceOf[OpBody.Window]).lastOption
+            withClue(s"${q.name}: no $what over the merged column: ")(over should not be empty)
+            over.foreach { o =>
+              // A window runs whole; so must the aggregate, never split into partial and final.
+              val stages           = g.stages.filter(_.ops.contains(StageOp(o.id, OpMode.Whole)))
               def joined(s: Stage) = s.ops.exists(o => fullJoins(o.op))
               def told(s: Stage)   =
                 val join = if joined(s) then ", its full join" else ""
                 s"stage ${s.id} (${s.tasks} tasks$join)"
-              info(s"eager: ${q.name} window ${w.id} in " + stages.map(told).mkString(", "))
-              withClue(s"${q.name} window ${w.id}: ")(
+              info(s"eager: ${q.name} $what ${o.id} in " + stages.map(told).mkString(", "))
+              withClue(s"${q.name} $what ${o.id}: ")(
                 stages.exists(s => s.tasks > 1 && joined(s)) shouldBe true
               )
             }
@@ -629,6 +646,12 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
       case Right((tsv, dir)) => test(tsv, dir)
 
 object EngineDifferentialSpec:
+
+  /** The [[DifferentialQueries.Merged]] queries whose operator over the merged column is an
+    * aggregate grouping on it (their GROUP BY reads it, and they have no window); every other one's
+    * is its last window.
+    */
+  val GroupedOnMerge: Set[String] = Set("fj3")
 
   /** The planner's settings and cost model per profile, and the exchange kinds its graphs hold. */
   val Profiles: List[(String, EngineSettings, CostModel, Set[ExchangeKind])] = List(

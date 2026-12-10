@@ -144,7 +144,7 @@ object GroupEstimatesLiveSpec:
       "GROUP BY cat (8000 rows)",
       "SELECT cat, sum(amount), count(*) FROM events GROUP BY cat",
       unknown = true,
-      // x10000 stays on one node: an unknown aggregate's partials are priced at their expected
+      // x10000 now runs on one node: an unknown aggregate's partials are priced at their expected
       // rows ([[CostModel.partialRows]]), 1,097,000 of its 80,000,000 over three tasks.
       List(Cheaper, Cheaper, Cheaper, Cheaper, Cheaper, Split)
     ),
