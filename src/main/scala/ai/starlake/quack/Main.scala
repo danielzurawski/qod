@@ -1715,7 +1715,6 @@ object Main extends IOApp with LazyLogging:
       // Shared by the FlightSQL router and the native Quack front door (SessionOpened events).
       val routerEvents: ai.starlake.quack.spi.ManagerEventSink = {
         val sweepsFed = List(
-          Option.when(mgrCfg.autoscale.enabled)(poolLoadStats.sink),
           Option.when(mgrCfg.hibernation.enabled)(poolActivity.sink)
         ).flatten
         if sweepsFed.isEmpty then moduleEventBus.sink
@@ -1832,13 +1831,16 @@ object Main extends IOApp with LazyLogging:
         eventJournal,
         stampWrites = mgrCfg.stampWrites,
         attachedCatalogsOf = attachedCatalogsOf,
-        // The in-process sinks go FIRST: fanout has no error isolation, so a module
-        // sink that throws must not be able to starve the autoscale demand signal or
-        // the hibernation activity signal. Invariant: each of poolLoadStats.sink and
+        // The in-process sink goes FIRST: fanout has no error isolation, so a module
+        // sink that throws must not be able to starve the hibernation activity signal.
+        // Invariant: each of poolLoadStats (as the loadObserver below) and
         // poolActivity.sink is ONLY wired when its sweep runs, because that sweep is
         // its sole drainer -- feeding either with its sweep disabled would grow the
         // in-memory map without bound.
         events = routerEvents,
+        loadObserver =
+          if mgrCfg.autoscale.enabled then poolLoadStats
+          else ai.starlake.quack.route.StatementLoadObserver.noop,
         resumeHoldTimeout =
           scala.concurrent.duration.DurationLong(edgeCfg.resumeHoldTimeoutSec).seconds,
         routingRefs = routingRefsCache,

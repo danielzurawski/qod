@@ -91,6 +91,8 @@ final class FlightSqlRouter(
     val stampWrites: Boolean = false,
     val attachedCatalogsOf: ai.starlake.quack.model.PoolKey => Set[String] = _ => Set.empty,
     val events: ManagerEventSink = ManagerEventSink.noop,
+    val loadObserver: ai.starlake.quack.route.StatementLoadObserver =
+      ai.starlake.quack.route.StatementLoadObserver.noop,
     val resumeHoldTimeout: FiniteDuration = 60.seconds,
     val resumePollInterval: FiniteDuration = 250.millis,
     val routingRefs: ai.starlake.quack.route.RoutingRefsCache =
@@ -2053,21 +2055,23 @@ final class FlightSqlRouter(
     // Probes must not emit the module StatementExecuted event either.
     val answered =
       if recordExecution then
-        resultIO.flatTap { r =>
-          IO(
-            events.emit(
-              ManagerEvent.StatementExecuted(
-                tenant = poolKey.tenant,
-                tenantDb = poolKey.tenantDb,
-                pool = poolKey.pool,
-                kind = kind.toString,
-                user = user,
-                durationMs = (System.nanoTime() - startedAtNanos) / 1000000L,
-                ok = r.isRight
+        IO(loadObserver.begin(poolKey)).bracket { _ =>
+          resultIO.flatTap { r =>
+            IO(
+              events.emit(
+                ManagerEvent.StatementExecuted(
+                  tenant = poolKey.tenant,
+                  tenantDb = poolKey.tenantDb,
+                  pool = poolKey.pool,
+                  kind = kind.toString,
+                  user = user,
+                  durationMs = (System.nanoTime() - startedAtNanos) / 1000000L,
+                  ok = r.isRight
+                )
               )
             )
-          )
-        }
+          }
+        }(token => IO(loadObserver.end(token)))
       else resultIO
     // An answer a cancel dropped on its way out is closed (`handedOut`). Past this frame the answer
     // is the caller's: every step to it is a plain continuation.

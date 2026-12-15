@@ -152,10 +152,10 @@ final class AutoscaleWiring(
     )
 
   /** One sweep every `cfg.sweepInterval` (30s floor). `enabled = false` starts no loop at all: the
-    * sweep is the sole drainer of the edge's load buckets, so Main must not feed
-    * `PoolLoadStats.sink` when this returns a no-op fiber (see the events wiring there). A pool
-    * with no band is not a participant, and a pool with `minNodes == maxNodes` is held at that
-    * size.
+    * sweep is the sole drainer of the edge's load buckets, so Main must not feed `PoolLoadStats` to
+    * the router as its load observer when this returns a no-op fiber (see the router wiring there).
+    * A pool with no band is not a participant, and a pool with `minNodes == maxNodes` is held at
+    * that size.
     */
   def fiber: IO[FiberIO[Unit]] =
     if !cfg.enabled then IO.unit.start

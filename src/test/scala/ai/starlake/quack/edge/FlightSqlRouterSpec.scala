@@ -125,7 +125,10 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       adminExecutor: Option[ai.starlake.quack.edge.admin.AdminStatementExecutor] = None,
       keys: ai.starlake.quack.edge.authz.NodeKeys =
         ai.starlake.quack.edge.authz.NodeKeys.ephemeral(),
-      answer: Option[(String, String) => QuackResponse] = None
+      answer: Option[(String, String) => QuackResponse] = None,
+      loadObserver: ai.starlake.quack.route.StatementLoadObserver =
+        ai.starlake.quack.route.StatementLoadObserver.noop,
+      queryIO: Option[IO[QuackResponse]] = None
   ) =
     val backend = new QuackBackend:
       def allowsLocalFiles = true
@@ -179,7 +182,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           session: Option[String],
           authorize: () => String
       ) =
-        IO(answer.fold(stub())(_(node.nodeId, mintedNonce(keys, node.nodeId, authorize))))
+        queryIO.getOrElse(
+          IO(answer.fold(stub())(_(node.nodeId, mintedNonce(keys, node.nodeId, authorize))))
+        )
     val adapter = new QuackHttpAdapter(client, tracker, keys)
 
     val sessions = new SessionRegistry
@@ -191,6 +196,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         adapter,
         stmtInstruments = si,
         events = events,
+        loadObserver = loadObserver,
         adminExecutor = adminExecutor,
         metadataFilterRewriter = mountedFilter,
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
@@ -2853,6 +2859,59 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
     out shouldBe a[Right[_, _]]
     received.toArray.toList shouldBe Nil
+
+  "load observer" should "bracket a statement that succeeds" in:
+    val observer       = new RecordingLoadObserver
+    val (router, _, _) = setup(loadObserver = observer)
+    router.execute("load-1", "alice", poolKey, "SELECT 1").unsafeRunSync() shouldBe a[Right[_, _]]
+    observer.calls.toArray.toList shouldBe List(s"begin:$poolKey", "end:1")
+
+  it should "end a statement the node fails" in:
+    val observer       = new RecordingLoadObserver
+    val (router, _, _) = setup(
+      stub = () => QuackResponse.Failed(QuackError.Permanent("Parser Error: syntax"), 1L),
+      loadObserver = observer
+    )
+    router.execute("load-2", "alice", poolKey, "SELECTT 1").unsafeRunSync() shouldBe a[Left[_, _]]
+    observer.calls.toArray.toList shouldBe List(s"begin:$poolKey", "end:1")
+
+  it should "end a statement whose execution raises" in:
+    val observer       = new RecordingLoadObserver
+    val (router, _, _) = setup(
+      loadObserver = observer,
+      queryIO = Some(IO.raiseError(new RuntimeException("connection reset")))
+    )
+    router.execute("load-3", "alice", poolKey, "SELECT 1").attempt.unsafeRunSync()
+    observer.calls.toArray.toList shouldBe List(s"begin:$poolKey", "end:1")
+
+  it should "end a statement that is cancelled while it runs" in:
+    val observer       = new RecordingLoadObserver
+    val (router, _, _) = setup(loadObserver = observer, queryIO = Some(IO.never))
+    val program        = for
+      fiber <- router.execute("load-4", "alice", poolKey, "SELECT 1").start
+      _     <- IO.sleep(200.millis)
+      _     <- fiber.cancel
+    yield ()
+    program.unsafeRunSync()
+    observer.calls.toArray.toList shouldBe List(s"begin:$poolKey", "end:1")
+
+  it should "see nothing for a probe-style call" in:
+    val observer       = new RecordingLoadObserver
+    val (router, _, _) = setup(loadObserver = observer)
+    router
+      .execute("load-5", "alice", poolKey, "SELECT 1", recordExecution = false)
+      .unsafeRunSync() shouldBe a[Right[_, _]]
+    observer.calls.toArray.toList shouldBe Nil
+
+  private final class RecordingLoadObserver extends ai.starlake.quack.route.StatementLoadObserver:
+    val calls                     = new java.util.concurrent.CopyOnWriteArrayList[String]()
+    private val next              = new java.util.concurrent.atomic.AtomicLong()
+    def begin(key: PoolKey): Long =
+      calls.add(s"begin:$key")
+      next.incrementAndGet()
+    def end(token: Long): Unit =
+      calls.add(s"end:$token")
+      ()
 
   // ---------- Suspend / resume: edge wake-and-hold ----------
 

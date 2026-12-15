@@ -162,7 +162,7 @@ class AutoscaleWiringSpec extends AnyFlatSpec with Matchers:
     w.backoffForTest.isEmpty shouldBe true
 
   // The disabled fiber completes instead of looping. Main keys the PoolLoadStats
-  // sink off the same flag, because this sweep is the sink's sole drainer.
+  // observer off the same flag, because this sweep is its sole drainer.
   "fiber" should "start no loop when autoscale is disabled" in:
     var flushed = 0
     val w       = new AutoscaleWiring(
