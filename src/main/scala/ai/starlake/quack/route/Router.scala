@@ -5,6 +5,15 @@ import ai.starlake.quack.model.{Role, RunningNode, StatementKind}
 
 object Router:
 
+  val AtCapacityReason = "all compatible nodes at capacity"
+
+  /** Whether a statement of `kind` that [[pick]] refused for `reason` would have found a place if
+    * the pool had one more readonly node: the refusal is for capacity, and a readonly node accepts
+    * `kind`. A write refused because its writers are full is not relieved by a reader.
+    */
+  def refusalRelievedByReader(reason: String, kind: StatementKind): Boolean =
+    reason == AtCapacityReason && RoleMatcher.fallback(kind, Set(Role.ReadOnly)).nonEmpty
+
   /** Whether a caller's SOFT pin (a preferred node, not a transaction pin) may be honored for a
     * statement of `kind`: the node is still in the pool, routable, carries a role `kind` accepts
     * and has capacity. When it is not, the caller passes no pin and [[pick]] makes its load-aware
@@ -79,8 +88,7 @@ object Router:
             RoutingDecision.Unavailable(s"no node with role $want")
           else
             val withCapacity = eligible(snapshot, kind, routable)
-            if withCapacity.isEmpty then
-              RoutingDecision.Unavailable("all compatible nodes at capacity")
+            if withCapacity.isEmpty then RoutingDecision.Unavailable(AtCapacityReason)
             else
               val best = placement match
                 case Some(p) if p.tables.nonEmpty && p.assignments.nonEmpty =>

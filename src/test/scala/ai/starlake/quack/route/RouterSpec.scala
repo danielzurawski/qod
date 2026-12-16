@@ -126,6 +126,12 @@ class RouterSpec extends AnyFlatSpec with Matchers:
     Router.pick(snap(List(n), loads), StatementKind.Select, None) shouldBe
       RoutingDecision.Unavailable("all compatible nodes at capacity")
 
+  it should "name the refusal for capacity with AtCapacityReason" in:
+    val n     = ro1.copy(maxConcurrent = 2)
+    val loads = Map("ro1" -> NodeLoad(inFlight = 2, ewmaMs = 50))
+    Router.pick(snap(List(n), loads), StatementKind.Select, None) shouldBe
+      RoutingDecision.Unavailable(Router.AtCapacityReason)
+
   it should "still route to a node below cap when others are full" in:
     val full  = ro1.copy(maxConcurrent = 1)
     val open  = ro2.copy(maxConcurrent = 4)
@@ -281,3 +287,21 @@ class RouterSpec extends AnyFlatSpec with Matchers:
       Some("ro2"),
       req(Set("db.main.t"), a)
     ) shouldBe RoutingDecision.Use("ro2")
+
+  "Router.refusalRelievedByReader" should "hold for a capacity refusal of a statement a reader serves" in:
+    for kind <- List(StatementKind.Select, StatementKind.Other) do
+      Router.refusalRelievedByReader(Router.AtCapacityReason, kind) shouldBe true
+
+  it should "not hold for a capacity refusal of a statement only writers serve" in:
+    for kind <- List(
+        StatementKind.Dml,
+        StatementKind.Ddl,
+        StatementKind.Begin,
+        StatementKind.Commit,
+        StatementKind.Rollback
+      )
+    do Router.refusalRelievedByReader(Router.AtCapacityReason, kind) shouldBe false
+
+  it should "not hold for another reason" in:
+    for reason <- List("pool is empty", "no node with role READONLY or DUAL") do
+      Router.refusalRelievedByReader(reason, StatementKind.Select) shouldBe false

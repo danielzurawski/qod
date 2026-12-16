@@ -326,7 +326,7 @@ final class FlightSqlRouter(
     * refused. A refused probe ends the client's statement, no Execute follows to record it, so its
     * refusal is recorded here, once, as the client's statement (`clientSql`, never the probe's
     * wrapper): history and `sql.denied`, like any other denial (issue #202). Any other failure
-    * records nothing, as a probe never did.
+    * records nothing in the history, as a probe never did. A capacity refusal is booked as load.
     */
   def recordRefusedProbe(
       user: String,
@@ -339,6 +339,7 @@ final class FlightSqlRouter(
       source: String = "flightsql",
       patId: Option[String] = None
   ): Unit =
+    chargeCapacityRefusal(poolKey, clientSql, failure)
     if FlightSqlRouter.failureStatus(failure) == "denied" then
       record(
         user,
@@ -355,6 +356,25 @@ final class FlightSqlRouter(
         patId = patId,
         source = source
       )
+
+  /** A refused probe is the client's statement: no Execute follows it. When the refusal is for
+    * capacity that a reader would add, it is booked as load, once, here: the probe itself never is
+    * (`recordExecution = false`), and a probe that passes leaves the capacity refusal to its
+    * Execute.
+    */
+  private def chargeCapacityRefusal(
+      poolKey: PoolKey,
+      clientSql: String,
+      failure: RouterFailure
+  ): Unit =
+    failure match
+      case RouterFailure.Unavailable(reason)
+          if Router.refusalRelievedByReader(
+            reason,
+            TooDeep.orElse(StatementKind.Other)(classifier.classify(clientSql))
+          ) =>
+        loadObserver.refused(poolKey)
+      case _ => ()
 
   /** Statement-history parity for the admin dialect: a claimed statement answered by
     * `adminExecutor` never reaches `routedExecute`'s `record` (see `execute` below), so without
@@ -1721,7 +1741,10 @@ final class FlightSqlRouter(
                     status = "no-node",
                     error = Some(reason)
                   )
-                  IO.pure(Left(RouterFailure.Unavailable(reason)))
+                  IO(
+                    if recordExecution && Router.refusalRelievedByReader(reason, kind) then
+                      loadObserver.refused(poolKey)
+                  ) *> IO.pure(Left(RouterFailure.Unavailable(reason)))
 
                 case RoutingDecision.PinnedNodeGone(_) =>
                   sessions.invalidatePin(connectionId)

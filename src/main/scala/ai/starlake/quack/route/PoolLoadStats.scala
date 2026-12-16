@@ -14,6 +14,10 @@ import scala.jdk.CollectionConverters.*
   * in: a statement that is still running is attributed to its closed minutes at each drain, and its
   * remainder when it ends. The statement count goes to the minute it ended in.
   *
+  * A statement refused for capacity that one more reader would add is booked as a fixed
+  * [[PoolLoadStats.RefusalChargeMs]] of busy time in the minute it was refused, so demand that the
+  * pool turned away shows in the estimate. Its statement count comes from its own begin and end.
+  *
   * Exactly ONE drainer must run against an instance (the autoscale sweep). Two concurrent drainers
   * would each get a disjoint half of the closed buckets, so neither pass sees the pool's real load.
   * Nothing else bounds the bucket map: if no drainer runs, it grows one entry per (pool, minute)
@@ -47,6 +51,9 @@ final class PoolLoadStats(
       val to = Math.max(r.fromMs, reachedMs(r, clock(), nanoClock()))
       addOverlap(r.key, r.fromMs, to)
       addSample(r.key, bucketStart(to), Sample(1L, 0L))
+
+  def refused(key: PoolKey): Unit =
+    addSample(key, bucketStart(clock()), Sample(0L, RefusalChargeMs))
 
   /** Attributes the closed minutes of every running statement, then removes and returns every
     * bucket strictly older than the current minute.
@@ -96,6 +103,11 @@ final class PoolLoadStats(
 object PoolLoadStats:
   final case class Sample(statements: Long, totalDurationMs: Long)
   def bucketStart(ms: Long): Long = ms - (ms % BucketMs)
+
+  /** Busy time booked for a refused statement, which ran for no time: a refusal rate of R per
+    * minute adds R seconds of busy time per minute.
+    */
+  val RefusalChargeMs = 1_000L
 
   private val BucketMs   = 60_000L
   private val NanosPerMs = 1_000_000L

@@ -194,6 +194,45 @@ class PoolLoadStatsSpec extends AnyFlatSpec with Matchers:
     clock.advance(60_000L)
     stats.drainClosed().values.map(_.totalDurationMs).sum shouldBe 11_000L
 
+  it should "book a refusal as a fixed charge in the minute it happened" in:
+    val clock = new TestClock(120_000L)
+    val stats = clock.stats
+    stats.refused(key)
+    clock.advance(78_000L)
+    stats.drainClosed() shouldBe Map((key, 120_000L) -> Sample(0L, PoolLoadStats.RefusalChargeMs))
+    stats.drainClosed() shouldBe Map.empty
+
+  it should "keep the open bucket of a refusal" in:
+    val clock = new TestClock(120_000L)
+    val stats = clock.stats
+    stats.refused(key)
+    stats.drainClosed() shouldBe Map.empty
+
+  it should "sum refusals with the statements of the same minute" in:
+    val clock = new TestClock(120_000L)
+    val stats = clock.stats
+    stats.refused(key)
+    val running = stats.begin(key)
+    stats.refused(key)
+    clock.advance(500L)
+    stats.end(running)
+    stats.refused(key)
+    clock.advance(78_000L)
+    stats.drainClosed() shouldBe Map((key, 120_000L) -> Sample(1L, 3500L))
+
+  it should "keep the refusals of one pool apart from another" in:
+    val clock = new TestClock(120_000L)
+    val stats = clock.stats
+    val other = PoolKey("t", "db", "q")
+    stats.refused(key)
+    stats.refused(other)
+    stats.refused(other)
+    clock.advance(78_000L)
+    stats.drainClosed() shouldBe Map(
+      (key, 120_000L)   -> Sample(0L, 1000L),
+      (other, 120_000L) -> Sample(0L, 2000L)
+    )
+
   "ManagerEventSink.fanout" should "deliver to every sink" in:
     var a                     = 0
     var b                     = 0

@@ -1076,7 +1076,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
   private def setupMultiNode(
       replicas: Int,
       maxConcurrent: Int = 0,
-      stub: () => QuackResponse = () => TestArrow.okResponse()
+      stub: () => QuackResponse = () => TestArrow.okResponse(),
+      loadObserver: ai.starlake.quack.route.StatementLoadObserver =
+        ai.starlake.quack.route.StatementLoadObserver.noop
   ) =
     val backend = new QuackBackend:
       def allowsLocalFiles = true
@@ -1138,7 +1140,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       adapter,
       stmtInstruments = si,
       metadataFilterRewriter = mountedFilter,
-      protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
+      protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled,
+      loadObserver = loadObserver
     )
     (router, sessions, sup.get(key).get.nodes, key)
 
@@ -2903,6 +2906,71 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync() shouldBe a[Right[_, _]]
     observer.calls.toArray.toList shouldBe Nil
 
+  private def callsOf(observer: RecordingLoadObserver, key: PoolKey): List[String] =
+    observer.calls.toArray.toList.map(_.toString.replace(key.toString, "pool"))
+
+  private def refusalsAtCapacity(sql: String, recordExecution: Boolean = true): List[String] =
+    val observer                = new RecordingLoadObserver
+    val (router, _, nodes, key) = setupMultiNode(1, maxConcurrent = 1, loadObserver = observer)
+    router.tracker.onStart(nodes.head.nodeId)
+    router
+      .execute("refuse-1", "alice", key, sql, recordExecution = recordExecution)
+      .unsafeRunSync() shouldBe
+      Left(RouterFailure.Unavailable(ai.starlake.quack.route.Router.AtCapacityReason))
+    callsOf(observer, key)
+
+  it should "book a statement refused at capacity that a reader would relieve" in:
+    refusalsAtCapacity("SELECT 1") shouldBe List("begin:pool", "refused:pool", "end:1")
+
+  it should "not book a refused write, which a reader would not relieve" in:
+    refusalsAtCapacity("INSERT INTO t VALUES (1)") shouldBe List("begin:pool", "end:1")
+
+  it should "not book a probe refused at capacity" in:
+    refusalsAtCapacity("SELECT 1", recordExecution = false) shouldBe Nil
+
+  it should "not book a statement refused for another reason than capacity" in:
+    val observer                = new RecordingLoadObserver
+    val (router, _, nodes, key) = setupMultiNode(1, loadObserver = observer)
+    router.tracker.setDraining(nodes.head.nodeId, draining = true)
+    router.execute("refuse-2", "alice", key, "SELECT 1").unsafeRunSync() shouldBe
+      Left(RouterFailure.Unavailable("no node with role READONLY or DUAL"))
+    callsOf(observer, key) shouldBe List("begin:pool", "end:1")
+
+  it should "book nothing for a statement that finds a node with capacity" in:
+    val observer            = new RecordingLoadObserver
+    val (router, _, _, key) = setupMultiNode(1, maxConcurrent = 1, loadObserver = observer)
+    router.execute("refuse-3", "alice", key, "SELECT 1").unsafeRunSync() shouldBe a[Right[_, _]]
+    callsOf(observer, key) shouldBe List("begin:pool", "end:1")
+
+  private def callsAfterRefusedProbe(sql: String, reason: String): List[String] =
+    val observer            = new RecordingLoadObserver
+    val (router, _, _, key) = setupMultiNode(1, maxConcurrent = 1, loadObserver = observer)
+    router.recordRefusedProbe("alice", key, sql, None, RouterFailure.Unavailable(reason))
+    callsOf(observer, key)
+
+  it should "book a probe refused at capacity as the client's refused statement" in:
+    callsAfterRefusedProbe("SELECT 1", ai.starlake.quack.route.Router.AtCapacityReason) shouldBe
+      List("refused:pool")
+
+  it should "not book a refused probe of a write" in:
+    callsAfterRefusedProbe(
+      "INSERT INTO t VALUES (1)",
+      ai.starlake.quack.route.Router.AtCapacityReason
+    ) shouldBe Nil
+
+  it should "not book a refused probe whose reason is not capacity" in:
+    callsAfterRefusedProbe("SELECT 1", "pool is empty") shouldBe Nil
+
+  it should "book a probe refused at capacity once, as the probe call refuses it" in:
+    val observer                = new RecordingLoadObserver
+    val (router, _, nodes, key) = setupMultiNode(1, maxConcurrent = 1, loadObserver = observer)
+    router.tracker.onStart(nodes.head.nodeId)
+    val refused = router
+      .execute("refuse-4", "alice", key, "SELECT 1", recordExecution = false)
+      .unsafeRunSync()
+    refused.left.foreach(f => router.recordRefusedProbe("alice", key, "SELECT 1", None, f))
+    callsOf(observer, key) shouldBe List("refused:pool")
+
   private final class RecordingLoadObserver extends ai.starlake.quack.route.StatementLoadObserver:
     val calls                     = new java.util.concurrent.CopyOnWriteArrayList[String]()
     private val next              = new java.util.concurrent.atomic.AtomicLong()
@@ -2911,6 +2979,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       next.incrementAndGet()
     def end(token: Long): Unit =
       calls.add(s"end:$token")
+      ()
+    def refused(key: PoolKey): Unit =
+      calls.add(s"refused:$key")
       ()
 
   // ---------- Suspend / resume: edge wake-and-hold ----------

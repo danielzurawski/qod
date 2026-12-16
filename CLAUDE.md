@@ -1115,7 +1115,9 @@ hibernation's job). Load signal: the time each routed statement ran, placed in t
 per-pool 1-minute buckets it overlapped (`PoolLoadStats`, fed through
 `StatementLoadObserver` by the router; a running statement is attributed to its
 closed minutes at each sweep, capped by a monotonic clock, and cancelled or failed
-statements count too), flushed upsert-add by every replica to `qodstate_pool_load`;
+statements count too; a SELECT, or the schema probe of one, refused because every
+compatible node is at capacity counts as a fixed `PoolLoadStats.RefusalChargeMs` of
+busy time; writes do not, since a reader would not relieve them), flushed upsert-add by every replica to `qodstate_pool_load`;
 the HA leader decides (`Autoscale.decide`, pure) and acts through
 `PoolSupervisor.scale(reason = "autoscale")`, so quota gating applies. Config
 under `quack-on-demand.autoscale` (env `QOD_AUTOSCALE_*`); `enabled` (default

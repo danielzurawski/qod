@@ -12,7 +12,11 @@ trait StatementLoadObserver:
   /** Closes the statement of `token`. Unknown and repeated tokens are ignored. */
   def end(token: Long): Unit
 
+  /** A statement of this pool was refused for lack of capacity that one more reader would add. */
+  def refused(key: PoolKey): Unit
+
 object StatementLoadObserver:
   val noop: StatementLoadObserver = new StatementLoadObserver:
-    def begin(key: PoolKey): Long = 0L
-    def end(token: Long): Unit    = ()
+    def begin(key: PoolKey): Long   = 0L
+    def end(token: Long): Unit      = ()
+    def refused(key: PoolKey): Unit = ()
