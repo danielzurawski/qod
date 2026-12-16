@@ -2,6 +2,8 @@ package ai.starlake.quack.route
 
 import ai.starlake.quack.model.PoolKey
 
+import scala.jdk.CollectionConverters.*
+
 /** Per-pool 1-minute load buckets feeding the autoscale utilization estimate (Little's law:
   * totalDurationMs over the window / window length). Fed by the router through
   * [[StatementLoadObserver]], so probe traffic is excluded by the edge's existing recordExecution
@@ -52,9 +54,10 @@ final class PoolLoadStats(
     * `computeIfPresent` and the `remove` in [[end]] are atomic with each other on one statement, so
     * each millisecond is attributed once: by this drain, or by the `end` that follows it.
     *
-    * The two-arg remove is load-bearing: an `end()` that merges into the same bucket between the
-    * read and the removal changes the value, the remove then fails, and the entry is left in place
-    * (with the late statement's contribution) for the next sweep instead of being dropped. Only
+    * The closed keys are collected into a set before any removal: the map's iterator can return a
+    * key again when an `end()` re-creates its bucket after the removal, and a second result for the
+    * same key would replace the first one, losing its statements. Each key is then removed once; a
+    * contribution merged after that removal creates a new entry, left for the next sweep. Only
     * buckets actually removed are returned, so the flush never double-counts; the flush being
     * upsert-add makes carrying a bucket over to a later sweep safe.
     */
@@ -64,13 +67,8 @@ final class PoolLoadStats(
     val ids   = running.keySet().iterator()
     while ids.hasNext do
       running.computeIfPresent(ids.next(), (_, r) => attributeUntil(r, open, nowNs))
-    val it      = buckets.entrySet().iterator()
-    val drained = Map.newBuilder[(PoolKey, Long), Sample]
-    while it.hasNext do
-      val e = it.next()
-      if e.getKey._2 < open && buckets.remove(e.getKey, e.getValue) then
-        drained += e.getKey -> e.getValue
-    drained.result()
+    val closed = buckets.keySet().asScala.filter(_._2 < open).toSet
+    closed.flatMap(k => Option(buckets.remove(k)).map(k -> _)).toMap
 
   private def attributeUntil(r: Running, open: Long, nowNs: Long): Running =
     val to = Math.min(open, reachedMs(r, Long.MaxValue, nowNs))
