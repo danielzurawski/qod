@@ -1209,7 +1209,8 @@ final case class AutoscaleConfig(
     sweepSeconds: Int = 60,
     @field @ConfigField(
       envVar = "QOD_AUTOSCALE_WINDOW_MINUTES",
-      description = "Load window W for the Little's-law concurrency estimate."
+      description =
+        "Load window W (the last W whole minutes) for the Little's-law concurrency estimate."
     )
     windowMinutes: Int = 5,
     @field @ConfigField(

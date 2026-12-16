@@ -2855,9 +2855,9 @@ object Main extends IOApp with LazyLogging:
 
                 val autoscaleWiring = new ai.starlake.quack.boot.AutoscaleWiring(
                   cfg = mgrCfg.autoscale,
-                  views = () =>
+                  views = nowMs =>
                     ai.starlake.quack.boot.AutoscaleWiringSupport
-                      .views(sup, store, mgrCfg.autoscale),
+                      .views(sup, store, mgrCfg.autoscale, nowMs),
                   flushLocal = () =>
                     poolLoadStats.drainClosed().foreach { case ((key, bucketMs), s) =>
                       sup

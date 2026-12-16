@@ -19,7 +19,7 @@ class AutoscaleWiringSpec extends AnyFlatSpec with Matchers:
     var scaled  = 0
     val w       = new AutoscaleWiring(
       cfg,
-      views = () => List(hotView),
+      views = _ => List(hotView),
       flushLocal = () => flushed += 1,
       purge = () => (),
       scale = _ => IO { scaled += 1; Right(()) },
@@ -33,7 +33,7 @@ class AutoscaleWiringSpec extends AnyFlatSpec with Matchers:
     var applied = List.empty[AutoscaleAction]
     val w       = new AutoscaleWiring(
       cfg,
-      views = () => List(hotView),
+      views = _ => List(hotView),
       flushLocal = () => (),
       purge = () => (),
       scale = a => IO { applied = applied :+ a; Right(()) },
@@ -46,7 +46,7 @@ class AutoscaleWiringSpec extends AnyFlatSpec with Matchers:
     var calls = 0
     val w     = new AutoscaleWiring(
       cfg.copy(failureBackoffSweeps = 2, scaleOutCooldownSec = 0),
-      views = () => List(hotView),
+      views = _ => List(hotView),
       flushLocal = () => (),
       purge = () => (),
       scale = _ => IO { calls += 1; Left("boom") },
@@ -68,7 +68,7 @@ class AutoscaleWiringSpec extends AnyFlatSpec with Matchers:
     var calls = 0
     val w     = new AutoscaleWiring(
       cfg,
-      views = () => List(hotView),
+      views = _ => List(hotView),
       flushLocal = () => (),
       purge = () => (),
       scale = _ =>
@@ -88,7 +88,7 @@ class AutoscaleWiringSpec extends AnyFlatSpec with Matchers:
   it should "not let a scale error kill the sweep" in:
     val w = new AutoscaleWiring(
       cfg.copy(scaleOutCooldownSec = 0),
-      views = () => List(hotView),
+      views = _ => List(hotView),
       flushLocal = () => (),
       purge = () => (),
       scale = _ => IO.raiseError(new RuntimeException("quota")),
@@ -100,7 +100,7 @@ class AutoscaleWiringSpec extends AnyFlatSpec with Matchers:
     var flushed = 0
     val w       = new AutoscaleWiring(
       cfg,
-      views = () => throw new RuntimeException("store down"),
+      views = _ => throw new RuntimeException("store down"),
       flushLocal = () => flushed += 1,
       purge = () => (),
       scale = _ => IO.pure(Right(())),
@@ -114,7 +114,7 @@ class AutoscaleWiringSpec extends AnyFlatSpec with Matchers:
     var applied = List.empty[AutoscaleAction]
     val w       = new AutoscaleWiring(
       cfg,
-      views = () => List(hotView),
+      views = _ => List(hotView),
       flushLocal = () => (),
       purge = () => (),
       scale = a => IO { applied = applied :+ a; Right(()) },
@@ -130,7 +130,7 @@ class AutoscaleWiringSpec extends AnyFlatSpec with Matchers:
   it should "survive a scale that throws synchronously and still count the failure toward backoff" in:
     val w = new AutoscaleWiring(
       cfg.copy(failureBackoffSweeps = 2, scaleOutCooldownSec = 0),
-      views = () => List(hotView),
+      views = _ => List(hotView),
       flushLocal = () => (),
       purge = () => (),
       scale = _ => throw new RuntimeException("boom-sync"),
@@ -145,7 +145,7 @@ class AutoscaleWiringSpec extends AnyFlatSpec with Matchers:
     var calls = 0
     val w     = new AutoscaleWiring(
       cfg.copy(failureBackoffSweeps = 5, scaleOutCooldownSec = 0),
-      views = () => List(hotView),
+      views = _ => List(hotView),
       flushLocal = () => (),
       purge = () => (),
       scale = _ =>
@@ -161,13 +161,33 @@ class AutoscaleWiringSpec extends AnyFlatSpec with Matchers:
     calls shouldBe 6
     w.backoffForTest.isEmpty shouldBe true
 
+  it should "read the clock on every run of the same sweep value" in:
+    var clock     = 1_000L
+    var seen      = List.empty[Long]
+    var flushedAt = List.empty[Long]
+    val w         = new AutoscaleWiring(
+      cfg,
+      views = t => { seen = seen :+ t; List(hotView) },
+      flushLocal = () => flushedAt = flushedAt :+ clock,
+      purge = () => (),
+      scale = _ => IO.pure(Right(())),
+      isLeader = () => true,
+      now = () => clock
+    )
+    val s = w.sweep()
+    s.unsafeRunSync()
+    clock = 61_000L
+    s.unsafeRunSync()
+    seen shouldBe List(1_000L, 61_000L)
+    flushedAt shouldBe List(1_000L, 61_000L)
+
   // The disabled fiber completes instead of looping. Main keys the PoolLoadStats
   // sink off the same flag, because this sweep is the sink's sole drainer.
   "fiber" should "start no loop when autoscale is disabled" in:
     var flushed = 0
     val w       = new AutoscaleWiring(
       cfg.copy(enabled = false),
-      views = () => List(hotView),
+      views = _ => List(hotView),
       flushLocal = () => flushed += 1,
       purge = () => (),
       scale = _ => IO.pure(Right(())),

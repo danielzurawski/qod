@@ -11,6 +11,7 @@ import ai.starlake.quack.ondemand.autoscale.{
 }
 import ai.starlake.quack.ondemand.state.ControlPlaneStore
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
+import ai.starlake.quack.route.PoolLoadStats
 import cats.effect.{FiberIO, IO}
 import com.typesafe.scalalogging.LazyLogging
 
@@ -25,7 +26,7 @@ import com.typesafe.scalalogging.LazyLogging
   */
 final class AutoscaleWiring(
     cfg: AutoscaleConfig,
-    views: () => List[AutoscaleView],
+    views: Long => List[AutoscaleView],
     flushLocal: () => Unit,
     purge: () => Unit,
     scale: AutoscaleAction => IO[Either[String, Unit]],
@@ -48,7 +49,12 @@ final class AutoscaleWiring(
     case AutoscaleAction.ScaleOut(k, _, _) => k
     case AutoscaleAction.ScaleIn(k, _, _)  => k
 
-  def sweep(): IO[Unit] =
+  // The clock is read inside the IO so that every run reads it again: sweep() is bound to a
+  // single IO value once (see `fiber`'s foreverM). The read comes before the flush, so the
+  // flush's own clock read is at or after it.
+  def sweep(): IO[Unit] = IO(now()).flatMap(sweepAt)
+
+  private def sweepAt(sweepMs: Long): IO[Unit] =
     // IO.defer around the leader check: sweep() is bound to a single IO value once
     // (see `fiber`'s foreverM), so the leadership branch must be re-evaluated on every
     // run rather than baked in at construction time -- otherwise a replica that boots
@@ -57,14 +63,14 @@ final class AutoscaleWiring(
       if !isLeader() then IO.unit
       else
         IO.blocking(purge()) *> IO.defer {
-          val vs    = views()
+          val vs    = views(sweepMs)
           val byKey = vs.map(v => v.key -> v).toMap
           // Snapshot the skip set BEFORE decrementing: a pool that entered backoff with
           // n sweeps is skipped on exactly n sweeps, and the counter it just failed on
           // is not one of them.
           val skip               = backoff.keySet
           val before             = state
-          val (actions, updated) = Autoscale.decide(now(), vs, state, skip, cfg)
+          val (actions, updated) = Autoscale.decide(sweepMs, vs, state, skip, cfg)
           state = updated
           backoff = backoff.collect { case (k, n) if n > 1 => k -> (n - 1) }
           actions.foldLeft(IO.unit) { (acc, a) =>
@@ -166,6 +172,24 @@ final class AutoscaleWiring(
 
 object AutoscaleWiringSupport:
 
+  /** Start of the load window: the beginning of the minute `windowMinutes` minutes before the
+    * current one. Buckets start on whole minutes and only closed minutes are flushed, so the window
+    * then holds exactly `windowMinutes` closed buckets, the same number the estimate divides by.
+    */
+  def windowFrom(nowMs: Long, windowMinutes: Int): java.time.Instant =
+    java.time.Instant.ofEpochMilli(PoolLoadStats.bucketStart(nowMs) - windowMinutes * 60_000L)
+
+  /** Little's-law utilization: busy milliseconds over the window / window length / capacity. A pool
+    * with no bucket in the window was idle. None when capacity is unknown.
+    */
+  def utilization(
+      windowTotalMs: Option[Long],
+      windowMinutes: Int,
+      capacity: Int
+  ): Option[Double] =
+    if capacity <= 0 then None
+    else Some(windowTotalMs.getOrElse(0L).toDouble / (windowMinutes * 60_000.0) / capacity.toDouble)
+
   /** Build the sweep's views: pools with an owner-declared band only (no band = fixed size = not a
     * participant). Utilization is the Little's-law concurrency estimate over the durable window
     * (sum of statement durations / window length) divided by capacity, where capacity is the sum of
@@ -183,10 +207,10 @@ object AutoscaleWiringSupport:
   def views(
       sup: PoolSupervisor,
       store: ControlPlaneStore,
-      cfg: AutoscaleConfig
+      cfg: AutoscaleConfig,
+      nowMs: Long
   ): List[AutoscaleView] =
-    val from   = java.time.Instant.now().minusSeconds(cfg.windowMinutes * 60L)
-    val window = store.poolLoadWindow(from)
+    val window = store.poolLoadWindow(windowFrom(nowMs, cfg.windowMinutes))
     sup.list().flatMap { st =>
       sup.autoscaleBand(st.key).flatMap { case (mn, mx) =>
         sup.poolId(st.key).map { id =>
@@ -197,9 +221,7 @@ object AutoscaleWiringSupport:
                 if n.maxConcurrent > 0 then n.maxConcurrent else cfg.assumedConcurrencyPerNode
             }.sum
           }
-          val est  = window.get(id).map(_._2.toDouble / (cfg.windowMinutes * 60_000.0))
-          val util =
-            if capacity <= 0 then None else Some(est.getOrElse(0.0) / capacity.toDouble)
+          val util = utilization(window.get(id).map(_._2), cfg.windowMinutes, capacity)
           AutoscaleView(st.key, mn, mx, st.distribution, st.suspended, st.disabled, util)
         }
       }

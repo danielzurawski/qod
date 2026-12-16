@@ -1123,6 +1123,8 @@ Main does not wire `PoolLoadStats` into the router's event sink at all, since th
 sweep is that sink's sole drainer. Manual scale outside the band is refused
 (`outside_band`).
 See docs/superpowers/specs/2026-08-11-demand-scale-out-policy-design.md.
+The load window is the last `windowMinutes` whole closed minutes, so a pool busy all the time
+reads utilization 1.0 whatever the window; the sweep reads the clock once per run.
 
 ### Distributed queries (the engine)
 
