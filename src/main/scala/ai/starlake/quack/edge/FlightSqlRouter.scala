@@ -2520,6 +2520,12 @@ final class FlightSqlRouter(
         // refused unsent (stoppable).
         IO.monotonic.flatMap(now => checked(now + holdFor(deadline)._1))
 
+  /** Whether `sql` is a lone read ([[FlightSqlRouter.repeatable]]): the statements that the edge
+    * stops on their node when their client goes away ([[ClientGoneWatch]]).
+    */
+  def isLoneRead(sql: String): Boolean =
+    FlightSqlRouter.repeatable(classifier.classify(sql), sql)
+
   /** One more try of a statement that failed in transport, on another node (never inside a client
     * transaction). Mirrors the primary path: `sql` (the fully rewritten statement) runs, the kill
     * registry shows `clientSql` (the caller's text, a system statement's values masked), the entry

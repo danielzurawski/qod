@@ -132,7 +132,13 @@ is a `StoppableReader`: a stop disarms a stamped COMMIT not yet run, interrupts 
 the reader's next batch throw `StatementStopped(failure)` (Flight `TIMED_OUT` / `UNAUTHORIZED`, data
 edge 504, MCP the reason), so an answer cut mid-read never reads as complete, while an end the
 reader reached first stands (`committedAtEnd`); one nobody reads is closed after `UnreadGrace`
-(30 s). Each statement has one deadline, from its arrival (`execute`'s `arrivedAt`, stamped by
+(30 s). A FlightSQL lone read (`FlightSqlRouter.isLoneRead`) whose client goes away (the stream
+cancelled, the connection closed or its deadline passed, seen as `io.grpc.Context` cancellation by
+`ClientGoneWatch`, as Flight's `setOnCancelHandler` runs only after the handler returns) is
+cancelled in `FlightProducerImpl` while the router works on it (a pool's wake hold, the node call,
+which the cancel interrupts) and stopped in place once its answer is handed out, whether or not a
+first batch has come; a write is never stopped that way, as it may have committed.
+Each statement has one deadline, from its arrival (`execute`'s `arrivedAt`, stamped by
 `RoutedExecutor` and the data edge before their own bounded waits): it bounds the resume and
 first-check holds (`holdFor`; a hold it ends answers `TimedOut`), every send and the retry, and
 nothing is sent past it (`registry.expireIfOverdue`).
