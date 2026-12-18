@@ -144,6 +144,22 @@ class QuackWireSpec extends AnyFlatSpec with Matchers:
     )
     decodeErrorMessage(v3) shouldBe Right("boom")
 
+  "invalidatesNode" should "read must_invalidate of an ERROR_RESPONSE, false when absent" in:
+    val v3 = hex(
+      "0100640300ffffffffffffffffff01ffff" +
+        "010004626f6f6d" +
+        "020007436174616c6f67" +
+        "040001" +
+        "ffff"
+    )
+    invalidatesNode(v3) shouldBe true
+    invalidatesNode(encodeError("Authentication failed")) shouldBe false
+    invalidatesNode(QuackTestFixtures.serializeSampleErrorResponse("boom")) shouldBe false
+    invalidatesNode(QuackTestFixtures.closedDatabaseErrorResponse()) shouldBe true
+    QuackNativeBridge.extractErrorMessage(
+      QuackTestFixtures.closedDatabaseErrorResponse()
+    ) shouldBe "Invalid Input Error: Database was closed"
+
   "decodeErrorText" should "word a node error as DuckDB does, its type before its message" in:
     // the v3 error above: exception type Catalog, message boom
     val v3 = hex(

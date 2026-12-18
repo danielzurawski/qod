@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.17.4
+
+### Fixed
+
+- **A node that is stopping no longer fails the statements another manager sends it.** In an HA
+  deployment, a replica that did not drain a node kept routing to it while the node shut down, and
+  every statement it sent there in that time failed with `INVALID_ARGUMENT`
+  (`Invalid Input Error: Database was closed`). A node that answers the connection with its
+  database closed or invalidated (the quack `must_invalidate` flag) is now a transient failure: the
+  statement goes to another node, the node leaves routing on that replica, and with no other node
+  the client gets `UNAVAILABLE`. This covers FlightSQL, REST and MCP statements. The native Quack
+  front door is unchanged. In the pool listing, a closing node now shows as `unreachable`; it showed
+  `probe_refused` from the health probe before.
+
 ## 0.17.3
 
 ### Upgrading

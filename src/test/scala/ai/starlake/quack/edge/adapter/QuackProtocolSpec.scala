@@ -94,6 +94,21 @@ class QuackProtocolSpec extends AnyFunSpec with Matchers:
       finally allocator.close()
     }
 
+    it(
+      "raises QuackWireError.Transient when the node answers the connect with its database closed"
+    ) {
+      val transport = FakeTransport(Iterator(QuackTestFixtures.closedDatabaseErrorResponse()))
+      val allocator = new RootAllocator()
+      try
+        val protocol = new QuackProtocol(transport, allocator)
+        val ex       = intercept[QuackWireError.Transient] {
+          protocol.open(endpoint, token).unsafeRunSync()
+        }
+        ex.getMessage shouldBe "Invalid Input Error: Database was closed"
+        transport.requests.size shouldBe 1
+      finally allocator.close()
+    }
+
     it("fails the IO non-fatally, before any POST, when the native cannot load") {
       val transport = FakeTransport(Iterator.empty)
       val allocator = new RootAllocator()

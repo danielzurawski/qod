@@ -22,6 +22,9 @@ import scala.util.control.NonFatal
   *     same call again later".
   *   - Permanent: not retryable. HTTP 4xx, ERROR_RESPONSE from a sane server, unexpected message
   *     type -- caller should surface the error to the user.
+  *
+  * An ERROR_RESPONSE to CONNECTION_REQUEST from a node whose database is closed or invalidated
+  * (`must_invalidate`) is Transient: no statement was sent, and another node can take it.
   */
 sealed trait QuackWireError extends RuntimeException
 
@@ -120,8 +123,9 @@ final class QuackProtocol(
   require(nodeLeaseSec >= 1, s"nodeLeaseSec must be >= 1, got $nodeLeaseSec")
 
   /** Opens a Quack connection: POST `CONNECTION_REQUEST(token)`, expect
-    * `CONNECTION_RESPONSE(connId)`. Surfaces `ERROR_RESPONSE` as [[QuackWireError.Permanent]], any
-    * other unexpected message type as [[QuackWireError.Permanent]].
+    * `CONNECTION_RESPONSE(connId)`. Surfaces `ERROR_RESPONSE` as [[QuackWireError.Permanent]], or
+    * [[QuackWireError.Transient]] when it sets `must_invalidate`, any other unexpected message type
+    * as [[QuackWireError.Permanent]].
     *
     * The returned [[Connection]] already runs its heartbeat fiber, so it holds a node session and a
     * fiber until [[Connection.close]]: acquire it under a mask and release it on every outcome
@@ -176,8 +180,7 @@ final class QuackProtocol(
                 val connId = QuackNativeBridge.extractConnectionId(respBytes)
                 new Connection(wire, url, connId, allocator)
               case Some(MessageType.ErrorResponse) =>
-                val msg = QuackNativeBridge.extractErrorMessage(respBytes)
-                throw QuackWireError.Permanent(msg)
+                throw QuackProtocol.connectRefused(respBytes)
               case other =>
                 val label = other.map(_.toString).getOrElse(wireOrdinal.toString)
                 throw QuackWireError.Permanent(
@@ -193,6 +196,16 @@ final class QuackProtocol(
     }
 
 object QuackProtocol:
+
+  /** A node's ERROR_RESPONSE to CONNECTION_REQUEST. Transient when it sets `must_invalidate`: the
+    * node's database is closed (the node is stopping) or invalidated, nothing of a statement was
+    * sent, and another node can take it. Permanent otherwise (a refused token).
+    */
+  private[adapter] def connectRefused(bytes: Array[Byte]): QuackWireError =
+    val message = QuackNativeBridge.extractErrorMessage(bytes)
+    if ai.starlake.quack.edge.quack.QuackWire.invalidatesNode(bytes) then
+      QuackWireError.Transient(message)
+    else QuackWireError.Permanent(message)
 
   /** Default node lease (Quack v3 `heartbeat_timeout_seconds`), config `nodeLeaseSec`. */
   val DefaultNodeLeaseSec: Int = 30

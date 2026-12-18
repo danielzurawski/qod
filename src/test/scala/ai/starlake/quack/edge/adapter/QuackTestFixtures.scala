@@ -21,6 +21,25 @@ object QuackTestFixtures:
     */
   @native def serializeSampleErrorResponse(message: String): Array[Byte]
 
+  /** An ERROR_RESPONSE as a quack server whose database is closed answers every request
+    * (duckdb-quack `QuackServer::HandleMessage`): type Invalid Input, message "Database was
+    * closed", `must_invalidate` set. Built from the wire bytes: the native fixture never sets the
+    * flag.
+    */
+  def closedDatabaseErrorResponse(): Array[Byte] =
+    def text(field: Int, s: String): Array[Byte] =
+      val b = s.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+      Array[Byte](field.toByte, 0, b.length.toByte) ++ b
+    val header = ai.starlake.quack.edge.quack.QuackWire.encodeHeader(
+      ai.starlake.quack.edge.quack.QuackWire.Header(
+        ai.starlake.quack.edge.quack.QuackWire.Type.ErrorResponse,
+        "",
+        ai.starlake.quack.edge.quack.QuackWire.InvalidIndex
+      )
+    )
+    header ++ text(1, "Database was closed") ++ text(2, "Invalid Input") ++
+      Array[Byte](4, 0, 1, -1, -1)
+
   /** Returns the serialized bytes of a PREPARE_RESPONSE message. When `withOneRowOneColChunk` is
     * true, the message carries a single `INTEGER` column with one row of value `42`. Otherwise the
     * result set is empty (no chunks).

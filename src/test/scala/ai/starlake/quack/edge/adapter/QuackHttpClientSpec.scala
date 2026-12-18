@@ -709,6 +709,25 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
       finally allocator.close()
     }
 
+    it(
+      "fails Transient and not sent, with no PREPARE, when the node answers the connect with its database closed"
+    ) {
+      val transport = ScriptedTransport(
+        _ => IO.raiseError(new AssertionError("no PREPARE")),
+        onConnect = IO(QuackTestFixtures.closedDatabaseErrorResponse())
+      )
+      val allocator = new RootAllocator()
+      try
+        val client = clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
+        client.query(endpoint, token, "SELECT 1", None, authorize).unsafeRunSync() match
+          case QuackResponse.Failed(QuackError.Transient(msg, notSent), _) =>
+            msg should include("Database was closed")
+            notSent shouldBe true
+          case other => fail(s"expected Failed(Transient), got $other")
+        transport.count(MessageType.PrepareRequest) shouldBe 0
+      finally allocator.close()
+    }
+
     it("marks a refused connection as not sent") {
       val transport = ScriptedTransport(
         _ => IO(prepareOk),

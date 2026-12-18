@@ -353,12 +353,13 @@ object QuackWire:
         case None    => throw DecodeError("FETCH_REQUEST without a uuid")
     }
 
-  /** The message (field 1) of an ERROR_RESPONSE. The exception type (2), the transferable extra
-    * info map (3) and the `must_invalidate` flag (4) are read past: the client gets the node's
-    * bytes verbatim, so the manager only needs the text for its own logs and history.
+  /** The message (field 1) of an ERROR_RESPONSE. The exception type (2) and the transferable extra
+    * info map (3) are read past: the client gets the node's bytes verbatim, so the manager only
+    * needs the text for its own logs and history. The `must_invalidate` flag (4) is
+    * [[invalidatesNode]].
     */
   def decodeErrorMessage(bytes: Array[Byte]): Either[DecodeError, String] =
-    decodeError(bytes).map(_._2)
+    decodeError(bytes).map(_.message)
 
   /** An ERROR_RESPONSE as DuckDB words the error (`ErrorData::Message`): `<type> Error: <message>`,
     * the exception type (field 2) before the message (field 1), or the message alone when the
@@ -366,25 +367,40 @@ object QuackWire:
     * reads a node's refusal the same way from both (`FlightSqlRouter.isNodeRefusal`).
     */
   def decodeErrorText(bytes: Array[Byte]): Either[DecodeError, String] =
-    decodeError(bytes).map((tpe, msg) => if tpe.isEmpty then msg else s"$tpe Error: $msg")
+    decodeError(bytes).map(e =>
+      if e.exceptionType.isEmpty then e.message else s"${e.exceptionType} Error: ${e.message}"
+    )
 
-  /** The exception type (field 2, empty when absent) and message (field 1) of an ERROR_RESPONSE. */
-  private def decodeError(bytes: Array[Byte]): Either[DecodeError, (String, String)] =
+  /** Whether `bytes`, an ERROR_RESPONSE, sets `must_invalidate` (field 4): the node's own database
+    * is closed or invalidated, as the node reads it from the database, so it serves nothing until
+    * it restarts. False when the field is absent (its default) or the bytes cannot be read.
+    */
+  def invalidatesNode(bytes: Array[Byte]): Boolean =
+    decodeError(bytes).exists(_.mustInvalidate)
+
+  private final case class ErrorFields(
+      exceptionType: String,
+      message: String,
+      mustInvalidate: Boolean
+  )
+
+  private def decodeError(bytes: Array[Byte]): Either[DecodeError, ErrorFields] =
     frame(bytes).flatMap { f =>
       attempt("ERROR_RESPONSE") {
-        val r    = bodyReader(f)
-        var msg  = ""
-        var tpe  = ""
-        var done = false
+        val r           = bodyReader(f)
+        var msg         = ""
+        var tpe         = ""
+        var invalidates = false
+        var done        = false
         while !done do
           r.u16() match
             case Terminator => done = true
             case 1          => msg = r.string()
             case 2          => tpe = r.string()
             case 3          => r.skipStringMap()
-            case 4          => r.bool()
+            case 4          => invalidates = r.bool()
             case other      => throw DecodeError(s"unknown field $other in ERROR_RESPONSE")
-        (tpe, msg)
+        ErrorFields(tpe, msg, invalidates)
       }
     }
 

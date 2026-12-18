@@ -101,6 +101,26 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
         within: FiniteDuration
     ) = queryWithoutHandle(endpoint, token, sql)
 
+  "A node whose database is closed" should "be marked unhealthy by the send it refused at connect" in:
+    val closed = new QuackTransport:
+      def post(uri: java.net.URI, body: Array[Byte]): IO[Array[Byte]] =
+        IO(QuackTestFixtures.closedDatabaseErrorResponse())
+    val client =
+      new QuackHttpClient(
+        TestArrow.sharedAllocator,
+        protocolFactory = Some(alloc => new QuackProtocol(closed, alloc))
+      )
+    val tracker = new NodeLoadTracker
+    val adapter =
+      new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
+    tracker.onStart("closed")
+
+    val out = adapter.send(node("closed"), "SELECT 1", NodePrincipal.System, None).unsafeRunSync()
+
+    out should matchPattern { case QuackResponse.Failed(QuackError.Transient(_, true), _) => }
+    tracker.snapshot("closed").healthy shouldBe false
+    tracker.snapshot("closed").routable shouldBe false
+
   "QuackHttpAdapter" should "delegate to client, track load on success" in:
     val client  = new FakeClient(Map("quack:127.0.0.1:0" -> (() => TestArrow.okResponse(42L))))
     val tracker = new NodeLoadTracker
