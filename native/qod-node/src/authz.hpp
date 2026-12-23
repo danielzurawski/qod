@@ -73,6 +73,8 @@ struct Installed {
 	std::string task;
 	//! A stage task's directive (task "stage"): what qod_input and qod_exchange_send admit.
 	StageDirective stage;
+	//! The handle's version (Handle::version).
+	int64_t handle_version = 0;
 };
 
 //! What one verdict admitted: the plan it was taken for and the session it holds for.
@@ -94,6 +96,8 @@ struct Admitted {
 	//! A stage task's directive: a statement prepared for one run, exchange or partition never executes
 	//! for another without a rebind, which binds qod_input and qod_exchange_send again.
 	StageDirective stage;
+	//! The handle's version: a verdict a manager of one release gave is not reused under a handle of another.
+	int64_t handle_version = 0;
 };
 
 constexpr int64_t kNeverExpires = std::numeric_limits<int64_t>::max();

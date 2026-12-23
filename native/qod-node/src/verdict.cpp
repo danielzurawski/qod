@@ -87,16 +87,16 @@ VerdictCache::VerdictCache(size_t capacity) : capacity_(capacity) {
 }
 
 std::string VerdictCache::Key(const std::string &principal, int64_t policy_version, const std::string &ctx,
-                              const std::string &fingerprint) {
+                              int64_t handle_version, const std::string &fingerprint) {
 	// The id is length-prefixed, so no id can run into the fields after it.
 	return std::to_string(principal.size()) + ":" + principal + "|" + std::to_string(policy_version) + "|" + ctx +
-	       "|" + fingerprint;
+	       "|" + std::to_string(handle_version) + "|" + fingerprint;
 }
 
 bool VerdictCache::Find(const std::string &principal, int64_t policy_version, const std::string &ctx,
-                        const std::string &fingerprint, int64_t now_ms, Verdict &found) {
+                        int64_t handle_version, const std::string &fingerprint, int64_t now_ms, Verdict &found) {
 	std::lock_guard<std::mutex> guard(lock_);
-	auto it = index_.find(Key(principal, policy_version, ctx, fingerprint));
+	auto it = index_.find(Key(principal, policy_version, ctx, handle_version, fingerprint));
 	if (it == index_.end()) {
 		return false;
 	}
@@ -110,13 +110,13 @@ bool VerdictCache::Find(const std::string &principal, int64_t policy_version, co
 	return true;
 }
 
-size_t VerdictCache::Put(const Verdict &verdict, int64_t now_ms) {
+size_t VerdictCache::Put(const Verdict &verdict, int64_t handle_version, int64_t now_ms) {
 	if (capacity_ == 0 || verdict.kind != "plan" || (!verdict.allow && verdict.retryable) ||
 	    verdict.expires_at <= now_ms) {
 		return 0;
 	}
 	auto until = std::min(verdict.expires_at, now_ms + kMaxCachedVerdictMs);
-	auto key = Key(verdict.principal, verdict.policy_version, verdict.ctx, verdict.fingerprint);
+	auto key = Key(verdict.principal, verdict.policy_version, verdict.ctx, handle_version, verdict.fingerprint);
 	std::lock_guard<std::mutex> guard(lock_);
 	auto it = index_.find(key);
 	if (it != index_.end()) {

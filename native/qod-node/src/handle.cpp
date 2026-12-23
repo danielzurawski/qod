@@ -253,9 +253,11 @@ Handle VerifyHandle(const std::string &text, const std::string &node_key, const 
 	Handle handle;
 	try {
 		json = ParseJson(payload);
-		if (json.Get("v", JsonValue::Kind::INTEGER).integer != kHandleVersion) {
+		auto version = json.Get("v", JsonValue::Kind::INTEGER).integer;
+		if (version < kOldestHandleVersion || version > kHandleVersion) {
 			throw std::invalid_argument("unsupported handle version");
 		}
+		handle.version = version;
 		handle.node = json.Get("node", JsonValue::Kind::STRING).string;
 		handle.replica = json.Get("replica", JsonValue::Kind::STRING).string;
 		handle.pool = json.Get("pool", JsonValue::Kind::STRING).string;

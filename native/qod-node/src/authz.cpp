@@ -114,8 +114,9 @@ std::string NodeAuthz::Screen(const std::string &connection_id, const std::strin
 	if (!refusal.empty()) {
 		return kRefused + refusal;
 	}
-	connections_[connection_id] =
-	    Installed {handle.principal, handle.policy_version, handle.exp, handle.nonce, handle.ctx, text, handle.replica};
+	Installed installed {handle.principal, handle.policy_version, handle.exp, handle.nonce, handle.ctx, text, handle.replica};
+	installed.handle_version = handle.version;
+	connections_[connection_id] = installed;
 	return "";
 }
 
@@ -152,7 +153,8 @@ bool RebindRequired(const Admitted *stored, const Installed &current, int64_t no
 	return !stored || stored->principal_id != current.principal.id ||
 	       stored->policy_version != current.policy_version || stored->ctx != current.ctx ||
 	       stored->read_only != current.read_only || stored->row_policies != current.row_policies || stored->column_policies != current.column_policies ||
-	       stored->task != current.task || stored->stage != current.stage || stored->expires_at <= now_ms;
+	       stored->task != current.task || stored->stage != current.stage ||
+	       stored->handle_version != current.handle_version || stored->expires_at <= now_ms;
 }
 
 std::string ReadOnlyRefusal(const std::set<std::string> &written, const std::vector<std::string> &read_only) {

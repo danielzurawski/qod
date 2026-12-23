@@ -41,6 +41,8 @@ struct DecideCall {
 	int64_t policy_version = 0;
 	//! The session context digest the handle carried (decision 22).
 	std::string ctx;
+	//! The version of the connection's current handle: part of the verdict cache's key.
+	int64_t handle_version = 0;
 };
 
 struct DecideResult {
