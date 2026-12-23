@@ -165,14 +165,14 @@ void CacheSteps() {
 	std::string wanted;
 	for (int i = 0; i < 10000; i++) {
 		verdict.fingerprint = qod::Hex(qod::Sha256("plan " + std::to_string(i)));
-		cache.Put(verdict, now);
+		cache.Put(verdict, 13, now);
 		if (i == 5000) {
 			wanted = verdict.fingerprint;
 		}
 	}
 	qod::Verdict found;
 	Time("verdict cache lookup (10,000 entries, hit)", [&] {
-		if (!cache.Find("u-alice", 1, verdict.ctx, wanted, now, found)) {
+		if (!cache.Find("u-alice", 1, verdict.ctx, 13, wanted, now, found)) {
 			throw std::runtime_error("the cached verdict was not found");
 		}
 	});

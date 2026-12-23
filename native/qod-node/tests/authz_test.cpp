@@ -172,6 +172,9 @@ int main(int argc, char **argv) {
 	stale.ctx = std::string(64, 'b');
 	Expect(qod::RebindRequired(&stale, session, now_ms), "another session context");
 	stale = stored;
+	stale.handle_version = session.handle_version + 1;
+	Expect(qod::RebindRequired(&stale, session, now_ms), "another handle version");
+	stale = stored;
 	stale.task = "facts";
 	Expect(qod::RebindRequired(&stale, session, now_ms), "a facts call's verdict, executed as a statement");
 	session.task = "facts";

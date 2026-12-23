@@ -58,7 +58,7 @@ Verdict VerifyVerdict(const std::string &text, const std::string &node_key, cons
 //! longer than a minute; a far-future expiry must not pin a verdict).
 constexpr int64_t kMaxCachedVerdictMs = 5 * 60 * 1000;
 
-//! Plan verdicts by principal id, policy version, session context digest and fingerprint (decision
+//! Plan verdicts by principal id, policy version, session context digest, handle version and fingerprint (decision
 //! 22), the least recently used one evicted first. Thread safe: quack serves its connections on several
 //! threads.
 class VerdictCache {
@@ -68,7 +68,7 @@ public:
 
 	//! True, with `found`, when a verdict is cached for the key and has not expired at `now_ms`; an
 	//! expired entry is dropped. A hit makes the entry the most recently used.
-	bool Find(const std::string &principal, int64_t policy_version, const std::string &ctx,
+	bool Find(const std::string &principal, int64_t policy_version, const std::string &ctx, int64_t handle_version,
 	          const std::string &fingerprint, int64_t now_ms, Verdict &found);
 
 	//! Caches `verdict` until min(expiresAt, now_ms + kMaxCachedVerdictMs), evicting the least recently
@@ -76,7 +76,7 @@ public:
 	//! already expired at `now_ms`. Returns how many entries it evicted for room: never the one it
 	//! replaced; an entry evicted from the least recently used end counts whether or not it had already
 	//! expired (an expired entry Find drops is no eviction).
-	size_t Put(const Verdict &verdict, int64_t now_ms);
+	size_t Put(const Verdict &verdict, int64_t handle_version, int64_t now_ms);
 
 	size_t Size();
 
@@ -88,7 +88,7 @@ private:
 	};
 
 	static std::string Key(const std::string &principal, int64_t policy_version, const std::string &ctx,
-	                       const std::string &fingerprint);
+	                       int64_t handle_version, const std::string &fingerprint);
 
 	std::mutex lock_;
 	size_t capacity_;

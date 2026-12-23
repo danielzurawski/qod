@@ -68,30 +68,31 @@ object NodeHandles:
   /** How long a handle is valid after minting. */
   val LifetimeMs: Long = 60_000L
 
-  /** The handle version this manager writes and reads (qod-node's kHandleVersion). A node reads
-    * exactly one version and refuses every other, the health probe's handle included: version 1 is
-    * node protocol 2's (no enforcement in the engine), version 2 is protocols 3 and 4's (no
-    * `readOnly`, so a superuser could write into a read-only catalog there), version 3 is protocol
-    * 5's (a DuckLake read at an earlier snapshot described under the name it had then, so another
-    * table's grant could cover it: review M1). Version 4 is protocol 6's, without native RLS.
-    * Version 7 requires signed row-policy snapshots; version 8 also requires native CLS. Version 9
-    * is node protocol 11's: an older node neither refuses DuckLake's `filename` (a data file's URL,
-    * the operator's bucket for a managed database) nor hides the files EXPLAIN ANALYZE lists.
-    * Version 10 is node protocol 12's: a required `task` ([[NodeTask]]), so an older node, which
-    * would run a facts call as an ordinary statement (the whole query, on one node), never serves.
-    * Version 11 is node protocol 13's: no planning call, no `__qod_split` catalog attached at a
-    * node's start, and no catalog whose name starts with `__qod_` named by any principal but the
-    * system one, so a protocol 12 node, which attaches that catalog and lets a superuser attach
-    * another under the prefix, never serves. Version 12 is node protocol 14's: a stage graph may
-    * hold range exchanges and a stage directive names its compression, and a protocol 13 node
-    * refuses range exchanges, ignores a directive's compression and answers no wire column, so such
-    * a node never serves. Version 13 is node protocol 15's: `PRAGMA show_tables` and
-    * `show_tables_expanded` are refused to every principal but a superuser and the system one, and
-    * a bare word is never a table function's string argument, and a protocol 14 node admits both
-    * (it lists every table name of the catalog to a tenant user, and loops on `summary(<bare
-    * word>)`), so such a node never serves. This keeps an older node unhealthy and never routed to
-    * on every backend (Kubernetes pods and fleet servers are not checked by
-    * [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
+  /** The handle version this manager writes and reads, and only it (qod-node's kHandleVersion). A
+    * node reads its own version and, when its release has a window, older ones down to
+    * kOldestHandleVersion, and refuses every other, the health probe's handle included, so a node
+    * of an older release never serves this manager. Version 1 is node protocol 2's (no enforcement
+    * in the engine), version 2 is protocols 3 and 4's (no `readOnly`, so a superuser could write
+    * into a read-only catalog there), version 3 is protocol 5's (a DuckLake read at an earlier
+    * snapshot described under the name it had then, so another table's grant could cover it: review
+    * M1). Version 4 is protocol 6's, without native RLS. Version 7 requires signed row-policy
+    * snapshots; version 8 also requires native CLS. Version 9 is node protocol 11's: an older node
+    * neither refuses DuckLake's `filename` (a data file's URL, the operator's bucket for a managed
+    * database) nor hides the files EXPLAIN ANALYZE lists. Version 10 is node protocol 12's: a
+    * required `task` ([[NodeTask]]), so an older node, which would run a facts call as an ordinary
+    * statement (the whole query, on one node), never serves. Version 11 is node protocol 13's: no
+    * planning call, no `__qod_split` catalog attached at a node's start, and no catalog whose name
+    * starts with `__qod_` named by any principal but the system one, so a protocol 12 node, which
+    * attaches that catalog and lets a superuser attach another under the prefix, never serves.
+    * Version 12 is node protocol 14's: a stage graph may hold range exchanges and a stage directive
+    * names its compression, and a protocol 13 node refuses range exchanges, ignores a directive's
+    * compression and answers no wire column, so such a node never serves. Version 13 is node
+    * protocol 15's: `PRAGMA show_tables` and `show_tables_expanded` are refused to every principal
+    * but a superuser and the system one, and a bare word is never a table function's string
+    * argument, and a protocol 14 node admits both (it lists every table name of the catalog to a
+    * tenant user, and loops on `summary(<bare word>)`), so such a node never serves. This keeps an
+    * older node unhealthy and never routed to on every backend (Kubernetes pods and fleet servers
+    * are not checked by [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
     */
   val Version: Int = 13
 

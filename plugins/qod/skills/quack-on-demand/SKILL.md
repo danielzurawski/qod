@@ -2982,13 +2982,40 @@ rotated key reaches a server on its next heartbeat; restart the nodes for it to 
 
 ### Upgrading a fleet
 
-There is no fleet-wide upgrade command and no supported window where the manager and its servers run
-different releases: servers must run the manager's release. Each server's node is the qod-node that its
-`qod fleet join` bundles, so upgrading a server means upgrading the `qod` it runs and restarting the join.
-`qod node restart` on an old server starts the same old binary again. A server left on an older release
-fails closed: its node rejects the new manager's session handles, is never routed to, and its pool's
-statements answer as if no node could serve them. It does not serve wrong results. Plan a short
-window per pool, and run the steps back to back.
+There is no fleet-wide upgrade command. Each server's node is the qod-node that its `qod fleet join`
+bundles, so upgrading a server means upgrading the `qod` it runs and restarting the join.
+`qod node restart` on an old server starts the same old binary again.
+
+A node reads the session handle version of its own release and the one before it (a release's
+Upgrading in the changelog names its node protocol and handle version). It refuses every other
+version, so a node older than its manager fails closed: it rejects the manager's session handles, is
+never routed to, and its pool's statements answer as if no node could serve them. It does not serve
+wrong results. A node newer than its manager serves it. That allows two orders:
+
+- **Nodes first, then managers: no window.** Use it when the qod-node you roll out is of a release
+  that reads the previous handle version (the release that added this window and every later one;
+  an older node reads exactly one version) and the handle version of the new release is at most
+  one above the one your managers write now. Upgrade every server (step 3), then every manager
+  replica (step 2). Until the last server is done, pools run on a mix of old and new nodes under an
+  old manager, and both serve. If the release's Upgrading says it has no nodes-first upgrade (a node
+  of the new release would admit more through an old handle than the old node did), or the handle
+  versions are further apart, use the other order. Limits of nodes first:
+  - It works for fleet servers and Kubernetes pods. Local mode starts the node the manager's jar
+    bundles and refuses a node of another node protocol, so it has no such order. On Kubernetes the
+    node image defaults to the chart's `appVersion` (the manager's release): set `quackNode.image`
+    to the new node image explicitly, and restart each pool's nodes for them to run it. Pods already
+    running keep their image.
+  - Distributed execution is outside the guarantee: plan facts, the stage graph and the exchange
+    formats must match exactly, so a pool that mixes releases may run a query on one node. If the
+    release changed any of them, turn split off for the rollout (`QOD_SPLIT_ENABLED=false`, or
+    `qod pool set-split --no-split` on each pool).
+  - A fix on the manager side (function classes, the decider) takes effect only once the managers
+    are upgraded.
+- **Manager first, then servers: a short window.** A server on an older release is down until it is
+  upgraded: plan a short window per pool and run the steps back to back.
+
+Downgrade in the reverse order: managers first, then servers. Never leave a manager on a newer
+handle version than the nodes it routes to.
 
 1. **Before you start.** Read the release notes' Upgrading block (one-way schema or DuckLake changes,
    a minimum release to upgrade from). Back up the control-plane database and every catalog database:
@@ -2997,8 +3024,9 @@ window per pool, and run the steps back to back.
        qod fleet servers            # qodVersion and duckdbVersion per server, and the node it runs
 
 2. **Upgrade the manager** (every replica under HA) the way you installed it, and check that it is
-   ready (`qod status`, or `qod healthcheck manager` in a container). From here until step 3 is done,
-   pools whose nodes sit on servers that have not been upgraded yet are down.
+   ready (`qod status`, or `qod healthcheck manager` in a container). Manager first: from here until
+   step 3 is done, pools whose nodes sit on servers that have not been upgraded yet are down. Nodes
+   first: do this after step 3, and pools keep serving.
 
 3. **Upgrade each server, one at a time.** With a free server to take the node (better: the node
    moves instead of going down while you work):
@@ -3006,7 +3034,7 @@ window per pool, and run the steps back to back.
        qod fleet drain <name>       # on the manager: the node moves to a free server, or goes pending
        uv tool upgrade qod          # on the server (or pip install -U qod), then restart the join:
        sudo systemctl restart qod-fleet-join
-       qod fleet servers            # on the manager: <name> reachable, qodVersion = the manager's
+       qod fleet servers            # on the manager: <name> reachable, qodVersion = the new release
        qod fleet undrain <name>     # on the manager
 
    With no free server, skip the drain: upgrade `qod` and restart the join. The server keeps its
@@ -3016,12 +3044,17 @@ window per pool, and run the steps back to back.
    start: pin it there too (`uvx qod@X.Y.Z fleet join ...`). macOS: `sudo launchctl kickstart -k
    system/ai.starlake.qod-fleet-join` after the upgrade.
 
-4. **Check.** `qod fleet servers` shows every server on the manager's release and reachable, `qod pool
+   Neither the manager nor `qod fleet join` refuses a server because its qod release differs from the
+   manager's: the manager records `qodVersion` and does not compare it, and the join checks its node
+   binary against its own release only. A server ahead of its manager is therefore accepted, and one
+   behind it is accepted and then never routed to.
+
+4. **Check.** `qod fleet servers` shows every server on the new release and reachable, `qod pool
    list` shows no pool left `pending`, and a query on each pool answers. A server whose `qod fleet join`
    exits with code 2 at start reporting a node protocol mismatch is running a qod-node of another
    release (`--qod-node-bin` pointing at an old build): remove the flag or point it at the new build.
 
-Do not leave servers on the old release to "catch up later": the manager keeps assigning nodes to
+Do not leave servers on a release older than the manager's: the manager keeps assigning nodes to
 them, and those nodes never become routable. Retire such a server instead (drain, stop its join,
 `qod fleet remove <name>`).
 
@@ -3337,8 +3370,8 @@ eviction are opt-in knobs.
     the node's own `qod-spill.*` folder under it (below). A local file a superuser's init SQL attached stays reachable. The system's CA files
     stay open to DuckDB, for reading and writing, as far as the node's OS user may: a
     deletion schedule naming one removes it when that user may, so keep nodes off root (the
-    images run as uid 1000). Keep `qod fleet join` on the manager's release: a node of an
-    older one stays unhealthy. A node is routable from its start until the probe's first
+    images run as uid 1000). Keep `qod fleet join` on the manager's release, or ahead of it during a
+    nodes-first upgrade (see Upgrading a fleet): a node of an older one stays unhealthy. A node is routable from its start until the probe's first
     read of it, a few seconds, and no probe visits a maintenance or merge node.
     `enable_logging` to a local path aborts the node, which then restarts.
 - **Node-state introspection, superuser-only** - a tenant user cannot read

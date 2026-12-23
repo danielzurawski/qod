@@ -143,7 +143,8 @@ public:
 		                      handle.row_policies,
 		                      handle.column_policies,
 		                      handle.task,
-		                      handle.stage};
+		                      handle.stage,
+		                      handle.version};
 		installed_ = true;
 		authz_ = &authz;
 	}
@@ -283,7 +284,8 @@ public:
 		                     current_.row_policies,
 		                     current_.column_policies,
 		                     current_.task,
-		                     current_.stage};
+		                     current_.stage,
+		                     current_.handle_version};
 	}
 
 	//! True when the current statement already runs under a verdict for the plan `fingerprint`
@@ -777,6 +779,7 @@ std::string ScreenContent(ClientContext &context, NodeAuthz &authz, const Instal
 	call.principal = recorded.principal;
 	call.policy_version = recorded.policy_version;
 	call.ctx = recorded.ctx;
+	call.handle_version = recorded.handle_version;
 	auto decided = authz.Decider().Decide(call);
 	if (decided.status == DecideResult::Status::Allow) {
 		return "";
@@ -1006,7 +1009,7 @@ Admitted Decide(Gate &gate, const Installed &installed, const Described &describ
 	Admitted admitted {
 	    described.fingerprint, installed.principal.id, installed.policy_version, installed.ctx,
 	    kNeverExpires,         installed.read_only,    installed.row_policies,   installed.column_policies,
-	    installed.task,        installed.stage};
+	    installed.task,        installed.stage,        installed.handle_version};
 	if (installed.principal.superuser || installed.principal.system) {
 		return admitted;
 	}
@@ -1018,6 +1021,7 @@ Admitted Decide(Gate &gate, const Installed &installed, const Described &describ
 	call.principal = installed.principal;
 	call.policy_version = installed.policy_version;
 	call.ctx = installed.ctx;
+	call.handle_version = installed.handle_version;
 	auto result = gate.decider(call);
 	if (result.status != DecideResult::Status::Allow) {
 		throw PermissionException(RefusalMessage(result, *gate.authz, installed.nonce));

@@ -171,6 +171,9 @@ struct Handle {
 	std::string task;
 	//! A stage task's directive, exactly when `task` is "stage" (the member is absent or null otherwise).
 	StageDirective stage;
+	//! The handle's `v`, a version between kOldestHandleVersion and kHandleVersion: what a cached verdict is keyed
+	//! by, since a node in that window serves managers of two releases, which decide differently.
+	int64_t version = 0;
 	//! The pool's read-only federated catalogs (decision 24): lowercased aliases of 1 to 128 characters
 	//! of [a-z0-9_], sorted ascending, none repeated, empty for none. Every principal's write, DDL,
 	//! ATTACH and DETACH into one is refused, the system's included. Required since node protocol 5.
@@ -183,8 +186,13 @@ struct Handle {
 	int64_t exp = 0;
 };
 
-//! The handle version this node reads, and the only one. A node reads exactly one version and refuses
-//! every other, the probe's handle included: version 1 is node protocol 2's (no enforcement in the
+//! The handle versions this node reads: `kOldestHandleVersion` to `kHandleVersion`. It refuses every other
+//! version, the probe's handle included. A node never reads a version newer than its own, so an older node still
+//! refuses a newer manager's handle (it would admit statements that manager refuses). A window below
+//! `kHandleVersion` lets a node serve a manager of an older release, so that nodes can be upgraded before
+//! managers. A verdict is cached under the handle's version, as one node then serves managers that decide
+//! differently.
+//! Version 1 is node protocol 2's (no enforcement in the
 //! engine), version 2 is protocols 3 and 4's (no readOnly, so a superuser could write into a
 //! read-only catalog there), version 3 is protocol 5's (a DuckLake read at an earlier snapshot described
 //! under the name it had then, so another table's grant could cover it: review M1). Bumping it keeps
@@ -207,7 +215,13 @@ struct Handle {
 //! and the system one, and a bare word is never a table function's string argument, and a protocol 14 node
 //! admits both (it lists every table name of the catalog to a tenant user, and loops on `summary(<bare word>)`),
 //! so such a node never serves.
+//! `kOldestHandleVersion` is set by hand at each bump, and defaults to `kHandleVersion`: no window. Lower it to the
+//! version of the previous release only when that payload is read correctly and a member the new version requires,
+//! absent from the old payload, is handled by an explicit branch on `handle.version`, never by a silent default; and
+//! only when a handle of that version, read by this node, admits no more than a node of that release did. Otherwise
+//! that release has no nodes-first upgrade.
 constexpr int64_t kHandleVersion = 13;
+constexpr int64_t kOldestHandleVersion = 12;
 
 //! How far ahead of this node's clock a handle may expire: the manager mints them for 60 s, and the
 //! rest tolerates a manager clock up to 4 minutes ahead of the node's. That is the one direction it

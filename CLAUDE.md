@@ -258,8 +258,22 @@ again: a statement's success (`served`) clears a probe's failure but never admit
 inconclusive canary (a timeout, a 5xx: `ProbeVerdict.Unverified`, healthy) admits nothing and
 withdraws nothing, so a serving node does not flap. A node started before session handles does not
 know `qod_session` and is never routed to either. Nor is a node of an earlier node protocol, on any backend: the handle's
-`v` is 13 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 15), and such a node
-refuses every handle of another version, the probe's included (and a protocol 15 node refuses theirs).
+`v` is 13 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 15). The manager mints and
+reads that version only. A node reads `kOldestHandleVersion` to its own `kHandleVersion` (13 and 12 now) and
+refuses every other, the probe's handle included, so it refuses every handle of a newer manager: an older node
+must never serve a newer manager, which refuses statements the older node admits. A node serving a manager of
+an older handle version carries that version on the handle (`Handle::version`, `Installed::handle_version`) and
+keys the verdict cache and a prepared statement's stored verdict by it, so an allow from one release's decider
+is never reused under another's (the policy bundle cache, keyed by replica and bundle digest, and the
+credential cache, keyed by principal and credentials digest, hold content-addressed data, not decisions; plan
+facts are not cached). `kOldestHandleVersion` is set by hand at each bump and defaults to `kHandleVersion`, no
+window; it is lowered to the previous release's version only when that payload is read correctly, an absent
+member is handled by an explicit branch on the handle's version, and an old handle read by the new node admits
+no more than the old node did. With a window, nodes can be upgraded before managers on the fleet and Kubernetes
+runtimes (not local mode, where `QodNodeBinary` requires protocol equality); only nodes of a release that has
+the window read the previous version. The window does not cover distributed execution: plan facts, the stage
+graph and the exchange formats match exactly, so a pool that mixes releases may fall back to one node. Fixes
+on the manager side (function classes, the decider) take effect once the managers are upgraded.
 A change to what a node admits or refuses bumps both, so an older node never serves after an upgrade.
 The handle carries a required `task` (`NodeTask`): `""` for an ordinary statement, and `"facts"` for
 the facts call of the distributed engine ("Distributed queries" below), which qod-node answers with the
@@ -2778,11 +2792,16 @@ Every scalar in [src/main/resources/application.conf](src/main/resources/applica
   `QOD_NODE_PROTOCOL` (native/qod-node/CMakeLists.txt), `QodNodeBinary.Protocol`,
   `qod_node.NODE_PROTOCOL`, the node image's `ARG QOD_NODE_PROTOCOL`, the marker in
   `process_test.sh`, `kHandleVersion` and `NodeHandles.Version` (with what the new version means in
-  both comments), the golden `native/qod-node/tests/golden/handle-v<N>.txt` (renamed and re-signed:
-  its `handle` and `prelude`) and the handles the C++ tests mint (`handle_test.cpp`, which also
-  refuses the previous version, `handle_tool.cpp`, `test_credentials.hpp`, `test_handles.hpp`), then
-  say "Restart every node" under the release's Upgrading in CHANGELOG.md and as an `after` step of
-  its entry in `upgrades.json`.
+  both comments), `kOldestHandleVersion` (default: `kHandleVersion`, no window; lower it to the previous
+  release's version only when that payload is read correctly, a member the old payload lacks is handled by an
+  explicit branch on `handle.version`, never by a silent default, and an old handle read by the new node
+  admits no more than the old node did; the release's Upgrading says whether nodes may go first), the
+  golden `native/qod-node/tests/golden/handle-v<N>.txt` (a new one, re-signed: its `handle` and `prelude`;
+  keep the previous release's golden, frozen and never re-signed, for as long as its version is in the window,
+  and delete it when the window moves past it) and the handles the C++ tests mint (`handle_test.cpp`, which
+  also reads each version in the window and refuses the ones outside it, `test_credentials.hpp`,
+  `test_handles.hpp`), then say "Restart every node" under the release's Upgrading in CHANGELOG.md and as an
+  `after` step of its entry in `upgrades.json`, and whether nodes may be upgraded before managers.
 - **Add every new RBAC table to the policy-version trigger.** `qod_bump_policy_version()` (Liquibase
   `0050`, extended by `0051` and `0052`) bumps `qodstate_tenant.policy_version` on writes to the
   tables it is attached to, and `qod_bump_every_policy_version()` (`0054`) bumps every tenant on a

@@ -359,6 +359,15 @@ else
       grep -qx 'true' "$work/prelude.out" || { fail "quack: a valid prelude did not install"; cat "$work/prelude.out"; }
       quack_query "CALL system.main.qod_session(''$handle'')" > "$work/replay.out"
       grep -q 'already used' "$work/replay.out" || { fail "quack: a replayed handle was not refused"; cat "$work/replay.out"; }
+      for version in 11 14; do
+        refused="$("$handle_tool" "$node_key" "$node_id" u-test 60000 "$version")"
+        quack_query "CALL system.main.qod_session(''$refused'')" > "$work/version.out"
+        grep -q 'unsupported handle version' "$work/version.out" ||
+          { fail "quack: a version $version handle was not refused"; cat "$work/version.out"; }
+      done
+      previous="$("$handle_tool" "$node_key" "$node_id" u-test 60000 12)"
+      quack_query "CALL system.main.qod_session(''$previous'')" > "$work/previous.out"
+      grep -qx 'true' "$work/previous.out" || { fail "quack: a version 12 handle did not install"; cat "$work/previous.out"; }
       foreign="$("$handle_tool" "$node_key" quack-other-node u-test 60000)"
       quack_query "CALL system.main.qod_session(''$foreign'')" > "$work/foreign.out"
       grep -q 'another node' "$work/foreign.out" || { fail "quack: a foreign-node handle was not refused"; cat "$work/foreign.out"; }

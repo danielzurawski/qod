@@ -2,6 +2,19 @@
 
 ## 0.19.1
 
+### Changed
+
+- **A node reads the previous session handle version too, so nodes can be upgraded before managers.**
+  A node read exactly one handle version, so no node could serve between the upgrade of the managers
+  and that of the nodes. A qod-node of this release reads handle version 13 (its own) and 12. An older
+  node still refuses a newer manager. To upgrade without that window, upgrade every fleet server
+  first, then every manager replica; downgrade in the reverse order. The nodes you roll out must be
+  of this release or a later one. It applies to fleet servers and Kubernetes pods (set
+  `quackNode.image`, which otherwise follows the chart's `appVersion`), not to local mode, and it does
+  not cover distributed queries: turn split off for the rollout when plan facts or the exchange
+  changed. A node keys a manager's verdicts by handle version, so it never reuses one release's
+  verdict under another's.
+
 ### Fixed
 
 - **Under HA, every kill and revocation reaches the other replicas.** A replica reads what the

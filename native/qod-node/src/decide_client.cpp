@@ -107,7 +107,8 @@ DecideResult DecideClient::Decide(const DecideCall &call) {
 	auto fingerprint = Hex(Sha256(call.description));
 	if (call.kind == "plan") {
 		Verdict cached;
-		if (cache_.Find(call.principal.id, call.policy_version, call.ctx, fingerprint, clock_(), cached)) {
+		if (cache_.Find(call.principal.id, call.policy_version, call.ctx, call.handle_version, fingerprint, clock_(),
+		               cached)) {
 			stats_.plan_cache_hits++;
 			return FromVerdict(cached, true);
 		}
@@ -128,7 +129,7 @@ DecideResult DecideClient::Decide(const DecideCall &call) {
 		stats_.decide_refused++;
 	}
 	if (result.has_verdict) {
-		stats_.verdict_cache_evictions += static_cast<int64_t>(cache_.Put(result.verdict, clock_()));
+		stats_.verdict_cache_evictions += static_cast<int64_t>(cache_.Put(result.verdict, call.handle_version, clock_()));
 	}
 	return result;
 }

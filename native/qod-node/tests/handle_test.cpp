@@ -88,7 +88,7 @@ std::string PayloadWithPath(const std::string &path_members) {
 
 // The golden handle NodeHandlesSpec (Scala) mints from fixed inputs, and its prelude: both sides agree
 // on the handle's format and on the prelude's spelling.
-void VerifyGolden(const std::string &path) {
+void VerifyGolden(const std::string &path, int64_t version) {
 	std::ifstream in(path);
 	if (!in) {
 		std::cerr << "FAIL: cannot read " << path << std::endl;
@@ -128,6 +128,7 @@ void VerifyGolden(const std::string &path) {
 		Expect(!creds.empty() && handle.creds == creds, "golden creds");
 		Expect(!use_path.empty() && handle.path == use_path, "golden path");
 		Expect(handle.task.empty(), "golden task: an ordinary statement");
+		Expect(handle.version == version, "golden handle version");
 		std::string joined;
 		for (auto &alias : handle.read_only) {
 			joined += (joined.empty() ? "" : ",") + alias;
@@ -301,11 +302,18 @@ int main(int argc, char **argv) {
 	auto v11 = Payload();
 	v11.replace(v11.find("\"v\":13"), 6, "\"v\":11");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(v11), kKey, kNode, kNow); }, "version", "version 11, without range exchanges");
-	// Version 12 is node protocol 14's, whose nodes admit PRAGMA show_tables and show_tables_expanded to every
-	// principal and read a bare word as a table function's string argument: a node of this build refuses it.
+	// Version 12 is the previous version, which this node still reads: its payload has the shape of version 13's, so
+	// it verifies and carries the same fields.
 	auto v12 = Payload();
 	v12.replace(v12.find("\"v\":13"), 6, "\"v\":12");
-	ExpectRefused([&] { qod::VerifyHandle(Sign(v12), kKey, kNode, kNow); }, "version", "version 12, admitting PRAGMA show_tables");
+	auto previous = qod::VerifyHandle(Sign(v12), kKey, kNode, kNow);
+	auto current = qod::VerifyHandle(Sign(Payload()), kKey, kNode, kNow);
+	Expect(previous.node == current.node && previous.replica == current.replica && previous.pool == current.pool &&
+	           previous.principal == current.principal && previous.policy_version == current.policy_version &&
+	           previous.ctx == current.ctx && previous.creds == current.creds && previous.path == current.path &&
+	           previous.task == current.task && previous.read_only == current.read_only &&
+	           previous.nonce == current.nonce && previous.exp == current.exp,
+	       "a version 12 handle reads as the version 13 one");
 
 	// ---- node protocol 12: every handle carries its task, "", "facts" or "stage"; protocol 13 reads no "plan"
 	auto plain = qod::VerifyHandle(Sign(Payload()), kKey, kNode, kNow);
@@ -598,12 +606,17 @@ int main(int argc, char **argv) {
 	Expect(alice == qod::Principal({"u-1", "alice", "acme", false, false}), "same principal");
 	Expect(alice != promoted, "another flag is another principal");
 
-	// Run without the golden file, the cross-language checks would be skipped and the run still pass.
-	if (argc < 2) {
-		std::cerr << "FAIL: no golden file: run handle_test with the path of tests/golden/handle-v13.txt" << std::endl;
+	// Run without the golden files, the cross-language checks would be skipped and the run still pass. The version
+	// 12 golden is the one the 0.17.2 release shipped, frozen: it is never re-signed, so it shows that this node reads
+	// what that release's manager mints.
+	if (argc < 3) {
+		std::cerr << "FAIL: no golden files: run handle_test with the paths of tests/golden/handle-v13.txt and "
+		             "tests/golden/handle-v12.txt"
+		          << std::endl;
 		failures++;
 	} else {
-		VerifyGolden(argv[1]);
+		VerifyGolden(argv[1], 13);
+		VerifyGolden(argv[2], 12);
 	}
 
 	// ---- node protocol 3: every handle carries the session's authorization context digest

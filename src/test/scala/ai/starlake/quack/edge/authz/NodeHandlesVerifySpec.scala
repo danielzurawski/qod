@@ -137,6 +137,10 @@ class NodeHandlesVerifySpec extends AnyFlatSpec with Matchers:
       Left("unsupported handle version")
     verified(Payload.mapObject(_.add("v", Json.fromInt(1)))) shouldBe
       Left("unsupported handle version")
+    List(NodeHandles.Version - 1, NodeHandles.Version + 1).foreach { v =>
+      verified(Payload.mapObject(_.add("v", Json.fromInt(v)))) shouldBe
+        Left("unsupported handle version")
+    }
     verified(Payload.mapObject(_.add("readOnly", Json.arr(Json.fromString("crm"))))).map(
       _.readOnly
     ) shouldBe Right(List("crm"))

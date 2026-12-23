@@ -210,64 +210,69 @@ int main(int argc, char **argv) {
 	auto c = Fingerprint("c");
 	qod::Verdict found;
 	qod::VerdictCache lru(2);
-	lru.Put(Plan("u-1", 1, kCtx, a, kNow + 60000), kNow);
-	lru.Put(Plan("u-1", 1, kCtx, b, kNow + 60000), kNow);
-	Expect(lru.Find("u-1", 1, kCtx, a, kNow, found), "a cached verdict");
-	lru.Put(Plan("u-1", 1, kCtx, c, kNow + 60000), kNow);
+	lru.Put(Plan("u-1", 1, kCtx, a, kNow + 60000), 13, kNow);
+	lru.Put(Plan("u-1", 1, kCtx, b, kNow + 60000), 13, kNow);
+	Expect(lru.Find("u-1", 1, kCtx, 13, a, kNow, found), "a cached verdict");
+	lru.Put(Plan("u-1", 1, kCtx, c, kNow + 60000), 13, kNow);
 	Expect(lru.Size() == 2, "the cache stays at its capacity");
-	Expect(!lru.Find("u-1", 1, kCtx, b, kNow, found), "the least recently used entry was evicted");
-	Expect(lru.Find("u-1", 1, kCtx, a, kNow, found) && lru.Find("u-1", 1, kCtx, c, kNow, found),
+	Expect(!lru.Find("u-1", 1, kCtx, 13, b, kNow, found), "the least recently used entry was evicted");
+	Expect(lru.Find("u-1", 1, kCtx, 13, a, kNow, found) && lru.Find("u-1", 1, kCtx, 13, c, kNow, found),
 	       "the recently used ones stay");
-	Expect(!lru.Find("u-2", 1, kCtx, a, kNow, found), "another principal misses");
-	Expect(!lru.Find("u-1", 2, kCtx, a, kNow, found), "another policy version misses");
-	Expect(!lru.Find("u-1", 1, std::string(64, 'd'), a, kNow, found), "another session context misses");
-	Expect(!lru.Find("u-1", 1, kCtx, b, kNow, found), "another fingerprint misses");
-	Expect(!lru.Find("u-11", 1, kCtx, a, kNow, found) && !lru.Find("u", 11, kCtx, a, kNow, found),
+	Expect(!lru.Find("u-2", 1, kCtx, 13, a, kNow, found), "another principal misses");
+	Expect(!lru.Find("u-1", 2, kCtx, 13, a, kNow, found), "another policy version misses");
+	Expect(!lru.Find("u-1", 1, std::string(64, 'd'), 13, a, kNow, found), "another session context misses");
+	Expect(!lru.Find("u-1", 1, kCtx, 13, b, kNow, found), "another fingerprint misses");
+	Expect(!lru.Find("u-1", 1, kCtx, 12, a, kNow, found), "another handle version misses: an allow cached under version 13 is not used under 12");
+	Expect(!lru.Find("u-11", 1, kCtx, 13, a, kNow, found) && !lru.Find("u", 11, kCtx, 13, a, kNow, found),
 	       "an id cannot run into the policy version");
 
 	// Evictions: an entry pushed out for room (LRU), never one replaced or one that expired.
+	qod::VerdictCache versions(4);
+	versions.Put(Plan("u-1", 1, kCtx, a, kNow + 60000), 12, kNow);
+	Expect(versions.Find("u-1", 1, kCtx, 12, a, kNow, found) && !versions.Find("u-1", 1, kCtx, 13, a, kNow, found),
+	       "an allow cached under version 12 is not used under version 13");
 	qod::VerdictCache counted(2);
-	Expect(counted.Put(Plan("u-1", 1, kCtx, a, kNow + 60000), kNow) == 0 &&
-	           counted.Put(Plan("u-1", 1, kCtx, b, kNow + 60000), kNow) == 0,
+	Expect(counted.Put(Plan("u-1", 1, kCtx, a, kNow + 60000), 13, kNow) == 0 &&
+	           counted.Put(Plan("u-1", 1, kCtx, b, kNow + 60000), 13, kNow) == 0,
 	       "no eviction below capacity");
-	Expect(counted.Put(Plan("u-1", 1, kCtx, a, kNow + 60000), kNow) == 0, "replacing an entry evicts none");
-	Expect(counted.Put(Plan("u-1", 1, kCtx, c, kNow + 60000), kNow) == 1, "one entry evicted past capacity");
+	Expect(counted.Put(Plan("u-1", 1, kCtx, a, kNow + 60000), 13, kNow) == 0, "replacing an entry evicts none");
+	Expect(counted.Put(Plan("u-1", 1, kCtx, c, kNow + 60000), 13, kNow) == 1, "one entry evicted past capacity");
 	Expect(counted.Size() == 2, "and the cache stays at its capacity");
 	auto uncached = Plan("u-1", 1, kCtx, a, kNow + 60000);
 	uncached.kind = "screen";
-	Expect(counted.Put(uncached, kNow) == 0, "a verdict not cached evicts none");
+	Expect(counted.Put(uncached, 13, kNow) == 0, "a verdict not cached evicts none");
 	qod::VerdictCache lapsing(2);
-	lapsing.Put(Plan("u-1", 1, kCtx, a, kNow + 1000), kNow);
-	Expect(!lapsing.Find("u-1", 1, kCtx, a, kNow + 1000, found) && lapsing.Size() == 0 &&
-	           lapsing.Put(Plan("u-1", 1, kCtx, b, kNow + 60000), kNow + 1000) == 0,
+	lapsing.Put(Plan("u-1", 1, kCtx, a, kNow + 1000), 13, kNow);
+	Expect(!lapsing.Find("u-1", 1, kCtx, 13, a, kNow + 1000, found) && lapsing.Size() == 0 &&
+	           lapsing.Put(Plan("u-1", 1, kCtx, b, kNow + 60000), 13, kNow + 1000) == 0,
 	       "an expired entry dropped on lookup is no eviction");
 
 	qod::VerdictCache timed(10);
-	timed.Put(Plan("u-1", 1, kCtx, a, kNow + 1000), kNow);
-	Expect(timed.Find("u-1", 1, kCtx, a, kNow + 999, found), "valid until its expiresAt");
-	Expect(!timed.Find("u-1", 1, kCtx, a, kNow + 1000, found), "dropped at its expiresAt");
+	timed.Put(Plan("u-1", 1, kCtx, a, kNow + 1000), 13, kNow);
+	Expect(timed.Find("u-1", 1, kCtx, 13, a, kNow + 999, found), "valid until its expiresAt");
+	Expect(!timed.Find("u-1", 1, kCtx, 13, a, kNow + 1000, found), "dropped at its expiresAt");
 	Expect(timed.Size() == 0, "an expired entry leaves the cache on lookup");
-	timed.Put(Plan("u-1", 1, kCtx, b, kNow + 60 * 60 * 1000), kNow);
-	Expect(timed.Find("u-1", 1, kCtx, b, kNow + qod::kMaxCachedVerdictMs - 1, found), "a long verdict is cached");
-	Expect(!timed.Find("u-1", 1, kCtx, b, kNow + qod::kMaxCachedVerdictMs, found),
+	timed.Put(Plan("u-1", 1, kCtx, b, kNow + 60 * 60 * 1000), 13, kNow);
+	Expect(timed.Find("u-1", 1, kCtx, 13, b, kNow + qod::kMaxCachedVerdictMs - 1, found), "a long verdict is cached");
+	Expect(!timed.Find("u-1", 1, kCtx, 13, b, kNow + qod::kMaxCachedVerdictMs, found),
 	       "but for kMaxCachedVerdictMs at most");
 
 	qod::VerdictCache picky(10);
 	auto screen_verdict = Plan("u-1", 1, kCtx, a, kNow + 60000);
 	screen_verdict.kind = "screen";
-	picky.Put(screen_verdict, kNow);
+	picky.Put(screen_verdict, 13, kNow);
 	auto retry = Plan("u-1", 1, kCtx, b, kNow + 60000);
 	retry.allow = false;
 	retry.retryable = true;
-	picky.Put(retry, kNow);
-	picky.Put(Plan("u-1", 1, kCtx, c, kNow), kNow);
+	picky.Put(retry, 13, kNow);
+	picky.Put(Plan("u-1", 1, kCtx, c, kNow), 13, kNow);
 	Expect(picky.Size() == 0, "no screen verdict, retryable refusal or expired verdict is cached");
 	auto final_refusal = retry;
 	final_refusal.retryable = false;
-	picky.Put(final_refusal, kNow);
-	Expect(picky.Find("u-1", 1, kCtx, b, kNow, found) && !found.allow, "a refusal for good is cached");
+	picky.Put(final_refusal, 13, kNow);
+	Expect(picky.Find("u-1", 1, kCtx, 13, b, kNow, found) && !found.allow, "a refusal for good is cached");
 	qod::VerdictCache none(0);
-	none.Put(Plan("u-1", 1, kCtx, a, kNow + 60000), kNow);
+	none.Put(Plan("u-1", 1, kCtx, a, kNow + 60000), 13, kNow);
 	Expect(none.Size() == 0, "capacity 0 caches nothing");
 
 	// ---- many threads at once: no crash, the bound holds
@@ -279,9 +284,9 @@ int main(int argc, char **argv) {
 			for (int i = 0; i < 2000; i++) {
 				auto print = qod::Hex(qod::Sha256(std::to_string((t * 7919 + i) % 300)));
 				if (i % 3 == 0) {
-					shared.Put(Plan("u-1", 1, kCtx, print, kNow + 60000), kNow);
+					shared.Put(Plan("u-1", 1, kCtx, print, kNow + 60000), 13, kNow);
 				} else {
-					shared.Find("u-1", 1, kCtx, print, kNow, seen);
+					shared.Find("u-1", 1, kCtx, 13, print, kNow, seen);
 				}
 			}
 		});
