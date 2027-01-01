@@ -382,7 +382,7 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       () =>
         List(PoolState(MemoryPool, List(onPool), RoleDistribution(0, 0, 1), Map.empty, Map.empty)),
       stats,
-      isLeader = () => true
+      leadsNodes = () => true
     ).refresh()
     registry
       .find("qod_node_authz_plan_cache_hits_total")

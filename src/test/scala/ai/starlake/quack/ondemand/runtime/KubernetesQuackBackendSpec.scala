@@ -115,6 +115,122 @@ class KubernetesQuackBackendSpec
     val key = PoolKey("acme", "acme_default", "sales")
     noException should be thrownBy backend.stop(key, "quack-never-existed").unsafeRunSync()
 
+  private def labelled(label: String) = new KubernetesQuackBackend(
+    client = server.getClient,
+    namespace = "default",
+    image = "starlakeai/quack:test",
+    quackPort = 8080,
+    podLabel = label,
+    startupTimeoutSec = 5,
+    readPodReady = _ => true,
+    nodeKeys = ai.starlake.quack.edge.authz.NodeKeys.ephemeral(),
+    nodeAuthzLimits = ai.starlake.quack.NodeAuthzLimitsConfig(),
+    nodeFiles = ai.starlake.quack.NodeFilesConfig()
+  )
+
+  private val GoneKey  = PoolKey("acme", "acme_default", "sales")
+  private val GoneNode = "quack-gone1"
+
+  private def startGoneNode(backend: KubernetesQuackBackend): Unit =
+    backend
+      .start(
+        NodeSpec(
+          GoneKey,
+          GoneNode,
+          Role.Dual,
+          metastore = Map("pgHost" -> "pg", "pgPassword" -> "pw"),
+          s3 = Map.empty,
+          objectStoreSql = "CREATE SECRET s (TYPE s3);"
+        )
+      )
+      .unsafeRunSync()
+    ()
+
+  private def leftOfGoneNode(): List[String] =
+    val client = server.getClient
+    client.services
+      .inNamespace("default")
+      .list()
+      .getItems
+      .asScala
+      .toList
+      .map(_.getMetadata.getName) ++
+      client.secrets
+        .inNamespace("default")
+        .list()
+        .getItems
+        .asScala
+        .toList
+        .map(_.getMetadata.getName)
+
+  it should "leave a pod of another podLabel, its Service and its Secrets to removeAbsent" in:
+    startGoneNode(labelled("managed-by=theirs"))
+    val before = leftOfGoneNode()
+    val mine   = labelled("managed-by=quack-on-demand")
+    mine.liveNodeIds(GoneKey).unsafeRunSync() shouldBe Some(Set.empty)
+    mine.removeAbsent(GoneKey, GoneNode).unsafeRunSync() shouldBe false
+    server.getClient.pods.inNamespace("default").withName(GoneNode).get() should not be null
+    leftOfGoneNode() should contain theSameElementsAs before
+
+  it should "clear the Service and Secrets of a node with no pod" in:
+    val backend = labelled("managed-by=quack-on-demand")
+    startGoneNode(backend)
+    leftOfGoneNode() should not be empty
+    server.getClient.pods.inNamespace("default").withName(GoneNode).delete()
+    backend.removeAbsent(GoneKey, GoneNode).unsafeRunSync() shouldBe true
+    leftOfGoneNode() shouldBe empty
+
+  it should "take a release's per-pool Secret by its exact name, and leave a copy of it" in:
+    val backend = labelled("managed-by=quack-on-demand")
+    startGoneNode(backend)
+    server.getClient.pods.inNamespace("default").withName(GoneNode).delete()
+    val secrets = server.getClient.secrets.inNamespace("default")
+    val own     = KubernetesQuackBackend.perPoolSecretName(
+      KubernetesQuackBackend.NodeEnvSecretPrefix,
+      GoneKey
+    )
+    val labels = secrets.withName(own).get().getMetadata.getLabels
+    val copies = List(s"$own--p17-backup", s"$own--px")
+    (s"$own--p17" :: copies).foreach { name =>
+      val meta = new ObjectMeta()
+      meta.setName(name)
+      meta.setLabels(labels)
+      val secret = new io.fabric8.kubernetes.api.model.Secret()
+      secret.setMetadata(meta)
+      secrets.resource(secret).create()
+    }
+    backend.collectUnreadCredentials(GoneKey).unsafeRunSync()
+    secrets.withName(own).get() shouldBe null
+    secrets.withName(s"$own--p17").get() shouldBe null
+    copies.foreach(secrets.withName(_).get() should not be null)
+
+  it should "leave a Secret under a superseded name that another podLabel wrote" in:
+    val secrets = server.getClient.secrets.inNamespace("default")
+    val old     =
+      KubernetesQuackBackend.legacyPerPoolSecretName(
+        KubernetesQuackBackend.NodeEnvSecretPrefix,
+        GoneKey
+      )
+    val meta = new ObjectMeta()
+    meta.setName(old)
+    meta.setLabels(java.util.Map.of("managed-by", "theirs"))
+    val secret = new io.fabric8.kubernetes.api.model.Secret()
+    secret.setMetadata(meta)
+    secrets.resource(secret).create()
+    labelled("managed-by=quack-on-demand").collectUnreadCredentials(GoneKey).unsafeRunSync()
+    secrets.withName(old).get() should not be null
+
+  it should "fail removeAbsent when the API server does" in:
+    val backend = labelled("managed-by=quack-on-demand")
+    server.getKubernetesMockServer
+      .expect()
+      .get()
+      .withPath(s"/api/v1/namespaces/default/pods/$GoneNode")
+      .andReturn(403, "")
+      .always()
+    a[io.fabric8.kubernetes.client.KubernetesClientException] should be thrownBy
+      backend.removeAbsent(GoneKey, GoneNode).unsafeRunSync()
+
   it should "forward QOD_S3_* env vars from the manager process to the spawned pod" in:
     val fakeEnv = Map(
       "QOD_S3_ENDPOINT"          -> "http://seaweedfs:8333",
@@ -1607,6 +1723,13 @@ class KubernetesQuackBackendSpec
     fedBackend.stop(b, "quack-acme-acme-sales-eu-west-2").unsafeRunSync()
     secretExists(shared) shouldBe false
 
+  /** What the leader does at boot, each pool under its lock. */
+  private def collectAll(backend: KubernetesQuackBackend): Unit =
+    backend
+      .unreadCredentialPools()
+      .unsafeRunSync()
+      .foreach(backend.collectUnreadCredentials(_).unsafeRunSync())
+
   it should "collect at boot an old-named Secret no pod reads, and nothing else" in:
     val labels = Map(
       "managed-by"      -> "quack-on-demand",
@@ -1645,13 +1768,16 @@ class KubernetesQuackBackendSpec
     pod.setSpec(spec)
     server.getClient.pods.inNamespace("default").resource(pod).create()
 
-    fedBackend.discoverExisting().unsafeRunSync()
+    collectAll(fedBackend)
 
-    List("qod-nodeenv-acme-acme-gone-bi", "qod-fedsql-acme-acme-gone-bi").foreach { n =>
-      withClue(n)(secretExists(n) shouldBe false)
-    }
+    // The one under the current name goes too: under the pool's lock no start is between writing
+    // it and creating its pod, and no Secret is to stay for ever.
     List(
-      "qod-nodeenv--acme--acme-gone--bi",
+      "qod-nodeenv-acme-acme-gone-bi",
+      "qod-fedsql-acme-acme-gone-bi",
+      "qod-nodeenv--acme--acme-gone--bi"
+    ).foreach(n => withClue(n)(secretExists(n) shouldBe false))
+    List(
       "qod-token-quack-acme-acme-gone-bi-1",
       "qod-nodeenv-acme-acme-gone-bi-backup",
       OldEnv,
@@ -1708,3 +1834,118 @@ class KubernetesQuackBackendSpec
         server.getClient.secrets.inNamespace("default").withName(n).get() should not be null
       )
     }
+
+  // ---------- two releases in one namespace ----------
+
+  private def releaseBackend(protocol: Int) = new KubernetesQuackBackend(
+    client = server.getClient,
+    namespace = "default",
+    image = "starlakeai/quack:test",
+    quackPort = 8080,
+    podLabel = "managed-by=quack-on-demand",
+    startupTimeoutSec = 5,
+    readPodReady = _ => true,
+    nodeKeys = ai.starlake.quack.edge.authz.NodeKeys.ephemeral(),
+    nodeAuthzLimits = ai.starlake.quack.NodeAuthzLimitsConfig(),
+    nodeFiles = ai.starlake.quack.NodeFilesConfig(),
+    nodeOwner = Some(protocol)
+  )
+
+  private def startFor(backend: KubernetesQuackBackend, id: String, who: String): Unit =
+    backend
+      .start(
+        nodeOf(EarlierKey, id)
+          .copy(metastore = Map("pgPassword" -> s"$who-pw"), extraSetupSql = s"-- $who-sql")
+      )
+      .unsafeRunSync()
+    ()
+
+  private def secretData(name: String, field: String): String =
+    server.getClient.secrets
+      .inNamespace("default")
+      .withName(name)
+      .get()
+      .getStringData
+      .asScala(field)
+
+  private def of(protocol: Int): List[String] = List(s"$NewEnv--p$protocol", s"$NewFed--p$protocol")
+
+  private def slot(protocol: Int): String = PoolSupervisor.nodeId(EarlierKey, 1, Some(protocol))
+
+  "a release with a node protocol" should "name its Secrets and label them and its pods by it" in:
+    startFor(releaseBackend(17), slot(17), "a")
+    val pod = server.getClient.pods.inNamespace("default").withName(slot(17)).get()
+    pod.getMetadata.getLabels.get("quack-node-protocol") shouldBe "17"
+    SecretsVolumeView.files(pod)("pgPassword")._1 shouldBe s"$NewEnv--p17"
+    SecretsVolumeView.files(pod)("extraSetupSql")._1 shouldBe s"$NewFed--p17"
+    of(17).foreach(n => secretLabelsOf(n)("quack-node-protocol") shouldBe "17")
+    secretExists(NewEnv) shouldBe false
+
+  it should "list its own pods and those of releases before node protocols, not another's" in:
+    val earlier = PoolSupervisor.nodeId(EarlierKey, 1)
+    startFor(fedBackend, earlier, "old")
+    startFor(releaseBackend(17), slot(17), "a")
+    startFor(releaseBackend(18), slot(18), "b")
+    val newer = releaseBackend(18)
+    newer.liveNodeIds(EarlierKey).unsafeRunSync() shouldBe Some(Set(earlier, slot(18)))
+    newer.liveListing().unsafeRunSync().get.live(EarlierKey) shouldBe Set(earlier, slot(18))
+    newer.liveNodeIdsOfAllReleases(EarlierKey).unsafeRunSync() shouldBe
+      Some(Set(earlier, slot(17), slot(18)))
+
+  it should "leave the Secrets another release's pods read as they are" in:
+    startFor(releaseBackend(17), slot(17), "a")
+    startFor(releaseBackend(18), slot(18), "b")
+    secretData(s"$NewEnv--p17", "pgPassword") shouldBe "a-pw"
+    secretData(s"$NewFed--p17", "extraSetupSql") shouldBe "-- a-sql"
+    secretData(s"$NewEnv--p18", "pgPassword") shouldBe "b-pw"
+
+  it should "remove a release's Secrets with the last pod that reads them, whoever stops it" in:
+    startFor(releaseBackend(17), slot(17), "a")
+    val newer = releaseBackend(18)
+    startFor(newer, slot(18), "b")
+    newer.stop(EarlierKey, slot(17)).unsafeRunSync()
+    of(17).foreach(n => withClue(n)(secretExists(n) shouldBe false))
+    of(18).foreach(n => withClue(n)(secretExists(n) shouldBe true))
+    newer.stop(EarlierKey, slot(18)).unsafeRunSync()
+    of(18).foreach(n => withClue(n)(secretExists(n) shouldBe false))
+
+  it should "keep the unversioned Secrets an earlier release's pod reads until it is gone" in:
+    // The pod of the release before node protocols: the same names, without the suffix.
+    val oldId = PoolSupervisor.nodeId(EarlierKey, 1)
+    startFor(fedBackend, oldId, "old")
+    val backend = releaseBackend(17)
+    startFor(backend, slot(17), "new")
+    secretData(NewEnv, "pgPassword") shouldBe "old-pw"
+    secretData(NewFed, "extraSetupSql") shouldBe "-- old-sql"
+    collectAll(releaseBackend(17))
+    List(NewEnv, NewFed).foreach(n => withClue(n)(secretExists(n) shouldBe true))
+    backend.stop(EarlierKey, oldId).unsafeRunSync()
+    List(NewEnv, NewFed).foreach(n => withClue(n)(secretExists(n) shouldBe false))
+    of(17).foreach(n => withClue(n)(secretExists(n) shouldBe true))
+
+  it should "collect per pool every release's Secrets no pod reads, and none that a pod reads" in:
+    val labels = Map(
+      "managed-by"      -> "quack-on-demand",
+      "quack-tenant"    -> "acme",
+      "quack-tenant-db" -> "acme_lake",
+      "quack-pool"      -> "sales"
+    )
+    earlierSecret(NewEnv, labels, "pgPassword"          -> "left-behind")
+    earlierSecret(s"$NewEnv--p16", labels, "pgPassword" -> "a gone release's")
+    startFor(releaseBackend(18), slot(18), "b")
+    val backend = releaseBackend(17)
+    // Discovery, which holds no lock, removes nothing.
+    backend.discoverExisting().unsafeRunSync()
+    secretExists(s"$NewEnv--p16") shouldBe true
+    backend.unreadCredentialPools().unsafeRunSync() shouldBe Set(EarlierKey)
+    collectAll(backend)
+    List(NewEnv, s"$NewEnv--p16").foreach(n => withClue(n)(secretExists(n) shouldBe false))
+    of(18).foreach(n => withClue(n)(secretExists(n) shouldBe true))
+
+  it should "ask twice of the namespace, and name no pool, when every Secret is read" in:
+    startFor(releaseBackend(17), slot(17), "a")
+    val backend = releaseBackend(17)
+    val mock    = server.getKubernetesMockServer
+    val before  = mock.getRequestCount
+    backend.unreadCredentialPools().unsafeRunSync() shouldBe empty
+    mock.getRequestCount - before shouldBe 2

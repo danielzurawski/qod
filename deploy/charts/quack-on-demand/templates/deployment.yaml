@@ -196,7 +196,7 @@ spec:
             failureThreshold:    {{ .Values.probes.liveness.failureThreshold }}
           readinessProbe:
             httpGet:
-              path: /ready
+              path: {{ .Values.probes.readiness.path | default "/ready" }}
               port: rest-ui
             initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
             periodSeconds:       {{ .Values.probes.readiness.periodSeconds }}

@@ -46,6 +46,77 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
     finally { a.close(); b.close() }
   }
 
+  private def release(protocol: Int, onAcquired: () => Unit = () => ()) =
+    new HaCoordinator(url, pgUser, pgPass, LockSession(1), Map.empty, onAcquired, protocol)
+
+  it should "give each node protocol a node leader while one replica holds the manager lock" in {
+    requirePg()
+    val old1 = release(9001); val old2 = release(9001)
+    val new1 = release(9002); val new2 = release(9002)
+    val all  = List(old1, old2, new1, new2)
+    try
+      all.foreach(_.tickNow())
+      all.map(_.isLeader) shouldBe List(true, false, false, false)
+      all.map(_.leadsNodes) shouldBe List(true, false, true, false)
+      new1.nodeLeaderTerm shouldBe Some(1L)
+      new1.leaderTerm shouldBe None
+    finally all.foreach(_.close())
+  }
+
+  it should "call its listener once on a tick that wins both locks, and again on a later win" in {
+    requirePg()
+    val won     = new AtomicInteger
+    val holder  = release(9003)
+    val replica = release(9004, () => won.incrementAndGet(): Unit)
+    try
+      holder.tickNow()
+      replica.tickNow() // the node lock of its protocol only
+      replica.isLeader shouldBe false
+      replica.leadsNodes shouldBe true
+      won.get shouldBe 1
+      holder.close()
+      eventuallyLeader(replica)
+      won.get shouldBe 2
+      replica.nodeLeaderTerm shouldBe Some(1L)
+      replica.tickNow()
+      won.get shouldBe 2
+    finally { holder.close(); replica.close() }
+    val both  = new AtomicInteger
+    val alone = release(9005, () => both.incrementAndGet(): Unit)
+    try
+      alone.tickNow()
+      (alone.isLeader, alone.leadsNodes, both.get) shouldBe (true, true, 1)
+    finally alone.close()
+  }
+
+  it should "lose both leaderships when it demotes or closes" in {
+    requirePg()
+    val proxy = new StallProxy(pgHost, pgPort)
+    val c     = new HaCoordinator(
+      proxy.url("postgres"),
+      pgUser,
+      pgPass,
+      LockSession(1),
+      Map.empty,
+      () => (),
+      9006
+    )
+    try
+      c.tickNow()
+      (c.isLeader, c.leadsNodes) shouldBe (true, true)
+      proxy.stall()
+      within(10.seconds, "the tick on a control plane that stopped answering")(c.tickNow())
+      (c.isLeader, c.leadsNodes, c.nodeLeaderTerm) shouldBe (false, false, None)
+    finally
+      c.close()
+      proxy.close()
+    val closing = release(9007)
+    closing.tickNow()
+    closing.leadsNodes shouldBe true
+    closing.close()
+    closing.leadsNodes shouldBe false
+  }
+
   it should "fail over when the leader closes its connection" in {
     requirePg()
     val a = coordinator(); val b = coordinator()

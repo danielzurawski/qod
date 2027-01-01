@@ -4,6 +4,22 @@ import ai.starlake.quack.model.{NodeSpec, PoolKey, RunningNode}
 import cats.effect.{IO, Outcome, Poll}
 
 trait QuackBackend:
+
+  /** The silence past which a server is dead, for what another release's rows say: None when
+    * silence never makes it so. Only the fleet has servers.
+    */
+  def serverDeadAfterSec: Option[Long] = None
+
+  /** The pools that seem to hold per-pool credentials no node reads, from one look at all of them
+    * and no lock: [[collectUnreadCredentials]] looks again under the pool's.
+    */
+  def unreadCredentialPools(): IO[Set[PoolKey]] = IO.pure(Set.empty)
+
+  /** Removes `key`'s per-pool credentials that no node reads. Call it under the pool's lock: a
+    * start writes them before its node exists.
+    */
+  def collectUnreadCredentials(key: PoolKey): IO[Unit] = IO.unit
+
   def start(spec: NodeSpec): IO[RunningNode]
 
   /** The part of `spec`'s start that must run in slot order, and what is left of it. The supervisor
@@ -18,10 +34,28 @@ trait QuackBackend:
   def claimStart(spec: NodeSpec): IO[QuackBackend.ClaimedStart] =
     IO.pure(QuackBackend.ClaimedStart(start(spec), IO.unit))
 
+  /** [[stop]], failing when the node may still be named somewhere and not told to stop, where
+    * [[stop]] only logs it: for a caller that keeps the node's row to try again.
+    */
+  def stopOrFail(key: PoolKey, nodeId: String): IO[Unit] = stop(key, nodeId)
+
   /** Stop the node's runtime resources. `key` is passed by the caller (the supervisor always knows
     * it) so backends never have to read it back off a possibly-already-deleted resource.
     */
   def stop(key: PoolKey, nodeId: String): IO[Unit]
+
+  /** Clears what the runtime still holds of a node it does not run, and never stops one: for the
+    * rows of a gone release. True when the node was absent; false also where the runtime cannot
+    * tell.
+    */
+  def removeAbsent(key: PoolKey, nodeId: String): IO[Boolean] = IO.pure(false)
+
+  /** Releases what a manager of an earlier release claimed and never tracked, which no start of
+    * this release asks for again. Run at each reconcile: it can appear after [[discoverExisting]],
+    * once the machine holding it is upgraded.
+    */
+  def releaseAbandonedClaims(): IO[Unit] = IO.unit
+
   def isAlive(nodeId: String): Boolean
   def discoverExisting(): IO[List[RunningNode]]
   def cleanup(): IO[Unit]
@@ -87,6 +121,9 @@ trait QuackBackend:
     * and never prunes or respawns on it.
     */
   def liveNodeIds(key: PoolKey): IO[Option[Set[String]]] = IO.pure(None)
+
+  /** [[liveNodeIds]], with those other releases started: for a pool that goes away for all. */
+  def liveNodeIdsOfAllReleases(key: PoolKey): IO[Option[Set[String]]] = liveNodeIds(key)
 
   /** One listing of the live nodes of every pool, which reconcile reads before it takes any pool's
     * lock ([[QuackBackend.LiveListing]]). A pool whose node rows match its target and this listing

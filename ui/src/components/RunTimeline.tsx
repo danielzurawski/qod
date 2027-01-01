@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { layoutTimeline } from '../history/timelineLayout';
 import { formatCount, formatMs, formatRange, stageColor, type ProfileTask, type RunProfile } from '../history/runProfile';
 import type { RunSelection } from './RunGraph';
+import { shortNode } from './shortNode';
 
 const LabelW = 190;
 const BarH = 12;
@@ -127,12 +128,4 @@ export function RunTimeline({
       </svg>
     </div>
   );
-}
-
-/** A node id is long (`quack--acme--tpch--bi--3`): show its pool and index (the full id is in the
- * lane's tooltip). */
-function shortNode(node: string): string {
-  const parts = node.split('--');
-  const tail = parts.length > 2 ? '…' + parts.slice(-2).join('--') : node;
-  return tail.length <= 16 ? tail : '…' + tail.slice(-15);
 }

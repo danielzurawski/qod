@@ -26,7 +26,9 @@ final case class FleetAssignment(
     tenantDbInitSql: String = "",
     tenantDbInitTrusted: Boolean = false,
     tenantPoolInitSql: String = "",
-    tenantPoolInitTrusted: Boolean = false
+    tenantPoolInitTrusted: Boolean = false,
+    // The node protocol of the manager that made the claim; None from an earlier release.
+    nodeProtocol: Option[Int] = None
 )
 object FleetAssignment:
   given Codec[PoolKey] = deriveCodec
@@ -175,6 +177,10 @@ enum ClaimMiss:
   case NoneMatch    // some free, none whose labels contain the selector
 
 trait FleetServerStore:
+
+  /** [[ControlPlaneStore.nodeOwner]], for the factories that are handed this view of the store. */
+  def nodeOwner: Option[Int] = None
+
   /** First contact inserts the server row (joined_at from the DB clock). Every call upserts the
     * heartbeat row with last_heartbeat_at = DB now(). A known name reporting a different address is
     * refused unless the server row is `unschedulable` (drained) and holds no assignment: with a
@@ -255,7 +261,8 @@ trait FleetServerStore:
   def releaseClaim(claim: FleetClaim): Boolean
 
   /** [[releaseClaim]] of a claim left behind by a start that never finished: only while the stored
-    * report says its node does not run, or its server has been silent longer than `deadAfterSec`
+    * report says its node does not run, or its server has been silent longer than `deadAfterSec`,
+    * or the claim is an earlier release's on an upgraded server
     * (`FleetServerStore.orphanReportReleases`: a report about another claim keeps it), no node row
     * tracks its node and the claim is older than `olderThanSec`, all on the store clock and judged
     * at the write. `deadAfterSec` is the silence past which the fleet calls a server dead (None:
@@ -339,15 +346,21 @@ object FleetServerStore:
     * claim, would otherwise hold the claim until an operator drains it, and a merge node has no
     * other releaser. Reconcile moves a dead server's pool nodes at that same threshold. A `running`
     * report within it keeps the claim.
+    *
+    * `abandoned`: the claim names no node protocol while its server reports this manager's, so a
+    * manager of an earlier release made it and the server was upgraded since. No start of this
+    * release asks for that node id again, so a `running` report releases too. This release tags
+    * every claim, its ephemeral nodes' included.
     */
   def orphanReportReleases(
       claim: FleetClaim,
       state: String,
       digest: Option[String],
       reportedAfterClaim: Boolean,
-      silentPastDead: Boolean
+      silentPastDead: Boolean,
+      abandoned: Boolean
   ): Boolean =
-    if silentPastDead then true
+    if silentPastDead || (abandoned && state == "running") then true
     else if state == "none" then reportedAfterClaim
     else
       digest match

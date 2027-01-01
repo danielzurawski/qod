@@ -89,6 +89,29 @@ print("none" if p is None else "%s %s %s" % (
   echo "ok: startup probe with '$*': $got"
 }
 
+# The manager's readiness probe path.
+readiness() { # <want> <extra helm args...>
+  want=$1
+  shift
+  got=$(helm template qod "$chart" "${base[@]}" "$@" | "${PYTHON:-python3}" -I -c '
+import sys, yaml
+found = [d for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "Deployment"]
+assert len(found) == 1, len(found)
+managers = [c for c in found[0]["spec"]["template"]["spec"]["containers"] if "livenessProbe" in c]
+assert len(managers) == 1, len(managers)
+print(managers[0]["readinessProbe"]["httpGet"]["path"])
+')
+  if [ "$got" != "$want" ]; then
+    echo "FAIL: readiness probe with '$*': $got (want $want)" >&2
+    exit 1
+  fi
+  echo "ok: readiness probe with '$*': $got"
+}
+
+readiness /ready
+readiness /ready/nodes --set probes.readiness.path=/ready/nodes
+# As with values kept from a release without it (helm upgrade --reuse-values).
+readiness /ready --set probes.readiness.path=null
 startup "/health rest-ui 1800"
 startup "/health rest-ui 3600" --set probes.startup.failureThreshold=720
 # As with values kept from a release without it (helm upgrade --reuse-values), and to turn it off.

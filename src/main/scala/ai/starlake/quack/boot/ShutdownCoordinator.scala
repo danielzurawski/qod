@@ -254,7 +254,8 @@ object ShutdownCoordinator extends LazyLogging:
     coordinator match
       case Some(c) =>
         IO.delay(
-          if c.isLeader then logger.info("graceful shutdown: releasing HA leadership")
+          if c.isLeader || c.leadsNodes then
+            logger.info("graceful shutdown: releasing HA leadership")
         ) *> IO.blocking(c.close())
       case None => IO.unit
 

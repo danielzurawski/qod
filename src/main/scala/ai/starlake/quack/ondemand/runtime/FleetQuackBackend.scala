@@ -128,7 +128,8 @@ final class FleetQuackBackend(
       tenantDbInitSql = spec.tenantDbInitSql,
       tenantDbInitTrusted = spec.tenantDbInitTrusted,
       tenantPoolInitSql = spec.tenantPoolInitSql,
-      tenantPoolInitTrusted = spec.tenantPoolInitTrusted
+      tenantPoolInitTrusted = spec.tenantPoolInitTrusted,
+      nodeProtocol = Some(QodNodeBinary.Protocol)
     )
 
   private def requiredMemoryBytes(spec: NodeSpec): Option[Long] =
@@ -254,11 +255,11 @@ final class FleetQuackBackend(
 
   /** Never fails: a store error is logged and swallowed, since callers tear down regardless. */
   def stop(key: PoolKey, nodeId: String): IO[Unit] =
-    stopOrFail(nodeId).handleErrorWith(e =>
+    stopOrFail(key, nodeId).handleErrorWith(e =>
       IO.delay(logger.warn(s"fleet: stop of $nodeId failed: ${e.getMessage}", e))
     )
 
-  private def stopOrFail(nodeId: String): IO[Unit] =
+  override def stopOrFail(key: PoolKey, nodeId: String): IO[Unit] =
     IO.blocking(store.release(nodeId)).flatMap {
       case None         => IO.unit
       case Some(server) =>
@@ -277,10 +278,23 @@ final class FleetQuackBackend(
         loop
     }
 
+  /** A node no server holds has nothing left to clear. */
+  override def removeAbsent(key: PoolKey, nodeId: String): IO[Boolean] =
+    IO.blocking(store.byNodeId(nodeId).isEmpty)
+
   def isAlive(nodeId: String): Boolean =
     store
       .byNodeId(nodeId)
-      .exists(r => livenessOf(r) == ServerLiveness.Reachable && r.nodeState == "running")
+      .exists(r =>
+        livenessOf(r) == ServerLiveness.Reachable && r.nodeState == "running" && runsOurProtocol(r)
+      )
+
+  // A server on another protocol runs nothing of ours, whatever its claim says: an earlier release's
+  // leader can respawn one of our rows on its own server.
+  // A server reporting none is of an earlier release too: only a store without a node protocol
+  // has it.
+  private def runsOurProtocol(row: FleetServerRow): Boolean =
+    row.nodeProtocol.fold(store.nodeOwner.isEmpty)(_ == QodNodeBinary.Protocol)
 
   /** `qod fleet join` runs only a qod-node that serves the exchange, beside the node's port. */
   override def exchangePort(node: RunningNode): Option[Int] = Some(ExchangePort.of(node.port))
@@ -307,9 +321,12 @@ final class FleetQuackBackend(
 
   /** Filtered on the pool key inside the assignment only; node-id prefixes are ambiguous. */
   override def liveNodeIds(key: PoolKey): IO[Option[Set[String]]] =
+    IO.blocking(Some(liveOn(store.list().filter(runsOurProtocol), key)))
+
+  override def liveNodeIdsOfAllReleases(key: PoolKey): IO[Option[Set[String]]] =
     IO.blocking(Some(liveOn(store.list(), key)))
 
-  /** [[liveNodeIds]] of `key`, given every server row. */
+  /** The nodes of `key` that live on `rows`. */
   private def liveOn(rows: List[FleetServerRow], key: PoolKey): Set[String] =
     rows
       .collect {
@@ -325,7 +342,7 @@ final class FleetQuackBackend(
   override def liveListing(): IO[Option[QuackBackend.LiveListing]] = IO.blocking {
     val rows = store.list()
     Some(new QuackBackend.LiveListing:
-      def live(key: PoolKey): Set[String]        = liveOn(rows, key)
+      def live(key: PoolKey): Set[String]        = liveOn(rows.filter(runsOurProtocol), key)
       def atRecorded(node: RunningNode): Boolean =
         rows.filter(_.assignedNodeId.contains(node.nodeId)) match
           case Nil         => true
@@ -336,7 +353,7 @@ final class FleetQuackBackend(
   /** The silence past which [[livenessOf]] calls a server dead, for the store's orphan release:
     * None when it never does (`reassignAfterSec = -1`).
     */
-  private def deadAfterSec: Option[Long] =
+  override def serverDeadAfterSec: Option[Long] =
     Option.when(cfg.reassignAfterSec != -1)(
       math.max(cfg.heartbeatTimeoutSec, cfg.reassignAfterSec).toLong
     )
@@ -348,10 +365,11 @@ final class FleetQuackBackend(
     * judged by the store at the release (`FleetServerStore.orphanReportReleases`): a report about
     * another claim of the server (a late `stopped` of the previous one, a `none` recorded before
     * the claim) keeps the claim, until the server has been silent longer than the fleet calls a
-    * server dead (the larger of `heartbeatTimeoutSec` and `reassignAfterSec`, [[deadAfterSec]], the
-    * threshold at which reconcile moves its pool nodes; never with `reassignAfterSec = -1`), past
-    * which any claim with no node row is released whatever its last report. A `running` claim with
-    * no node row on a server that is not dead is deliberately left alone, for two reasons:
+    * server dead (the larger of `heartbeatTimeoutSec` and `reassignAfterSec`,
+    * [[serverDeadAfterSec]], the threshold at which reconcile moves its pool nodes; never with
+    * `reassignAfterSec = -1`), past which any claim with no node row is released whatever its last
+    * report. A `running` claim with no node row on a server that is not dead is deliberately left
+    * alone, for two reasons:
     *   - ephemeral maintenance and merge nodes are claimed, run and released without ever getting a
     *     node row; releasing them here would kill a job in flight. They are safe only because the
     *     release reads `running`, or a report about their own claim, and nothing else, as theirs (a
@@ -362,8 +380,27 @@ final class FleetQuackBackend(
     *     a start of the same node id comes first, `start` (through `claimReplacing`) releases the
     *     holder and claims in one transaction: a reachable orphan is re-claimed in place under a
     *     new epoch (its join process restarts the node), otherwise its join process stops its node.
+    *
+    * The exception is an abandoned claim ([[releaseAbandonedClaims]]), released while running. A
+    * claim on a server of another release is that release's to judge: its managers may be running a
+    * maintenance or merge node there.
     */
   def discoverExisting(): IO[List[RunningNode]] = IO.blocking {
+    releaseOrphans(r =>
+      r.nodeState != "running" || livenessOf(r) == ServerLiveness.Dead || abandoned(r)
+    )
+    Nil
+  }
+
+  /** [[discoverExisting]] runs once a leadership term, and an upgrade restarts the managers before
+    * the servers.
+    */
+  override def releaseAbandonedClaims(): IO[Unit] = IO.blocking(releaseOrphans(abandoned))
+
+  private def abandoned(r: FleetServerRow): Boolean =
+    r.assignment.exists(_.nodeProtocol.isEmpty) && store.nodeOwner.exists(r.nodeProtocol.contains)
+
+  private def releaseOrphans(candidate: FleetServerRow => Boolean): Unit =
     store.list().foreach { r =>
       FleetClaim.of(r).foreach { claim =>
         // A cheap filter only: the store's judgment at the release is the decision. Claim age
@@ -372,9 +409,9 @@ final class FleetQuackBackend(
         // store judges it again at the release, with the stored report and whether that report is
         // about this claim, so a claim replaced or reported running since this read is kept.
         val orphan = r.claimAgeSeconds.exists(_ > cfg.startupTimeoutSec.toLong) &&
-          (r.nodeState != "running" || livenessOf(r) == ServerLiveness.Dead)
+          runsOurProtocol(r) && candidate(r)
         if orphan && !nodeRowExists(claim.nodeId) &&
-          store.releaseOrphanClaim(claim, cfg.startupTimeoutSec.toLong, deadAfterSec)
+          store.releaseOrphanClaim(claim, cfg.startupTimeoutSec.toLong, serverDeadAfterSec)
         then
           logger.warn(
             s"fleet: releasing orphan assignment ${claim.nodeId} on ${r.name} " +
@@ -382,7 +419,5 @@ final class FleetQuackBackend(
           )
       }
     }
-    Nil
-  }
 
   def cleanup(): IO[Unit] = IO.unit

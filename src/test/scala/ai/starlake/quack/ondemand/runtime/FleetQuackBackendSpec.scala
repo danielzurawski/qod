@@ -118,10 +118,11 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers with TimeLimitedTe
 
   /** Both the store's clock and the backend's deadline clock are the same movable instant. */
   private def fixture(
-      cfg: FleetConfig = FleetConfig(joinToken = "j", startupTimeoutSec = 2, stopTimeoutSec = 1)
+      cfg: FleetConfig = FleetConfig(joinToken = "j", startupTimeoutSec = 2, stopTimeoutSec = 1),
+      nodeOwner: Option[Int] = None
   ) =
     clockNow = Instant.parse("2026-09-25T10:00:00Z")
-    val store   = new InMemoryFleetServerStore(clock = () => clockNow)
+    val store   = new InMemoryFleetServerStore(clock = () => clockNow, nodeOwner = nodeOwner)
     val backend =
       new FleetQuackBackend(
         store,
@@ -505,6 +506,65 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers with TimeLimitedTe
     store.get("srv-1").get.assignedNodeId shouldBe None
   }
 
+  "a server on another node protocol" should "run none of this manager's nodes, nor one reporting none" in {
+    def afterReporting(owner: Option[Int], protocol: Option[Int]) =
+      val (store, backend, _, _) = fixture(nodeOwner = owner)
+      val a                      = new FakeAgent(store, "a"); a.beat()
+      withAgent(a)(backend.start(spec("quack-acme-db-bi-1")))
+      new FakeAgent(store, "a", protocol = protocol).beat()
+      (backend.isAlive("quack-acme-db-bi-1"), backend.liveNodeIds(pk).unsafeRunSync())
+
+    val ours   = Some(ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol)
+    val runs   = (true, Some(Set("quack-acme-db-bi-1")))
+    val notOur = (false, Some(Set.empty[String]))
+    afterReporting(ours, ours) shouldBe runs
+    afterReporting(ours, Some(16)) shouldBe notOur
+    afterReporting(ours, None) shouldBe notOur
+    // A store with no node protocol has nothing to tell apart.
+    afterReporting(None, None) shouldBe runs
+  }
+
+  it should "keep its claim, whatever it reports, and be listed for a pool delete only" in {
+    val ours = ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol
+    val (store, backend, _, _) =
+      fixture(FleetConfig(joinToken = "j", startupTimeoutSec = 30), nodeOwner = Some(ours))
+    backend.nodeRowExists = _ => false
+    def heldAfterDiscovery(server: String, protocol: Int): Option[String] =
+      val agent = new FakeAgent(store, server, protocol = Some(protocol)); agent.beat()
+      // A maintenance node of the server's release: it never has a row.
+      store.forceAssignment(
+        server,
+        FleetAssignment(
+          epoch = 1,
+          nodeId = s"job-$server",
+          poolKey = pk,
+          port = 21900,
+          token = "t",
+          kind = "memory",
+          env = Map.empty,
+          objectStoreSql = "",
+          extraSetupSql = "",
+          nodeProtocol = Some(protocol)
+        )
+      )
+      store.backdateClaim(server, 60)
+      backend.discoverExisting().unsafeRunSync()
+      store.get(server).flatMap(_.assignedNodeId)
+    heldAfterDiscovery("a", ours) shouldBe None
+    heldAfterDiscovery("b", ours + 1) shouldBe Some("job-b")
+    backend.liveNodeIds(pk).unsafeRunSync() shouldBe Some(Set.empty)
+    backend.liveNodeIdsOfAllReleases(pk).unsafeRunSync() shouldBe Some(Set("job-b"))
+  }
+
+  it should "report when the fleet calls a server dead" in {
+    val (_, backend, _, _) = fixture(
+      FleetConfig(joinToken = "j", heartbeatTimeoutSec = 40, reassignAfterSec = 90)
+    )
+    backend.serverDeadAfterSec shouldBe Some(90)
+    val (_, never, _, _) = fixture(FleetConfig(joinToken = "j", reassignAfterSec = -1))
+    never.serverDeadAfterSec shouldBe None
+  }
+
   "liveNodeIds" should "include nodes on reachable and grace-window servers, exclude dead ones, filter on the pool key" in {
     val (store, backend, setNow, now) =
       fixture(FleetConfig(joinToken = "j", startupTimeoutSec = 2, reassignAfterSec = 60))
@@ -519,6 +579,55 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers with TimeLimitedTe
     setNow(now().plusSeconds(30)); a.beat() // b silent 75s: dead
     backend.liveNodeIds(pk).unsafeRunSync() shouldBe Some(Set("quack-acme-db-bi-1"))
     backend.liveNodeIds(PoolKey("acme", "db", "bi-x")).unsafeRunSync() shouldBe Some(Set.empty)
+  }
+
+  "releaseAbandonedClaims" should "free the only server from an earlier release's running claim" in {
+    clockNow = Instant.EPOCH
+    val mine    = FleetServerStore.RequiredNodeProtocol
+    val store   = new InMemoryFleetServerStore(() => clockNow, Some(mine))
+    val backend = new FleetQuackBackend(
+      store,
+      FleetConfig(joinToken = "j", startupTimeoutSec = 30),
+      clock = () => clockNow,
+      nodeFiles = ai.starlake.quack.NodeFilesConfig()
+    )
+    val agent                                      = new FakeAgent(store, "a")
+    def claimedBy(nodeProtocol: Option[Int]): Unit =
+      agent.beat()
+      store.forceAssignment(
+        "a",
+        FleetAssignment(
+          epoch = 1,
+          nodeId = "quack-acme-db-bi-1",
+          poolKey = pk,
+          port = 21900,
+          token = "old",
+          kind = "memory",
+          env = Map.empty,
+          objectStoreSql = "",
+          extraSetupSql = "",
+          nodeProtocol = nodeProtocol
+        )
+      )
+      agent.beat()
+    def held: Option[String] = store.get("a").flatMap(_.assignedNodeId)
+    backend.nodeRowExists = _ => false
+    claimedBy(None)
+    backend.releaseAbandonedClaims().unsafeRunSync()
+    held shouldBe defined // younger than the startup timeout
+    store.backdateClaim("a", 60)
+    backend.nodeRowExists = _ => true
+    backend.releaseAbandonedClaims().unsafeRunSync()
+    held shouldBe defined
+    backend.nodeRowExists = _ => false
+    backend.releaseAbandonedClaims().unsafeRunSync()
+    held shouldBe None
+    withAgent(agent)(backend.start(spec("quack-acme-db-bi-p17-1"))).serverName shouldBe Some("a")
+
+    claimedBy(Some(mine))
+    store.backdateClaim("a", 60)
+    backend.releaseAbandonedClaims().unsafeRunSync()
+    held shouldBe defined
   }
 
   "discoverExisting" should "release claims older than the startup timeout that never reached running and have no node row" in {

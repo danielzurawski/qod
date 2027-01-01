@@ -3,8 +3,10 @@ package ai.starlake.quack.ondemand.state
 import java.time.{Duration, Instant}
 import scala.collection.mutable
 
-final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
-    extends FleetServerStore:
+final class InMemoryFleetServerStore(
+    clock: () => Instant = () => Instant.now(),
+    override val nodeOwner: Option[Int] = None
+) extends FleetServerStore:
   private val rows = mutable.LinkedHashMap.empty[String, FleetServerRow]
 
   private def withSilent(r: FleetServerRow): FleetServerRow =
@@ -81,7 +83,17 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
     rows.get(name).foreach(r => rows.put(name, r.copy(approvedSource = None)))
   }
 
-  def recordHeartbeat(hb: Heartbeat): HeartbeatOutcome = synchronized {
+  /** Run once after the next heartbeat is recorded, before its caller goes on. */
+  @volatile var afterHeartbeat: () => Unit = () => ()
+
+  def recordHeartbeat(hb: Heartbeat): HeartbeatOutcome =
+    val outcome = record(hb)
+    val hook    = afterHeartbeat
+    afterHeartbeat = () => ()
+    hook()
+    outcome
+
+  private def record(hb: Heartbeat): HeartbeatOutcome = synchronized {
     val now = clock()
     rows.get(hb.name) match
       case None =>
@@ -257,7 +269,11 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
     rows.get(name).foreach(r => rows.put(name, r.copy(assignment = Some(a))))
   }
 
+  /** A store that cannot release: what [[release]] then raises. */
+  @volatile var failRelease = false
+
   def release(nodeId: String): Option[String] = synchronized {
+    if failRelease then throw new RuntimeException("cannot release")
     rows.values.find(_.assignedNodeId.contains(nodeId)).map { r =>
       rows.put(
         r.name,
@@ -293,7 +309,8 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
             r.claimedAt.exists(c => r.lastHeartbeatAt.isAfter(c)),
             deadAfterSec.exists(d =>
               Duration.between(r.lastHeartbeatAt, clock()).compareTo(Duration.ofSeconds(d)) > 0
-            )
+            ),
+            r.assignment.exists(_.nodeProtocol.isEmpty) && nodeOwner.exists(r.nodeProtocol.contains)
           ) &&
           !nodeRowExists(claim.nodeId) && r.claimAgeSeconds.exists(_ > olderThanSec)
       )

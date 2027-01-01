@@ -7,9 +7,10 @@ import io.micrometer.core.instrument.{Gauge, MeterRegistry}
 import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 import scala.concurrent.duration.FiniteDuration
 
-/** Runs the [[LeaderDuties]] once per leadership term. `term` is the replica's current term, None
-  * while it follows. A replica that is demoted and wins the lock again is in a new term, so it runs
-  * the duties again. `wake` ends the HA refresh loop's wait when the replica wins the lock.
+/** Runs the [[LeaderDuties]] once per leadership term. `term` is the replica's current term of the
+  * node leadership of its release (`HaCoordinator.nodeLeaderTerm`), None while it follows. A
+  * replica that is demoted and wins the lock again is in a new term, so it runs the duties again.
+  * `wake` ends the HA refresh loop's wait when the replica wins a lock.
   */
 final class LeaderDutiesRunner private (
     term: () => Option[Long],
@@ -40,8 +41,8 @@ final class LeaderDutiesRunner private (
 
   /** Registers `qod_ha_reconcile_waiting` (1 while [[reconcileWaiting]], else 0) and
     * `qod_ha_leader_term` (this replica's current term, 0 while it follows; a single manager's is
-    * 1), both read on each scrape. A term is this replica's own count of the times it won the lock
-    * since it started, so two replicas' terms are not comparable.
+    * 1), both read on each scrape. A term is this replica's own count of the times it won the node
+    * lock since it started, so two replicas' terms are not comparable.
     */
   def bindMetrics(registry: MeterRegistry): Unit =
     Gauge
@@ -60,7 +61,7 @@ final class LeaderDutiesRunner private (
         () => java.lang.Long.valueOf(term().getOrElse(0L)): Number
       )
       .description(
-        "This replica's current leadership term (how many times it has won the leader lock " +
+        "This replica's current node leadership term (how many times it has won its node lock " +
           "since it started; not comparable across replicas), 0 while it follows"
       )
       .register(registry)

@@ -45,9 +45,11 @@ import scala.jdk.CollectionConverters._
   *     (authored by `ObjectStoreSecret.sql`, [[ai.starlake.quack.model.NodeSpec.objectStoreSql]])
   *     when non-empty; only that one node's pod references it.
   *
-  * A pod an earlier release started reads its per-pool Secrets under the names of that release, `-`
-  * between the names, until the manager next starts it (a container restart is not that): those
-  * stay until no pod reads them ([[collectLegacySecrets]]).
+  * The per-pool names end `--p<protocol>`, the manager's node protocol, so two releases sharing the
+  * namespace write their own. A pod an earlier release started reads its per-pool Secrets under the
+  * names of that release, unversioned (the oldest with `-` between the names), until the manager
+  * next starts it (a container restart is not that): those stay until no pod reads them
+  * ([[collectUnread]]).
   *
   * UPGRADE NOTE: pods created by an earlier manager still carry the old shape (`secretKeyRef` env
   * vars, or plain env before that) and are NOT healed in place: restart every node after upgrading.
@@ -92,7 +94,10 @@ final class KubernetesQuackBackend(
     nodeAuthzLimits: ai.starlake.quack.NodeAuthzLimitsConfig,
     // None retains the injectable environment used by embedders and tests; production passes the
     // same resolved settings that its JDBC connections and local nodes use.
-    pgTls: Option[PgTls] = None
+    pgTls: Option[PgTls] = None,
+    // The manager's node protocol (production passes it: managers of two releases can share a
+    // namespace). It names the per-pool Secrets and labels them and the pods.
+    nodeOwner: Option[Int] = None
 ) extends QuackBackend,
       LazyLogging:
 
@@ -148,6 +153,7 @@ final class KubernetesQuackBackend(
     // Manager calls then round-robin across pods with mismatching auth
     // tokens, producing intermittent "Authentication failed".
     m.put("quack-node-id", spec.nodeId)
+    nodeOwner.foreach(p => m.put(KubernetesQuackBackend.NodeProtocolLabel, p.toString))
     if signsThroughChain(spec) then m.put(KubernetesQuackBackend.AzureWorkloadIdentityLabel, "true")
     m
 
@@ -610,8 +616,8 @@ final class KubernetesQuackBackend(
           )
         )
       if !svcExisted then created.add("service")
-      // This pod reads the new names: it may have been the last to read the old ones.
-      try collectLegacySecrets(spec.poolKey, stopping = None)
+      // This pod reads the current names: it may have been the last to read the old ones.
+      try collectUnread(supersededSecrets(spec.poolKey), stopping = None)
       catch
         case e: Throwable =>
           logger.warn(s"collecting old-named Secrets of ${spec.poolKey} failed: ${e.getMessage}")
@@ -783,6 +789,23 @@ final class KubernetesQuackBackend(
     catch
       case _: io.fabric8.kubernetes.client.KubernetesClientTimeoutException =>
         logger.warn(s"pod $nodeId still terminating after ${stopTimeoutSec}s; proceeding")
+    deleteNodeSecrets(nodeId)
+    collectPoolSecrets(key, nodeId)
+  }
+
+  /** By namespace and name, whatever its labels: a release may run with another `podLabel`, whose
+    * pods [[liveNodeIds]] does not list.
+    */
+  override def removeAbsent(key: PoolKey, nodeId: String): IO[Boolean] = IO.blocking {
+    val absent = client.pods.inNamespace(namespace).withName(nodeId).get() == null
+    if absent then
+      client.services.inNamespace(namespace).withName(nodeId).delete()
+      deleteNodeSecrets(nodeId)
+      collectPoolSecrets(key, nodeId)
+    absent
+  }
+
+  private def deleteNodeSecrets(nodeId: String): Unit =
     // Token and object-store Secrets both track the pod 1:1, so we can drop
     // them right away. Idempotent on missing (e.g. an externally-stopped pod
     // whose Secrets a previous reconcile already cleaned up, or a pool with
@@ -790,7 +813,9 @@ final class KubernetesQuackBackend(
     client.secrets.inNamespace(namespace).withName(tokenSecretNameFor(nodeId)).delete()
     client.secrets.inNamespace(namespace).withName(objectStoreSecretNameFor(nodeId)).delete()
     tokens.remove(nodeId)
+    ()
 
+  private def collectPoolSecrets(key: PoolKey, nodeId: String): Unit =
     // Per-pool Secret GC (federation + node-env) is pure bookkeeping: a failure here (apiserver
     // blip on the label-list) must not abort a stop whose pod delete already succeeded. The pool key
     // comes from the caller, never from pod labels, so the GC works when the pod is
@@ -809,23 +834,16 @@ final class KubernetesQuackBackend(
         .toList
         .filterNot(p => p.getMetadata.getName == nodeId)
         .filterNot(p => Option(p.getMetadata.getDeletionTimestamp).exists(_.nonEmpty))
-      if remaining.isEmpty then
-        client.secrets
-          .inNamespace(namespace)
-          .withName(secretNameFor(key))
-          .delete()
-        // Same per-pool lifetime and the same idempotent-on-missing delete: a pool whose tenant-db
-        // carried neither sensitive key never had this Secret, and the delete is a no-op then.
-        client.secrets
-          .inNamespace(namespace)
-          .withName(nodeEnvSecretNameFor(key))
-          .delete()
-      collectLegacySecrets(key, stopping = Some(nodeId))
+      // This release's own stay while the pool has pods; every other one goes once no pod reads it.
+      val kept =
+        if remaining.isEmpty then Nil else List(secretNameFor(key), nodeEnvSecretNameFor(key))
+      collectUnread(
+        (releaseSecrets(key) ++ supersededSecrets(key)).filterNot(kept.contains),
+        stopping = Some(nodeId)
+      )
     catch
       case e: Throwable =>
         logger.warn(s"per-pool secret GC for $key failed (non-fatal): ${e.getMessage}")
-    ()
-  }
 
   /** Every Secret a pod of the namespace still reads, whichever way it reads it, whoever started
     * it. `stopping` is a pod on its way out, which may still be listed.
@@ -842,38 +860,72 @@ final class KubernetesQuackBackend(
       .flatMap(referencedSecretNames)
       .toSet
 
-  /** Remove `key`'s per-pool Secrets under their old names ([[KubernetesQuackBackend
-    * .legacyPerPoolSecretName]]) once no pod reads them. No start writes them any more, so a pool
-    * restarted one node at a time would otherwise keep them for ever. A pod started by an earlier
-    * release reads them by name for as long as it lives, and never loses them here; two pools could
-    * share such a name, so a pod of either keeps it.
+  /** `key`'s per-pool Secrets of every release that the namespace holds, by their labels: this
+    * release's own, and those of another whose last pod this manager stops.
     */
-  private def collectLegacySecrets(key: PoolKey, stopping: Option[String]): Unit =
-    val present = KubernetesQuackBackend.PerPoolSecretPrefixes
-      .map(KubernetesQuackBackend.legacyPerPoolSecretName(_, key))
-      .filter(name => client.secrets.inNamespace(namespace).withName(name).get() != null)
-    if present.nonEmpty then
+  private def releaseSecrets(key: PoolKey): List[String] =
+    val names = KubernetesQuackBackend.PerPoolSecretPrefixes
+      .map(KubernetesQuackBackend.perPoolSecretName(_, key))
+    client.secrets
+      .inNamespace(namespace)
+      .withLabel(labelKey, labelValue)
+      .withLabels(poolLabels(key))
+      .list()
+      .getItems
+      .asScala
+      .toList
+      .map(_.getMetadata.getName)
+      .filter(s => names.exists(n => s.startsWith(n) && s.drop(n.length).matches("(--p[0-9]+)?")))
+
+  /** `key`'s per-pool Secrets under the names earlier releases wrote and this one does not. */
+  private def supersededSecrets(key: PoolKey): List[String] =
+    KubernetesQuackBackend.PerPoolSecretPrefixes
+      .flatMap(supersededSecretNames(_, key))
+      .filter(name =>
+        Option(client.secrets.inNamespace(namespace).withName(name).get())
+          .flatMap(s => Option(s.getMetadata.getLabels))
+          .exists(_.get(labelKey) == labelValue)
+      )
+
+  private def supersededSecretNames(prefix: String, key: PoolKey): List[String] =
+    KubernetesQuackBackend.legacyPerPoolSecretName(prefix, key) ::
+      nodeOwner.map(_ => KubernetesQuackBackend.perPoolSecretName(prefix, key)).toList
+
+  /** Remove the Secrets of `names` no pod reads. No start writes a superseded one any more, so a
+    * pool restarted one node at a time would otherwise keep them for ever. A pod started by an
+    * earlier release reads them by name for as long as it lives, and never loses them here; two
+    * pools could share a legacy name, so a pod of either keeps it.
+    */
+  private def collectUnread(names: List[String], stopping: Option[String]): Unit =
+    if names.nonEmpty then
       val inUse = secretsInUse(stopping)
-      present.filterNot(inUse).foreach { name =>
+      names.distinct.filterNot(inUse).foreach { name =>
         client.secrets.inNamespace(namespace).withName(name).delete()
-        logger.info(s"removed old-named Secret $name of $key: no pod reads it any more")
+        logger.info(s"removed Secret $name: no pod reads it any more")
       }
 
-  /** The same at boot, for a Secret no start or stop of its pool will come to: every Secret of ours
-    * named as an earlier release named its own pool's, by the labels it carries, that no pod reads.
+  /** The pools, by their labels, of the per-pool Secrets no pod reads: one list of the Secrets and
+    * one of the pods.
     */
-  private def collectAllLegacySecrets(): Unit =
-    val legacy = client.secrets
+  override def unreadCredentialPools(): IO[Set[PoolKey]] = IO.blocking {
+    val secrets = client.secrets
       .inNamespace(namespace)
       .withLabel(labelKey, labelValue)
       .list()
       .getItems
       .asScala
       .toList
-      .filter { s =>
+      .filter(s =>
+        KubernetesQuackBackend.PerPoolSecretPrefixes
+          .exists(p => s.getMetadata.getName.startsWith(s"$p-"))
+      )
+    val inUse = secretsInUse(stopping = None)
+    secrets
+      .filterNot(s => inUse(s.getMetadata.getName))
+      .flatMap { s =>
         val labels =
           Option(s.getMetadata.getLabels).map(_.asScala.toMap).getOrElse(Map.empty[String, String])
-        val key = for
+        for
           tenant   <- labels.get("quack-tenant")
           tenantDb <- labels.get("quack-tenant-db")
           pool     <- labels.get("quack-pool")
@@ -882,19 +934,16 @@ final class KubernetesQuackBackend(
           PoolLabelValue.decode(tenantDb),
           PoolLabelValue.decode(pool)
         )
-        key.exists { k =>
-          KubernetesQuackBackend.PerPoolSecretPrefixes.exists { prefix =>
-            s.getMetadata.getName == KubernetesQuackBackend.legacyPerPoolSecretName(prefix, k)
-          }
-        }
       }
-      .map(_.getMetadata.getName)
-    if legacy.nonEmpty then
-      val inUse = secretsInUse(None)
-      legacy.filterNot(inUse).foreach { name =>
-        client.secrets.inNamespace(namespace).withName(name).delete()
-        logger.info(s"removed old-named Secret $name: no pod reads it any more")
-      }
+      .toSet
+  }
+
+  /** Every release's, this one's included: under the pool's lock no start is between writing a
+    * Secret and creating its pod, and a start writes them again.
+    */
+  override def collectUnreadCredentials(key: PoolKey): IO[Unit] = IO.blocking {
+    collectUnread(releaseSecrets(key) ++ supersededSecrets(key), stopping = None)
+  }
 
   /** The sensitive subset of a spec's metastore, i.e. exactly the entries delivered through the
     * per-pool node-env Secret. The ONE place this subset is computed: [[buildPod]] uses it to strip
@@ -920,11 +969,19 @@ final class KubernetesQuackBackend(
     * pool attaches the same tenant-db with the same credentials.
     */
   private def nodeEnvSecretNameFor(key: PoolKey): String =
-    KubernetesQuackBackend.perPoolSecretName(KubernetesQuackBackend.NodeEnvSecretPrefix, key)
+    KubernetesQuackBackend.perPoolSecretName(
+      KubernetesQuackBackend.NodeEnvSecretPrefix,
+      key,
+      nodeOwner
+    )
 
   /** K8s Secret name for a pool's federation SQL. */
   private def secretNameFor(key: PoolKey): String =
-    KubernetesQuackBackend.perPoolSecretName(KubernetesQuackBackend.FederationSecretPrefix, key)
+    KubernetesQuackBackend.perPoolSecretName(
+      KubernetesQuackBackend.FederationSecretPrefix,
+      key,
+      nodeOwner
+    )
 
   /** K8s Secret name for a node's bearer token. `nodeId` is already RFC-1123 safe (see
     * [[ai.starlake.quack.ondemand.PoolSupervisor.nodeId]]), so the prefix is the only addition.
@@ -993,6 +1050,7 @@ final class KubernetesQuackBackend(
     val labels = new java.util.HashMap[String, String]()
     labels.put(labelKey, labelValue)
     labels.putAll(poolLabels(key))
+    nodeOwner.foreach(p => labels.put(KubernetesQuackBackend.NodeProtocolLabel, p.toString))
     meta.setLabels(labels)
     val secret = new Secret()
     secret.setMetadata(meta)
@@ -1021,6 +1079,7 @@ final class KubernetesQuackBackend(
     val labels = new java.util.HashMap[String, String]()
     labels.put(labelKey, labelValue)
     labels.putAll(poolLabels(key))
+    nodeOwner.foreach(p => labels.put(KubernetesQuackBackend.NodeProtocolLabel, p.toString))
     meta.setLabels(labels)
     val secret = new Secret()
     secret.setMetadata(meta)
@@ -1042,7 +1101,12 @@ final class KubernetesQuackBackend(
     * pods don't count as live. Fails OPEN (None) on any apiserver error: reconcile must not prune
     * or respawn a whole pool because of a transient list failure.
     */
-  override def liveNodeIds(key: PoolKey): IO[Option[Set[String]]] = IO.blocking {
+  override def liveNodeIds(key: PoolKey): IO[Option[Set[String]]] = livePods(key, isOurs)
+
+  override def liveNodeIdsOfAllReleases(key: PoolKey): IO[Option[Set[String]]] =
+    livePods(key, _ => true)
+
+  private def livePods(key: PoolKey, listed: Pod => Boolean): IO[Option[Set[String]]] = IO.blocking {
     try
       val items = client.pods
         .inNamespace(namespace)
@@ -1055,6 +1119,7 @@ final class KubernetesQuackBackend(
       Some(
         items
           .filterNot(p => Option(p.getMetadata.getDeletionTimestamp).exists(_.nonEmpty))
+          .filter(listed)
           .map(_.getMetadata.getName)
           .toSet
       )
@@ -1063,6 +1128,14 @@ final class KubernetesQuackBackend(
         logger.warn(s"liveNodeIds($key) failed; keeping current view: ${e.getMessage}")
         None
   }
+
+  /** Not a pod another release started: one with no protocol label is an earlier release's, whose
+    * row every manager owns.
+    */
+  private def isOurs(pod: Pod): Boolean =
+    Option(pod.getMetadata.getLabels)
+      .flatMap(l => Option(l.get(KubernetesQuackBackend.NodeProtocolLabel)))
+      .forall(label => nodeOwner.forall(_.toString == label))
 
   /** One labeled pod list for every pool ([[QuackBackend.liveListing]]), read as [[liveNodeIds]]
     * reads each pool's: the pods whose three pool labels are the pool's, terminating pods left out.
@@ -1078,6 +1151,7 @@ final class KubernetesQuackBackend(
         .asScala
         .toList
         .filterNot(p => Option(p.getMetadata.getDeletionTimestamp).exists(_.nonEmpty))
+        .filter(isOurs)
         .groupMap { p =>
           val labels = Option(p.getMetadata.getLabels).map(_.asScala.toMap).getOrElse(Map.empty)
           KubernetesQuackBackend.PoolLabelKeys.map(labels.get)
@@ -1094,10 +1168,6 @@ final class KubernetesQuackBackend(
   }
 
   def discoverExisting(): IO[List[RunningNode]] = IO.blocking {
-    try collectAllLegacySecrets()
-    catch
-      case e: Throwable =>
-        logger.warn(s"collecting old-named Secrets failed: ${e.getMessage}")
     val pods = client.pods
       .inNamespace(namespace)
       .withLabel(labelKey, labelValue)
@@ -1283,15 +1353,26 @@ object KubernetesQuackBackend:
   private[runtime] val PerPoolSecretPrefixes: List[String] =
     List(FederationSecretPrefix, NodeEnvSecretPrefix)
 
-  /** A per-pool Secret's name: `<prefix>--<tenant>--<db>--<pool>`, as a node id reads them
-    * ([[ai.starlake.quack.ondemand.PoolSupervisor.poolReading]]), so that two pools share one no
-    * more than a node id. A pool whose first node id cannot read so takes that id's hash instead.
+  /** The label naming the node protocol of the release that wrote a pod or a per-pool Secret. */
+  val NodeProtocolLabel: String = "quack-node-protocol"
+
+  /** A per-pool Secret's name: `<prefix>--<tenant>--<db>--<pool>`, and `--p<protocol>` after it
+    * with a `nodeOwner`, so no release rewrites what another's pods read. The names as a node id
+    * reads them ([[ai.starlake.quack.ondemand.PoolSupervisor.poolReading]]), so that two pools
+    * share one no more than a node id. A pool whose first node id cannot read so takes that id's
+    * hash instead.
     */
-  private[ondemand] def perPoolSecretName(prefix: String, key: PoolKey): String =
+  private[ondemand] def perPoolSecretName(
+      prefix: String,
+      key: PoolKey,
+      nodeOwner: Option[Int] = None
+  ): String =
     val reading   = ai.starlake.quack.ondemand.PoolSupervisor.poolReading(key)
     val firstNode = ai.starlake.quack.ondemand.PoolSupervisor.nodeId(key, 1)
-    if firstNode == s"quack--$reading--1" then s"$prefix--$reading"
-    else s"$prefix--${firstNode.stripSuffix("-1")}"
+    val pool      =
+      if firstNode == s"quack--$reading--1" then s"$prefix--$reading"
+      else s"$prefix--${firstNode.stripSuffix("-1")}"
+    pool + nodeOwner.fold("")(p => s"--p$p")
 
   /** A per-pool Secret's name as the releases before `--` composed it: a pod started by one reads
     * its Secret by this name for as long as it runs. Two pools can share such a name.

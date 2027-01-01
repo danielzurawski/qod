@@ -43,7 +43,7 @@ class MetricsIntegrationSpec extends AnyFlatSpec with Matchers:
             sessions,
             () => List(pool(List(ro1))),
             new ai.starlake.quack.edge.adapter.NodeAuthzStatsTracker,
-            isLeader = () => true
+            leadsNodes = () => true
           )
           val si       = new StatementInstruments(reg.composite)
           val endpoint = new MetricsEndpoint(reg.prometheus, () => bindings.refresh())

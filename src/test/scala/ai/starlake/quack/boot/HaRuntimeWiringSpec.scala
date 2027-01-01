@@ -1,6 +1,7 @@
 package ai.starlake.quack.boot
 
 import ai.starlake.quack.ondemand.ha.{HaCoordinator, LockSession}
+import ai.starlake.quack.ondemand.runtime.QodNodeBinary
 import cats.effect.{Deferred, IO, Resource}
 import cats.effect.std.Queue
 import cats.effect.unsafe.implicits.global
@@ -126,6 +127,36 @@ class HaRuntimeWiringSpec extends AnyFlatSpec with Matchers:
       }
       .unsafeRunSync()
 
+  it should "run the duties on its release's node leader, and the purge on the manager leader only" in
+    postgres
+      .use { pg =>
+        (replica(pg), replica(pg, nodeProtocol = 9001)).tupled
+          .use { (manager, release) =>
+            for
+              _ <- manager.runtime.beforeServe
+              _ <- release.runtime.beforeServe
+              _ <- IO {
+                release.coordinator.isLeader shouldBe false
+                release.coordinator.leadsNodes shouldBe true
+              }
+              _ <- release.runtime.background.use { _ =>
+                for
+                  _ <- release.sup.initStarted.get
+                  _ <- release.sup.awaitSeeds(3)
+                  _ <- release.sup.pass.flatMap(allowed => IO(allowed shouldBe true))
+                  _ <- IO {
+                    release.sup.bootstraps.get shouldBe 1
+                    release.sup.dutyReconciles.get shouldBe 1
+                    release.sup.purges.get shouldBe 0
+                  }
+                yield ()
+              }
+            yield ()
+          }
+          .timeout(15.seconds)
+      }
+      .unsafeRunSync()
+
   it should "stop the reconcile loop while the coordinator still renews its lock" in {
     // The coordinator dispatches a NOTIFY on its next tick, so a handled one proves its loop runs.
     val ticked = new CountDownLatch(1)
@@ -214,7 +245,8 @@ class HaRuntimeWiringSpec extends AnyFlatSpec with Matchers:
       holdInitialization: Boolean = false,
       refreshPeriod: FiniteDuration = 1.hour,
       handlers: Map[String, HaCoordinator.Handler] = Map.empty,
-      reconcileLoop: Option[(() => Boolean) => IO[Unit]] = None
+      reconcileLoop: Option[(() => Boolean) => IO[Unit]] = None,
+      nodeProtocol: Int = QodNodeBinary.Protocol
   ): Resource[IO, Replica] =
     Resource
       .make(
@@ -231,7 +263,8 @@ class HaRuntimeWiringSpec extends AnyFlatSpec with Matchers:
                 "",
                 LockSession(1),
                 handlers = handlers,
-                onAcquired = onAcquired
+                onAcquired = onAcquired,
+                nodeProtocol = nodeProtocol
               )
             )
           )

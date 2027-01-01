@@ -204,6 +204,27 @@ object FleetErrors:
       retryable = false
     )
 
+  /** The server holds an assignment and reports another node protocol than this manager's: during
+    * an upgrade, the managers of its own release answer for it. A join process keeps its node on a
+    * refusal and tries again.
+    */
+  def otherRelease(name: String, theirs: Option[Int], mine: Int): Err =
+    val reported = theirs.fold("none reported")(_.toString)
+    err(
+      StatusCode.Conflict,
+      "other_release",
+      s"server '$name' runs a node of another release (node protocol $reported, this " +
+        s"manager's is $mine); the node keeps running",
+      Map("server" -> name, "serverProtocol" -> reported, "managerProtocol" -> mine.toString),
+      List(
+        onServer(
+          "uv tool upgrade qod (or pip install -U qod)",
+          "only if the upgrade is over and this server still reports the old node protocol"
+        )
+      ),
+      retryable = true
+    )
+
   def approvalUnbound(name: String, source: Option[String], autoApprove: String): Err =
     err(
       StatusCode.Conflict,

@@ -83,6 +83,11 @@ def assignment(epoch, node_id="quack-acme-db-bi-1", port=21900):
             "resourceSql": "", "objectStoreSql": "", "extraSetupSql": ""}
 
 
+def no_assignment(**extra):
+    """The "no node" answer of a manager that names its node protocol: it stops the node."""
+    return {"heartbeatSec": 5, "assignment": None, "nodeProtocol": fleet_join.NODE_PROTOCOL, **extra}
+
+
 def read_secrets(env):
     """The secret files the spawn script would read, as the launcher left them at popen time."""
     d = pathlib.Path(env["QOD_SECRETS_DIR"])
@@ -118,7 +123,7 @@ def test_the_node_runs_the_members_qod_node(tmp_path, monkeypatch):
 
 
 def test_heartbeat_carries_identity_capacity_and_no_node_initially(tmp_path):
-    http = FakeHttp([FakeResponse(200, {"heartbeatSec": 5, "assignment": None})])
+    http = FakeHttp([FakeResponse(200, no_assignment())])
     member = make_member(http, lambda *a, **k: FakeProc(), tmp_path)
     assert member.run_once() == 5
     url, body, headers = http.requests[0]
@@ -210,8 +215,8 @@ def test_epoch_change_restarts_and_null_assignment_stops_and_clears_pidfile(tmp_
     http = FakeHttp([
         FakeResponse(200, {"heartbeatSec": 5, "assignment": assignment(1)}),
         FakeResponse(200, {"heartbeatSec": 5, "assignment": assignment(2)}),
-        FakeResponse(200, {"heartbeatSec": 5, "assignment": None}),
-        FakeResponse(200, {"heartbeatSec": 5, "assignment": None}),
+        FakeResponse(200, no_assignment()),
+        FakeResponse(200, no_assignment()),
     ])
     member = make_member(http, popen, tmp_path)
     member.run_once(); member.run_once()
@@ -253,7 +258,7 @@ def test_pidfile_write_failure_keeps_the_spawned_node_tracked(tmp_path, monkeypa
     http = FakeHttp([
         FakeResponse(200, {"heartbeatSec": 7, "assignment": assignment(1)}),
         FakeResponse(200, {"heartbeatSec": 7, "assignment": assignment(1)}),
-        FakeResponse(200, {"heartbeatSec": 7, "assignment": None}),
+        FakeResponse(200, no_assignment(heartbeatSec=7)),
     ])
     member = make_member(http, popen, tmp_path)
     def no_space(self, *a, **k):
@@ -695,8 +700,8 @@ def test_secrets_dir_is_removed_once_the_node_is_up_and_on_stop(tmp_path):
     dirs = []
     def popen(cmd, env=None, **kw):
         dirs.append(pathlib.Path(env["QOD_SECRETS_DIR"])); return FakeProc()
-    http = FakeHttp([FakeResponse(200, {"heartbeatSec": 5, "assignment": a}) for a in
-                     (assignment(1), assignment(1), assignment(2), None)])
+    replies = [{"heartbeatSec": 5, "assignment": assignment(e)} for e in (1, 1, 2)] + [no_assignment()]
+    http = FakeHttp([FakeResponse(200, r) for r in replies])
     member = make_member(http, popen, tmp_path, port_open=lambda p: False)
     member.run_once()
     assert dirs[0].is_dir()  # still starting: the script may not have read it yet
@@ -856,7 +861,7 @@ def test_stop_timeout_kills_the_process_group(tmp_path, recorded_signals):
     def popen(cmd, env=None, **kw):
         p = FakeProc(pid=777, stuck=True); procs.append(p); return p
     http = FakeHttp([FakeResponse(200, {"heartbeatSec": 5, "assignment": assignment(1)}),
-                     FakeResponse(200, {"heartbeatSec": 5, "assignment": None})])
+                     FakeResponse(200, no_assignment())])
     member = make_member(http, popen, tmp_path)
     member.run_once(); member.run_once()
     assert procs[0].terminated
@@ -868,7 +873,7 @@ def test_stop_kills_the_group_even_when_the_script_already_exited(tmp_path, reco
     def popen(cmd, env=None, **kw):
         p = FakeProc(pid=888); procs.append(p); return p
     http = FakeHttp([FakeResponse(200, {"heartbeatSec": 5, "assignment": assignment(1)}),
-                     FakeResponse(200, {"heartbeatSec": 5, "assignment": None})])
+                     FakeResponse(200, no_assignment())])
     member = make_member(http, popen, tmp_path)
     member.run_once()
     procs[0]._alive = False          # script exited on its own; a duckdb child may survive it
@@ -1224,7 +1229,7 @@ def test_a_failed_nodes_error_is_cut_to_its_last_8192_characters(tmp_path):
 # ---- the one image: heartbeat marker, `qod healthcheck worker`, spill sweep ----
 
 def test_an_accepted_heartbeat_is_recorded_for_qod_healthcheck(tmp_path):
-    http = FakeHttp([FakeResponse(200, {"heartbeatSec": 7, "assignment": None})])
+    http = FakeHttp([FakeResponse(200, no_assignment(heartbeatSec=7))])
     member = make_member(http, lambda *a, **k: FakeProc(), tmp_path)
     member.run_once()
     rec = json.loads((tmp_path / "state" / fleet_join.HEARTBEAT_FILE).read_text())
@@ -1285,3 +1290,95 @@ def test_the_spill_sweep_removes_only_the_spill_folders_a_node_makes(tmp_path):
 def test_no_spill_dir_sweeps_nothing(tmp_path):
     member = make_member(FakeHttp([]), lambda *a, **k: FakeProc(), tmp_path)
     assert member.sweep_spill() == []
+
+
+# ---- managers of two releases during an upgrade ----
+
+OTHER_RELEASE = {"error": "other_release", "message": "node of protocol 16", "retryable": True}
+# A manager of an earlier release names no protocol; one of another release with this rule does.
+NAMES_NONE = {"heartbeatSec": 5, "assignment": None}
+NAMES_ANOTHER = dict(NAMES_NONE, nodeProtocol=fleet_join.NODE_PROTOCOL + 1)
+FOREIGN_NO_NODE = [NAMES_ANOTHER, NAMES_NONE]
+
+
+def _running_member(tmp_path, *replies):
+    """A member whose first heartbeat started a node, and the processes it spawned."""
+    procs = []
+    def popen(cmd, env=None, **kw):
+        p = FakeProc(pid=100 + len(procs)); procs.append(p); return p
+    first = FakeResponse(200, {"heartbeatSec": 5, "assignment": assignment(1)})
+    member = make_member(FakeHttp([first, *replies]), popen, tmp_path)
+    member.run_once()
+    return member, procs
+
+
+def _assert_short_random_waits(waits):
+    assert all(0.2 <= w <= 2.0 for w in waits), waits
+    assert len(set(waits)) > 1, waits
+
+
+def test_no_assignment_from_a_manager_naming_no_protocol_keeps_the_node(tmp_path, capsys):
+    member, procs = _running_member(tmp_path, *[FakeResponse(200, NAMES_NONE) for _ in range(4)])
+    waits = [member.run_once() for _ in range(4)]
+    _assert_short_random_waits(waits)
+    assert member.node is not None and not procs[0].terminated and len(procs) == 1
+    assert capsys.readouterr().err.count("normal during an upgrade") == 1
+
+
+@pytest.mark.parametrize("reply", FOREIGN_NO_NODE, ids=["other-protocol", "no-protocol"])
+def test_an_assignment_is_acted_on_whatever_release_the_manager_names(tmp_path, reply):
+    changed = FakeResponse(200, dict(reply, assignment=assignment(2)))
+    member, procs = _running_member(tmp_path, changed)
+    assert member.run_once() == 5
+    assert procs[0].terminated and member.node.assignment["epoch"] == 2
+
+
+def test_no_assignment_from_another_protocol_naming_itself_stops_the_node(tmp_path):
+    member, procs = _running_member(tmp_path, FakeResponse(200, NAMES_ANOTHER))
+    assert member.run_once() == 5
+    assert procs[0].terminated and member.node is None
+
+
+def test_an_other_release_refusal_keeps_the_node_and_is_said_once(tmp_path, capsys):
+    refused = [FakeResponse(409, OTHER_RELEASE) for _ in range(4)]
+    member, procs = _running_member(tmp_path, *refused)
+    capsys.readouterr()
+    waits = [member.run_once() for _ in range(4)]
+    _assert_short_random_waits(waits)
+    assert not procs[0].terminated and member.node is not None
+    assert member.connected is True and member.failures == 0
+    lines = capsys.readouterr().err.splitlines()
+    assert len(lines) == 1 and "other_release: node of protocol 16" in lines[0]
+
+
+def test_an_upgrade_alternating_both_releases_logs_one_line_per_node(tmp_path, capsys):
+    ok = lambda epoch: FakeResponse(200, {"heartbeatSec": 5, "assignment": assignment(epoch),
+                                          "nodeProtocol": fleet_join.NODE_PROTOCOL})
+    refused = lambda: FakeResponse(409, OTHER_RELEASE)
+    member, _ = _running_member(tmp_path, refused(), ok(1), refused(), ok(2), refused(), refused())
+    capsys.readouterr()
+    member.run_once(); member.run_once(); member.run_once()
+    err = capsys.readouterr().err
+    assert err.count("other_release") == 1 and "reconnected" not in err and "still failing" not in err
+    member.run_once(); member.run_once(); member.run_once()
+    assert capsys.readouterr().err.count("other_release") == 1  # the node changed: said again
+
+
+def test_an_other_release_refusal_before_first_contact_never_exits(tmp_path):
+    # Even one a manager marks permanent: another release's manager does not speak for this one.
+    body = dict(OTHER_RELEASE, retryable=False)
+    member = make_member(FakeHttp([FakeResponse(409, body)]), lambda *a, **k: FakeProc(), tmp_path)
+    assert 0.2 <= member.run_once() <= 2.0
+
+
+def test_other_release_answers_keep_a_worker_healthy_and_the_last_accepted_time(tmp_path):
+    member, procs = _running_member(tmp_path, *[FakeResponse(409, OTHER_RELEASE) for _ in range(3)])
+    path = tmp_path / "state" / fleet_join.HEARTBEAT_FILE
+    accepted = json.loads(path.read_text())["acceptedAt"]
+    member.clock = lambda: 10.0**9  # long after: nothing stops a node for want of an accepted heartbeat
+    for _ in range(3):
+        member.run_once()
+    rec = json.loads(path.read_text())
+    assert rec["acceptedAt"] == accepted and rec["intervalSec"] <= 2.0
+    assert not procs[0].terminated
+    assert fleet_join.worker_health(tmp_path / "state", now=rec["at"] + 1, pid_alive=lambda p: True) is None

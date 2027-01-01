@@ -8,6 +8,7 @@ import ai.starlake.quack.ondemand.runtime.{FleetQuackBackend, NodeSecretFiles}
 import ai.starlake.quack.ondemand.state.{
   ApproveResult,
   FleetAssignment,
+  FleetClaim,
   FleetServerRow,
   FleetServerStore,
   Heartbeat,
@@ -155,26 +156,26 @@ final class FleetHandlers(
           case HeartbeatOutcome.ApprovalUnbound =>
             IO.pure(Left(FleetErrors.approvalUnbound(req.name, hb.sourceAddr, cfg.autoApprove)))
           case outcome =>
-            IO.blocking(store.get(req.name)).map { row =>
-              val approval = if row.exists(_.approved) then "approved" else "pending"
-              if outcome == HeartbeatOutcome.Joined then
-                val from = hb.sourceAddr.getOrElse("an unknown address")
-                logger.info(
-                  s"fleet: server '${req.name}' joined from $from " +
-                    s"(advertises ${req.advertiseHost}:${req.nodePort}): " +
-                    (if approval == "approved" then "auto-approved"
-                     else "pending approval (source not in QOD_FLEET_AUTO_APPROVE)")
-                )
-                audit.restAs(
-                  req.name,
-                  "fleet",
-                  "control-plane",
-                  AuditActions.FleetJoin,
-                  "ok",
-                  target = Some(req.name),
-                  detail = Map("source" -> from, "approval" -> approval)
-                )
-              Right(
+            IO.blocking(rowToAnswer(req.name, req.nodeProtocol))
+              .map(_.map { row =>
+                val approval = if row.exists(_.approved) then "approved" else "pending"
+                if outcome == HeartbeatOutcome.Joined then
+                  val from = hb.sourceAddr.getOrElse("an unknown address")
+                  logger.info(
+                    s"fleet: server '${req.name}' joined from $from " +
+                      s"(advertises ${req.advertiseHost}:${req.nodePort}): " +
+                      (if approval == "approved" then "auto-approved"
+                       else "pending approval (source not in QOD_FLEET_AUTO_APPROVE)")
+                  )
+                  audit.restAs(
+                    req.name,
+                    "fleet",
+                    "control-plane",
+                    AuditActions.FleetJoin,
+                    "ok",
+                    target = Some(req.name),
+                    detail = Map("source" -> from, "approval" -> approval)
+                  )
                 FleetHeartbeatResponse(
                   cfg.heartbeatSec,
                   // Only an approved server is ever handed its assignment (which carries the
@@ -205,14 +206,58 @@ final class FleetHandlers(
                             .managerStore(a.objectStoreSql, readEnv, cfg.nodeS3Endpoint)
                         )
                     ),
-                  approval
+                  approval,
+                  Some(FleetServerStore.RequiredNodeProtocol)
                 )
-              )
-            }
+              })
         }
       // A store error (e.g. the server deleted concurrently, after the store's retry) must not
       // become a bodyless 500: answer 502 backend_error; the server retries.
       storeErrorTo502(s"heartbeat of '${req.name}'")(_ => ())(record)
+
+  /** The server row a recorded heartbeat is answered from. A claim made for another release than
+    * the server now runs is released: its binaries changed under it. That is judged against the row
+    * read here, not against the request, which may be older than a claim made since.
+    */
+  private def rowToAnswer(
+      name: String,
+      reported: Option[Int]
+  ): Either[FleetErrors.Err, Option[FleetServerRow]] =
+    val row = store.get(name)
+    row.flatMap(r => FleetClaim.of(r).zip(r.assignment).map((r, _, _))) match
+      case Some((r, claim, a)) if madeForAnotherRelease(a, r) =>
+        if store.releaseClaim(claim) then
+          logger.warn(
+            s"fleet: server '$name' reports node protocol ${r.nodeProtocol.fold("none")(_.toString)}; " +
+              s"released its claim of ${claim.nodeId}, made for another release"
+          )
+        judged(name, reported, store.get(name))
+      case _ => judged(name, reported, row)
+
+  /** A claim that names no protocol was made by 0.20.0 or earlier. Its node was not counted as this
+    * release's, so others may have been started in its place: handed back once the server runs this
+    * release, it would come on top of them.
+    */
+  private def madeForAnotherRelease(a: FleetAssignment, r: FleetServerRow): Boolean =
+    a.nodeProtocol match
+      case Some(p) => !r.nodeProtocol.contains(p)
+      case None    => r.nodeProtocol.contains(FleetServerStore.RequiredNodeProtocol)
+
+  /** A claim withheld from this caller is a refusal, never an answer with no assignment: the join
+    * process stops its node on that. It is withheld from a caller of another protocol than this
+    * manager's, or than the one the claim was made for.
+    */
+  private def judged(
+      name: String,
+      reported: Option[Int],
+      row: Option[FleetServerRow]
+  ): Either[FleetErrors.Err, Option[FleetServerRow]] =
+    val mine = FleetServerStore.RequiredNodeProtocol
+    row.flatMap(_.assignment) match
+      case Some(a)
+          if !reported.contains(mine) || a.nodeProtocol.exists(p => !reported.contains(p)) =>
+        Left(FleetErrors.otherRelease(name, reported, mine))
+      case _ => Right(row)
 
   // --- Admin surface ---------------------------------------------------------------------------
 

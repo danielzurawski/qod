@@ -40,6 +40,16 @@ Everything else lives in a subfolder by audience.
 | `announce-release-discord.sh` | Post a digest of a version's CHANGELOG section (entry titles plus a link to the full section) to Discord. Run by CI, and can be re-run by hand; `ANNOUNCE_POST=0` prints it instead. |
 | `refresh-quackwire-binaries.sh` | Rebuild and download the vendored `libquackwire` binaries, then stop so you can review and commit them. |
 
+## `ci/`: checks that CI runs
+
+Each also runs on a laptop from the repository root. The script's header lists what it needs.
+
+| Scripts | Purpose |
+|---|---|
+| `chart-checks.sh` | Render checks for the Helm chart (`helm-chart.yml`). |
+| `one-image-checks.sh` | Developer-stack, image size, heap and fleet checks on the one image (`one-image.yml`). |
+| `upgrade-checks.sh NEW_IMAGE [OLD_IMAGE]` (+ `upgrade-load.py`, `upgrade-bootstrap.yaml`) | Upgrade a fleet from the latest release (or `OLD_IMAGE`) to `NEW_IMAGE`, roll back and upgrade again while a client reads through a load balancer; no read may fail (`upgrade.yml`). When both images have one node protocol it covers shared nodes only, and says so. |
+
 ## `bench/`: clients and load tests
 
 | Scripts | Purpose |

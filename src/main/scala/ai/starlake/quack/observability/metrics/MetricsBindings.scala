@@ -25,9 +25,10 @@ import scala.jdk.CollectionConverters._
   * at startup); each call updates the row set of every MultiGauge so dynamic membership (createPool
   * / scale / stopPool) is reflected automatically without leaving stale series behind. qod-node's
   * authorization counters (NodeAuthzStatsTracker, from the probe's reads) are exported as counters,
-  * one series set per node the probe has read, by the HA leader only (`isLeader`): every replica
-  * probes every node, so N replicas exporting would multiply each node's counts by N. Required, so
-  * no construction exports from every replica by omission; a single manager passes always-leader.
+  * one series set per node the probe has read, by each release's node leader only (`leadsNodes`):
+  * every replica probes every node, so N replicas exporting would multiply each node's counts by N.
+  * Required, so no construction exports from every replica by omission; a single manager passes
+  * always-leader.
   */
 final class MetricsBindings(
     registry: MeterRegistry,
@@ -35,7 +36,7 @@ final class MetricsBindings(
     sessions: SessionRegistry,
     listPools: () => List[PoolState],
     authzStats: NodeAuthzStatsTracker,
-    isLeader: () => Boolean,
+    leadsNodes: () => Boolean,
     engineStats: EngineStatsTracker = new EngineStatsTracker
 ):
 
@@ -162,7 +163,7 @@ final class MetricsBindings(
     */
   private def refreshAuthzCounters(nodes: List[(String, String, RunningNode)]): Unit =
     synchronized {
-      val leads = isLeader()
+      val leads = leadsNodes()
       val live  = if leads then nodes.map(_._3.nodeId).toSet else Set.empty[String]
       authzCounters.keySet.toList.filterNot(live).foreach { id =>
         authzCounters.remove(id).foreach(_.foreach(c => registry.remove(c)))

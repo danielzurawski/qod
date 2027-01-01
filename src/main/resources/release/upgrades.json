@@ -322,7 +322,7 @@
     },
     {
       "version": "1.0.0",
-      "changesets": ["0076-tenant-db-read-only", "0077-pat-retired", "0078-bootstrap-once", "0079-export-signed-in-links"],
+      "changesets": ["0076-tenant-db-read-only", "0077-pat-retired", "0078-bootstrap-once", "0079-export-signed-in-links", "0080-node-protocol"],
       "min_from_version": "0.10.0",
       "rollback_without_restore": true,
       "rollback_blocked_by": [],
@@ -330,7 +330,8 @@
       "steps": [
         { "when": "before", "boot_refuses_until_done": false, "text": "If a reverse proxy publishes the console's routes one by one, publish /api/export/open too: Download in the console now calls it in place of /api/export/link, and fails without it." },
         { "when": "before", "boot_refuses_until_done": false, "text": "Replace any view your users read whose body calls duckdb_tables(), duckdb_columns(), duckdb_views() or duckdb_schemas(): a node now refuses it to everyone but a superuser. Users can run the same query themselves and get the rows they are granted. In a DuckDB file database a superuser can also make it a secure view, if its readers may see every row. DuckLake has no secure views. Creating such a view, or one over information_schema, is refused as well: have a superuser run any job that does. A write that fires a trigger whose body calls one of these functions is refused too: rewrite the trigger." },
-        { "when": "after", "boot_refuses_until_done": false, "text": "Upgrade the node image and fleet servers with the manager, and restart every node: this release runs node protocol 17 (session handle version 15), and a node an earlier release started refuses this manager's handles, so it is never routed to until it restarts. On Kubernetes pull this release's node image. Fleet servers need this release's qod fleet join." }
+        { "when": "before", "boot_refuses_until_done": false, "text": "Fleet, to upgrade without failed reads: run the managers with HA and have spare servers. Start this release's managers and fleet servers beside the old ones. Send queries to the managers whose /ready/nodes answers 200 (accept 404 from the old ones) and heartbeats to those whose /ready does. Use no session affinity on heartbeats: every request must be able to reach another manager. Stop the old managers once the new ones answer 200. Keep the old servers until you will not roll back, then drain and stop them." },
+        { "when": "after", "boot_refuses_until_done": false, "text": "This release runs node protocol 17 (session handle version 15): a node an earlier release started refuses this manager's handles and is never routed to. On a fleet, upgrade every qod fleet join with the manager, either on new servers as above or in place by restarting each join. On Kubernetes pull this release's node image and restart every node." }
       ]
     }
   ]

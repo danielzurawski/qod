@@ -9,7 +9,7 @@ import ai.starlake.quack.ondemand.autoscale.{
   AutoscaleView,
   PoolAutoState
 }
-import ai.starlake.quack.ondemand.state.ControlPlaneStore
+import ai.starlake.quack.ondemand.state.{ControlPlaneStore, OtherServing}
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import cats.effect.{FiberIO, IO}
 import com.typesafe.scalalogging.LazyLogging
@@ -31,7 +31,11 @@ final class AutoscaleWiring(
     scale: AutoscaleAction => IO[Either[String, Unit]],
     isLeader: () => Boolean,
     audit: AuditRecorder = AuditRecorder.noop,
-    now: () => Long = () => System.currentTimeMillis()
+    now: () => Long = () => System.currentTimeMillis(),
+    // Pools another release serves too, read once a sweep.
+    servedElsewhere: () => Set[PoolKey] = () => Set.empty,
+    // False right after a break in this manager's presence writes: what others serve is unknown.
+    presenceSettled: () => Boolean = () => true
 ) extends LazyLogging:
 
   // Only the sweep fiber mutates these, but a failover-driven read from another
@@ -39,10 +43,28 @@ final class AutoscaleWiring(
   @volatile private var state: Map[PoolKey, PoolAutoState] = Map.empty
   @volatile private var failures: Map[PoolKey, Int]        = Map.empty
   @volatile private var backoff: Map[PoolKey, Int]         = Map.empty
+  @volatile private var paused: Set[PoolKey]               = Set.empty
 
   private[boot] def stateForTest: Map[PoolKey, PoolAutoState] = state
   private[boot] def backoffForTest: Map[PoolKey, Int]         = backoff
   private[boot] def failuresForTest: Map[PoolKey, Int]        = failures
+  private[boot] def pausedForTest: Set[PoolKey]               = paused
+
+  /** No decision is safe for a pool another release serves: its load counts every release's
+    * statements against this one's nodes, and a scale-in would stop the other's nodes too.
+    */
+  private def decidable(views: List[AutoscaleView]): List[AutoscaleView] =
+    val held = servedElsewhere()
+    (held -- paused).foreach(k =>
+      logger.warn(
+        s"autoscale: $k paused: another release serves it. Once that release's managers are " +
+          "stopped, stop its servers or delete its pods, and `qod fleet remove` the servers " +
+          "already stopped"
+      )
+    )
+    (paused -- held).foreach(k => logger.info(s"autoscale: $k resumed"))
+    paused = held
+    views.filterNot(v => held(v.key))
 
   private def keyOf(a: AutoscaleAction): PoolKey = a match
     case AutoscaleAction.ScaleOut(k, _, _) => k
@@ -57,46 +79,53 @@ final class AutoscaleWiring(
       if !isLeader() then IO.unit
       else
         IO.blocking(purge()) *> IO.defer {
-          val vs    = views()
-          val byKey = vs.map(v => v.key -> v).toMap
-          // Snapshot the skip set BEFORE decrementing: a pool that entered backoff with
-          // n sweeps is skipped on exactly n sweeps, and the counter it just failed on
-          // is not one of them.
-          val skip               = backoff.keySet
-          val before             = state
-          val (actions, updated) = Autoscale.decide(now(), vs, state, skip, cfg)
-          state = updated
-          backoff = backoff.collect { case (k, n) if n > 1 => k -> (n - 1) }
-          // The pools scale side by side, at most MaxInParallel at a time. The maps are
-          // this fiber's own, so each outcome is booked once the scales have ended, in the
-          // order of the actions; a sweep cancelled meanwhile books those that ended.
-          // IO.defer around scale(a): a synchronous throw from the action (e.g. a `require`
-          // inside PoolSupervisor.scale) must be deferred until the action runs, so
-          // `.attempt` can catch it -- otherwise it escapes while the sweep is still being
-          // built and kills the whole sweep before noteFailure ever sees it.
-          val indexed = actions.zipWithIndex
-          IO.ref(Map.empty[Int, Either[Throwable, Either[String, Unit]]]).flatMap { done =>
-            // IO.blocking on the bookkeeping: noteSuccess/noteFailure write an audit
-            // row synchronously (same contract as MaintenanceRunner.auditRun).
-            val book = done.get.flatMap { outcomes =>
-              IO.blocking {
-                indexed.foreach { (a, i) =>
-                  outcomes.get(i).foreach {
-                    case Left(_: PoolSupervisor.PoolBusy) => noteBusy(a, before)
-                    case Right(Right(()))                 => noteSuccess(a, byKey.get(keyOf(a)))
-                    case Right(Left(err))                 => noteFailure(a, err)
-                    case Left(t) => noteFailure(a, Option(t.getMessage).getOrElse(t.toString))
-                  }
-                }
+          // No decision, and the pools' counters stay as they are.
+          if !presenceSettled() then IO.unit
+          else decideAndScale()
+        }
+    }
+
+  private def decideAndScale(): IO[Unit] =
+    IO.defer {
+      val vs    = decidable(views())
+      val byKey = vs.map(v => v.key -> v).toMap
+      // Snapshot the skip set BEFORE decrementing: a pool that entered backoff with
+      // n sweeps is skipped on exactly n sweeps, and the counter it just failed on
+      // is not one of them.
+      val skip               = backoff.keySet
+      val before             = state
+      val (actions, updated) = Autoscale.decide(now(), vs, state, skip, cfg)
+      state = updated
+      backoff = backoff.collect { case (k, n) if n > 1 => k -> (n - 1) }
+      // The pools scale side by side, at most MaxInParallel at a time. The maps are
+      // this fiber's own, so each outcome is booked once the scales have ended, in the
+      // order of the actions; a sweep cancelled meanwhile books those that ended.
+      // IO.defer around scale(a): a synchronous throw from the action (e.g. a `require`
+      // inside PoolSupervisor.scale) must be deferred until the action runs, so
+      // `.attempt` can catch it -- otherwise it escapes while the sweep is still being
+      // built and kills the whole sweep before noteFailure ever sees it.
+      val indexed = actions.zipWithIndex
+      IO.ref(Map.empty[Int, Either[Throwable, Either[String, Unit]]]).flatMap { done =>
+        // IO.blocking on the bookkeeping: noteSuccess/noteFailure write an audit
+        // row synchronously (same contract as MaintenanceRunner.auditRun).
+        val book = done.get.flatMap { outcomes =>
+          IO.blocking {
+            indexed.foreach { (a, i) =>
+              outcomes.get(i).foreach {
+                case Left(_: PoolSupervisor.PoolBusy) => noteBusy(a, before)
+                case Right(Right(()))                 => noteSuccess(a, byKey.get(keyOf(a)))
+                case Right(Left(err))                 => noteFailure(a, err)
+                case Left(t) => noteFailure(a, Option(t.getMessage).getOrElse(t.toString))
               }
             }
-            PoolSupervisor
-              .boundedParallel(PoolSupervisor.MaxInParallel)(indexed) { (a, i) =>
-                IO.defer(scale(a)).attempt.flatMap(o => done.update(_.updated(i, o)))
-              }
-              .guarantee(book)
           }
         }
+        PoolSupervisor
+          .boundedParallel(PoolSupervisor.MaxInParallel)(indexed) { (a, i) =>
+            IO.defer(scale(a)).attempt.flatMap(o => done.update(_.updated(i, o)))
+          }
+          .guarantee(book)
+      }
     }
 
   private def describe(a: AutoscaleAction, view: Option[AutoscaleView]): String =
@@ -176,6 +205,12 @@ final class AutoscaleWiring(
       ) *> IO.sleep(cfg.sweepInterval)).foreverM.void.start
 
 object AutoscaleWiringSupport:
+
+  /** The pools other releases serve, from what they serve by pool id. */
+  def servedElsewhere(sup: PoolSupervisor, others: Map[String, OtherServing]): Set[PoolKey] =
+    val served = others.collect { case (id, o) if o.serving.total > 0 => id }.toSet
+    if served.isEmpty then Set.empty
+    else sup.list().map(_.key).filter(sup.poolId(_).exists(served)).toSet
 
   /** Build the sweep's views: pools with an owner-declared band only (no band = fixed size = not a
     * participant). Utilization is the Little's-law concurrency estimate over the durable window

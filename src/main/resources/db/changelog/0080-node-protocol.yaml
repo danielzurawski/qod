@@ -1,0 +1,17 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0080-node-protocol
+      author: qod
+      changes:
+        # The node protocol of the manager that started the node, on the runtimes several managers
+        # can share (fleet, Kubernetes). NULL on a local row and on a row an earlier release wrote.
+        - addColumn:
+            tableName: qodstate_node
+            columns:
+              - column: { name: node_protocol, type: integer }
+        # One row per node protocol, touched by its managers while their process lives.
+        - createTable:
+            tableName: qodstate_release_presence
+            columns:
+              - column: { name: node_protocol, type: integer, constraints: { primaryKey: true, nullable: false } }
+              - column: { name: last_seen_at, type: timestamptz, constraints: { nullable: false } }

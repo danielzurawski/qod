@@ -11486,6 +11486,9 @@ components:
           $ref: '#/components/schemas/FleetAssignmentDto'
         approval:
           type: string
+        nodeProtocol:
+          type: integer
+          format: int32
     FleetNodeAuthzLimitsDto:
       title: FleetNodeAuthzLimitsDto
       type: object

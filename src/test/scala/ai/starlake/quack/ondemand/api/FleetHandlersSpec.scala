@@ -54,6 +54,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         readEnv = _ => None
       )
     )
+  private val current = FleetServerStore.RequiredNodeProtocol
+
   private def req(name: String = "srv-1", host: String = "10.0.0.1") =
     FleetHeartbeatRequest(
       name,
@@ -120,7 +122,7 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
   it should "insert on first contact and answer with no assignment and the interval" in {
     val (store, h) = fixture()
     h.heartbeat(req(), Some("secret"), loopback, None).unsafeRunSync() shouldBe
-      Right(FleetHeartbeatResponse(7, None, "approved"))
+      Right(FleetHeartbeatResponse(7, None, "approved", Some(current)))
     store.get("srv-1").map(r => (r.joinedAt, r.cpus, r.memoryBytes)) shouldBe
       Some((t0, Some(8), Some(64L << 30)))
   }
@@ -140,7 +142,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         Map("pgHost" -> "h"),
         "",
         "",
-        ""
+        "",
+        nodeProtocol = Some(current)
       ),
       30,
       None
@@ -153,24 +156,84 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
     r.assignment.map(_.authzKey == keys.keyHex("n1")) shouldBe Some(true)
   }
 
-  it should "hand no assignment to a join process of another node protocol, or of none" in {
+  it should "refuse other_release to a server of another protocol that holds a claim" in {
     val (store, h) = fixture()
     h.heartbeat(req(), Some("secret"), loopback, None).unsafeRunSync()
-    store.claim(assignment("n1"), 30, None).map(_.name) shouldBe Right("srv-1")
-    val current = FleetServerStore.RequiredNodeProtocol
+    // A claim an earlier release made records no protocol.
+    store
+      .claim(assignment("n1").copy(nodeProtocol = None), 30, None)
+      .map(_.name) shouldBe Right("srv-1")
     for reported <- List(Some(current - 1), None) do
-      // An older release, or a server replaced under its name after its claim: the claim stays,
-      // and the reply carries none of it (the node token, the node key, pgPassword).
       val r = h
         .heartbeat(req().copy(nodeProtocol = reported), Some("secret"), loopback, None)
         .unsafeRunSync()
-      r.map(_.assignment) shouldBe Right(None)
+      r.left.map(e => (e._1, e._2.error, e._2.retryable)) shouldBe
+        Left((StatusCode.Conflict, "other_release", Some(true)))
+      // The claim is kept and the heartbeat recorded.
       store.get("srv-1").flatMap(_.assignedNodeId) shouldBe Some("n1")
       store.get("srv-1").flatMap(_.nodeProtocol) shouldBe reported
-    // Upgraded, it gets its assignment back.
-    h.heartbeat(req(), Some("secret"), loopback, None)
+  }
+
+  it should "release a claim an earlier release made once its server runs this one" in {
+    val (store, h) = fixture()
+    h.heartbeat(req(), Some("secret"), loopback, None).unsafeRunSync()
+    // Such a claim names no protocol.
+    store
+      .claim(assignment("n1").copy(nodeProtocol = None), 30, None)
+      .map(_.name) shouldBe Right("srv-1")
+    val epoch = store.get("srv-1").map(_.assignmentEpoch)
+    h.heartbeat(req(), Some("secret"), loopback, None).unsafeRunSync() shouldBe Right(
+      FleetHeartbeatResponse(7, None, "approved", Some(current))
+    )
+    store.get("srv-1").flatMap(_.assignedNodeId) shouldBe None
+    store.get("srv-1").map(_.assignmentEpoch) shouldBe epoch.map(_ + 1)
+  }
+
+  it should "keep the claim of another release whose server still reports that release" in {
+    val (store, h) = fixture()
+    h.heartbeat(req(), Some("secret"), loopback, None).unsafeRunSync()
+    store.claim(
+      assignment("n1").copy(nodeProtocol = Some(current - 1)),
+      30,
+      None
+    )
+    h.heartbeat(req().copy(nodeProtocol = Some(current - 1)), Some("secret"), loopback, None)
       .unsafeRunSync()
-      .map(_.assignment.map(_.nodeId)) shouldBe Right(Some("n1"))
+      .left
+      .map(_._2.error) shouldBe Left("other_release")
+    store.get("srv-1").flatMap(_.assignedNodeId) shouldBe Some("n1")
+  }
+
+  it should "not release, by a late answer, a claim made since for another release" in {
+    val (store, h) = fixture()
+    val older      = req().copy(nodeProtocol = Some(current + 1))
+    h.heartbeat(older, Some("secret"), loopback, None).unsafeRunSync()
+    // Between this heartbeat's write and its answer, the server moves to another release and is
+    // claimed for it.
+    store.afterHeartbeat = () => {
+      h.heartbeat(req(), Some("secret"), loopback, None).unsafeRunSync()
+      store.claim(assignment("n1").copy(nodeProtocol = Some(current)), 30, None)
+      ()
+    }
+    h.heartbeat(older, Some("secret"), loopback, None)
+      .unsafeRunSync()
+      .left
+      .map(_._2.error) shouldBe Left("other_release")
+    store.get("srv-1").flatMap(_.assignedNodeId) shouldBe Some("n1")
+  }
+
+  it should "release a claim whose server changed binaries under it, and answer unassigned" in {
+    for reported <- List(Some(current - 1), Some(current + 1), None) do
+      val (store, h) = fixture()
+      h.heartbeat(req(), Some("secret"), loopback, None).unsafeRunSync()
+      store.claim(assignment("n1").copy(nodeProtocol = Some(current)), 30, None)
+      val epoch = store.get("srv-1").map(_.assignmentEpoch)
+      h.heartbeat(req().copy(nodeProtocol = reported), Some("secret"), loopback, None)
+        .unsafeRunSync() shouldBe Right(
+        FleetHeartbeatResponse(7, None, "approved", Some(current))
+      )
+      store.get("srv-1").flatMap(_.assignedNodeId) shouldBe None
+      store.get("srv-1").map(_.assignmentEpoch) shouldBe epoch.map(_ + 1)
   }
 
   it should "carry the manager's extension policy in the assignment, off by default" in {
@@ -187,7 +250,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
           Map("pgHost" -> "h"),
           "",
           "",
-          ""
+          "",
+          nodeProtocol = Some(current)
         ),
         30,
         None
@@ -251,7 +315,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
           Map("pgHost" -> "h"),
           "",
           "",
-          ""
+          "",
+          nodeProtocol = Some(current)
         ),
         30,
         None
@@ -278,7 +343,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
           kind = "memory",
           env = Map("pgHost" -> "h"),
           objectStoreSql = "",
-          extraSetupSql = ""
+          extraSetupSql = "",
+          nodeProtocol = Some(current)
         ),
         30,
         None
@@ -476,7 +542,7 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
   "heartbeat approval" should "leave a server joined from outside the list pending" in {
     val (store, h) = approvalFixture("10.0.0.0/8")
     val r          = h.heartbeat(req(), Some("secret"), addr("192.168.1.5"), None).unsafeRunSync()
-    r shouldBe Right(FleetHeartbeatResponse(7, None, "pending"))
+    r shouldBe Right(FleetHeartbeatResponse(7, None, "pending", Some(current)))
     val row = store.get("srv-1").get
     (row.approved, row.sourceAddr) shouldBe (false, Some("192.168.1.5"))
   }
@@ -560,11 +626,12 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         Map("pgPassword" -> "p"),
         "",
         "",
-        ""
+        "",
+        nodeProtocol = Some(current)
       )
     )
     h.heartbeat(req(), Some("secret"), addr("192.168.1.5"), None).unsafeRunSync() shouldBe
-      Right(FleetHeartbeatResponse(7, None, "pending"))
+      Right(FleetHeartbeatResponse(7, None, "pending", Some(current)))
   }
 
   it should "409 source_change_refused for a heartbeat impersonating an approved server" in {
@@ -581,7 +648,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         Map("pgPassword" -> "p"),
         "",
         "",
-        ""
+        "",
+        nodeProtocol = Some(current)
       ),
       30,
       None
@@ -623,7 +691,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         Map("pgPassword" -> "p"),
         "",
         "",
-        ""
+        "",
+        nodeProtocol = Some(current)
       ),
       30,
       None
@@ -720,7 +789,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
       Map.empty,
       "",
       "",
-      ""
+      "",
+      nodeProtocol = Some(current)
     )
   private val superuser: SessionScope.Resolver   = _ => SessionScope.Superuser
   private val tenantAdmin: SessionScope.Resolver =
@@ -1190,7 +1260,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         Map.empty,
         "",
         "",
-        ""
+        "",
+        nodeProtocol = Some(current)
       ),
       30,
       None
@@ -1227,7 +1298,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         "ducklake",
         Map.empty,
         objectStoreSql = "CREATE SECRET qod_db_store (TYPE s3);",
-        extraSetupSql = ""
+        extraSetupSql = "",
+        nodeProtocol = Some(current)
       ),
       30,
       None

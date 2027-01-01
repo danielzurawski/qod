@@ -14,6 +14,7 @@ import json
 import math
 import os
 import platform
+import random
 import re
 import shutil
 import signal
@@ -287,6 +288,12 @@ def _cmdline(pid: int) -> str:
         return ""
 
 
+def _other_release_wait() -> float:
+    """The wait after an answer from a manager of another release: short and random, because on a
+    fixed interval a round-robin load balancer can give this server the same manager every time."""
+    return random.uniform(0.2, 2.0)
+
+
 def _identity(assignment: dict) -> tuple:
     """What makes an assignment a different node to run. The epoch alone is not enough: a server
     removed while unreachable rejoins with its epoch reset, so its next claim can carry the same
@@ -516,6 +523,9 @@ class FleetMember:
         self.last_failure: str | None = None
         # How many heartbeats in a row failed with last_failure, for the one-line reminder.
         self.repeats = 0
+        # The node (None: no node) running when an answer from another release was last logged: the
+        # answers alternate with this release's all through an upgrade, so one line per node.
+        self.other_release_logged: tuple[tuple | None] | None = None
         # The manager's last approval answer (approved | pending), so the line prints on change only.
         self.approval: str | None = None
         # Monotonic deadline of the scheduled restart of a failed node; None while none is scheduled.
@@ -792,6 +802,9 @@ class FleetMember:
                 raise SystemExit(2)
             return BACKOFF_MIN_S
         if not r.is_success:
+            if _body_of(r).get("error") == "other_release":
+                self._log_other_release(f"manager answered {r.status_code}: {_error_of(r)}")
+                return _other_release_wait()
             self._report_failure(f"WARN manager answered {r.status_code}: {_error_of(r)}",
                                  refusal_lines(r, name=self.name, address=f"{self.advertise_host}:{self.node_port}"),
                                  key=_body_of(r).get("error") or str(r.status_code))
@@ -812,7 +825,16 @@ class FleetMember:
             interval = float(reply.get("heartbeatSec", 5))
             self.last_accepted_at = time.time()
             self._note_approval(reply.get("approval"))
-            self._reconcile(reply.get("assignment"))
+            assignment = reply.get("assignment")
+            # A manager that names its node protocol answers "no node" only when the shared control
+            # plane holds no claim for this server (it refuses with 409 a claim it withholds from
+            # another protocol), so that answer counts whatever the number. One that names none
+            # (0.20.0 or earlier) also withholds an assignment it holds.
+            if assignment is None and reply.get("nodeProtocol") is None:
+                if self.node is not None:
+                    self._log_other_release("a manager of an earlier release has no assignment for this server")
+                return _other_release_wait()
+            self._reconcile(assignment)
             return interval
         except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
             sys.stderr.write(f"qod fleet join: could not act on the manager's reply: {exc!r}\n")
@@ -831,6 +853,14 @@ class FleetMember:
             sys.stderr.write(f"qod fleet join: still failing ({key}, {self.repeats} times), retrying\n")
         self.last_failure = message
         self._mark_disconnected()
+
+    def _log_other_release(self, what: str) -> None:
+        """Normal during an upgrade, so neither a failure nor a lost connection."""
+        node = (None if self.node is None else _identity(self.node.assignment),)
+        if node != self.other_release_logged:
+            self.other_release_logged = node
+            sys.stderr.write(f"qod fleet join: {what}; this is normal during an upgrade, keeping "
+                             f"what runs and retrying\n")
 
     def _mark_disconnected(self) -> None:
         if self.connected:

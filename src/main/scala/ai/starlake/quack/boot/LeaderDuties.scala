@@ -4,8 +4,9 @@ import cats.effect.IO
 
 import java.util.concurrent.atomic.AtomicReference
 
-/** The leader's duties (a single manager's at boot, the HA leader's once per leadership term), in
-  * their one order:
+/** The leader's duties (a single manager's at boot, the HA node leader's once per leadership term),
+  * in their one order. Under HA each node protocol has its own node leader, so while two releases
+  * share the control plane two replicas run them. Their order:
   *   1. `bootstrap` (DemoBootstrapHook) writes the store directly, so it precedes `restore`;
   *   2. `restore` loads the store into the supervisor's caches;
   *   3. `provision` (ServeProvisionHook) creates through the supervisor, so it follows `restore`;
@@ -22,8 +23,9 @@ import java.util.concurrent.atomic.AtomicReference
   * until its init ends. `discover` is not a prerequisite either. Reconcile lists each pool's live
   * nodes itself (`QuackBackend.liveNodeIds`, failing open) and takes node rows and their tokens
   * from the store, so it adopts nothing through discovery. On Kubernetes discovery refills a token
-  * cache, removes old-named Secrets and warns about missing ones; on a fleet it releases claims a
-  * crashed manager left, and a start of the same node id replaces such a claim anyway.
+  * cache, removes per-pool Secrets no pod reads and warns about missing ones; on a fleet it
+  * releases claims a crashed manager left, and a start of the same node id replaces such a claim
+  * anyway, except an earlier release's on an upgraded server, which reconcile releases too.
   *
   * Each step is a [[LeaderDuty]] of its own, so that [[LeaderDutiesRunner]] can stop a run between
   * two of them once the term it started in has ended.

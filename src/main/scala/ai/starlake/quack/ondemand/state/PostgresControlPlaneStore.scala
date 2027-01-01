@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.state
 
+import ai.starlake.quack.ondemand.ha.{HaCoordinator, PresenceSteadiness}
 import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import java.util.Locale
 import ai.starlake.quack.model.{
@@ -41,7 +42,8 @@ import io.circe.Json
 import java.sql.{Connection, PreparedStatement, ResultSet, Timestamp, Types}
 import java.time.Instant
 import scala.collection.mutable.ListBuffer
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.util.control.NonFatal
 
 /** Postgres-backed [[ControlPlaneStore]] for the normalized schema produced by changelog
   * `0001-normalized-schema.yaml`. Assumes the schema is already in place -- the caller (typically
@@ -51,13 +53,22 @@ import scala.concurrent.duration.FiniteDuration
   * a per-call `DriverManager.getConnection` which paid a fresh TCP + TLS + auth handshake on every
   * read/write -- 5 connections per FlightSQL handshake, 4 per `/user/list`. The pool drops that to
   * borrow-from-idle. Call [[close]] on shutdown to release the pool's idle connections.
+  *
+  * `nodeOwner` is the manager's node protocol on a runtime several managers can share (fleet,
+  * Kubernetes): node rows are written with it and [[listNodes]] and [[snapshot]] list only the rows
+  * it owns. None (the local runtime) writes and filters nothing.
   */
 final class PostgresControlPlaneStore(
     jdbcUrl: String,
     user: String,
     password: String,
     poolSize: Int = 20,
-    patCeilingSec: Long = PatStore.NoCeiling
+    patCeilingSec: Long = PatStore.NoCeiling,
+    override val nodeOwner: Option[Int] = None,
+    // Bounds the two statements a hang of would mislead the releases: the presence write and the
+    // count of what others serve. Well under the grace of goneReleaseNodes.
+    releaseTimeoutMs: Int = 10000,
+    nanoTime: () => Long = () => System.nanoTime()
 ) extends ControlPlaneStore
     with FleetServerStore
     with LazyLogging:
@@ -979,12 +990,227 @@ final class PostgresControlPlaneStore(
         held
       }
 
+  // The node protocol that owns a node row: the one it was written with, else (a row of an earlier
+  // release) the one named by the claim of the node, as a move whose row write was lost leaves the
+  // recorded server behind, else the one its server's heartbeat reports.
+  private val RowOwner =
+    "COALESCE(n.node_protocol, (SELECT (c.assignment->>'nodeProtocol')::int " +
+      "FROM qodstate_fleet_server c WHERE c.assigned_node_id = n.node_id), " +
+      "(SELECT o.node_protocol FROM qodstate_fleet_heartbeat o WHERE o.name = n.server_name))"
+
+  // A row with no owner and no server is a Kubernetes one of an earlier release: adopted. IS TRUE,
+  // so that NOT of this holds for a row on a server that reports no protocol.
+  private val OwnRow: String = nodeOwner.fold("TRUE") { p =>
+    s"(($RowOwner = $p) OR ($RowOwner IS NULL AND n.server_name IS NULL)) IS TRUE"
+  }
+
+  // A release is present while its presence row `r` is fresh or one of its managers holds its node
+  // lock: presence writes can fail on their own, while the lock has its own session and ends with
+  // it. pg_locks splits the lock's bigint key into classid (high half) and objid.
+  private def releasePresent(graceSec: Int): String =
+    s"""(r.last_seen_at > now() - make_interval(secs => $graceSec) OR EXISTS (
+       |  SELECT 1 FROM pg_locks l WHERE l.locktype = 'advisory' AND l.objsubid = 1 AND l.granted
+       |    AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+       |    AND ((l.classid::bigint << 32) | l.objid::bigint)
+       |      = hashtext('${HaCoordinator.NodeLockKeyPrefix}' || r.node_protocol)::bigint))""".stripMargin
+
+  private val SelectNodes: String =
+    s"""SELECT n.node_id, n.host, n.port, n.token, n.role,
+       |       n.pid, n.pod_name, n.started_at, n.last_seen, n.max_concurrent, n.server_name,
+       |       t.id AS tenant_id, td.name AS tenant_db_name, p.name AS pool_name,
+       |       $RowOwner AS owner
+       |FROM qodstate_node n
+       |JOIN qodstate_pool p       ON p.id  = n.pool_id
+       |JOIN qodstate_tenant_db td ON td.id = p.tenant_db_id
+       |JOIN qodstate_tenant t     ON t.id  = td.tenant_id""".stripMargin
+
+  private def readOwnedNode(rs: ResultSet): (Option[Int], RunningNode) =
+    Option(rs.getObject("owner")).map(_.asInstanceOf[Number].intValue) -> readNode(rs)
+
+  override def otherReleaseNodes(poolId: String): Map[Option[Int], List[RunningNode]] =
+    if nodeOwner.isEmpty then Map.empty
+    else
+      withConn { c =>
+        val ps = c.prepareStatement(
+          s"$SelectNodes\nWHERE n.pool_id = ? AND NOT ($OwnRow)\nORDER BY n.node_id"
+        )
+        try
+          ps.setString(1, poolId)
+          val rs = ps.executeQuery()
+          try drain(rs)(readOwnedNode).groupMap(_._1)(_._2)
+          finally rs.close()
+        finally ps.close()
+      }
+
+  override def otherReleaseServing(
+      serverDeadAfterSec: Option[Long]
+  ): Map[String, OtherServing] =
+    if nodeOwner.isEmpty then Map.empty
+    else
+      withConn { c =>
+        c.setNetworkTimeout(_.run(), releaseTimeoutMs)
+        val alive = serverDeadAfterSec.fold("")(_ =>
+          "h.last_heartbeat_at > now() - make_interval(secs => ?) AND"
+        )
+        val ps = c.prepareStatement(
+          s"""SELECT n.pool_id, n.role, count(*) FILTER (WHERE NOT n.quarantined
+             |    AND (n.server_name IS NULL OR (
+             |      $alive h.node_state = 'running'
+             |      AND s.assigned_node_id = n.node_id
+             |      AND (n.node_protocol IS NULL OR h.node_protocol = n.node_protocol)))
+             |    AND (r.node_protocol IS NULL
+             |      OR ${releasePresent(ControlPlaneStore.PresenceGraceSec)})) AS serving,
+             |  array_agg(n.node_id) AS nodes,
+             |  p.dist_writeonly, p.dist_readonly, p.dist_dual,
+             |  NOT (t.disabled OR p.disabled OR p.suspended) AS in_use
+             |FROM qodstate_node n
+             |JOIN qodstate_pool p ON p.id = n.pool_id
+             |JOIN qodstate_tenant_db td ON td.id = p.tenant_db_id
+             |JOIN qodstate_tenant t ON t.id = td.tenant_id
+             |LEFT JOIN qodstate_fleet_heartbeat h ON h.name = n.server_name
+             |LEFT JOIN qodstate_fleet_server s ON s.name = n.server_name
+             |LEFT JOIN qodstate_release_presence r
+             |  ON r.node_protocol = $RowOwner
+             |WHERE NOT ($OwnRow)
+             |GROUP BY n.pool_id, n.role, p.id, t.id""".stripMargin
+        )
+        try
+          serverDeadAfterSec.foreach(ps.setLong(1, _))
+          val rs = ps.executeQuery()
+          try
+            drain(rs) { r =>
+              val target = RoleDistribution(
+                r.getInt("dist_writeonly"),
+                r.getInt("dist_readonly"),
+                r.getInt("dist_dual")
+              )
+              val ids  = r.getArray("nodes").getArray.asInstanceOf[Array[String]].toSet
+              val pool =
+                (r.getString("pool_id"), target, r.getBoolean("in_use") && target.total > 0)
+              pool -> (Role.valueOf(r.getString("role")), r.getInt("serving"), ids)
+            }.groupMap(_._1)(_._2)
+              .map { case ((poolId, target, inUse), byRole) =>
+                val counts  = byRole.map(r => r._1 -> r._2).toMap.withDefaultValue(0)
+                val serving = RoleDistribution(
+                  counts(Role.WriteOnly),
+                  counts(Role.ReadOnly),
+                  counts(Role.Dual)
+                )
+                poolId -> OtherServing(serving, byRole.flatMap(_._3).toSet, target, inUse)
+              }
+          finally rs.close()
+        finally ps.close()
+      }
+
+  private val presence = new PresenceSteadiness(nanoTime)
+
+  /** Whether another release's presence can be read for what it says: there has been no break in
+    * this manager's own writes, or they have been steady again for half a minute.
+    */
+  def presenceSettled: Boolean = presence.unbrokenOrSteadyFor(30.seconds)
+
+  /** Records, on the database clock, that a manager of this store's node protocol runs. Nothing in
+    * a store built without one. Once close() ran, the process is ending: a failure is not reported.
+    */
+  def touchPresence(): Unit = nodeOwner.foreach { p =>
+    try
+      withConn { c =>
+        c.setNetworkTimeout(_.run(), releaseTimeoutMs)
+        val ps = c.prepareStatement(
+          """INSERT INTO qodstate_release_presence (node_protocol, last_seen_at) VALUES (?, now())
+            |ON CONFLICT (node_protocol) DO UPDATE SET last_seen_at = now()""".stripMargin
+        )
+        try
+          ps.setInt(1, p)
+          ps.executeUpdate()
+          ()
+        finally ps.close()
+      }
+      presence.succeeded()
+    catch
+      case NonFatal(e) =>
+        presence.failed()
+        if !dataSource.isClosed then throw e
+  }
+
+  override def goneReleaseNodes(
+      serverDeadAfterSec: Option[Long],
+      graceSec: Int
+  ): List[(PoolKey, Option[Int], RunningNode)] =
+    if nodeOwner.isEmpty || !presence.steadyFor(120.seconds) then Nil
+    else
+      withConn { c =>
+        val gone = goneIn(c, serverDeadAfterSec, graceSec, only = None)
+        // The query may have waited out a break: what it read then says nothing either.
+        if presence.steadyFor(120.seconds) then gone else Nil
+      }
+
+  override def removeGoneServerNode(
+      nodeId: String,
+      serverDeadAfterSec: Option[Long],
+      graceSec: Int
+  ): Boolean =
+    nodeOwner.isDefined && presence.steadyFor(120.seconds) && inFleetTx { c =>
+      // The server row, then its heartbeat row, as releaseOrphanClaim locks them.
+      for table <- List("qodstate_fleet_server", "qodstate_fleet_heartbeat") do
+        queryOne(
+          c,
+          s"SELECT 1 FROM $table WHERE name = " +
+            "(SELECT server_name FROM qodstate_node WHERE node_id = ?) FOR UPDATE"
+        )(_.setString(1, nodeId))(_ => ())
+      val gone = goneIn(c, serverDeadAfterSec, graceSec, only = Some(nodeId)).nonEmpty &&
+        presence.steadyFor(120.seconds)
+      if gone then
+        releaseIn(c, nodeId)
+        deleteById(c, "qodstate_node", "node_id", nodeId)
+      c.commit()
+      gone
+    }
+
+  /** The condition of [[goneReleaseNodes]], for every row or for one. */
+  private def goneIn(
+      c: Connection,
+      serverDeadAfterSec: Option[Long],
+      graceSec: Int,
+      only: Option[String]
+  ): List[(PoolKey, Option[Int], RunningNode)] =
+    val silent =
+      serverDeadAfterSec.fold("")(_ =>
+        "OR (r.node_protocol IS NOT NULL AND h.last_heartbeat_at < now() - make_interval(secs => ?))"
+      )
+    val ps = c.prepareStatement(
+      s"""$SelectNodes
+         |LEFT JOIN qodstate_fleet_heartbeat h ON h.name = n.server_name
+         |LEFT JOIN qodstate_release_presence r
+         |  ON r.node_protocol = $RowOwner
+         |WHERE NOT ($OwnRow)
+         |  AND (r.node_protocol IS NULL OR NOT ${releasePresent(graceSec)})
+         |  AND (n.server_name IS NULL
+         |    OR h.name IS NULL
+         |    OR (n.node_protocol IS NOT NULL AND h.node_protocol IS DISTINCT FROM n.node_protocol)
+         |    $silent)
+         |  AND NOT EXISTS (SELECT 1 FROM qodstate_fleet_server o
+         |    LEFT JOIN qodstate_fleet_heartbeat oh ON oh.name = o.name
+         |    WHERE o.assigned_node_id = n.node_id AND o.name <> n.server_name
+         |      AND NOT (oh.node_protocol IS NOT DISTINCT FROM ${nodeOwner.fold("NULL")(_.toString)}
+         |        AND o.assignment->>'nodeProtocol' IS NULL))
+         |  ${only.fold("")(_ => "AND n.node_id = ?")}
+         |ORDER BY n.node_id""".stripMargin
+    )
+    try
+      serverDeadAfterSec.foreach(ps.setLong(1, _))
+      only.foreach(ps.setString(if serverDeadAfterSec.isDefined then 2 else 1, _))
+      val rs = ps.executeQuery()
+      try drain(rs)(readOwnedNode).map((owner, n) => (n.poolKey, owner, n))
+      finally rs.close()
+    finally ps.close()
+
   def upsertNode(n: RunningNode, poolId: String): Unit = withConn { c =>
     val ps = c.prepareStatement(
       """INSERT INTO qodstate_node
         |  (node_id, pool_id, host, port, token, role,
-        |   pid, pod_name, started_at, last_seen, max_concurrent, server_name)
-        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        |   pid, pod_name, started_at, last_seen, max_concurrent, server_name, node_protocol)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         |ON CONFLICT (node_id) DO UPDATE SET
         |  pool_id        = EXCLUDED.pool_id,
         |  host           = EXCLUDED.host,
@@ -996,7 +1222,8 @@ final class PostgresControlPlaneStore(
         |  started_at     = EXCLUDED.started_at,
         |  last_seen      = EXCLUDED.last_seen,
         |  max_concurrent = EXCLUDED.max_concurrent,
-        |  server_name    = EXCLUDED.server_name""".stripMargin
+        |  server_name    = EXCLUDED.server_name,
+        |  node_protocol  = EXCLUDED.node_protocol""".stripMargin
     )
     try
       ps.setString(1, n.nodeId)
@@ -1018,22 +1245,16 @@ final class PostgresControlPlaneStore(
       n.serverName match
         case Some(v) => ps.setString(12, v)
         case None    => ps.setNull(12, Types.VARCHAR)
+      nodeOwner match
+        case Some(v) => ps.setInt(13, v)
+        case None    => ps.setNull(13, Types.INTEGER)
       ps.executeUpdate()
     finally ps.close()
   }
 
   def listNodes(poolId: String): List[RunningNode] = withConn { c =>
-    val ps = c.prepareStatement(
-      """SELECT n.node_id, n.host, n.port, n.token, n.role,
-        |       n.pid, n.pod_name, n.started_at, n.last_seen, n.max_concurrent, n.server_name,
-        |       t.id AS tenant_id, td.name AS tenant_db_name, p.name AS pool_name
-        |FROM qodstate_node n
-        |JOIN qodstate_pool p       ON p.id  = n.pool_id
-        |JOIN qodstate_tenant_db td ON td.id = p.tenant_db_id
-        |JOIN qodstate_tenant t     ON t.id  = td.tenant_id
-        |WHERE n.pool_id = ?
-        |ORDER BY n.node_id""".stripMargin
-    )
+    val ps =
+      c.prepareStatement(s"$SelectNodes\nWHERE n.pool_id = ? AND $OwnRow\nORDER BY n.node_id")
     try
       ps.setString(1, poolId)
       val rs = ps.executeQuery()
@@ -1045,14 +1266,14 @@ final class PostgresControlPlaneStore(
   /** One statement, so the targets and the rows are of one snapshot. */
   override def reconcileView(): Option[ReconcileView] = withConn { c =>
     val ps = c.prepareStatement(
-      """SELECT p.id AS pool_id, p.dist_writeonly, p.dist_readonly, p.dist_dual,
+      s"""SELECT p.id AS pool_id, p.dist_writeonly, p.dist_readonly, p.dist_dual,
         |       n.node_id, n.host, n.port, n.token, n.role,
         |       n.pid, n.pod_name, n.started_at, n.last_seen, n.max_concurrent, n.server_name,
         |       t.id AS tenant_id, td.name AS tenant_db_name, p.name AS pool_name
         |FROM qodstate_pool p
         |JOIN qodstate_tenant_db td ON td.id = p.tenant_db_id
         |JOIN qodstate_tenant t     ON t.id  = td.tenant_id
-        |LEFT JOIN qodstate_node n  ON n.pool_id = p.id
+        |LEFT JOIN qodstate_node n  ON n.pool_id = p.id AND $OwnRow
         |ORDER BY p.id, n.node_id""".stripMargin
     )
     try
@@ -2421,7 +2642,7 @@ final class PostgresControlPlaneStore(
 
   /** Whether the database answers within 2 s. `isValid` sets that as the socket's timeout for this
     * one call; the URL sets none, so a plain query here could wait forever on a stalled socket, and
-    * the readiness probe waits for this call ([[ai.starlake.quack.ondemand.api.CachedDbHealth]]).
+    * the readiness probe waits for this call ([[ai.starlake.quack.ondemand.api.CachedCheck]]).
     */
   override def ping(): Boolean =
     try withConn(_.isValid(2))
@@ -2442,20 +2663,7 @@ final class PostgresControlPlaneStore(
         "SELECT id, tenant_id, tenant_db_id, name, size, dist_writeonly, dist_readonly, dist_dual, max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql, cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes, init_sql_trusted, split, statement_timeout_sec, statement_timeout_by_superuser, exports FROM qodstate_pool ORDER BY name",
         readPool
       ),
-      nodes = selectAll(
-        c,
-        """SELECT n.node_id, n.host, n.port, n.token, n.role,
-          |       n.pid, n.pod_name, n.started_at, n.last_seen, n.max_concurrent, n.server_name,
-          |       t.id           AS tenant_id,
-          |       td.name        AS tenant_db_name,
-          |       p.name         AS pool_name
-          |FROM qodstate_node n
-          |JOIN qodstate_pool p       ON p.id  = n.pool_id
-          |JOIN qodstate_tenant_db td ON td.id = p.tenant_db_id
-          |JOIN qodstate_tenant t     ON t.id  = td.tenant_id
-          |ORDER BY n.node_id""".stripMargin,
-        readNode
-      ),
+      nodes = selectAll(c, s"$SelectNodes\nWHERE $OwnRow\nORDER BY n.node_id", readNode),
       users = selectAll(
         c,
         "SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id, pat_max_ttl_sec FROM qodstate_user ORDER BY COALESCE(tenant, ''), username",
@@ -2941,21 +3149,24 @@ final class PostgresControlPlaneStore(
       """SELECT h.node_state,
         |  CASE WHEN h.node_token_sha256_at = h.last_heartbeat_at THEN h.node_token_sha256 END,
         |  COALESCE(h.last_heartbeat_at > s.claimed_at, false),
-        |  COALESCE(h.last_heartbeat_at < now() - make_interval(secs => ?), false)
+        |  COALESCE(h.last_heartbeat_at < now() - make_interval(secs => ?), false),
+        |  COALESCE(s.assignment->>'nodeProtocol' IS NULL AND h.node_protocol = ?, false)
         |FROM qodstate_fleet_heartbeat h JOIN qodstate_fleet_server s ON s.name = h.name
         |WHERE h.name = ? FOR UPDATE OF h""".stripMargin
     ) { ps =>
       deadAfterSec match
         case Some(d) => ps.setLong(1, d)
         case None    => ps.setNull(1, Types.BIGINT)
-      ps.setString(2, claim.server)
+      setNullableInt(ps, 2, nodeOwner)
+      ps.setString(3, claim.server)
     } { rs =>
       FleetServerStore.orphanReportReleases(
         claim,
         rs.getString(1),
         Option(rs.getString(2)),
         rs.getBoolean(3),
-        rs.getBoolean(4)
+        rs.getBoolean(4),
+        rs.getBoolean(5)
       )
     }.contains(true)
     val tracked =
@@ -4469,7 +4680,8 @@ object PostgresControlPlaneStore:
   def fromDefaultMetastore(
       meta: Map[String, String],
       tls: PgTls = PgTls.fromEnv(),
-      patCeilingSec: Long = PatStore.NoCeiling
+      patCeilingSec: Long = PatStore.NoCeiling,
+      nodeOwner: Option[Int] = None
   ): PostgresControlPlaneStore =
     def required(k: String): String =
       meta
@@ -4487,7 +4699,8 @@ object PostgresControlPlaneStore:
       PgJdbcUrl.build(host, port, db, tls),
       user,
       pass,
-      patCeilingSec = patCeilingSec
+      patCeilingSec = patCeilingSec,
+      nodeOwner = nodeOwner
     )
 
   // ---------------- PoolCohort JSON ----------------

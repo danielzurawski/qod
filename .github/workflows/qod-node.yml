@@ -26,8 +26,8 @@ name: qod-node
 #     asset the launchers download: too large to bundle in the jar.
 #
 # The DuckDB version is read from project/Versions.scala, like the quackwire workflow. release.yml,
-# snapshot.yml, quack-node-snapshot.yml, one-image.yml and nightly.yml call this workflow
-# (workflow_call) for the binaries they bundle and the Windows assets they publish (the callers
+# snapshot.yml, quack-node-snapshot.yml, one-image.yml, nightly.yml and upgrade.yml call this
+# workflow (workflow_call) for the binaries they bundle and the Windows assets they publish (the callers
 # upload them: this workflow only reads the repository). A push to main runs it through snapshot.yml,
 # so its own push trigger leaves main out; on a branch it runs where its paths change
 # (scripts/dev/fetch-qod-node-binaries.sh takes the artifacts of such a run, or of the newest run

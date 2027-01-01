@@ -163,3 +163,5 @@ databaseChangeLog:
       file: db/changelog/0078-bootstrap-once.yaml
   - include:
       file: db/changelog/0079-export-signed-in-links.yaml
+  - include:
+      file: db/changelog/0080-node-protocol.yaml

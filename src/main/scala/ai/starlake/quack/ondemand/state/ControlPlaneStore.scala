@@ -7,7 +7,9 @@ import ai.starlake.quack.model.{
   MaintenancePolicy,
   MaintenanceRun,
   Pool,
+  PoolKey,
   ReapedRun,
+  RoleDistribution,
   RunCounters,
   RunningNode,
   SnapshotTag,
@@ -23,6 +25,24 @@ import ai.starlake.quack.model.{
 import io.circe.Json
 
 import scala.concurrent.duration.FiniteDuration
+
+/** A pool other releases have nodes of: how many serve, by role, and the ids of all of them, with
+  * the pool's stored target and whether it is in use (enabled, its tenant too, not suspended, a
+  * target over zero), all read at once.
+  */
+final case class OtherServing(
+    serving: RoleDistribution,
+    nodes: Set[String],
+    target: RoleDistribution,
+    inUse: Boolean
+)
+
+object ControlPlaneStore:
+
+  /** A release whose presence row is older than this no longer counts as serving, and counts as
+    * gone.
+    */
+  val PresenceGraceSec = 120
 
 /** Per-entity persistence for the normalized control plane (`qodstate_tenant`,
   * `qodstate_tenant_db`, `qodstate_pool`, `qodstate_node`) plus the RBAC graph (`qodstate_user`,
@@ -314,13 +334,71 @@ trait ControlPlaneStore:
     */
   def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean
 
+  /** The node protocol this store's rows are written with and filtered by, on a runtime several
+    * managers can share; None owns every row.
+    */
+  def nodeOwner: Option[Int] = None
+
+  /** The pool's node rows this manager owns: those of its node protocol, a store built without one
+    * (the local runtime) owning every row. The owner of a row is the protocol it was written with,
+    * else the one the claim of its node names, else the one its server's heartbeat reports. A row
+    * with none of them and no server (a Kubernetes row of an earlier release) is owned by every
+    * manager. [[snapshot]] lists the same rows. Every method keyed by a node id, and
+    * [[deleteNodesForPool]], reaches any release's row.
+    */
   def listNodes(poolId: String): List[RunningNode]
 
-  /** Every pool's target and node rows, read together, which reconcile reads before it takes any
-    * pool's lock. None from a store that cannot answer them in one read: every pool then takes the
-    * full repair.
+  /** Every pool's target and the node rows [[listNodes]] lists, read together, which reconcile
+    * reads before it takes any pool's lock. None from a store that cannot answer them in one read:
+    * every pool then takes the full repair.
     */
   def reconcileView(): Option[ReconcileView] = None
+
+  /** The pool's node rows of other releases, grouped by their owner (None: a server that reports no
+    * node protocol). Empty in a store built without a node protocol.
+    */
+  def otherReleaseNodes(poolId: String): Map[Option[Int], List[RunningNode]] = Map.empty
+
+  /** Per pool id, the nodes of other releases that still serve, counted by role, and what the pool
+    * asks for. A fleet node: its server's heartbeat is younger than `serverDeadAfterSec` (None: of
+    * any age, as silence alone never calls a server dead), reports the node running under the
+    * protocol the row was written with, and still holds that node's claim. On every runtime, the
+    * owner is present: its presence row, when it has one, is younger than
+    * [[ControlPlaneStore.PresenceGraceSec]], or one of its managers holds its node lock. An owner
+    * with no presence row (an earlier release) is counted. A pool where none serves is listed with
+    * zero, so that a report that is wrong for a moment does not hide the other release.
+    */
+  def otherReleaseServing(serverDeadAfterSec: Option[Long]): Map[String, OtherServing] =
+    Map.empty
+
+  /** The node rows of other releases whose node is gone or may be, with their pool and owner. None
+    * while the owner's presence row is at most `graceSec` old or one of its managers holds its node
+    * lock: that release handles its own nodes. Else a row with no server is a candidate only, and
+    * the caller must see that its runtime no longer has the node: silence never proves a pod
+    * unused. A fleet row is gone when its server has no heartbeat record, reports another protocol
+    * than the row was written with, or has been silent longer than `serverDeadAfterSec` (None:
+    * silence alone never tells) and the owner has a presence row: an earlier release writes none,
+    * so nothing tells that its managers stopped, and a silent server may still serve theirs. Not
+    * gone when another server holds its claim: it was moving there when its manager stopped. That
+    * claim protects the row, unless its server reports this manager's protocol and the assignment
+    * names none (an earlier release wrote it). A fleet node whose managers are gone but whose
+    * server still runs it is not gone, so a rollback finds it running. Empty until this manager's
+    * own presence writes have been steady for two minutes.
+    */
+  def goneReleaseNodes(
+      serverDeadAfterSec: Option[Long],
+      graceSec: Int = ControlPlaneStore.PresenceGraceSec
+  ): List[(PoolKey, Option[Int], RunningNode)] = Nil
+
+  /** Releases the claim of a fleet node and deletes its row, only if [[goneReleaseNodes]] still
+    * names it once its server can no longer report: a server back in between keeps both. True when
+    * it was removed.
+    */
+  def removeGoneServerNode(
+      nodeId: String,
+      serverDeadAfterSec: Option[Long],
+      graceSec: Int = ControlPlaneStore.PresenceGraceSec
+  ): Boolean = false
 
   def deleteNode(nodeId: String): Unit
 

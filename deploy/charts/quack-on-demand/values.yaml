@@ -147,6 +147,9 @@ probes:
     timeoutSeconds: 5
     failureThreshold: 5
   readiness:
+    # /ready asks only Postgres. /ready/nodes also asks that a pool can take a query and, while
+    # another release serves the same pools, that this one has caught up with it.
+    path: /ready
     initialDelaySeconds: 5
     periodSeconds: 5
     timeoutSeconds: 3

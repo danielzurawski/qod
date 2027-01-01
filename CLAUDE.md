@@ -367,7 +367,7 @@ served SQL on), Kubernetes pods and Services name the
 two ports `quack` and `exchange`, `qod fleet join` refuses a qod-node without it and passes the port on
 (fleet servers must reach each other on both ports; the single-host deploy spaces its workers two ports
 apart), and the chart opens `networkPolicy.nodeExchangePort` between node pods.
-Restart every node after upgrading. What a principal may do is decided on
+Replace every node after upgrading. What a principal may do is decided on
 the node (below).
 
 A handle lives 60 s and the node checks it at each bind, so a write that may run long sends one PREPARE
@@ -960,11 +960,11 @@ is closed or expired (`ExchangeStore::Holding`); system
 principal only, a superuser gets `QoD: function qod_authz_stats is superuser-only` and a tenant user
 the parse screen's `QoD: table function qod_authz_stats is not available to non-superusers`). Every
 replica's health probe reads it after the canary (`NodeAuthzStats`; a failed read keeps the node
-healthy and logs at DEBUG), but only the HA leader exports `qod_node_authz_<counter>_total{tenant,
+healthy and logs at DEBUG), but only each release's node leader exports `qod_node_authz_<counter>_total{tenant,
 pool, node}` (the seven counters plus `verdict_cache_evictions`, from deltas, a lower value counting
 as a node restart) and the gauges `qod_node_authz_verdict_cache_size`,
 `qod_node_authz_credential_sets_size`, `qod_node_exchange_runs` and `qod_node_exchange_partitions`
-(`NodeAuthzStats.SizeGauges`, `MetricsBindings`, `isLeader`; a single manager always
+(`NodeAuthzStats.SizeGauges`, `MetricsBindings`, `leadsNodes`; a single manager always
 leads), on Prometheus scrapes only, after a node's first healthy probe tick. `screen_calls` includes
 the manager's own statements (preludes, the probe's reads). `QOD_AUTHZ_HANDLE_CONTEXTS_MAX`
 (`quack-on-demand.nodeAuthz.handleContextsMax`, default 200000, boot refuses below 1000) bounds the
@@ -1462,7 +1462,8 @@ band; writers are never touched and scale-in stops at `minNodes` (zero stays
 hibernation's job). Load signal: StatementExecuted -> per-pool 1-minute buckets
 (`PoolLoadStats`) flushed upsert-add by every replica to `qodstate_pool_load`;
 the HA leader decides (`Autoscale.decide`, pure) and acts through
-`PoolSupervisor.scale(reason = "autoscale")`, so quota gating applies. Config
+`PoolSupervisor.scale(reason = "autoscale")`, so quota gating applies. With HA, no decision is taken
+for a pool another release serves ("Node ownership"). Config
 under `quack-on-demand.autoscale` (env `QOD_AUTOSCALE_*`); `enabled` (default
 true, env `QOD_AUTOSCALE_ENABLED`) is the manager-wide kill switch and the sweep
 is inert without a band anyway. `minNodes == maxNodes` is a legal band that holds
@@ -1991,10 +1992,14 @@ and its load average beside the CSV.
 ### HA mode (opt-in, Kubernetes or fleet)
 
 `QOD_HA_ENABLED=true` (helm: `replicaCount > 1`) runs N active-active managers.
-All replicas serve REST + FlightSQL; one holds a Postgres session advisory lock
-(`HaCoordinator`) and runs the singleton duties (reconcile respawns, bootstrap,
-`qod serve` provisioning, DuckLake init, revoked-jti purge). Each acquisition of the lock starts a
-new leadership term (`HaCoordinator.leaderTerm`, this replica's own count of its wins). The lock
+All replicas serve REST + FlightSQL, and `HaCoordinator` elects two leaders with Postgres session
+advisory locks on one connection. The manager lock (`qod-manager-leader`, `isLeader`) runs the
+singleton duties on the shared store (revoked-jti and telemetry purges, maintenance, mail, sweeps,
+autoscale, hibernation, module singletons). The node lock (`qod-node-leader-<node protocol>`,
+`leadsNodes`, one holder per release group, see "Node ownership" below) runs the leader duties
+(bootstrap, `qod serve` provisioning, DuckLake init, reconcile respawns) and exports the per-node
+authz counters. Each acquisition of a lock starts a new leadership term (`leaderTerm` /
+`nodeLeaderTerm`, this replica's own count of its wins). The lock
 sessions (the coordinator's and each `PgPoolLocker` acquisition's) take every bound from
 `LockSession` (`ondemand/ha/`, #407), all multiples of the HA tick `QOD_LEADER_RETRY_SEC` (1 to 60;
 HA refuses to boot otherwise, as 0 left them unbounded), applied by `SET`, never the `options`
@@ -2153,6 +2158,88 @@ reconcile reads the other's node as dead, since the pid in the row is of another
 and restarts it (#593). `LocalQuackBackend.stopStray`, which reconcile hands the row before each
 replacement, logs an ERROR when the row's token is not the one it holds, as only another manager
 wrote such a row. It holds none after a restart, so the row of an earlier manager logs nothing.
+
+**Node ownership.** On a fleet or Kubernetes (`RuntimeType.isMultiManager`) a node belongs to the
+node protocol of the manager that started it (`qodstate_node.node_protocol`, Liquibase `0080`;
+`PostgresControlPlaneStore.nodeOwner`, else what the claim of the node names, else what its server's
+heartbeat reports; a row with none of them and no server is adopted). `listNodes` and `snapshot`
+return the manager's own rows only, so two releases of different protocols sharing a control plane
+never route to, heal or stop each other's running nodes; methods keyed by a node id stay unfiltered.
+Protocols are compared for equality only. The local runtime has no owner and writes NULL. `ControlPlaneStore.nodeOwner` is the one
+source: the supervisor and the Kubernetes backend read it from the store. `otherReleaseNodes`,
+`otherReleaseServing`, `goneReleaseNodes` and `listQuarantinedNodeIds` (ids only) are the reads that
+reach other releases' rows. A fleet heartbeat from a server of another protocol that holds a claim is
+answered `409 other_release` (claim kept, heartbeat recorded); a claim made for another protocol than
+the server now reports is released. So is one that names no protocol (0.20.0 or earlier made it) once
+its server reports this manager's: nodes may have been started in place of its own, and handed back it
+would come on top of them (`FleetInPlaceUpgradeSpec`). A withheld claim is always a refusal, never an
+answer with no assignment, so a manager that names a node protocol in the reply answers "no assignment" to a server
+of another protocol only when the store holds no claim for it: the join process acts on that answer
+from any manager that names one, and ignores it from one that names none (0.20.0 or earlier, which
+also withholds an assignment it holds), keeping its node and retrying after 0.2 to 2 s. A server left
+with no claim therefore stops its node once any manager that names one answers, of its release or not.
+`FleetQuackBackend.isAlive` and `liveNodeIds` count only servers that report this manager's protocol,
+and on Kubernetes `liveNodeIds` lists no pod with another protocol's label, so a repair pass
+(`stopUnrecorded`) never stops another release's node. A pool delete asks `liveNodeIdsOfAllReleases`.
+`discoverExisting` and `releaseAbandonedClaims` judge only claims on servers of this protocol: a
+maintenance or merge node of another release has no row either, and may be running.
+
+**Presence and gone releases.** Presence is a lease: a release whose managers are all silent for
+120 s, with none holding its node lock (`pg_locks`), is treated as gone, and another release then
+removes what is gone of its nodes: on a fleet the
+nodes of its servers that are silent too or moved, on Kubernetes only the rows of pods that no longer
+exist. No release removes a running pod of another by itself, as silence never proves a pod unused and
+no database lock fences a pod delete. Ages are read on the database clock, as
+server heartbeats are. `qodstate_release_presence` holds one row per protocol, touched every
+10 s by `PresenceHeartbeat` until the process ends. `PresenceSteadiness` tracks this manager's own
+writes: a failed write, or more than 20 s between two, is a break, as after a database outage every
+timestamp of another release is old. `goneReleaseNodes` is empty until the writes have been steady for
+120 s, so a manager that just started removes nothing for two minutes. A release whose presence is at
+most 120 s old, or one of whose managers holds its node lock, handles its own nodes. The lock counts
+because presence writes can fail on their own; its `LockSession` ends 8 ticks after the server last
+heard from the manager. Else a row with no server is a candidate, and a fleet row is
+gone when its server has no heartbeat record, reports another protocol than the row was written with, or has been
+silent longer than `max(heartbeatTimeoutSec, reassignAfterSec)`. Silence never counts with
+`reassignAfterSec = -1`, nor for a release with no presence row (0.20.0 or earlier): its managers may
+still run and use the server, so only `qod fleet remove` or a report of another protocol frees that
+node. A fleet row whose claim another server holds is not gone, unless that server
+reports this manager's protocol and the assignment names none (an earlier release wrote it). Such an
+assignment with no node row is abandoned: each reconcile releases it once older than the startup
+timeout, even while its server reports it running (`releaseAbandonedClaims`), as no start of this
+release asks for that node id again. The node leader, at each reconcile, takes each under its pool's lock,
+reading again before each one, and stops no pod. A row with no server goes only after
+`QuackBackend.removeAbsent` finds nothing of its name (on Kubernetes by namespace and name, whatever the labels, as the releases' `podLabel` may differ), which also clears its Service and
+Secrets. A fleet row goes through `ControlPlaneStore.removeGoneServerNode`: one transaction locks the
+server row, then its heartbeat row, judges the node again, and releases the claim and deletes the row
+together. A node that cannot be removed keeps its row for the next pass.
+
+**Across releases.** The supervisor writes the protocol into each new node id
+(`quack--<tenant>--<db>--<pool>--p<protocol>--<index>`; the index stays last and the hashed form stays
+within 63; the local runtime keeps the ids without it). A scale or a pool stop also stops the other
+releases' nodes over the new target, per role, without draining them, and a pool delete removes all of
+them. A scale or a pool stop keeps the row of another release's node whose
+stop fails. A stop of a suspended pool also
+stops the nodes of its own release that rows still name: another release's suspend drains only its own.
+`otherReleaseServing` leaves out quarantined nodes. It counts a fleet node only while its server's
+heartbeat is younger than the age that makes it dead (any age with `reassignAfterSec = -1`), reports it
+running and still holds its claim, and on every runtime while the owner is present: its presence row,
+when it has one, is younger than 120 s, or one of its managers holds its node lock. Autoscale takes
+no decision for a pool another release serves (one
+WARN per change), and with HA none at all while this manager's presence writes are not steady. Its
+scale also never stops another release's node (`trimOtherReleases = false`), as another release may
+serve the pool by the time it acts.
+
+**Takeover (`ReleaseTakeover`).** With HA, `/ready/nodes` also answers 503 until, for reads and for
+writes (a dual node serves both, as routing counts it), every pool in use and not suspended has at
+least `min(what other releases serve, target)` routable nodes of this release. It is judged only while
+the ordinary readiness holds, and once met it is latched for the life of the process. One census can
+mislead for a moment (a late heartbeat, a node just stopped, a presence row about to be renewed), so
+once the census named a pool with another release's nodes, serving or not, every check must say yes for
+30 s before it is latched. A no, a failed read or a new node of another release (it may not
+count as serving yet) starts that time again. A probe that already fails on the database
+ping does not ask, so it neither counts nor starts it again. After a break in its own presence writes a manager cannot latch until they have been steady for 30 s. The target and the pool's
+flags come with the census, not from the cache. Without HA there is no wait. The check is cached
+(`CachedCheck`, one reader at a time, about once a second), and a failed read is "not ready".
 
 ### `qod serve` boot provisioning (`ServeProvisionHook`)
 
@@ -2859,24 +2946,26 @@ When the username itself is in email format, `email` is auto-set to it and immut
 
 `KubernetesQuackBackend` creates one Pod + one Service per node, plus up to four Secrets, all delivered as files of ONE read-only projected volume `qod-node-secrets` (mode 0400, which kubelet turns into 0440 group `fsGroup`, mounted at `/var/run/qod-secrets` = the pod's `QOD_SECRETS_DIR`), never as env vars or `secretKeyRef`s:
 - **Per-pod token Secret** `qod-token-${nodeId}`. Holds the manager-minted bearer (`QOD_NODE_TOKEN`) the manager presents on calls to that pod's `/quack` endpoint, the node's key (`authzKey`, projected as the file `QOD_NODE_AUTHZ_KEY`), derived from the node-key secret and the node id so every start writes the same one, and a fresh init nonce on every write (`initNonce`, projected as `QOD_INIT_NONCE`). The pod's plain env carries its id as `QOD_NODE_ID` (not a secret; a metastore entry of that name is dropped). `discoverExisting` reads the Secret on manager restart to repopulate the in-memory token cache, so adopted pods don't 401 after a redeploy.
-- **Per-pool federation Secret** `qod-fedsql--${tenant}--${tenantDb}--${pool}` (each name as a node id reads it). Holds the resolved federation SQL (`spec.extraSetupSql`) and the tenant-db's and the pool's initSql, each under the file name its trust gives it and only when non-empty; a pod projects only the keys of its own spec, so a pod started for a trusted text never reads a later untrusted one as trusted. GC'd when the last pod of the pool stops; rotation = update the Secret once, restart pods.
+- **Per-pool federation Secret** `qod-fedsql--${tenant}--${tenantDb}--${pool}--p${protocol}` (each name as a node id reads it). Holds the resolved federation SQL (`spec.extraSetupSql`) and the tenant-db's and the pool's initSql, each under the file name its trust gives it and only when non-empty; a pod projects only the keys of its own spec, so a pod started for a trusted text never reads a later untrusted one as trusted. GC'd when the last pod of the pool stops; rotation = update the Secret once, restart pods.
 - **Per-pod object-store Secret** `qod-store-${nodeId}` when `spec.objectStoreSql` is non-empty.
-- **Per-pool node-env Secret** `qod-nodeenv--${tenant}--${tenantDb}--${pool}` (each name as a node id reads it). Holds the sensitive metastore values, `TenantDb.NodeSecretEnvKeys` = `pgPassword` + `encryptionKey`, plus the manager's own object-store credentials (`NodeSecretFiles.CloudCredKeys`, formerly forwarded as plain env). The Secret keeps a key's spelling (`PgPassword`); the volume item maps it to the canonical file name. The volume items and the Secret's contents derive from ONE filtered map. GC'd with the last pod of the pool.
+- **Per-pool node-env Secret** `qod-nodeenv--${tenant}--${tenantDb}--${pool}--p${protocol}` (each name as a node id reads it). Holds the sensitive metastore values, `TenantDb.NodeSecretEnvKeys` = `pgPassword` + `encryptionKey`, plus the manager's own object-store credentials (`NodeSecretFiles.CloudCredKeys`, formerly forwarded as plain env). The Secret keeps a key's spelling (`PgPassword`); the volume item maps it to the canonical file name. The volume items and the Secret's contents derive from ONE filtered map. GC'd with the last pod of the pool.
 
-The labels `quack-tenant`, `quack-tenant-db` and `quack-pool` hold the name as it is, or `qod.<name>.qod` when a label value could not hold it (`PoolLabelValue`: `__merge`, `__maint`, `__br_<id8>`, any older name with `_` at either end, which an API server answers with a 422), everywhere they are written, selected on and read back. A node id is a Service name and the `quack-node-id` label, both at most 63 characters: on every runtime, `PoolSupervisor.nodeId` composes `quack--<tenant>--<db>--<pool>--<index>`, each name lowercase with `_` as `-`. Past 63, or with a name the rule below refuses, it keeps its start, with anything outside `[a-z0-9-]` read as `-`, and ends `-<hash>-<index>`, the hash being 16 hex characters of a SHA-256 of the tenant, tenant-db, pool and index as given, joined by a NUL (Postgres stores no NUL, so no name holds one). The index stays last because `MissingSlots` and `placementForNodeId` read it; a plain id has `--` before it and a hashed one a hex digit, so the two never meet. A branch's id is always hashed, its names holding `__`. A per-pool Secret is `<prefix>--<tenant>--<db>--<pool>`, or that first id's hash when it was hashed (`KubernetesQuackBackend.perPoolSecretName`). Only a fresh slot's id is composed; a node with a row keeps the id in it, so a node an earlier release started keeps `quack-<tenant>-<db>-<pool>-<index>`, past 63 too on the local and fleet runtimes, and `NodeCalls.MaxNodeIdLength` stays 255. Such a pod reads its per-pool Secrets under the old names until the manager next starts it (a container restart is not that): they stay until no pod in the namespace reads them, collected at each `start`, each `stop` and at boot in `discoverExisting` (`legacyPerPoolSecretName`, `collectLegacySecrets`). A merge node's id holds neither name and stays within 35; a maintenance node's cuts the database's name to stay within 63.
+The labels `quack-tenant`, `quack-tenant-db` and `quack-pool` hold the name as it is, or `qod.<name>.qod` when a label value could not hold it (`PoolLabelValue`: `__merge`, `__maint`, `__br_<id8>`, any older name with `_` at either end, which an API server answers with a 422), everywhere they are written, selected on and read back. A node id is a Service name and the `quack-node-id` label, both at most 63 characters: on every runtime, `PoolSupervisor.nodeId` composes `quack--<tenant>--<db>--<pool>--<index>`, each name lowercase with `_` as `-`. Past 63, or with a name the rule below refuses, it keeps its start, with anything outside `[a-z0-9-]` read as `-`, and ends `-<hash>-<index>`, the hash being 16 hex characters of a SHA-256 of the tenant, tenant-db, pool and index as given, joined by a NUL (Postgres stores no NUL, so no name holds one). On a fleet or Kubernetes the node
+protocol is part of both forms: a plain id is `quack--<tenant>--<db>--<pool>--p<protocol>--<index>`,
+and the hash covers `p<protocol>` after the index. The index stays last because `MissingSlots` and `placementForNodeId` read it; a plain id has `--` before it and a hashed one a hex digit, so the two never meet. A branch's id is always hashed, its names holding `__`. A per-pool Secret is `<prefix>--<tenant>--<db>--<pool>--p<protocol>`, the pool part being that first id's hash when it was hashed (`KubernetesQuackBackend.perPoolSecretName`). Pods and per-pool Secrets carry the label `quack-node-protocol`, and a release never rewrites a Secret another release's pods read. Node ids carry the protocol too (see "Node ownership"). Only a fresh slot's id is composed; a node with a row keeps the id in it, so a node an earlier release started keeps `quack-<tenant>-<db>-<pool>-<index>`, past 63 too on the local and fleet runtimes, and `NodeCalls.MaxNodeIdLength` stays 255. Such a pod reads its per-pool Secrets under the old names until the manager next starts it (a container restart is not that): they stay until no pod in the namespace reads them (`collectUnread`; the unversioned `--` names, which 0.20.0 writes, count as old too). A `start` collects the pool's old-named ones, a `stop` also every release's that no pod reads (keeping this release's while the pool has pods), and the leader's discover step, under each pool's lock, every one that no pod reads (`PoolSupervisor.collectUnreadCredentials`). A merge node's id holds neither name and stays within 35; a maintenance node's cuts the database's name to stay within 63.
 
 **The rule on names.** A new tenant, database or pool name, read lowercase with `_` as `-`, holds no `--` and neither starts nor ends with `-` (`Names.readsAsOneField`), so `--` splits a plain id back into its key and two pools can never read alike. A new tenant or database name holds only letters, digits and `_` (`Names.tenantNameRefusal`, `databaseNameRefusal`), and a new pool name is 1..63 letters, digits, `_` or `-`, starting with a letter (`Names.poolNameRefusal`). `Names.newCreateCouldMake`, the three together, is the one condition of a plain id and of what a manifest import reports: each name's own rule, short of what a create adds in composing a database's name (the tenant's prefix, not being the tenant's name). A rule narrowing what a new name may hold for another reason goes at the create it applies to, not in those refusals, where every stored key holding such a name would start hashing: a new tenant's letters-and-digits rule (`Names.normalizeTenantId`, which keeps two tenants from composing one database name) is one, and lives in `PoolSupervisor.createTenant` only. A pool can hold `-`, so `PoolSupervisor.createPool` refuses a pool whose converted name another pool of its database has, read from the store under a lock on the converted name: `409 pool_reads_alike`, naming it. The rule lives in the supervisor's three create functions, so REST, MCP, `qod serve` provisioning and the hosted signup, which calls the supervisor directly, all meet it: `400 invalid_id` for a tenant, `400 invalid_name` for a database or a pool. The SQL dialect and SCIM create none of these. The manager's own names hold `__` by design and are made by paths that do not ask: `createPool(internalName = true)` and `registerBranchTenantDb`; no request reaches them. Nothing stored is refused: an update never renames, and a manifest import keeps importing a name a new create would refuse, a database holding `-` included, with one ERROR per name (`ManifestImporter.namesANewCreateWouldRefuse`), so a backup always restores. A fresh slot of a key holding such a name takes the hash form; no stored id moves. Pools that already read alike get no boot report. `qodstate_node.node_id` is the primary key and `upsertNode` moves the row, so such a pair held one row per id, and at the first boot a node with a row keeps its id while a pool left with none starts in the new form (fleet: once a server is free). On Kubernetes a running pod keeps reading the old-named Secrets, whoever last wrote them, until the manager next starts it; a container restart is not that. Two pools of one database that differ only by `_` and `-` read alike in the new form too: on the local and fleet runtimes a fresh slot of the one on a stored id takes the other's id and they restart each other as before, and on Kubernetes each start writes the per-pool Secrets both read. Only recreating one under another name ends it, and on Kubernetes the other's nodes then need a restart, since deleting the first removes the Secrets they share. A label value past 63 characters still gets a 422: a name made before the rule with `_` at either end past 55 characters once wrapped, or a pool name past 63. So does a name holding anything a label value cannot hold, a space or a `/` among them, which `PoolLabelValue`'s wrap does not cure: such a pool's node id is valid, and it still cannot start on Kubernetes.
 
 All referenced Secrets must exist BEFORE pod create (kubelet will not start a pod whose volume references a missing Secret), so `start(spec)` runs `ensureTokenSecret`, `ensureFederationSecret`, `ensureNodeEnvSecret` and `ensureObjectStoreSecret` first, then creates the pod. A pool's starts run side by side, so the two per-pool Secrets are written under a lock picked by their name (`writeSecret`). The node image entrypoint passes only the port. The mounted files stay readable inside the pod by a node user with unrestricted SQL (a superuser; tenant users' file reads are decided on the node), and nothing bounds what that credential reaches yet: a database without its own metastore credentials inherits `QOD_PG_USER` / `QOD_PG_PASSWORD`, the control plane's login, so one read opens the `qod` database and every tenant's catalog (and the Postgres server itself when that login is a superuser). The per-database least-privilege Postgres role (docs/superpowers/specs/2026-10-11-node-least-privilege-pg-role-design.md) would bound it, but is design only. Interim mitigation: tenant users cannot read the mounted files (the node refuses every file outside a tenant's authorized folders and the user's own S3 scopes to non-superusers, on every pool; per-pool lockdown and `QOD_NODE_LOCKDOWN` are gone, and a set `QOD_NODE_LOCKDOWN` refuses boot), and in the Helm chart `postgres.user` has no default (the chart `required`s it and documents a non-superuser `CREATEDB` role). The chart also `required`s `admin.password` or `admin.existingSecret` (nobody could log in otherwise: the manager has no static API key) and `fail`s on a non-empty `apiKey` value (an all-empty block left in an older values file passes).
 
-**Upgrading:** pods created by an earlier manager keep their old env shape and are NOT migrated in place. Restart every node after upgrading, for example by scaling each pool down and back up.
+**Upgrading:** pods created by an earlier manager keep their old env shape and are NOT migrated in place. Restart every node after upgrading, for example by scaling each pool down and back up, unless the upgrade already replaced them with new pods (two releases that have node ownership and differ in node protocol).
 
 ### Fleet backend (bare servers, no Kubernetes)
 
 `QOD_RUNTIME_TYPE=fleet` plus `QOD_FLEET_JOIN_TOKEN` and `QOD_INTERNAL_URL` (boot refuses without it: each replica's own plain `http://` address on the servers' private network, which every node calls for its verdicts). Linux/macOS servers join by running
 `qod fleet join` (`cli/src/qod_cli/fleet_join.py`, a long-running process), which heartbeats `POST /api/fleet/heartbeat` (header
 `X-Fleet-Token`, public at the guard only in fleet mode; the handler checks the token) and
-runs the one node the reply assigns (its token and node key `authzKey` as secret files, its id as `QOD_NODE_ID`, a fresh `QOD_INIT_NONCE` minted per start, the tenant-db's and pool's initSql as `tenantDbInitSql` / `tenantPoolInitSql` files with their trust flags; the manager's own cpu/memory SETs ride `resourceSql`, which replaced `dbInitSql`) via the bundled spawn script, bound to `QOD_NODE_BIND`. Servers must run the manager's qod release: an older join process does not know the split assignment. The heartbeat reports the join's node protocol (`nodeProtocol`, `qodstate_fleet_heartbeat.node_protocol`, Liquibase `0073`), and a server reporting another one or none is never claimed (`FleetServerStore.RequiredNodeProtocol`, `ClaimMiss.NoneUpgraded`, pending reason `none_upgraded`, the most pressing) nor handed the assignment it holds in a heartbeat reply.
+runs the one node the reply assigns (its token and node key `authzKey` as secret files, its id as `QOD_NODE_ID`, a fresh `QOD_INIT_NONCE` minted per start, the tenant-db's and pool's initSql as `tenantDbInitSql` / `tenantPoolInitSql` files with their trust flags; the manager's own cpu/memory SETs ride `resourceSql`, which replaced `dbInitSql`) via the bundled spawn script, bound to `QOD_NODE_BIND`. Servers must run the release of the manager that assigns them (two releases can share the fleet during an upgrade, see "Node ownership"): an older join process does not know the split assignment. The heartbeat reports the join's node protocol (`nodeProtocol`, `qodstate_fleet_heartbeat.node_protocol`, Liquibase `0073`), and a server reporting another one or none is never claimed (`FleetServerStore.RequiredNodeProtocol`, `ClaimMiss.NoneUpgraded`, pending reason `none_upgraded`, the most pressing) nor handed the assignment it holds in a heartbeat reply (`409 other_release`, see "Node ownership").
 The manager's default store travels in the assignment too (issue #285), as on Kubernetes: for a node whose database has no store of its own (`objectStoreSql` empty), each heartbeat reply carries the manager's non-empty `CloudCredKeys` values as `storeSecrets` (secret files on the server) and its `CloudSettingKeys` values as `storeEnv` (laid over the node's environment), derived per reply by `NodeSecretFiles.managerStore` from the replica's own environment and never stored in the control plane, so every HA replica must hold the same `QOD_S3_*` and `QOD_AZURE_*` (DuckLake init already needs the S3 keys). `QOD_FLEET_NODE_S3_ENDPOINT` (`quack-on-demand.fleet.nodeS3Endpoint`) replaces `QOD_S3_ENDPOINT` there, the store as servers reach it, like `QOD_FLEET_NODE_PG_HOST`. `qod fleet join` takes only those names from the two maps (any other is dropped with a WARN once per pool and key) and never reads `QOD_S3_*`, `QOD_AZURE_*` or `QOD_GCS_*` from its own environment: one WARN at start names any it still holds. A rotated key reaches a server on its next heartbeat; a running node keeps the secret it started with until it restarts. An older manager sends neither map, so its nodes get no store keys from a current join.
 Two tables: `qodstate_fleet_server` (identity, assignment; locked by claims) and
 `qodstate_fleet_heartbeat` (server-reported state and capacity; rewritten every interval, never
@@ -2924,7 +3013,8 @@ the store's clock; never with `QOD_FLEET_REASSIGN_AFTER_SEC=-1`, where only a dr
 claim), the threshold at which reconcile moves a dead server's pool nodes, any claim with no node row
 is released whatever the last report, a `running` maintenance or merge node's included. Discovery
 runs only at boot and on promotion; in between, a pool's claim with no node row is released by the
-next repair pass of that pool (`stopUnrecorded`), and nothing releases a maintenance or merge node's. A report without a
+next repair pass of that pool (`stopUnrecorded`), and nothing releases a maintenance or merge node's,
+except one an earlier release left (`releaseAbandonedClaims`). A report without a
 digest (below) is judged by its state alone, so a late `stopped` of a server's previous claim can
 still release a maintenance or merge claim in flight there until its `qod fleet join` is upgraded. A started fleet node's row is
 written through `ControlPlaneStore.publishNode`, which locks the server row FOR SHARE and checks
@@ -3196,8 +3286,9 @@ Every scalar in [src/main/resources/application.conf](src/main/resources/applica
   both comments), the golden `native/qod-node/tests/golden/handle-v<N>.txt` (renamed and re-signed:
   its `handle` and `prelude`) and the handles the C++ tests mint (`handle_test.cpp`, which also
   refuses the previous version, `handle_tool.cpp`, `test_credentials.hpp`, `test_handles.hpp`), then
-  say "Restart every node" under the release's Upgrading in CHANGELOG.md and as an `after` step of
-  its entry in `upgrades.json`.
+  say under the release's Upgrading in CHANGELOG.md, and as a step of its entry in `upgrades.json`,
+  that every node must be replaced, and how (new managers and servers beside the old ones, or a
+  restart in place).
 - **Add every new RBAC table to the policy-version trigger.** `qod_bump_policy_version()` (Liquibase
   `0050`, extended by `0051` and `0052`) bumps `qodstate_tenant.policy_version` on writes to the
   tables it is attached to, and `qod_bump_every_policy_version()` (`0054`) bumps every tenant on a

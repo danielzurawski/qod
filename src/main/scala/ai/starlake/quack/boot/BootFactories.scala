@@ -51,7 +51,7 @@ object BootFactories extends LazyLogging:
     */
   def quackBackend(
       mgrCfg: ManagerConfig,
-      fleetStore: => FleetServerStore,
+      store: => FleetServerStore,
       nodeBin: Option[Path],
       nodeKeys: ai.starlake.quack.edge.authz.NodeKeys
   ): QuackBackend =
@@ -94,7 +94,8 @@ object BootFactories extends LazyLogging:
           nodeExtensions = mgrCfg.nodeExtensions,
           nodeFiles = mgrCfg.nodeFiles,
           nodeAuthzLimits = mgrCfg.nodeAuthzLimits,
-          pgTls = Some(ai.starlake.quack.ondemand.PgTls.fromConfig(mgrCfg.defaultMetastore))
+          pgTls = Some(ai.starlake.quack.ondemand.PgTls.fromConfig(mgrCfg.defaultMetastore)),
+          nodeOwner = store.nodeOwner
         )
       case rt if RuntimeType.isFleet(rt) =>
         val proxies =
@@ -111,7 +112,7 @@ object BootFactories extends LazyLogging:
                 s"; trusted proxies: $proxies"
             )
         new FleetQuackBackend(
-          fleetStore,
+          store,
           mgrCfg.fleet,
           defaultPgHost = mgrCfg.defaultMetastore.pgHost,
           defaultPgPort = mgrCfg.defaultMetastore.pgPort,

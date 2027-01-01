@@ -9,8 +9,10 @@ import scala.concurrent.duration.FiniteDuration
 
 /** The manager's HA composition, shared by Main and its wiring spec. The coordinator and runner
   * share one wake, so acquiring the lock starts the new term's duties without waiting for the
-  * topology refresh interval. Supervisor and store operations are supplied as effects: exercising
-  * this wiring needs a real coordinator, but no listeners or worker processes.
+  * topology refresh interval. The duties and the reconcile gate follow the node leadership of this
+  * release; the purge of the shared store follows the one manager leadership (see HaCoordinator).
+  * Supervisor and store operations are supplied as effects: exercising this wiring needs a real
+  * coordinator, but no listeners or worker processes.
   */
 final class HaRuntimeWiring private (
     val coordinator: Option[HaCoordinator],
@@ -54,7 +56,7 @@ final class HaRuntimeWiring private (
       runner.beforeServe(
         duties,
         IO.delay {
-          if coordinator.exists(_.isLeader) then
+          if coordinator.exists(_.leadsNodes) then
             logger.info("ha: leading at boot; leader duties run once REST is up")
           else logger.info("ha: booting as follower; leader owns bootstrap/init/reconcile")
         } *> replicaSync
@@ -81,7 +83,7 @@ object HaRuntimeWiring:
     val wake        = new LeaderWake
     val coordinator = buildCoordinator(() => wake.signal())
     val runner      = coordinator.fold(LeaderDutiesRunner.singleManager)(c =>
-      LeaderDutiesRunner.highlyAvailable(() => c.leaderTerm, wake)
+      LeaderDutiesRunner.highlyAvailable(() => c.nodeLeaderTerm, wake)
     )
     new HaRuntimeWiring(coordinator, runner)
 
